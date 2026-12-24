@@ -1,5 +1,5 @@
 import type { McpToolInputs } from 'claude-code'
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
 import { RESTART_AT } from './lease'
 import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, LEAD_GUIDE, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
@@ -4251,6 +4251,86 @@ test('a compaction takes the leader\'s guide out of its conversation, and the ne
   expect(await says('After its own read')).toBe(false)
 })
 
+/** A led run in which the board takes @parser's posts as #2, or refuses them while `reach.refusal` says why. */
+const reportingRun = async ($: Engine, on: On) => {
+  const kept: Record<string, string> = {}
+  on('fs.write', (_, e) => { kept[e.path] = e.text; return { value: undefined } })
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', serverToolUses: [] } as never
+  })
+  const led = await ledRun($, on)
+  led.reach.printed = 'posted #2 -> @coordinator\n'
+  const post = () => asked($, { tool: 'mcp__swarm__board', action: 'post', text: 'READY: done', ask: false, agentId: 'a1' })
+  const handBack = () => asked($, { tool: 'SubagentHandback', message: 'posted #2', agentId: 'a1' })
+  const step = async (index: number): Promise<void> => {
+    for await (const _ of $.turn.step({ turnId: 'a1-first', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+  }
+  await $.turn.start({ text: '', turnId: 'a1-first', agentId: 'a1' } as never)
+  return { ...led, kept, post, handBack, step }
+}
+
+test('a worker that has just started is not woken for the brief its first call reads, and is for a later post or once it ended', async ($, on) => {
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'a3' }))
+  const led = await ledRun($, on)
+  led.state.members.late = { role: 'worker', isolated: '0', paths: 'src/late.ts', last_read_seq: 0 }
+  led.list.push({ agent: 'coordinator', to: ['late'], text: '@late BRIEF', ask: false })
+  led.agents.push({ id: 'a3', description: '@late: late', type: 'swarm:worker', status: 'running' })
+  const woken = () => led.sends.filter(send => send.to === 'a3').map(send => /#\d+/.exec(send.text)?.[0])
+  const spawned = await $.agent.spawn({ prompt: `Your board: ${OWNED}. You are @late.`, description: '@late: late', subagentType: 'swarm:worker', parentAgentId: 'c1' } as never)
+  expect(spawned.deny).toBeUndefined()
+  await led.clock.advance(6000)
+  expect([led.state.members.late.id, woken()]).toEqual(['a3', []])
+  led.list.push({ agent: 'lexer', to: ['late'], text: '@late the format changed', ask: false })
+  await led.clock.advance(6000)
+  expect(woken()[0]).toBe('#3')
+  // Ended with its brief unread: nothing it does will read it now.
+  led.list.pop()
+  led.sends.length = 0
+  led.agents.at(-1)!.status = 'completed'
+  await led.clock.advance(6000)
+  expect(woken()[0]).toBe('#2')
+})
+
+test('a hand-back sent with a report the board refused is refused once, and one that follows a report it took is not', async ($, on) => {
+  const led = await reportingRun($, on)
+  await led.step(0)
+  expect([(await led.post()).deny, (await led.handBack()).deny]).toEqual([undefined, undefined])
+  led.reach.refusal = 'refused: the report names no commit'
+  await led.step(1)
+  expect((await led.post()).deny).toContain('names no commit')
+  expect((await led.handBack()).deny).toContain('the board refused the report')
+  expect((await led.handBack()).deny).toBeUndefined()
+  // Its next step has read the refusal: a hand-back there is the member's own word on it.
+  await led.post()
+  await led.step(2)
+  expect((await led.handBack()).deny).toBeUndefined()
+})
+
+test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, only when its report is on the board and others work', async ($, on) => {
+  on('agent.report', (_, e) => ({ text: e.text, ...(e.text === 'flagged' && { warning: 'the review flagged it' }) }))
+  const led = await reportingRun($, on)
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  const report = async (text: string, more: Record<string, unknown> = {}): Promise<boolean> =>
+    (await $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker', provider: { kind: 'engine' }, status: 'completed', text, ...more } as never)).consumed !== undefined
+  // Nothing of its own on the board yet: its words are all there is.
+  expect(await report('all done')).toBe(false)
+  led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+  await led.post()
+  await led.clock.advance(2000)
+  expect([await report('Shall I go on?'), await report('flagged'), await report('it broke', { status: 'failed' }), await report('to the leader', { parentAgentId: undefined })]).toEqual([false, false, false, false])
+  expect(await report('posted #2')).toBe(true)
+  expect(led.kept[`${OWNED}/handbacks/parser-2.md`]).toBe('posted #2')
+  const told = await asked($, { tool: 'Bash', command: 'git status', agentId: 'c1' }) as { context?: readonly string[] }
+  expect(told.context?.join('\n')).toContain('handbacks/parser-2.md')
+  // The last member at work, or a coordinator at rest: the hand-back is what wakes it.
+  led.agents[0]!.status = 'completed'
+  expect(await report('posted #2')).toBe(false)
+  led.agents[0]!.status = 'running'
+  led.agents[2]!.status = 'completed'
+  await led.clock.advance(2000)
+  expect(await report('posted #2')).toBe(false)
+})
+
 test('the instructions of the session\'s servers reach the conversation and the members that can call them, and no other', async ($, on) => {
   on('prompt.attachment', (_, e) => ({ text: e.text }))
   const led = await ledRun($, on)
@@ -4472,7 +4552,7 @@ test('a coordinator past its restart size is not replaced while a candidate is a
   led.report.landing = null
   led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
   for (let i = 0; i < 3; i++) await led.clock.advance(2000)
-  expect([rolesOf(led), led.sends.length]).toEqual([['handing c1'], 1])
+  expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
 })
 
 test('a changed limit rides on the coordinator\'s next wake, once, and wakes nobody by itself', async ($, on) => {

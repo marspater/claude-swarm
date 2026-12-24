@@ -755,7 +755,8 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void> } = { isLost: false, promptsAtRevoke: -1 }
+  // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -778,6 +779,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       lease.wake_claim = { token: 'c'.repeat(32), seq: Number(args[2]), attempts: (claim?.attempts ?? 0) + 1, until: at + 15 }
       return engine.answer('c'.repeat(32))
     }
+    if (action === 'claim') return engine.answer('c'.repeat(32))
     if (action === 'woke' && claim) {
       delete lease.wake_claim
       lease.told = { seq: Number(args[1]), at, times: ((lease.told as { times: number } | undefined)?.times ?? 0) + 1 }
@@ -789,6 +791,8 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       lease.last_read_seq = Number(through.slice('--through='.length))
       delete lease.told
     }
+    if (action === 'post' && reach.refusal) return { value: { exitCode: 1, stdout: '', stderr: reach.refusal, isStdoutTruncated: false, isStderrTruncated: false } }
+    if (action === 'post' && reach.printed) return engine.answer(reach.printed)
     if (action === 'attention') return engine.answer(JSON.stringify({ items: [], members: {}, ...report }))
     if (action === 'agent-run') return engine.answer(`${OWNED}\n`)
     if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false }))
@@ -799,6 +803,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       delete lease.held
       lease.id = args[1]
     }
+    if (action === 'started' && args[0] !== 'coordinator' && state.members[args[0]!]) state.members[args[0]!]!.id = args[1]
     if (action === 'handing') lease.handing = 'asked'
     if (action === 'handover' && args[0] === 'coordinator') {
       lease.handing = 'filed'

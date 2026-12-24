@@ -1346,7 +1346,7 @@ async function submitHeld($: EngineInterface, text: string, failed: () => void, 
 }
 type SpecialistWake = { name: string; id: string; seq: number; attempts: number; told: number; native: boolean }
 let specialistWakes: SpecialistWake[] = []
-// The posts a fresh specialist is expected to see when it reads the board at startup.
+// The posts a fresh member is expected to see when it reads the board at startup.
 const startupReads = new Map<string, { address: string; through: number }>()
 // A running specialist's owed mention is hinted on its next tool result; the coordinator relays it only once this has passed.
 const MENTION_HOLD_MS = 60_000
@@ -2769,12 +2769,15 @@ async function deliver(
       results.exhausted.push(`@${name}`)
       continue
     }
+    // Its first call reads its brief: a wake about that same brief stops the call. Seen live (2026-12-24): each of three
+    // members started on an older brief lost its first step so. One that ends with it unread is woken.
+    const startup = startupReads.get(`${dir}/${name}`)
+    const startStatus = findAgent(agents, id)?.status
+    if (startup?.address === id && seq <= startup.through && (startStatus === AgentStatus.pending || startStatus === AgentStatus.running)) continue
     // Claude skips the sending plugin's tool hooks in a plugin-origin wake,
     // even when the plugin calls SendMessage. These roles need a model-origin send.
     if (SPECIALISTS.includes(member.profile ?? '')) {
       const status = findAgent(agents, id)?.status
-      const startup = startupReads.get(`${dir}/${name}`)
-      if (startup?.address === id && seq <= startup.through && (status === AgentStatus.pending || status === AgentStatus.running)) continue
       let hold = mentionHolds.get(`${dir}/${name}`)
       // A read that covered the held mention ended its minute, even when a newer one arrived before the next poll.
       if (hold && member.last_read_seq >= hold.seq) {
@@ -3793,6 +3796,39 @@ function readBoardIn(agentId: string): void {
   if (boardReadsOnly.has(agentId)) boardReadsOnly.set(agentId, true)
 }
 
+/**
+ * The members whose report the board refused in the response they are in now, by agent. Members send the report and the
+ * hand-back together, and the host ends a run on the hand-back whatever became of the report before it: seen live
+ * (2026-12-24). Cleared by the next step, which has read the refusal, so a hand-back is refused for it once at most.
+ */
+const refusedReports = new Set<string>()
+const REPORT_REFUSED = 'Not handed back: the board refused the report you sent just before this, so it is not on the board. Read that refusal, correct the report and send it again, then hand back. If it cannot be corrected, hand back again and say why.'
+
+/** Whether the run goes on without END's member: another member works, or a check or a gate runs. */
+function othersWork(end: TurnEnd): boolean {
+  const shown = snapshot
+  return shown?.dir === end.dir && (isChecking(shown) || isGating(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working'))
+}
+
+/**
+ * Keeps a member's hand-back from a coordinator agent that is mid-turn, and gives the reason for the host's log. It
+ * would arrive twice, as a message and as a task notification, and each stops a call the coordinator is making (seen
+ * live, 2026-12-24). Only words whose report is on the board, that ask nothing, while others work: they go to a file,
+ * and the coordinator's next tool call says where. Anything in doubt is delivered.
+ */
+async function keepFromBusy($: EngineInterface, e: { readonly agentId: string; readonly parentAgentId?: string; readonly text: string }): Promise<string | undefined> {
+  const holder = holderOf(ownedRoster)
+  if (halted || holder === undefined || e.parentAgentId === undefined || !actsAsCoordinator({ agentId: e.parentAgentId }) || hasQuestion(e.text)) return undefined
+  const end = await turnEnd($, { origin: { kind: 'peer' }, text: `<agent-message from="${e.agentId}">` })
+  const write = end && closingWrite(end)
+  if (!end || !write || !othersWork(end) || !isRoleBusy(await $.agent.list(), holder)) return undefined
+  const kept = await keepClosing($, end, write.seq, e.text.trim())
+  if (!kept || end.owner !== generation || isEnding) return undefined
+  notesOwed.push(reportedPointer(end, write.seq, kept))
+  logEvent($, end.dir, 'turn-end', { member: end.name, origin: 'report', outcome: 'dropped: the coordinator is mid-turn', dropped: true, kept })
+  return `Swarm: the coordinator is mid-turn; @${end.name}'s report is on the board in #${write.seq}.`
+}
+
 async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undefined> {
   const roster = ownedRoster
   if (!roster || roster.closed || (e.origin.kind !== 'peer' && e.origin.kind !== 'task-notification')) return undefined
@@ -3859,8 +3895,7 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   if (!found) return undefined
   const body = found[2]?.trim() ?? ''
   if (end.owner !== generation || isEnding) return undefined
-  const shown = snapshot
-  const others = shown?.dir === end.dir && (isChecking(shown) || isGating(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working'))
+  const others = othersWork(end)
   const back = { e, end, body, report: unframed(body), others }
   // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
   // reason): kept in a file, the question would wait unseen.
@@ -3981,8 +4016,7 @@ function repeatsBoard(e: Delivery & { readonly turnId?: string }, end: TurnEnd):
   // Only a post newer than its last wake, and one turn's end per post: a member that read its wake and posted
   // nothing exited silently, and one that ran again and posted nothing new left no news on the board.
   if (newest <= woken || (used?.seq === newest && used.kinds.has(e.origin.kind))) return false
-  const othersWork = isChecking(shown) || isGating(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working')
-  if (!othersWork || (owed.count !== 0 && !isOwedRoutine)) return false
+  if (!othersWork(end) || (owed.count !== 0 && !isOwedRoutine)) return false
   if (used?.seq === newest) used.kinds.add(e.origin.kind)
   else boardDrops.set(key, { seq: newest, kinds: new Set([e.origin.kind]) })
   return true
@@ -6406,7 +6440,10 @@ export const register: Register = on => {
       try {
         const stopped = await refusal($, memberId, memberId !== undefined && PAUSE_REPORTS.has(e.action))
         if (stopped) return { deny: stopped }
-        return memberId === undefined ? await coordinatorBoard($, e) : await memberBoard($, { ...e, agentId: memberId })
+        if (memberId === undefined) return await coordinatorBoard($, e)
+        const told = await memberBoard($, { ...e, agentId: memberId })
+        if ('deny' in told && e.agentId !== undefined && REPORT_ACTIONS.has(e.action)) refusedReports.add(e.agentId)
+        return told
       } catch (error) {
         return { deny: `The board tool failed (${error instanceof Error ? error.message : String(error)}). End your turn and report this sentence to the coordinator.` }
       }
@@ -6443,6 +6480,7 @@ export const register: Register = on => {
       if (e.tool === 'TaskStop' && typeof e.task_id === 'string' && cancelledSpawns.has(e.task_id)) return next(e)
       // A member's final report ends its run and spends nothing more: refused, the host demands it again each turn.
       if (memberId !== undefined && (e.tool as string) === 'SubagentHandback') {
+        if (e.agentId !== undefined && refusedReports.delete(e.agentId)) return { deny: REPORT_REFUSED }
         handedBack.set(memberId, { turn: memberTurns.get(memberId) ?? 0, readsOnly: boardReadsOnly.get(memberId) === true })
         return next(e)
       }
@@ -6696,6 +6734,7 @@ export const register: Register = on => {
         const lastWrite = calls.findLastIndex(c => REPORT_ACTIONS.has(c.action))
         const isWorkAfterWrite = calls.some((c, at) => at > lastWrite && !REPORT_ACTIONS.has(c.action) && !BOARD_READS.includes(c.action))
         if (boardOnly && writes.length && !raw.isError) wroteBoard(memberId, printedOut)
+        if (boardOnly && writes.length && raw.isError && e.agentId !== undefined) refusedReports.add(e.agentId)
         if (!boardOnly || isWorkAfterWrite) workedAfter(memberId)
         if (boardOnly && !raw.isError && calls.every(c => BOARD_READS.includes(c.action))) readBoardIn(memberId)
         else boardReadsOnly.delete(memberId)
@@ -7283,9 +7322,7 @@ export const register: Register = on => {
           return { deny: 'Swarm could not claim that run. Check that this conversation owns it.' }
         }
         const launchGeneration = generation
-        const startupThrough = SPECIALISTS.includes(member.profile ?? '')
-          ? parsePosts(await readBoard($, owned).catch(() => '')).at(-1)?.seq
-          : undefined
+        const startupThrough = parsePosts(await readBoard($, owned).catch(() => '')).at(-1)?.seq
         // The read can outlast a /swarm:kill, a close or a /clear: the run it was made for is no longer this one's to
         // start anyone in. Refused here, before the agent exists, not noticed after it was launched.
         const launchIsCurrent = () => epoch === sessionEpoch && launchGeneration === generation && !isEnding && killedRun !== owned
@@ -7428,6 +7465,7 @@ export const register: Register = on => {
   // Each model response is charged as it answers: a turn of many steps would otherwise cross the budget unseen
   // until it ends. The response passes through untouched and never waits for the board; the turn's end does.
   on('turn.step', async function* ($, e, next) {
+    if (e.agentId !== undefined) refusedReports.delete(e.agentId)
     const sEpoch = sessionEpoch
     const rGen = generation
     let owner = turnRuns.get(e.turnId)
@@ -7890,6 +7928,13 @@ export const register: Register = on => {
     if (e.agentId === undefined) return next(e)
     const type = (await $.agent.list().catch((): AgentInfo[] => [])).find(one => one.id === e.agentId)?.type ?? ''
     return NO_SERVER_TYPES.includes(type) ? { text: null } : next(e)
+  })
+  // A report the host's review warns of is delivered, with its warning.
+  on('agent.report', async ($, e, next) => {
+    const reviewed = await next(e)
+    if (reviewed.consumed !== undefined || reviewed.warning !== undefined || e.status !== 'completed' || e.copiedTo?.length) return reviewed
+    const consumed = await keepFromBusy($, e).catch(() => undefined)
+    return consumed === undefined ? reviewed : { consumed }
   })
   on('prompt.submit', async ($, e, next) => {
     // Seen live: a member's turn ended on a routine READY while three others worked, and its hand-back and its task
