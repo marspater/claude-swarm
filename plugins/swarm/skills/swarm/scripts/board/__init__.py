@@ -23,7 +23,7 @@ from .commands import ARG_COUNTS, close_by_policy, main, peeked_line
 from .commits import commit_before, is_ancestor, predecessor_work, project_is_repo, withdrawn_in, work_apart
 from .handover import handover_due, handover_next_check, land_milestone, retire_milestone_members, write_handover
 from .journal import (
-    COORDINATOR, EVENTS_FILE, SHARED_LOCK, append_post, event, events_of, is_post, load_state, lock_held, private,
+    COORDINATOR, EVENTS_FILE, LEAD, SHARED_LOCK, append_post, event, events_of, is_post, load_state, lock_held, private,
 )
 from .metrics import (
     accepted_units, cold_step, cold_steps, context_ledger, held_band, peak_held_share, priced_loops, verifier_rework, warm_over_ttl,
@@ -48,7 +48,7 @@ from .wakes import (
 
 # Every name above is a re-export: listed, so a linter does not read them as unused imports.
 __all__ = [
-    "DEFAULT_BUDGET", "ANSWERS", "ARG_COUNTS", "CAUSES", "CONTEXT_STOP", "COORDINATOR", "DEFAULTS", "EVENTS_FILE", "FAILING",
+    "DEFAULT_BUDGET", "ANSWERS", "ARG_COUNTS", "CAUSES", "CONTEXT_STOP", "COORDINATOR", "DEFAULTS", "EVENTS_FILE", "FAILING", "LEAD",
     "GATE_RUNNING_PREFIX", "JSON_EXT", "KIND_WORDS", "LATEST", "MEMBER_CAP", "OUTCOMES", "POLICY", "POLICY_TAIL",
     "REPORT_WORD", "RULINGS", "SHARED_LOCK", "SHELL_SPAN", "SHELL_WITH", "SUPPRESSED_EVENTS",
     "SUPPRESSED_FILE", "WAKE_ATTEMPTS", "accept_policy", "accepted_units", "allocation", "answers_of",

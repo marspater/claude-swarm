@@ -4880,7 +4880,7 @@ class DetachedChecks(Folders):
         self.assertIsNotNone(check["finished"])
 
     def test_a_check_that_changes_the_sources_is_infrastructure_whatever_it_exits(self):
-        for name, command in (("made", "echo 'x = 1' > made.py; exit 1"), ("edited", "echo v2 > file.txt; exit 1")):
+        for name, command in (("removed", "rm file.txt; exit 1"), ("edited", "echo v2 > file.txt; exit 1")):
             board, cand = self._run(command, name=name)
             done = self._checks(cand, self._queue(board))
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -5104,6 +5104,168 @@ class DetachedChecks(Folders):
         refused = subprocess.run([*self.gate, "accept", cand], capture_output=True, text=True)
         self.assertEqual(refused.returncode, 1, refused.stderr)
         self.assertIn("no passing verification for this candidate", refused.stderr)
+
+    # What a golden test does: a folder of images nobody asked for, and a red exit.
+    WRITES = "mkdir -p golden/failures && echo a > golden/failures/a.png && echo b > golden/failures/b.png"
+
+    def _ended(self, *checks, name="proj", **kwargs):
+        """The checks of a new candidate run by the board's waiter: (board, candidate, its check, the post on it)."""
+        board, cand = self._run(*checks, name=name, **kwargs)
+        self._queue(board)
+        run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")
+        posts = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines()]
+        return board, cand, self._check(board), next((post["text"] for post in posts if post.get("check")), "")
+
+    @staticmethod
+    def _step(board, actor="w"):
+        """A check command that logs a step of ACTOR's while it runs, as the hooks' `account` does."""
+        line = json.dumps({"time": "2026-12-23T10:00:00+0000", "kind": "step", "actor": actor})
+        return "echo '%s' >> %s" % (line, shlex.quote(str(board / "events.jsonl")))
+
+    def _with_step(self, name, command, actor="w"):
+        """`_ended` of COMMAND, beside which ACTOR logs a step: the run's folder is known only once it is made."""
+        script = self.root / (name + ".sh")
+        board, cand = self._run("sh " + shlex.quote(str(script)), name=name)
+        script.write_text(self._step(board, actor) + "\n" + command + "\n")
+        self._queue(board)
+        run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")
+        return board, self._check(board)
+
+    def _accept_and_commit(self, board, cand):
+        """@v passes CAND, whose checks are green, and it lands: the files of the commit, and what `accept` printed."""
+        record = json.loads((board / "verification.json").read_text())
+        run(sys.executable, SCRIPTS / "board.py", board, "verdict", "v", text=passing("VERIFIED %s %s" % (cand, record["digest"])))
+        told = run(*self.gate, "accept", cand)
+        run(*self.gate, "commit", cand, "-m", "land")
+        return engine.git_in(self.proj)("ls-files").split(), told
+
+    def test_new_files_the_checks_wrote_keep_the_verdict_and_stay_out_of_the_commit(self):
+        board, cand, check, said = self._ended(self.WRITES + "; exit 1", name="red")
+        self.assertEqual((check["state"], check["reason"]), ("code-failure", "exit"), check)
+        wrote = ["golden/failures/a.png", "golden/failures/b.png"]
+        self.assertEqual(check["output"], {"paths": wrote, "count": 2})
+        self.assertEqual(sorted(verify.read_leftovers(self.proj, board)["output"]), wrote)
+        self.assertIn("The checks wrote new files here (2): %s. They were left out of the candidate" % ", ".join(wrote), said)
+
+        board, cand = self._run(self.WRITES, name="green")
+        (self.proj / "work.txt").write_text("the work\n")  # after the READY, before the candidate that holds it
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", self.WRITES))["candidate"]
+        digest = json.loads((board / "verification.json").read_text())["digest"]
+        self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
+        self.assertEqual(self._check(board)["state"], "green")
+        # the next candidate is the same files, and its checks may write the same output anew
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", self.WRITES))
+        self.assertEqual((again["digest"], again["changed_files"]), (digest, []))
+        self.assertEqual(self._checks(again["candidate"], self._queue(board)).returncode, 0)
+        self.assertEqual((self._check(board)["state"], self._check(board)["output"]["count"]), ("green", 2))
+        landed, told = self._accept_and_commit(board, again["candidate"])
+        self.assertIn("Commit with: ", told)
+        self.assertEqual(landed, ["file.txt", "work.txt"])
+        self.assertTrue((self.proj / wrote[0]).is_file(), "the files stay where the checks left them")
+
+    def test_check_output_somebody_touches_is_source_again(self):
+        board, cand, check, _ = self._ended(self.WRITES)
+        self.assertEqual(check["state"], "green")
+        output = self.proj / "golden" / "failures" / "a.png"
+        held = output.read_bytes()
+        output.unlink()
+        output.write_bytes(held)  # the same bytes, a file of somebody's own
+        os.utime(output, ns=(1, 1))
+        self.assertEqual(verify.untracked_sources(self.proj), {b"golden/failures/a.png"})
+        with self.assertRaisesRegex(ValueError, "source files changed"):
+            verify.check_inputs(board, verify.candidate_for(board, self.proj, cand))
+        # and one that is staged is the work, as it stands
+        engine.git_in(self.proj)("add", "golden/failures/b.png")
+        self.assertIn("golden/failures/b.png", [os.fsdecode(name) for name in verify.pending_changes(self.proj)])
+
+    def test_new_files_stay_dirty_while_a_writer_may_have_written_them(self):
+        board, check = self._with_step("stepped", self.WRITES)
+        self.assertEqual((check["state"], check["reason"]), ("infrastructure", "dirty"), check)
+        self.assertIn("@w may have written there", check["changed"]["why"])
+        self.assertEqual(verify.read_leftovers(self.proj, board)["output"], {})
+        # one that only reads wrote nothing
+        _, check = self._with_step("read", self.WRITES, actor="v")
+        self.assertEqual(check["state"], "green", check)
+        # a step is logged before its tools run: one woken after its READY may be in the middle of them
+        board, cand = self._run(self.WRITES, name="woken")
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        run(*post, "member", "w", "id=a1b2c3d4e5f60718a")
+        run(*post, "post", "coordinator", "--no-ask", text="@w look at this too")
+        self._checks(cand, self._queue(board))
+        self.assertEqual(self._check(board)["reason"], "dirty", self._check(board))
+
+    def test_a_writer_whose_turn_ended_before_the_files_appeared_wrote_none_of_them(self):
+        """A READY queues the checks inside the worker's own turn, so its closing step falls inside their window."""
+        over = " ".join(shlex.quote(str(part)) for part in (sys.executable, SCRIPTS / "board.py", "%s", "rearm"))
+        for name, middle, state, why in (
+                ("ended", [over + " 900 id-w", "sleep 0.1", self.WRITES], "green", None),
+                ("after", [self.WRITES, "sleep 0.1", over + " 900 id-w"], "infrastructure", "before a writer's last turn had ended"),
+                # a file's mtime is any tool's to set: its ctime tells
+                ("dated", [self.WRITES, "touch -t 203001010000 golden/failures/*", "sleep 0.1", over + " 900 id-w"],
+                 "infrastructure", "before a writer's last turn had ended"),
+                ("open", [self.WRITES], "infrastructure", "@w may have written there"),
+                ("retried", [over + " 0 id-w", "sleep 0.1", self.WRITES], "infrastructure", "@w may have written there"),
+                ("another", [over + " 900 id-v", "sleep 0.1", self.WRITES], "infrastructure", "@w may have written there")):
+            with self.subTest(name):
+                script = self.root / (name + ".sh")
+                board, _ = self._run("sh " + shlex.quote(str(script)), name=name)
+                post = [sys.executable, SCRIPTS / "board.py", board]
+                run(*post, "member", "w", "id=id-w")
+                run(*post, "member", "v", "id=id-v")
+                lines = [line.replace("%s", str(board)) for line in middle]
+                script.write_text("\n".join([self._step(board), *lines]) + "\n")
+                self._queue(board)
+                # by the waiter, whose lock tells the board command in the check that its run is no abandoned one
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                self.assertEqual(check["state"], state, check)
+                if why:
+                    self.assertEqual(check["reason"], "dirty", check)
+                    self.assertIn(why, check["changed"]["why"])
+        # one still at work from before the checks started may write while they run, with no step of its own in between
+        board, cand = self._run(self.WRITES, name="early")
+        verify.event(board, "step", actor="w")
+        self._checks(cand, self._queue(board))
+        self.assertEqual(self._check(board)["reason"], "dirty", self._check(board))
+
+    def test_new_files_stay_dirty_when_the_log_cannot_tell(self):
+        for name, command, why in (("gone", "rm %s", "No such file"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):
+            with self.subTest(name):
+                script = self.root / (name + ".sh")
+                board, cand = self._run("sh " + shlex.quote(str(script)), name=name)
+                script.write_text(command % shlex.quote(str(board / "events.jsonl")) + "\n" + self.WRITES + "\n")
+                self._checks(cand, self._queue(board))
+                check = self._check(board)
+                self.assertEqual((check["state"], check["reason"]), ("infrastructure", "dirty"), check)
+                self.assertIn(why, check["changed"]["why"])
+
+    def test_a_file_older_than_the_checks_is_not_their_output(self):
+        exclude = "sed -i.bak '/hidden/d' .git/info/exclude"
+        board, cand = self._run(exclude, name="proj")
+        with (self.proj / ".git" / "info" / "exclude").open("a") as file:
+            file.write("\nhidden.txt\n")
+        (self.proj / "hidden.txt").write_text("a member's, ignored until now\n")
+        self._checks(cand, self._queue(board))
+        check = self._check(board)
+        self.assertEqual(check["reason"], "dirty", check)
+        self.assertIn("hidden.txt is older than the checks", check["changed"]["why"])
+
+    def test_the_dirty_note_names_what_differs(self):
+        # a tracked file the checks changed is no output of theirs, whatever else they wrote
+        board, _, check, said = self._ended("echo v2 > file.txt; " + self.WRITES)
+        self.assertEqual((check["state"], check["reason"]), ("infrastructure", "dirty"), check)
+        self.assertEqual(verify.read_leftovers(self.proj, board)["output"], {})
+        self.assertIn("Differs from the candidate as prepared (3): file.txt, golden/failures/a.png, golden/failures/b.png", said)
+        # capped, with the total; and named for checks that found the files changed before they began
+        _, cand = self._run("true", name="many")
+        for number in range(30):
+            (self.proj / ("n%02d.txt" % number)).write_text("x")
+        board = Path(self.gate[2])
+        self._queue(board)
+        run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")
+        said = (board / "board.jsonl").read_text()
+        self.assertIn("as prepared (30): n00.txt, ", said)
+        self.assertIn("n19.txt and 10 more", said)
 
     def test_detached_checks_refuse_dirty_sources_before_starting(self):
         board, cand = self._run("touch should_not_run.txt; exit 1")

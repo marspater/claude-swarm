@@ -11,7 +11,7 @@ from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
 from .posts import readiness
 from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned
-from .text import relative_word
+from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
 
@@ -420,6 +420,27 @@ def check_view(d, state):
     return {"candidate": table.get("candidate"), **view, "class": failing_class(check)}
 
 
+def paths_said(found):
+    """The paths a check's record names (`verify.capped`), and how many more there are."""
+    more = found["count"] - len(found["paths"])
+    return ", ".join(map(shown, found["paths"])) + (" and %d more" % more if more > 0 else "")
+
+
+def tree_note(check):
+    """What CHECK's record says of the files beside the results, a line each, "" for nothing: the paths a `dirty`
+    candidate differs in, and the files its checks wrote that were set aside."""
+    lines, changed, output = [], check.get("changed"), check.get("output")
+    if changed and check.get("reason") == "dirty":
+        said = "Differs from the candidate as prepared (%d): %s" % (changed["count"], paths_said(changed)) \
+            if changed["count"] else "The candidate could not be matched with the files as they are"
+        lines.append(said + (". Why: %s." % changed["why"] if changed.get("why") else "."))
+    if output:
+        lines.append("The checks wrote new files here (%d): %s. They were left out of the candidate, and neither its commit "
+                     "nor a later candidate takes them. A member whose work one of them is runs `git add` on it and "
+                     "reports READY." % (output["count"], paths_said(output)))
+    return "".join("\n" + line for line in lines)
+
+
 def checks_item(d, state):
     """attention's `checks` item: checks that ended with no result to judge, or that no waiter runs."""
     table = None if d is None or state.get("closed") else table_of(d)
@@ -432,8 +453,8 @@ def checks_item(d, state):
         # As the post of the outcome: `checks` is refused for `dirty`, whose files changed since it was prepared.
         again = ("Run dispatch to prepare it anew from the files as they are now" if check.get("reason") == "dirty"
                  else "Run checks to run them again")
-        text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s" % (
-            name, now, check.get("reason"), again)
+        text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s%s" % (
+            name, now, check.get("reason"), again, tree_note(check))
     elif now in LIVE_CHECK and isinstance(queued, (int, float)) and time.time() - queued > QUEUED_STALE_S and not checks_running(d):
         text = ("The checks of candidate %s are %s, but nothing is running them. A board command such as read coordinator "
                 "tries to start them again; if this item stays, tell the user the checks cannot start" % (name, now))
