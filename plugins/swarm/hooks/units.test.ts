@@ -3011,6 +3011,9 @@ for (const [name, fields, text, emblem] of [
   ['checks green, nobody works', { check: { candidate: 'c1', token: 't1', state: 'green' } }, '', 'idle'],
   ['checks running on a paused run', { isPaused: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, 'paused', 'paused'],
   ['landed, and its close is the user\'s', { landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, isResting: true }, 'landed, needs you', 'idle'],
+  ['no coordinator started, in this conversation\'s turn', { lead: { state: { kind: 'returned', why: 'start-failed' } }, members: [{ status: 'coordinating' }] }, 'needs you', 'coordinating'],
+  ['no coordinator started, a member at work', { lead: { state: { kind: 'returned', why: 'start-failed' } }, members: [{ status: 'working' }] }, '1 working', 'working'],
+  ['the coordinator asks the person', { lead: { state: { kind: 'held' } }, posts: [{ seq: 4, agent: 'coordinator', to: ['lead'], ask: true }] }, 'needs you', 'idle'],
   ['checks running on a closed run', { isClosed: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, '', 'closed'],
 ] as const) {
   test(`the shortcut and the emblem say what a run does: ${name}`, () => {

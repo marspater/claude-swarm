@@ -81,15 +81,18 @@ export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
   const working = shown.members.filter(m => m.status === 'working').length
   const coordinating = shown.members.filter(m => m.status === 'coordinating').length
   const attention = shown.attention.length
+  const waits = userWaits(shown)
   // First that holds names the run: a pause outranks the members' own work.
   const activity = ([
     [shown.isPaused, 'paused'],
     [working > 0, `${working} working`],
+    // Only the person can answer these. This conversation's own turn, which reads as coordinating, must not hide them.
+    [waits.some(wait => wait.kind === 'returned' || wait.kind === 'question'), 'needs you'],
     [coordinating > 0, `${coordinating} coordinating`],
     // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
     [isChecking(shown) || isGating(shown), 'checks running'],
     [waitsForAcceptance(shown), 'waiting for you'],
-    [userWaits(shown).some(wait => wait.kind === 'close'), 'landed, needs you'],
+    [waits.some(wait => wait.kind === 'close'), 'landed, needs you'],
     [shown.isResting === true, 'landed'],
   ] as const).find(([holds]) => holds)?.[1]
   const text = [activity, attention > 0 ? attentionCount(attention) : undefined].filter(Boolean).join(' · ')
