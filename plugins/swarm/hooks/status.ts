@@ -1,7 +1,7 @@
 // Where a run stands, in the person's words: one source for the status line under the prompt, the band's badge, the
 // pane's header and the notices. Pure, and read off the snapshot's fields alone: nothing here costs a model step.
 import type { GoalState, Goals, ReturnReason, Swarm } from '../types'
-import { COORDINATOR, LEAD, openAsks } from './lease'
+import { COORDINATOR, LEAD, isTeamWorking, openAsks } from './lease'
 import { acceptPolicy, ageOf, isChecking, isGating, tokensUsed } from './roster'
 import { clip, compact, counted } from './text'
 
@@ -54,9 +54,9 @@ export function budgetSplit(shown: Pick<Swarm, 'tokens' | 'budget'>): BudgetSpli
 /** An age by the minute: the line it stands on changes once a minute, never with each second. */
 const minutesOf = (seconds: number): string => seconds < SECONDS_PER_MINUTE ? '<1m' : ageOf(seconds)
 
-/** How long the run took so far, stopped at its landing while nothing was asked for since; '' when its start is unknown. */
-export function elapsedText(shown: Pick<Swarm, 'startedAt' | 'landed' | 'isClosed'>, now: number): string {
-  const landedAt = shown.landed?.final && shown.landed.at ? shown.landed.at * MS_PER_SECOND : 0
+/** How long the run took so far, stopped at its landing until more is asked for; '' when its start is unknown. */
+export function elapsedText(shown: Pick<Swarm, 'startedAt' | 'landed' | 'isClosed' | 'members'>, now: number): string {
+  const landedAt = shown.landed?.final && shown.landed.at && !isTeamWorking(shown) ? shown.landed.at * MS_PER_SECOND : 0
   if (!shown.startedAt || !now || (shown.isClosed && !landedAt)) return ''
   const end = landedAt || now
   return minutesOf(Math.max(0, end - shown.startedAt) / MS_PER_SECOND)

@@ -13,6 +13,7 @@ from .journal import COORDINATOR, LEAD
 from .posts import latest_reports, verdict_word
 from .roster import assigned, landed_commit, own_report, successor, writes
 from .text import plain
+from .wakes import can_receive_turn, unwoken_of
 
 GOAL_ID = re.compile(r"[a-z][a-z0-9_]{0,23}")
 GOALS_MOST, LABEL_CHARS, WHY_CHARS = 20, 80, 200
@@ -201,16 +202,32 @@ def goals_view(state: dict[str, Any], posts: list[dict[str, Any]], ready: dict[s
     return {"registered": False, "items": [board.view(name, str(members[name].get("owns") or "@" + name), [name]) for name in workers]}
 
 
+def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through: int) -> bool:
+    """Whether work asked for since the landing at post THROUGH is still ahead: the coordinator or the leader put a post
+    to a member that can be woken and was not yet, or a report since waits for a candidate or a confirmation. A member
+    that was woken shows by its agent, which the board does not see. A member's own note or closing report asks for
+    nothing, nor does a word to one that is woken no more: either would keep the landing from the user for good."""
+    asked = {post["seq"] for post in posts if post["seq"] > through and post["agent"] in (COORDINATOR, LEAD)
+             and not post.get("approval") and not post.get("milestone")}
+    latest = latest_reports(posts)
+
+    def is_due(name: str, member: dict[str, Any]) -> bool:
+        report = latest.get(name)
+        return (can_receive_turn(member) and not asked.isdisjoint(unwoken_of(name, members, posts))) or bool(
+            report and report["seq"] > through and (report["kind"] != "ready" or writes(member)))
+
+    return any(is_due(name, member) for name, member in members.items()
+               if name != COORDINATOR and isinstance(member, dict) and not member.get("killed"))
+
+
 def landed_view(state: dict[str, Any], posts: list[dict[str, Any]], candidate: Any, is_landed: bool,
                 pending: bool) -> dict[str, Any] | None:
-    """attention --json's `landed`: the last candidate, once its work is in the project, or None. `final` is false once
-    somebody but the leader was posted to since (a follow-up is at work), or while a milestone is PENDING. Read off the
-    candidate's own record: a shared one landed by `commit` puts no post on the board (seen 2026-12-24)."""
+    """attention --json's `landed`: the last candidate, once its work is in the project, or None. `final` is false while
+    more is asked for (`is_followed_up`) or a milestone is PENDING. Read off the candidate's own record: a shared one
+    landed by `commit` puts no post on the board (seen 2026-12-24)."""
     if not is_landed or not isinstance(candidate, dict) or not candidate.get("accepted"):
         return None
-    through = state.get("accepted_seq", 0)
-    follow_up = any(set(post.get("to", ())) - {LEAD} for post in posts
-                    if post["seq"] > through and not post.get("approval") and not post.get("milestone"))
+    follow_up = is_followed_up(state["members"], posts, state.get("accepted_seq", 0))
     return {"candidate": candidate.get("candidate"), "commit": landed_commit(candidate) or None,
             "at": candidate.get("landed_at"), "final": not follow_up and not pending}
 

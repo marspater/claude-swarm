@@ -11763,6 +11763,46 @@ class TaskGoals(unittest.TestCase):
         assert "0 of 1 done" in run(d, "goals")  # a closed run's goals are read, and changed no more
         assert "the run is closed" in engine.board(d, "goals", "late=Another")[2]
 
+    def test_only_work_asked_for_since_holds_a_landing_back(self):
+        """A landing is told to the user once `final` says nothing more is ahead. Any later post that was not to the
+        leader once cleared it: a member's closing report then kept the landing from the user for good."""
+        d = self._run("close=user", "coordinator=agent")
+        run(d, "goals", "parser=Dates parse")
+        enroll(d, "wa paths=a.py goals=parser", "full paths=b.py", "look profile=investigator writes=0", "v role=verifier")
+        for name in ("wa", "full", "look"):
+            run(d, "member", name, "id=%s-1" % name)
+        write(os.path.join(self.project, "a.py"), "one\n")
+        for name in ("wa", "full", "look"):
+            run(d, "ready", name, stdin="done")
+        run(d, "confirm", "look", "3")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+
+        def final():
+            return json.loads(run(d, "attention", "--json"))["landed"]["final"]
+        run(d, "post", "wa", "@coordinator a late note")
+        run(d, "post", "--handback", "full", stdin="@coordinator my closing report")
+        run(d, "post", "lead", "@coordinator the user says thanks")
+        run(d, "post", "coordinator", "@lead it landed")
+        assert final(), "a note, a closing report and a word to either lead ask no member for anything"
+        state = saved(d)
+        state["members"]["full"]["ceiling"] = "1"
+        put_saved(d, state)
+        run(d, "post", "coordinator", "@full landed, thank you")
+        assert final(), "a member at its ceiling is woken no more, so it never reads this"
+        run(d, "ready", "look", stdin="one more finding")
+        assert not final(), "a finding waits for the coordinator's word"
+        run(d, "confirm", "look", str(len(board_posts(d))))
+        assert final(), "a confirmed finding has nothing to land"
+        run(d, "post", "coordinator", "@wa one more case")
+        assert not final(), "a member is still to be woken for more"
+        run(d, "read", "wa")
+        assert final(), "awake, it shows by its agent: the hooks see that it works"
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="the case too")
+        assert not final(), "a report that no candidate holds is work ahead"
+
     def test_a_project_with_no_repository_lands_when_its_candidate_is_accepted(self):
         """No commit follows, so the acceptance is the landing: without its time the run's clock never stopped."""
         self.project = engine.folder(self)

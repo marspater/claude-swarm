@@ -211,6 +211,19 @@ test('the pane opens on what waits for the person, and its Goals tab lists each 
   expect((await pane.findAll({ type: 'Text', text: /^Not read by the verifier/ })).map(line => line.text)).toEqual(['Not read by the verifier: Tests/ExportTests.swift'])
 })
 
+test('the leader registers the goals and asks how they stand, before an agent coordinates the run and after', async ($, on) => {
+  const run = ledRun(on)
+  delete run.state.members.coordinator!.id  // as `init` leaves it: no coordinator was started yet
+  await opened($, run)
+  const asks = (...options: string[]) => toolCall($, { tool: 'mcp__swarm__board', action: 'goals', ...(options.length && { options }) })
+  expect((await asks('parser=Dates parse')).deny).toBe(undefined)
+  await run.next(() => { run.state.members.coordinator!.id = 'co-1' })
+  expect((await asks('docs=The docs are right')).deny).toBe(undefined)
+  expect((await asks()).deny).toBe(undefined)
+  expect(run.seen.commands.filter(command => command.startsWith('goals'))).toEqual(['goals parser=Dates parse', 'goals docs=The docs are right', 'goals'])
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'member', name: 'wb' })).deny).toContain('an agent coordinates this run')
+})
+
 test('goals are the coordinator\'s to register: a member is refused, and the options reach the board as typed', async ($, on) => {
   const run = ledRun(on, { coordinator: 'session' })
   await opened($, run)

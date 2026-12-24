@@ -45,7 +45,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
 
-**Do not read the board** unless the user asks how it stands. Then run `status`, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
+**Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
 
 **You are woken only for what the user must settle:** a post to `@lead` that asks, a budget pause, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user in plain words with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
 
@@ -54,6 +54,7 @@ While the coordinator holds the run, these are yours and the board refuses you i
 | Yours | When |
 | --- | --- |
 | A post to `@coordinator` | The user's words, and answers to its questions |
+| `goals` | The user names something more to check off: register it as in step 3, beside the post that asks for it |
 | `pause` with a reason, and `resume` | The user wants the work to stop for now, or to go on after a pause. Nothing is delivered while a run is paused, so post the user's answer first, then resume |
 | `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume` |
 | `/swarm-approve accept`, `/swarm-approve close` | The user types these; tell them which, and what it approves |

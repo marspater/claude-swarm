@@ -41,8 +41,8 @@ export const ROLE_COMMANDS_DENIAL = 'Nothing ran: who coordinates the run is rec
 export const POSTS_AS_ITSELF = 'Nothing ran: the coordinator posts under its own name, with the board tool. @lead is the user\'s conversation, and only it writes under that name.'
 export const INIT_IS_THE_LEADERS = 'A new run is made by the user\'s conversation, never by this run\'s coordinator.'
 
-// What the leader may still ask of the board while an agent coordinates: the run's own stops and figures, and views that mark nothing.
-const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'show', 'status', 'plan', 'attention', 'export']
+// What the leader may still ask of the board while an agent coordinates: the run's own stops, figures and goals, and views that mark nothing.
+const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'goals', 'show', 'status', 'plan', 'attention', 'export']
 export const LEADER_DENIAL = `Nothing ran: an agent coordinates this run, and the team is its to direct. You may post to it (text starting @coordinator), ${LEADER_ACTIONS.slice(1).join(', ')}. The user ends the run with /swarm-kill or /swarm-approve close.`
 /** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to lift, the run's is not. */
 export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !(action === 'resume' && name)
@@ -106,7 +106,7 @@ export const LEAD_ITEM = 'lead-'
  * What a led RUN's Attention tab adds to the board's own items, for the person: what waits on them, and a run that came
  * back to its leader. Drawn by the pane alone: the hooks decide on the board's items, never on these.
  */
-export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed'>): AttentionItem[] {
+export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed' | 'members'>): AttentionItem[] {
   if (!run.lead || run.isClosed) return []
   const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `${LEAD_ITEM}${kind}`, member, seq, text: '' })
   const { state } = run.lead
@@ -120,12 +120,16 @@ export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept'
   ]
 }
 
+/** Whether a member of the team is at work; the coordinator's own turn is none of theirs. */
+export const isTeamWorking = (run: Pick<Swarm, 'members'>): boolean => run.members.some(one => one.role !== COORDINATOR && one.status === 'working')
+
 /**
- * Whether the last work landed and nothing was asked for since. Read off the board's `landed`, since a shared candidate's
- * commit puts no post on the board (seen 2026-12-24: nobody was told); off the approval post where a board has no `landed`.
+ * Whether the last work landed and nothing asked for since is under way: `final` is the board's word on it, and a member
+ * at work shows by its agent alone. Read off the board's `landed`, since a shared candidate's commit puts no post on the
+ * board (seen 2026-12-24: nobody was told); off the approval post where a board has no `landed`.
  */
-export const awaitsClose = (run: Pick<Swarm, 'landed' | 'posts'>): boolean =>
-  run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : run.landed?.final === true
+export const awaitsClose = (run: Pick<Swarm, 'landed' | 'posts' | 'members'>): boolean =>
+  run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : run.landed?.final === true && !isTeamWorking(run)
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&

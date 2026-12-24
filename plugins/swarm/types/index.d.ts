@@ -41,7 +41,7 @@ export interface Goal {
   readonly why: string
 }
 export interface Goals { readonly registered: boolean; readonly items: readonly Goal[] }
-/** The last accepted candidate, once its work is in the project; `final` while nothing was asked for since. `at` is epoch seconds. */
+/** The last accepted candidate, once its work is in the project; `final` while nothing asked for since is still ahead. `at` is epoch seconds. */
 export interface Landing { readonly candidate: string; readonly commit: string | null; readonly at: number | null; readonly final: boolean }
 
 export type Policy = {
