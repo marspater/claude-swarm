@@ -2914,7 +2914,7 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
-      text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${entry?.refusal ? ` What refused the start: "${clean(entry.refusal)}".` : ''} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
+      text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${entry?.refusal ? ` What refused the start, in words that are not the user's: "${clean(entry.refusal)}".` : ''} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) }] : []),

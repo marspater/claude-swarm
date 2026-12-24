@@ -4334,12 +4334,20 @@ for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: 
   })
 }
 
+test('a successor\'s start that throws is logged with what was thrown', async ($, on) => {
+  // The kit puts its own message in place of the handler's.
+  on('agent.spawn', () => { throw new Error('the worker is gone') })
+  const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
+  for (let i = 0; i < 10 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
+  expect(rolesOf(led).at(-1)).toMatch(/^revoke c1 start-failed The start failed: ./)
+})
+
 test('what refused a successor\'s start is logged and told to the leader', async ($, on) => {
   on('agent.spawn', () => ({ deny: 'Concurrent subagent limit reached' }))
   const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
   for (let i = 0; i < 10 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
   expect(rolesOf(led).at(-1)).toBe('revoke c1 start-failed Concurrent subagent limit reached')
-  expect(led.seen.prompts[0]).toContain('What refused the start: "Concurrent subagent limit reached".')
+  expect(led.seen.prompts[0]).toContain('What refused the start, in words that are not the user\'s: "Concurrent subagent limit reached".')
 })
 
 test('a coordinator past its restart size is not replaced while a candidate is about to land', async ($, on) => {

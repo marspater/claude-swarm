@@ -121,7 +121,7 @@ export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept'
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
   !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))
 
-// A restart cost 74k (seen live: 26k for the handover turn, 48k until its successor held 46k and rested). A step reads what is held at a
+// A restart cost 74k (seen live: 26k for the handover turn, 48k until its successor held 46k and rested). The board counts a read at a
 // tenth: at 120k a fresh one saves 0.1 * (120k - 46k) = 7.4k a step, so it pays within ten steps, about three wakes; at 70k it takes 31.
 /** What the coordinator's agent may hold before a fresh one takes its place, at rest and with no candidate about to land. */
 export const RESTART_AT = 120_000
