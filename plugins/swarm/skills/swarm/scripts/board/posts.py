@@ -429,7 +429,7 @@ RULING_LINE = re.compile(
 LOOSE_OPEN = re.compile(r"%s\]?[ \t]*[:\-—–][ \t]*(?:%s)\b" % (FINDING_ID, OPEN_WORDS), re.I | re.A)
 DISPUTE_PAUSE = 1  # reviews in a row that keep open what the worker disputed, before the run is paused
 # A verifier's verdict is the `verdict` action's fields; the first word of its text is written from them.
-OUTCOMES = {"pass": "VERIFIED", "fail": NOT_PASSED, "blocked": "NOT VERIFIED"}
+OUTCOMES = {"pass": "VERIFIED", "fail": "NOT PASSED", "blocked": "NOT VERIFIED"}
 KIND_WORDS = {"ready": "READY", "revise": "REVISE", "finding": "FINDING"}  # mirrors KIND_WORDS in hooks/text.ts
 RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
 # What a new finding's root cause is (tests/parity.json `causes`): `stats` counts failures by it.
