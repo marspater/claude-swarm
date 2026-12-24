@@ -1,14 +1,14 @@
 // The leader and the coordinator of a run with `coordinator=agent`: their words and their two cards. Everything is drawn from props; a run with `coordinator=session` gets null from every component here.
 import type { EngineInterface } from 'claude-code'
 
-import type { CoordinatorStanding, MemberStatus, ReturnReason } from '../types'
+import type { CoordinatorStanding, MemberStatus } from '../types'
 import { MEMBER_BEE_PX, memberBee, terminalStatusGlyph } from './hive'
 import { memberAccents, progressBar, semanticIcon, statusDot, statusInk, successionMark, type HolderSpot, type SemanticIconKind } from './palette'
 import { compact } from './text'
 import { imageSlot, slotFloors, type AnyRenderEvent, type HUES } from './view'
 
 export type CoordinatorMode = 'session' | 'agent'
-export type { ReturnReason }
+export type { ReturnReason } from '../types'
 /** Where the coordinator stands: the pane snapshot's own type, so the cards and the roster's reader cannot drift apart. */
 export type CoordinatorState = CoordinatorStanding
 export type RunStage = 'open' | 'paused' | 'closed'
@@ -141,7 +141,6 @@ export const LEADER_ROLE = 'your words, budgets, approvals and the final report'
 const LEADER_ROLE_AWAY = 'the user\'s words, budgets, approvals and the final report'
 export const leaderMeta = (isDriven: boolean): string => isDriven ? 'this conversation' : 'the user\'s conversation'
 
-const NOTES_SUFFIX = { true: '-notes', false: '-bare' } as const
 const FULL_PHASES = { working: 'working-full', waiting: 'waiting-full' } as const
 const LANDING_PHASES = { working: 'working-landing', waiting: 'waiting-landing' } as const
 
@@ -151,7 +150,8 @@ export const isFull = (room: ContextRoom): boolean => room.held !== undefined &&
 export function phaseOf(state: CoordinatorState, room: ContextRoom): Phase {
   if (state.kind === 'returned') return `returned-${state.why}`
   if (state.kind === 'changing' || state.kind === 'succeeding') {
-    return state.hasNotes === undefined ? state.kind : `${state.kind}${NOTES_SUFFIX[`${state.hasNotes}`]}`
+    const suffix = state.hasNotes ? '-notes' : '-bare'
+    return state.hasNotes === undefined ? state.kind : `${state.kind}${suffix}`
   }
   if ((state.kind === 'working' || state.kind === 'waiting') && isFull(room)) return (room.isLanding ? LANDING_PHASES : FULL_PHASES)[state.kind]
   return state.kind
@@ -282,7 +282,7 @@ function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts
         : <Text color={ink}>{terminalStatusGlyph(row.status, row.status === 'paused')}</Text>}
       <Box flexShrink={1} minWidth={0}>
         <Text tabular size={caption} dimColor wrap={isCompact ? 'wrap' : 'truncate-end'}>
-          {`${row.word}${props.tokens ? ` ·${unitSpace}${compact(props.tokens)}${unitSpace}tokens` : ''}`}
+          {[row.word, props.tokens && `${compact(props.tokens)}${unitSpace}tokens`].filter(Boolean).join(` ·${unitSpace}`)}
         </Text>
       </Box>
     </Box>
@@ -385,7 +385,7 @@ export function ContextMeter($: EngineInterface, e: AnyRenderEvent, props: Pick<
 // The halves of a succession, by the state each is drawn in: once the new coordinator takes a step the plain dot is back.
 const SUCCESSION_HALF = { changing: 'leaving', succeeding: 'arriving' } as const
 // A coordinator that is not there holds no context: these cards have no meter.
-const WITHOUT_CONTEXT: readonly CoordinatorState['kind'][] = ['unstarted', 'changing', 'returned']
+const WITHOUT_CONTEXT: ReadonlySet<CoordinatorState['kind']> = new Set(['unstarted', 'changing', 'returned'])
 
 /** The coordinator's card: the background agent that runs the team, its state, its context and its tokens. */
 export function CoordinatorCard($: EngineInterface, e: AnyRenderEvent, props: CoordinatorCardProps): Drawing {
@@ -399,7 +399,7 @@ export function CoordinatorCard($: EngineInterface, e: AnyRenderEvent, props: Co
     row: coordinatorRow(phase, props.stage),
     hue: props.hue, hasRun: PHASE_VIEWS[phase].holder === 'coordinator',
     mark: isSucceeded ? successionMark(SUCCESSION_HALF[kind], sinceOf(props.kind, props.now)) : undefined,
-    meter: props.stage === 'closed' || WITHOUT_CONTEXT.includes(kind) ? undefined : ContextMeter($, e, props),
+    meter: props.stage === 'closed' || WITHOUT_CONTEXT.has(kind) ? undefined : ContextMeter($, e, props),
     actions: props.actions,
   })
 }

@@ -1,7 +1,7 @@
 ---
 name: verifier
 description: "Independent Swarm integration verifier. Reviews work against briefs, renders and measures design work, and exercises the combined user workflows and component boundaries on the exact integrated candidate. Only as a member the coordinator registered in a Swarm run the user authorized; never for general delegation."
-tools: Read, Bash, mcp__Claude_Browser__*, mcp__swarm__board
+tools: Read, Bash, Grep, Glob, mcp__Claude_Browser__*, mcp__swarm__board
 model: claude-sonnet-5-6
 effort: medium
 color: green

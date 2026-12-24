@@ -32,8 +32,8 @@ export const holderOf = (run: LeasedRun | undefined): string | undefined => run?
 export function lostRole(run: LeasedRun | undefined, ids: readonly (string | undefined)[]): boolean {
   const entry = run?.members[COORDINATOR]
   if (!run || !entry) return false
-  const had = [...entry.former ?? [], ...(run.closed && entry.id ? [entry.id] : [])]
-  return ids.some(id => id !== undefined && had.includes(id))
+  const had = new Set([...entry.former ?? [], ...(run.closed && entry.id ? [entry.id] : [])])
+  return ids.some(id => id !== undefined && had.has(id))
 }
 
 export const ROLE_LOST = 'You no longer hold the coordinator\'s role in this Swarm run, so this call was not run. Make no more tool calls: end your turn now, in one line.'
@@ -159,15 +159,18 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
   'Call the board tool\'s handover with name "coordinator" and dead_ends: at most three entries of what was tried and why it failed. Start nothing new. ' +
   'Then end your turn with what you were about to do next, and each decision the board does not show: those words are kept in the record.'
 /** The first message of a coordinator the hooks start in another's place: the lines the leader's own start gives, the leader's words, and the RECORD's path if one was filed. */
-export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string }, posts: readonly Post[], record: string): string {
+export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string; readonly limits?: Readonly<Record<string, string>> }, posts: readonly Post[], record: string): string {
   const said = posts.filter(post => post.agent === LEAD)
   const charter = said.findLast(post => post.brief === COORDINATOR)
   const later = said.filter(post => post !== charter && post.seq > (charter?.seq ?? 0)).map(post => `#${post.seq}`)
+  const limits = Object.entries(run.limits ?? {}).map(([name, value]) => `${name}=${value}`).join(', ')
   return [
     `Run folder: ${run.dir}`, `Project: ${run.project}`, `BOARD: python3 ${run.scripts}/board.py ${run.dir}`, `VERIFY: python3 ${run.scripts}/verify.py ${run.dir} ${run.project}`,
     '', 'You succeed an earlier coordinator of this run: its team is at work, so register, brief and start nobody twice.',
     record ? `Its handoff record: ${record}. Read that first.` : 'It left no handoff record.',
     ...(later.length ? [`The leader's later posts to it, which stand: ${later.join(', ')}. Read them with show.`] : []),
+    // A change may have gone out in a wake that nobody received, so they are said as they stand now.
+    ...(limits ? [`The run's limits now: ${limits}.`] : []),
     'Then read the board: the board tool\'s read, attention included.',
     '', charter ? `The charter, post #${charter.seq}, as the leader wrote it:\n\n${charter.text}` : 'The board holds no charter: ask @lead for it before anything else.',
   ].join('\n')

@@ -4114,7 +4114,7 @@ test('a page a wake carries is marked read when the agent\'s turn starts, not wh
   expect(led.board().find(command => command.includes('--peek'))).toContain('--max-bytes=16000')
   await $.turn.start({ text: '', turnId: 'c1-next', agentId: 'c1' } as never)
   await led.clock.advance(1)
-  expect(marks()).toEqual(['read coordinator --max-bytes=16000 --through=2'])
+  expect(marks()).toEqual(['read coordinator --max-bytes=16000 --through=2 --holder=c1'])
 })
 
 /** What the host does inside a send: it starts the turn TURN of the agent's before it answers. */
@@ -4137,7 +4137,7 @@ test('a wake whose turn starts before the host answers the send is taken by that
   const led = await owedRole($, on)
   led.reach.during = startsTurn($, 'c1-next')
   await led.clock.advance(12_000)
-  expect(led.marks()).toEqual(['read coordinator --max-bytes=16000 --through=2'])
+  expect(led.marks()).toEqual(['read coordinator --max-bytes=16000 --through=2 --holder=c1'])
   await endsTurn($, 'c1-next')
   for (let i = 0; i < 20; i++) await led.clock.advance(2000)
   expect([led.sends.length, led.marks().length]).toEqual([1, 1])
@@ -4259,6 +4259,12 @@ test('a compaction takes the leader\'s guide out of its conversation, and the ne
   expect(await says('Not taken')).toBe(true)
   led.seen.isDropped = false
   expect([await says('First after it'), await says('Second')]).toEqual([true, false])
+  // A Read of its own that failed brought nothing.
+  await $.session.compact({ trigger: 'auto', messages: summary } as never)
+  led.reach.isReadFailing = true
+  await asked($, { tool: 'Read', file_path: '/plugin/skills/swarm/references/leading.md' })
+  led.reach.isReadFailing = false
+  expect(await says('After a read that failed')).toBe(true)
   // Read again by hand, it is not sent a second time.
   await $.session.compact({ trigger: 'auto', messages: summary } as never)
   await asked($, { tool: 'Read', file_path: '/plugin/skills/swarm/references/leading.md' })
@@ -4473,7 +4479,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
   expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'claude-sonnet-5-6'])
-  for (const words of [`Run folder: ${OWNED}`, 'Project: /project', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
+  for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
   }
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c1' })).deny).toContain('no longer hold')

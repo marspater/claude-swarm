@@ -1,6 +1,4 @@
 """What a run cost and how it went, read off its log and roster: the summary's tables and `stats`."""
-import contextlib
-import datetime
 import json
 import math
 import os
@@ -13,7 +11,7 @@ from .budget import (
     budget_envelope, budget_usage, keys_by_name, read_whole, usage_keys,
 )
 from .candidate import LIVE_CHECK
-from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
+from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state, stamp_of
 from .lease import led_by_agent
 from .posts import CAUSES, pass_coverage
 from .roster import assigned, detached, kind_of, open_leftovers, own_report, policy_of
@@ -43,8 +41,10 @@ def conversation_phases(log: list, actor: str, landed: bool) -> "dict[str, int]"
             phase = DURING  # the turn that made the run is over
         if entry["kind"] != "step" or entry.get("actor") != actor or type(entry.get("charged")) is not int:
             continue
-        is_old_end = phase == STARTING and entry.get("end") and not marked
-        phases[entry.get("apart") or (BEFORE if is_old_end else LANDED if at > landing else phase)] += entry["charged"]
+        spent_in = LANDED if at > landing else phase
+        if phase == STARTING and entry.get("end") and not marked:
+            spent_in = BEFORE
+        phases[entry.get("apart") or spent_in] += entry["charged"]
     return phases
 
 
@@ -407,13 +407,6 @@ TURN_OUTCOMES = ("decided", "relayed", "noop")  # a `coordinator-turn` event's, 
 TURN_READS = frozenset("board " + action for action in (
     "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats", "goals-read"))
 WORK_SETS_SHOWN = 12  # the work sets `stats` prints, of the most turns; --json lists them all
-
-
-def stamp_of(text):
-    """A post's or event's time as seconds, or None when it is no such time."""
-    with contextlib.suppress(ValueError, TypeError):
-        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp()
-    return None
 
 
 def median_of(values):
@@ -843,8 +836,9 @@ def run_stats(path):
     seen = [stamp for stamp in map(stamp_of, [*(p["time"] for p in posts), *(e["time"] for e in log)]) if stamp is not None]
     failed = sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p and "gate" not in p)
     candidates, units = candidate_count(path), accepted_units(state, path)
+    standings = (("killed", state.get("killed")), ("partial", isinstance(state.get("partial"), dict)), ("closed", state.get("closed")))
     return {
-        "status": "killed" if state.get("killed") else "partial" if isinstance(state.get("partial"), dict) else "closed" if state.get("closed") else "open",
+        "status": next((word for word, holds in standings if holds), "open"),
         "tokens": total, "coordinator_share": round(100 * coordinator / total) if total else None, "roles": roles,
         "context_at_dispatch": context, "members": sum(1 for name in members if name != COORDINATOR), "posts": len(posts),
         "failed_verdicts": failed,

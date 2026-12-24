@@ -226,7 +226,7 @@ export type LeadOccasion =
   | { readonly on: 'finished' }
 /** Why the leader is woken. */
 export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
-const USER_PAUSES: readonly (string | null)[] = ['budget', 'milestone-budget', 'pause']
+const USER_PAUSES: ReadonlySet<string | null> = new Set(['budget', 'milestone-budget', 'pause'])
 
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
 // worker's to fix.
@@ -409,7 +409,7 @@ const LEAD_WAKES: { readonly [K in LeadOccasion['on']]: (occasion: Extract<LeadO
     return post.approval?.what === 'close' && policy.close === 'user' ? 'approval' : null
   },
   accept: ({ policy }) => policy.accept === 'user' ? 'approval' : null,
-  pause: occasion => USER_PAUSES.includes(occasion.paused_by) ? 'pause' : null,
+  pause: occasion => USER_PAUSES.has(occasion.paused_by) ? 'pause' : null,
   closed: occasion => occasion.closed_by === 'user' || occasion.killed ? null : 'closed',
   // A rollover has a successor on its way.
   revoked: ({ why }) => why && why !== ROLLOVER ? 'revoked' : null,
@@ -574,7 +574,7 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
 export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string, ownSpent?: ReadonlyMap<string, Spent>): Spent & { model: string } {
   const total = { ...none(), model: '' }
   const families = typeof advisorFamily === 'string' ? new Set([advisorFamily]) : advisorFamily
-  const own = typeof ownModels === 'string' ? (ownModels === '' ? new Set<string>() : new Set([ownModels])) : ownModels
+  const own = new Set(typeof ownModels === 'string' ? [ownModels].filter(Boolean) : ownModels)
   for (const entry of usage ?? []) {
     const family = familyOf(entry.model)
     if (!family || !families.has(family)) continue

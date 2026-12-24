@@ -25,10 +25,10 @@
   "reportOptionalMemberAccess: \"get\" is not a known attribute of \"None\"": 3,
   "reportOptionalMemberAccess: \"groups\" is not a known attribute of \"None\"": 1,
   "reportOptionalMemberAccess: \"rstrip\" is not a known attribute of \"None\"": 5,
-  "reportOptionalMemberAccess: \"split\" is not a known attribute of \"None\"": 21,
+  "reportOptionalMemberAccess: \"split\" is not a known attribute of \"None\"": 20,
   "reportOptionalMemberAccess: \"start\" is not a known attribute of \"None\"": 1,
   "reportOptionalMemberAccess: \"unlink\" is not a known attribute of \"None\"": 1,
-  "reportOptionalSubscript: Object of type \"None\" is not subscriptable": 3,
+  "reportOptionalSubscript: Object of type \"None\" is not subscriptable": 2,
   "reportPossiblyUnboundVariable: \"cold\" is possibly unbound": 1,
   "reportPossiblyUnboundVariable: \"folder\" is possibly unbound": 1,
   "reportPossiblyUnboundVariable: \"steps_here\" is possibly unbound": 1

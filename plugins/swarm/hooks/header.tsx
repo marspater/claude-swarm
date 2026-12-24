@@ -55,7 +55,7 @@ export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDri
       <Text size="heading" weight="semibold" wrap="wrap">{capitalised(first.what)}</Text>
       {first.detail !== '' && <Text wrap="wrap">{first.detail}</Text>}
       {isDriven && <Text weight="medium" color="warning" wrap="wrap">{(isPause && pause) || `Next: ${first.step}`}</Text>}
-      {rest.map(wait => <Text size="caption" wrap="wrap">{`Also: ${wait.what}${isDriven ? ` · ${wait.step}` : ''}`}</Text>)}
+      {rest.map(wait => <Text key={`also-${wait.key}`} size="caption" wrap="wrap">{[`Also: ${wait.what}`, isDriven && wait.step].filter(Boolean).join(' · ')}</Text>)}
       {first.seq > 0 && <Box {...STEP_ROW}>{pillButton($, e, { key: 'needs-you-post', label: `Open post #${first.seq}`, onPress: () => onOpenPost(first.seq) })}</Box>}
     </Box>
   )
@@ -93,7 +93,8 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
     counted(shown.total ?? shown.posts.length, 'post'),
   ].filter(Boolean).join(' · ')
   const envelope = shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''
-  const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${isTerminal ? ` · ${percent}% spent` : ''}` : compact(total)
+  const share = isTerminal ? ` · ${percent}% spent` : ''
+  const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${share}` : compact(total)
   const facts: readonly (readonly [name: string, value: Drawing | undefined | false])[] = [
     ['Goals', count && (
       <Box flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
@@ -122,7 +123,7 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
     )],
     ['Checks', checks !== '' && phase.on !== 'checks' && <Text size="caption" tabular wrap="wrap">{checks}</Text>],
     ['Milestone', milestone],
-    ['Team', <Text size="caption" tabular wrap="wrap">{team}</Text>],
+    ['Team', <Text key="run-team" size="caption" tabular wrap="wrap">{team}</Text>],
   ]
   return (
     <Box key="run-facts" flexDirection="column" gap="xs" minWidth={0}>

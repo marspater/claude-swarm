@@ -380,8 +380,12 @@ test('the leader registers the goals and asks how they stand, before an agent co
 test('goals are the coordinator\'s to register: a member is refused, and the options reach the board as typed', async ($, on) => {
   const run = ledRun(on, { coordinator: 'session' })
   await opened($, run)
-  await toolCall($, { tool: 'mcp__swarm__board', action: 'goals', options: ['parser=Dates parse', 'done=push:https://example.test/pull/7'] })
-  expect(run.seen.commands).toContain('goals parser=Dates parse done=push:https://example.test/pull/7')
+  await toolCall($, { tool: 'mcp__swarm__board', action: 'goals', options: ['parser=Dates parse', 'parser.iso=ISO dates', 'done=push:https://example.test/pull/7'] })
+  expect(run.seen.commands).toContain('goals parser=Dates parse parser.iso=ISO dates done=push:https://example.test/pull/7')
+  // A dot names a goal's part, and no other action takes one.
+  for (const [action, option] of [['goals', 'parser.=x'], ['goals', '.iso=x'], ['limit', 'budget.iso=1']] as const) {
+    expect((await toolCall($, { tool: 'mcp__swarm__board', action, options: [option] })).deny).toContain('options are key=value strings')
+  }
   const refused = await toolCall($, { tool: 'mcp__swarm__board', action: 'goals', options: ['done=push:trust me'], agentId: 'w-1' })
   expect(refused.deny).toBeTruthy()
   const typed = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" goals done=push:x`, agentId: 'w-1' })

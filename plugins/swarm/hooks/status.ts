@@ -113,7 +113,7 @@ export const coverageLines = (verdict: Pick<Post, 'unread' | 'unguarded'>): read
 /** `coverageLines` of the pass of the candidate on the table, for whoever decides on that work; '' for nothing. */
 const coverageText = (coverage: Swarm['coverage']): string => coverageLines(coverage ?? {}).map(line => clip(line, COVERAGE_SHOWN)).join('. ')
 
-const landedText = (landed: Landing): string => `landed${landed.commit ? ` as ${landed.commit.slice(0, COMMIT_SHOWN)}` : ''}`
+const landedText = (landed: Landing): string => landed.commit ? `landed as ${landed.commit.slice(0, COMMIT_SHOWN)}` : 'landed'
 /** What ends a run whose work is over, by who closes it: nothing to do where it closes by itself. */
 const CLOSE_STEPS = { user: '/swarm-approve close, or ask for more', coordinator: 'ask the coordinator to close it when done', preapproved: '' } as const satisfies Record<Policy['close'], string>
 
@@ -134,7 +134,7 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
     ...(isAccept ? [{ kind: 'accept' as const, key: `accept:${shown.readyToAccept}`, seq: 0, detail: [`Candidate ${shown.readyToAccept}`, tally(shown.goals, VERIFIED, 'verified'), coverageText(shown.coverage)].filter(Boolean).join('. '), what: 'the work is verified and waits for approval', step: '/swarm-approve accept' }] : []),
     ...(standing?.kind === 'returned' ? [{ kind: 'returned' as const, key: `returned:${shown.lead?.former ?? 0}:${standing.why}`, seq: 0,
       what: RETURNED_WHAT[standing.why], detail: shown.lead?.refusal ? `What refused the start: ${shown.lead.refusal}` : '', step: 'ask in the chat for a new coordinator' }] : []),
-    ...(isClose ? [{ kind: 'close' as const, key: `close:${landed?.final ? landed.candidate : `finished:${end.at}`}`, seq: 0,
+    ...(isClose ? [{ kind: 'close' as const, key: landed?.final ? `close:${landed.candidate}` : `close:finished:${end.at}`, seq: 0,
       what: landed?.final ? `the work ${landedText(landed)}` : 'the work is finished', detail: sentences(tally(shown.goals, SETTLED, 'done'), coverageText(shown.coverage)), step: CLOSE_STEPS.user }] : []),
     ...(shown.lead ? openAsks(shown.posts).map(post => ({ kind: 'question' as const, key: `question:${post.seq}`, seq: post.seq,
       what: `@${post.agent} asks a question (#${post.seq})`, detail: '', step: 'answer in the chat' })) : []),
@@ -197,7 +197,8 @@ export function budgetText(shown: Pick<Swarm, 'tokens' | 'budget' | 'budgetEnvel
   const { total } = budgetSplit(shown)
   if (!total && !shown.budget) return ''
   if (!shown.budget) return `${compact(total)} tokens`
-  return `${compact(total)} of ${compact(shown.budget)} tokens${shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''}`
+  const envelope = shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''
+  return `${compact(total)} of ${compact(shown.budget)} tokens${envelope}`
 }
 
 /** The one line a run is told by, wherever it is told: `2 members working, 1 of 3 ready · 1 of 4 goals done · 1.2M of 5M tokens · 24m`. */
@@ -226,7 +227,7 @@ export function headLines(shown: Swarm, now: number, isDriven = true): HeadLines
   const isSaidAbove = isBannered && phase.tone === 'waiting'
   const rows: readonly (readonly [holds: unknown, text: string, tone: RunTone])[] = [
     // An end whose time is not known has no length to tell.
-    [end, `${ended}${end?.at && elapsed ? ` in ${elapsed}` : ''}`, 'good'],
+    [end, end?.at && elapsed ? `${ended} in ${elapsed}` : ended, 'good'],
     [working && (isSaidAbove || phase.on === 'members'), `${working} working`, 'good'],
     [isSaidAbove, '', 'calm'],
   ]
@@ -264,5 +265,6 @@ export function noticeOf(wait: UserWait, shown: Swarm): string | undefined {
   const standing = shown.lead?.state
   if (wait.kind === 'returned' && standing?.kind === 'returned') return RETURN_TOASTS[standing.why]
   // The step before the detail: a terminal's toast is cut after a few lines.
-  return `Swarm: ${[wait.what, `Next: ${wait.step}`, wait.detail].filter(Boolean).join('. ')}.`
+  const said = [wait.what, `Next: ${wait.step}`, wait.detail].filter(Boolean).join('. ')
+  return `Swarm: ${said}.`
 }

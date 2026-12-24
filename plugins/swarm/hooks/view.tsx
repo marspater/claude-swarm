@@ -447,6 +447,8 @@ export function GraphCanvas(
       </Box>
     )
   }
+  const named = post.to.map(name => `@${name}`).join(', ')
+  const audience = named ? ` to ${named}` : ' · no mentions'
   return (
     <Box flexDirection="column" gap="sm" alignItems="center" minWidth={0}>
       {imageSlot($, e, {
@@ -454,7 +456,7 @@ export function GraphCanvas(
         source,
         width: graphWidth(columns, drawnMembers, legendHeight),
         height: graphHeight(columns, drawnMembers, legendHeight),
-        alt: `Post ${post.seq} · @${post.agent}${post.to.length ? ` to ${post.to.map(name => `@${name}`).join(', ')}` : ' · no mentions'}. A mention graph of ${counted(drawnMembers.length, 'member')}: List the routes below for each one in words.`,
+        alt: `Post ${post.seq} · @${post.agent}${audience}. A mention graph of ${counted(drawnMembers.length, 'member')}: List the routes below for each one in words.`,
         isInteractive: true,
       })}
       {hiddenRoutes > 0 && (

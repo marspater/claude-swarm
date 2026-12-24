@@ -731,7 +731,8 @@ export const ROSTER_STATE = JSON.parse(ROSTER) as Record<string, unknown>
 /** An open run made with `coordinator=agent`, its conversation bound to it: @parser (a1) and @lexer (a2) work. The board keeps the lease as `board/lease.py` does. */
 /** The leader's guide as these tests hold it. */
 export const LEAD_GUIDE = '# Leading a run\n\nIts text.'
-export async function ledRun($: Engine, on: On, entry: Record<string, unknown> = { id: 'c1' }, more: Record<string, unknown> = {},
+const HELD_BY_C1: Record<string, unknown> = { id: 'c1' }
+export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record<string, unknown> = {},
   printed: () => unknown = () => ({ stdout: '' })) {
   const state: { members: Record<string, Record<string, unknown>> } & Record<string, unknown> = {
     title: 'Led swarm', policy: { coordinator: 'agent' }, limits: { budget: '3000000' }, usage: { tokens: { coordinator: 1000 } },
@@ -756,7 +757,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -824,7 +825,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
   on('tool.call', (_, e) => {
     if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
     else ran.push(e.tool)
-    return { result: printed() }
+    return { result: printed(), ...(e.tool === 'Read' && reach.isReadFailing && { isError: true }) }
   })
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })

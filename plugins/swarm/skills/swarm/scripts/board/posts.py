@@ -12,6 +12,9 @@ from .roster import (
 )
 from .text import NAME, body_lines, mentions, one_of, plain, unfenced
 
+ANSWERS_OPTION = "--re="
+NOT_PASSED = "NOT PASSED"
+
 BRIEF_FLAG = "--brief="
 NEEDS_FLAG = "--needs="
 SEE_POST = "see the post"
@@ -270,13 +273,13 @@ def replies_in(args, posts):
     """(the posts --re=N[,N] among ARGS answers, ARGS without it)."""
     replies = []
     for arg in args:
-        if arg.startswith("--re="):
-            for part in arg[len("--re="):].split(","):
+        if arg.startswith(ANSWERS_OPTION):
+            for part in arg[len(ANSWERS_OPTION):].split(","):
                 if not re.fullmatch(r"[0-9]{1,9}", part.strip()) or not 1 <= int(part) <= len(posts):
                     sys.exit("--re takes the numbers of posts on this board that this one answers, such as --re=4,7; %r is "
                              "none. Nothing was posted" % part)
                 replies.append(int(part))
-    return list(dict.fromkeys(replies)), [arg for arg in args if not arg.startswith("--re=")]
+    return list(dict.fromkeys(replies)), [arg for arg in args if not arg.startswith(ANSWERS_OPTION)]
 
 
 def unanswered(members, posts):
@@ -363,7 +366,7 @@ def rework(state, posts):
                 latest.pop(successor(name, members), None)
         elif word == "VERIFIED":
             failed, latest = {}, {}
-        elif word == "NOT PASSED":
+        elif word == NOT_PASSED:
             for name in dict.fromkeys(successor(name, members) for name in rejected(post)):
                 # A verdict made with no candidate on the table is counted on its own.
                 if post.get("candidate") is None or latest.get(name) != post["candidate"]:
@@ -426,7 +429,7 @@ RULING_LINE = re.compile(
 LOOSE_OPEN = re.compile(r"%s\]?[ \t]*[:\-—–][ \t]*(?:%s)\b" % (FINDING_ID, OPEN_WORDS), re.I | re.A)
 DISPUTE_PAUSE = 1  # reviews in a row that keep open what the worker disputed, before the run is paused
 # A verifier's verdict is the `verdict` action's fields; the first word of its text is written from them.
-OUTCOMES = {"pass": "VERIFIED", "fail": "NOT PASSED", "blocked": "NOT VERIFIED"}
+OUTCOMES = {"pass": "VERIFIED", "fail": NOT_PASSED, "blocked": "NOT VERIFIED"}
 KIND_WORDS = {"ready": "READY", "revise": "REVISE", "finding": "FINDING"}  # mirrors KIND_WORDS in hooks/text.ts
 RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
 # What a new finding's root cause is (tests/parity.json `causes`): `stats` counts failures by it.
@@ -677,8 +680,8 @@ def ledger(state, posts):
             continue
         rulings = post.get("rulings", {})
         # A replaced worker's findings are its successor's: the defects are still in the work it took over.
-        names = [successor(name, members) for name in rejected(post)] if word == "NOT PASSED" else []
-        if not names and word == "NOT PASSED":
+        names = [successor(name, members) for name in rejected(post)] if word == NOT_PASSED else []
+        if not names and word == NOT_PASSED:
             continue  # a verdict on a candidate since replaced reviewed none of the standing work: it rules on nothing
         if not names:  # any other post of a verifier's can close an id, and nothing more
             for name, ruling in rulings.items():

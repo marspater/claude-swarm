@@ -1814,8 +1814,11 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", name, "id=agent-" + name, *extra)
         first = run(d, "ready", "alpha", stdin="done\nchecked\nalpha detail @named @bystander")
         # a --no-ask report reaches nobody it merely names, a dependent or not
-        assert "@joiner" not in first and "@named" not in first and "@bystander" not in first, first
-        assert "@named" not in woken(d) and "@bystander" not in woken(d)
+        assert "@joiner" not in first, first
+        assert "@named" not in first, first
+        assert "@bystander" not in first, first
+        assert "@named" not in woken(d)
+        assert "@bystander" not in woken(d)
         assert "@joiner" not in woken(d)
         assert "@joiner" in run(d, "ready", "beta", stdin="done\nchecked\nbeta detail")
         assert woken(d).count("@joiner") == 1
@@ -2449,7 +2452,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "ready", "up", up, stdin="a is up")
         # where a downstream writer reads before it builds: the command, and only for it
         assert "sync first: the board has not seen your checkout take the READY commit of @up" in act("read", "down")
-        assert "sync first" not in act("read", "side") and "sync first" not in act("read", "up")
+        assert "sync first" not in act("read", "side")
+        assert "sync first" not in act("read", "up")
         commit("down", "main", "b", "down\n")
         assert "sync down" in act("ready", "down", "HEAD", ok=False, stdin="b is down")
         assert "unmerged: @up " + up in act("sync", "down", "--check-only", ok=False)
@@ -2707,7 +2711,8 @@ class BoardRegressions(unittest.TestCase):
         assert board.own_report("scout", [plain]) is None and board.open_gaps(members, [plain]) == [("scout", None)]
         assert board.own_report("scout", [plain, marked]) == marked and board.open_gaps(members, [marked, plain]) == [("scout", 2)]
         bare = {key: plain[key] for key in ("seq", "agent", "text", "to")}  # no `ask` either: still no hand-back
-        assert board.own_report("scout", [bare]) is None and board.open_gaps(members, [bare]) == [("scout", None)]
+        assert board.own_report("scout", [bare]) is None
+        assert board.open_gaps(members, [bare]) == [("scout", None)]
         # the flag is post's alone
         run(d, "member", "w")
         for cmd in ("ready", "revise"):
@@ -2903,10 +2908,12 @@ class BoardRegressions(unittest.TestCase):
                 self._with_room(d, **fields)
                 ready = ("ready", "scout", "--uncovered=" + json.dumps(["file %d" % i for i in range(left)]))
                 code, _, err = engine.board(d, *ready, stdin="FINDING x")
-                assert code == 1 and err.strip() == (
+                assert code == 1, (code, err)
+                assert (err.strip() == (
                     "@scout still has room: held %s; no time limit applies. Continue your brief, or send ready again to stop "
-                    "here. Nothing was posted" % bounds), (code, err)
-                assert board_posts(d) == [] and saved(d)["members"]["scout"]["room_told"] == "1", saved(d)
+                    "here. Nothing was posted" % bounds)), (code, err)
+                assert board_posts(d) == [], saved(d)
+                assert saved(d)["members"]["scout"]["room_told"] == "1", saved(d)
                 run(d, *ready, stdin="FINDING x")
                 assert len(last_post(d, kind="finding")["uncovered"]) == left
 
@@ -2931,7 +2938,8 @@ class BoardRegressions(unittest.TestCase):
                 d = self.init_run("noroom%d" % number)
                 self._with_room(d, **fields)
                 run(d, "ready", "scout", *flags, stdin="FINDING x")
-                assert len(board_posts(d)) == 1 and "room_told" not in saved(d)["members"]["scout"], saved(d)
+                assert len(board_posts(d)) == 1, saved(d)
+                assert "room_told" not in saved(d)["members"]["scout"], saved(d)
 
     def test_an_assignment_changed_while_ready_reads_stdin_is_told_before_any_room(self):
         d = self.init_run()
@@ -2942,12 +2950,14 @@ class BoardRegressions(unittest.TestCase):
             reading_stdin(proc)
             run(d, "member", "scout", "owns=the cache")
             out, err = proc.communicate("FINDING x\n", timeout=10)
-            assert proc.returncode == 1 and "assignment changed while reading stdin" in err, (out, err)
+            assert proc.returncode == 1, (out, err)
+            assert "assignment changed while reading stdin" in err, (out, err)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        assert board_posts(d) == [] and "room_told" not in saved(d)["members"]["scout"], saved(d)
+        assert board_posts(d) == [], saved(d)
+        assert "room_told" not in saved(d)["members"]["scout"], saved(d)
 
     def test_a_new_agent_or_a_replacement_starts_without_room_told(self):
         for number, (name, change) in enumerate((("scout", ("started", "scout", "a2", "scout-address")),
@@ -3179,6 +3189,12 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "big", "size=s")
         assert saved()["big"]["effort"] == "high"
 
+    def test_the_leaders_spend_before_the_run_is_found_past_the_coordinators_first_turn(self):
+        charge = {"kind": "step", "actor": "lead", "charged": 700, "end": True}
+        for turn, is_found in (({"actor": "coordinator"}, True), ({"actor": "lead"}, False), ({}, False)):
+            said = board.commands.pre_run_line([{"kind": "coordinator-turn", **turn}, charge], "lead")
+            self.assertEqual(bool(said), is_found, turn)
+
     def test_export_names_the_coordinators_spend_before_the_run(self):
         # Seen live: a coordinator's first turn billed the planning it did before `init`, and the export left the reader
         # to add up rows to find what was spent before the run. The hooks mark that charge `end=1`, so the export reads
@@ -3211,14 +3227,16 @@ class BoardRegressions(unittest.TestCase):
             state = saved(d)
             assert state["usage"]["tokens"] == {actor: 500}, state["usage"]
             assert state["usage"]["apart"]["before"]["tokens"] == {actor: 322897}, state["usage"]
-            assert not state.get("paused") and "last_step_at" not in state["members"].get("lead", {}), state
+            assert not state.get("paused"), state
+            assert "last_step_at" not in state["members"].get("lead", {}), state
             assert [e.get("apart") for e in board_events(d) if e["kind"] == "step"] == ["before", None, None]
             report = exported(d)
             for part in ("- The user's conversation (@%s) spent 322,897 before the run, 300 starting it, 200 during it; 322,897 of it outside the budget." % actor,
                          "Before the run: @%s spent 322,897 tokens in the turn that made it, before its `init`. They are outside the budget and in no row above." % actor,
                          "Tokens: 500 in all of a 1,000 budget", "Outside the budget: 322,897 of @%s's." % actor):
                 assert part in report, (part, report)
-            assert "most of it on `user` wakes" not in report and "no step of the run reported" not in report, report
+            assert "most of it on `user` wakes" not in report, report
+            assert "no step of the run reported" not in report, report
             row = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"] if one["tokens"] == 500)
             assert row["context_ledger"] == [] or row["context_ledger"][0]["charged"] == 500, row["context_ledger"]
         run(d, "member", "w", "id=agent-w")
@@ -3263,7 +3281,8 @@ class BoardRegressions(unittest.TestCase):
         d = os.path.join(self.swarm, "said")
         out = subprocess.run([sys.executable, "-B", engine.BOARD, d, "init", "Said"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         d = out.stdout.strip()
-        assert "budget: 3,000,000 tokens for now." in out.stderr and "quote no figure as final" in out.stderr, out.stderr
+        assert "budget: 3,000,000 tokens for now." in out.stderr, out.stderr
+        assert "quote no figure as final" in out.stderr, out.stderr
         enroll(d, "notify owns=a", "v role=verifier")
         run(d, "member", "wiring", "profile=investigator", "writes=0")
         assert "budget: 2,580,000 tokens for now." in run(d, "dispatch")
@@ -3271,7 +3290,8 @@ class BoardRegressions(unittest.TestCase):
         assert "budget: 2,580,000 tokens, fixed when the first member started. Only the user raises it" in run(d, "status")
         # Added after the start: the total stands, the member has a share, and the answer says what the team now needs.
         grown = run(d, "member", "briefing", "owns=b")
-        assert "This team is now estimated at 3,460,000" in grown and "limit --raise budget=<tokens>" in grown, grown
+        assert "This team is now estimated at 3,460,000" in grown, grown
+        assert "limit --raise budget=<tokens>" in grown, grown
         state = saved(d)
         assert (state["limits"]["budget"], state["members"]["briefing"]["alloc"]) == ("2580000", 700000), state
         assert "estimated" not in run(d, "member", "briefing", "size=m")  # said once, not at every change
@@ -3298,7 +3318,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "event", "compaction", json.dumps({"stage": "host", "trigger": "manual", "before": 99_000, "after": 40_000}))
         held(4, 41_000)
         report = exported(d)
-        assert "host (manual, 99,000 to 40,000 tokens)" in report and "compacted 2 time(s): 0 by Swarm, 2 by" in report, report
+        assert "host (manual, 99,000 to 40,000 tokens)" in report, report
+        assert "compacted 2 time(s): 0 by Swarm, 2 by" in report, report
         assert report.index("not-owed") < report.index("seen in its size") < report.index("host (manual"), report
         # A coordinator's agent that starts anew, or another conversation that takes the run over, compacted nothing.
         held(5, 80_000, "coordinator")
@@ -3360,14 +3381,17 @@ class BoardRegressions(unittest.TestCase):
         member = saved(d)["members"]["w"]
         assert (member["paused"], member["paused_by"]) == ("limit of 2 advisor call(s) passed", "advisor"), member
         item = next(one for one in json.loads(run(d, "attention", "--json"))["items"] if one["kind"] == "member_paused")
-        assert "limit advisor_calls=<count>" in item["text"] and "budget=" not in item["text"], item
+        assert "limit advisor_calls=<count>" in item["text"], item
+        assert "budget=" not in item["text"], item
         assert item["paused_by"] == "advisor", item
         code, _, err = engine.board(d, "resume", "w")
-        assert code and "has had 3 advisor answers, over the 2 each member may have" in err, err
+        assert code, err
+        assert "has had 3 advisor answers, over the 2 each member may have" in err, err
         run(d, "limit", "advisor_calls=3")
         run(d, "resume", "w")
         member = saved(d)["members"]["w"]
-        assert "paused" not in member and "paused_by" not in member, member
+        assert "paused" not in member, member
+        assert "paused_by" not in member, member
         assert member["advisor_calls"] == 2  # the cap its requests carry stays: another would rewrite its cache
         # Its token budget pauses it as before, and says so.
         assert json.loads(run(d, "account", "%064x" % 4, key, "980", "start:980,0,0,0", "m"))["member_paused"] == "w"
@@ -3387,7 +3411,9 @@ class BoardRegressions(unittest.TestCase):
         assert "paused_by" not in saved(d)["members"]["w"]  # its budget paused it first
         run(d, "member", "w", "budget=+1000")
         code, _, err = engine.board(d, "resume", "w")
-        assert code and "limit advisor_calls=<count>" in err and "budget=+" not in err, err
+        assert code, err
+        assert "limit advisor_calls=<count>" in err, err
+        assert "budget=+" not in err, err
 
     def test_every_way_a_member_gets_its_address_gives_it_the_advisor_cap(self):
         d = self.init_run()
@@ -3481,7 +3507,8 @@ class BoardRegressions(unittest.TestCase):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
-        assert "`render`" not in report and "renders=" not in report, report
+        assert "`render`" not in report, report
+        assert "renders=" not in report, report
         quiet = self.init_run("quiet")
         text = exported(quiet)
         assert "## Compaction" not in text and "## Refusals" not in text
@@ -3857,8 +3884,11 @@ class BoardRegressions(unittest.TestCase):
         assert mine["rework_rate"] == 1.0, mine
         assert [one["member"] for one in mine["context_ledger"]] == ["w"], mine
         text = run(self.swarm, "stats")
-        assert "tok/mstone" in text and "context ledger" in text and "reread tax" in text, text
-        assert "peak held per member" in text and "cold steps by the context they re-read" in text, text
+        assert "tok/mstone" in text, text
+        assert "context ledger" in text, text
+        assert "reread tax" in text, text
+        assert "peak held per member" in text, text
+        assert "cold steps by the context they re-read" in text, text
 
     def test_stats_counts_causes_turns_candidates_starts_waits_replacements_widenings_and_policy(self):
         d = self.init_run("st")
@@ -3975,12 +4005,15 @@ class BoardRegressions(unittest.TestCase):
         for field in ("action_sets", "work_sets"):
             assert sum(one["turns"] for one in mine["turns"][field]) == mine["turns"]["turns"], (field, mine["turns"])
             assert sum(one["tokens"] for one in mine["turns"][field]) == mine["turns"]["tokens"], (field, mine["turns"])
-        assert out["turns"]["turns"] == 5 and out["turns"]["tokens"] == 1500, out["turns"]
+        assert out["turns"]["turns"] == 5, out["turns"]
+        assert out["turns"]["tokens"] == 1500, out["turns"]
         assert out["turns"]["work_sets"] == mine["turns"]["work_sets"], out["turns"]
         text = run(self.swarm, "stats")
         assert "coordinator turns: 5 turns, 1,500 tokens (decided 2, relayed 1, noop 2)" in text, text
-        assert "by wake:" in text and "work sets (calls besides board reads):" in text, text
-        assert "Agent, board post" in text and "(board reads or nothing)" in text, text
+        assert "by wake:" in text, text
+        assert "work sets (calls besides board reads):" in text, text
+        assert "Agent, board post" in text, text
+        assert "(board reads or nothing)" in text, text
         assert "limit commands on the budget: 0" in text, text
         assert "more work sets" not in text, text
         for n in range(11):
@@ -4051,8 +4084,10 @@ class BoardRegressions(unittest.TestCase):
         assert st["budget_commands"] == 4, st["budget_commands"]
         text = run(self.swarm, "stats")
         assert "coordinator turns: 0 turns, 0 tokens (decided 0, relayed 0, noop 0)" in text, text
-        assert "compaction floors:" in text and "60,000, 60,000, 62,000" in text, text
-        assert "limit commands on the budget: 4" in text and "first-step context by kind (tokens):" in text, text
+        assert "compaction floors:" in text, text
+        assert "60,000, 60,000, 62,000" in text, text
+        assert "limit commands on the budget: 4" in text, text
+        assert "first-step context by kind (tokens):" in text, text
 
     def test_an_archived_run_still_exports_into_its_project(self):
         # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.
@@ -4255,9 +4290,11 @@ class BoardRegressions(unittest.TestCase):
                 f.write("x" * size)
         os.symlink(os.path.join(home, "core"), os.path.join(home, "linked"))
         said = run(d, "member", "probe", "profile=investigator", "paths=core,core/a.c,linked,gone.c")
-        assert "@probe has about 75k tokens to read" in said and "One member reads about 60k" in said, said
+        assert "@probe has about 75k tokens to read" in said, said
+        assert "One member reads about 60k" in said, said
         small = run(d, "member", "note", "writes=0", "paths=lone.c")
-        assert "about 4k tokens" in small and "One member reads" not in small, small
+        assert "about 4k tokens to read in its paths=lone.c\n" in small, small
+        assert "paths=core,core/a.c,linked,gone.c. One member" in said, said
         assert "tokens to read" not in run(d, "member", "w", "paths=core")
         # what a reader reads is no claim: a writer may own the same files
         assert "tokens to read" not in run(d, "member", "note", "size=s")
@@ -4907,7 +4944,8 @@ class BoardRegressions(unittest.TestCase):
         before = sorted(os.listdir(self.swarm))
         for figures in (["2999999"], ["5M"], ["+5000000"], ["5000000", "budget_envelope=9000000"]):
             code, _, err = engine.board(os.path.join(self.swarm, "env"), "init", "Regression", "budget_envelope=" + figures[0], *figures[1:])
-            assert code == 1 and "budget_envelope" in err, (figures, err)
+            assert code == 1, (figures, err)
+            assert "budget_envelope" in err, (figures, err)
         assert sorted(os.listdir(self.swarm)) == before  # refused before any folder was made
 
     def test_a_spent_budget_rises_once_to_the_envelope_and_the_run_pauses_there(self):
@@ -4917,26 +4955,31 @@ class BoardRegressions(unittest.TestCase):
         assert self.rises(d) == []
         crossed = self.charge(d, 2, 1)  # the step that spends the budget lands under the new one
         assert (crossed["total"], crossed["budget"], crossed["budget_envelope"], crossed["paused"]) == (3_000_000, 5_000_000, 5_000_000, False), crossed
-        assert not saved(d).get("paused") and saved(d)["limits"]["budget"] == "5000000", saved(d)
+        assert not saved(d).get("paused"), saved(d)
+        assert saved(d)["limits"]["budget"] == "5000000", saved(d)
         assert self.charge(d, 2, 1)["budget"] == 5_000_000  # a retried report raises nothing again
         assert not self.charge(d, 3, 1_999_999)["paused"]
         spent = self.charge(d, 4, 1)
-        assert spent["paused"] and spent["budget"] == 5_000_000, spent
+        assert spent["paused"], spent
+        assert spent["budget"] == 5_000_000, spent
         assert (saved(d)["paused"], saved(d)["paused_by"]) == ("token budget of 5000000 spent", "budget"), saved(d)
         assert self.rises(d) == [(3_000_000, 5_000_000, 3_000_000)]
 
     def test_a_step_that_spends_the_envelope_too_pauses_the_run(self):
         d = self.enveloped()
         spent = self.charge(d, 1, 5_000_000)
-        assert spent["paused"] and saved(d)["paused"] == "token budget of 5000000 spent", saved(d)
+        assert spent["paused"], saved(d)
+        assert saved(d)["paused"] == "token budget of 5000000 spent", saved(d)
         assert len(self.rises(d)) == 1
 
     def test_a_run_with_no_envelope_reports_none_and_pauses_at_its_budget(self):
         d = self.init_run()
         assert "budget_envelope" not in self.charge(d, 1, 10)
         spent = self.charge(d, 2, 3_000_000)
-        assert spent["paused"] and "budget_envelope" not in spent, spent
-        assert saved(d)["paused"] == "token budget of 3000000 spent" and self.rises(d) == []
+        assert spent["paused"], spent
+        assert "budget_envelope" not in spent, spent
+        assert saved(d)["paused"] == "token budget of 3000000 spent"
+        assert self.rises(d) == []
 
     def test_an_envelope_lifts_no_pause_the_budget_did_not_set(self):
         d = self.enveloped()
@@ -4950,7 +4993,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w", "id=agent-w", "budget=1000")
         key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
         assert json.loads(run(d, "account", "%064x" % 1, key, "3000000"))["member_paused"] == "w"
-        assert saved(d)["members"]["w"]["paused"] == "token budget of 1000 spent" and not saved(d).get("paused"), saved(d)
+        assert saved(d)["members"]["w"]["paused"] == "token budget of 1000 spent", saved(d)
+        assert not saved(d).get("paused"), saved(d)
 
     def test_the_hooks_take_back_unnamed_figures_of_a_new_run_without_raise(self):
         # What the hooks run when a run just made holds a raise or an envelope the user did not name (`holdFreshRun`):
@@ -5004,7 +5048,8 @@ class BoardRegressions(unittest.TestCase):
             return err
         assert "--raise" in refused("budget_envelope=5000000")
         assert "under the run's budget" in refused("--raise", "budget_envelope=2999999")
-        assert "limits are" in refused("--raise", "budget_envelope=5M") and "limits are" in refused("--raise", "budget_envelope=+5")
+        assert "limits are" in refused("--raise", "budget_envelope=5M")
+        assert "limits are" in refused("--raise", "budget_envelope=+5")
         assert "budget_envelope" not in saved(d)["limits"]
         assert "budget_envelope=5000000" in run(d, "limit", "--raise", "budget_envelope=5000000")
         assert saved(d)["auto_budget"] is True  # the budget still follows the team
@@ -5032,7 +5077,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "--raise", "budget=+2000000")
         assert saved(d)["limits"] == {"budget": "5500000", "budget_envelope": "5500000"}
         code, _, err = engine.board(d, "limit", "budget=2000000", "budget_envelope=5500000")
-        assert code == 1 and "--raise" in err, err  # the cut ended the one that stood, so this one is new
+        assert code == 1, err
+        assert "--raise" in err, err  # the cut ended the one that stood, so this one is new
         run(d, "limit", "--raise", "budget=2000000", "budget_envelope=6000000")
         assert saved(d)["limits"] == {"budget": "2000000", "budget_envelope": "6000000"}
 
@@ -5049,7 +5095,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "pause", "the user is away")
         self.charge(d, 1, 3_000_000)
         out = run(d, "limit", "--raise", "budget_envelope=5000000")
-        assert "rose to the envelope" in out and "Run resume" not in out, out
+        assert "rose to the envelope" in out, out
+        assert "Run resume" not in out, out
         assert saved(d)["paused"] == "the user is away"
 
     def test_the_teams_allocation_stays_inside_the_envelope(self):
@@ -5058,13 +5105,15 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", name, "size=l")
         assert saved(d)["limits"]["budget"] == "3500000", saved(d)["limits"]
         plan = run(d, "plan")
-        assert "budget: 3,500,000 tokens, the user's envelope" in plan and "the budget is 3,500,000" in plan, plan
+        assert "budget: 3,500,000 tokens, the user's envelope" in plan, plan
+        assert "the budget is 3,500,000" in plan, plan
         # Risen with nobody started, the budget is no longer the team's to set, and a member still gets its share.
         d = self.enveloped()
         self.charge(d, 1, 3_000_000)
         for name in ("w", "x"):  # planned at 3,740,000 with the coordinator and the reserve: under what it rose to
             run(d, "member", name, "size=l")
-        assert saved(d)["limits"]["budget"] == "5000000" and saved(d)["members"]["x"]["alloc"] == 1_400_000, saved(d)
+        assert saved(d)["limits"]["budget"] == "5000000", saved(d)
+        assert saved(d)["members"]["x"]["alloc"] == 1_400_000, saved(d)
 
     def test_the_envelope_shows_wherever_the_budget_does(self):
         d = self.enveloped()
@@ -5077,12 +5126,14 @@ class BoardRegressions(unittest.TestCase):
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             assert "of a %s budget%s" % (f"{budget:,}", ahead) in f.read()
         text = run(self.swarm, "stats")
-        assert "budget envelopes:" in text and re.search(r"%s +5,000,000 +no" % f"{budget:,}", text), text
+        assert "budget envelopes:" in text, text
+        assert re.search(r"%s +5,000,000 +no" % f"{budget:,}", text), text
         self.charge(d, 2, 5_000_000)
         assert "The run is paused: token budget of 5000000 spent (the user's envelope)" in [i["text"] for i in self.items(d, "paused")]
         assert "envelope:" not in run(d, "plan")
         code, _, err = engine.board(d, "resume")
-        assert code == 1 and "of 5000000) (the user's envelope), so the run stays paused" in err, err
+        assert code == 1, err
+        assert "of 5000000) (the user's envelope), so the run stays paused" in err, err
         row = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
         assert (row["budget"], row["budget_envelope"], row["budget_raises"]) == (5_000_000, 5_000_000, 1), row
         run(d, "resume", ok=False)
@@ -5093,7 +5144,8 @@ class BoardRegressions(unittest.TestCase):
         assert any("is spent (7,000,010 of 6,000,000) (the user's envelope), so nobody is woken" in i["text"] for i in self.items(d, "paused"))
         bare = self.init_run("bare")
         self.charge(bare, 1, 10)
-        assert run(bare, "status").splitlines()[1] == "Usage: 10 of 3000000 tokens" and "envelope" not in run(bare, "plan")
+        assert run(bare, "status").splitlines()[1] == "Usage: 10 of 3000000 tokens"
+        assert "envelope" not in run(bare, "plan")
 
     def test_nearly_spent_is_measured_against_the_envelope(self):
         for limits, expect in (({}, 0), ({"budget": "3000000"}, 3_000_000),
@@ -5513,7 +5565,8 @@ class BoardRegressions(unittest.TestCase):
         slow = s.slowly("ready", "down", s.commit("down", "up", "b", "down\n"))
         s.quickly(slow, "post", "coordinator", "@up thanks")
         out, err = s.finish(slow)
-        assert slow.returncode == 0 and out.startswith("posted #3"), (out, err)
+        assert slow.returncode == 0, (out, err)
+        assert out.startswith("posted #3"), (out, err)
         moved = "assignment changed while git checked"
         for who, claims, change, refusal in (
                 ("gone", None, "killed=1", "no longer is one"),
@@ -5536,10 +5589,12 @@ class BoardRegressions(unittest.TestCase):
                     put_saved(s.d, state)
                 out, err = s.finish(slow)
                 if refusal:
-                    assert slow.returncode and refusal in err, err
+                    assert slow.returncode, err
+                    assert refusal in err, err
                     assert "READY" not in run(s.d, "show", who)
                 else:
-                    assert slow.returncode == 0 and out.startswith("posted #"), (out, err)
+                    assert slow.returncode == 0, (out, err)
+                    assert out.startswith("posted #"), (out, err)
 
     def test_a_branch_that_merely_ends_at_the_reported_commit_is_no_start(self):
         # a branch that merely ends at the reported commit is no evidence of where the work began when there are two
@@ -6559,13 +6614,20 @@ class PieceHandover(unittest.TestCase):
             run(d, "member", "n", "id=n1", "depends=w")
             out = run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
             members, posts = saved(d)["members"], board_posts(d)
-            assert "@w-2 takes over" in out and "end your turn" in out and "spawn" not in out, out
+            assert "@w-2 takes over" in out, out
+            assert "end your turn" in out, out
+            assert "spawn" not in out, out
             assert (members["w"]["killed"], members["w"]["replaced_by"], members["w"]["handed_over"]) == ("1", "w-2", "ready")
-            assert members["w-2"]["generation"] == 1 and members["w-2"]["paths"] == "src" and "id" not in members["w-2"]
+            assert members["w-2"]["generation"] == 1
+            assert members["w-2"]["paths"] == "src"
+            assert "id" not in members["w-2"]
             assert members["n"]["depends"] == "w-2"
             ready, brief = posts[-2:]
-            assert ready["kind"] == "ready" and ready["uncovered"] == ["the lexer"]
-            assert brief["brief"] == "w-2" and "Build the parser" in brief["text"] and "- the lexer" in brief["text"]
+            assert ready["kind"] == "ready"
+            assert ready["uncovered"] == ["the lexer"]
+            assert brief["brief"] == "w-2"
+            assert "Build the parser" in brief["text"]
+            assert "- the lexer" in brief["text"]
             # one item asks for the start, the dependent is not woken for a READY that no longer counts
             report = json.loads(run(d, "attention", "--json"))
             assert [item["member"] for item in report["items"] if item["kind"] == "unstarted"] == ["w-2"], report["items"]
@@ -6582,9 +6644,11 @@ class PieceHandover(unittest.TestCase):
         assert "handed_over" not in saved(d)["members"]["w"]
         seq = self.cold(d)
         code, _, err = engine.board(d, "claim", "w", "a1", str(seq))
-        assert code != 0 and "@w is not woken: @w-2 takes over its piece" in err, (code, err)
+        assert code != 0, (code, err)
+        assert "@w is not woken: @w-2 takes over its piece" in err, (code, err)
         members, count = saved(d)["members"], len(board_posts(d))
-        assert members["w"]["handed_over"] == "cold" and "wake_claim" not in members["w"]
+        assert members["w"]["handed_over"] == "cold"
+        assert "wake_claim" not in members["w"]
         assert "#%d" % seq in last_post(d, brief="w-2")["text"]  # what it was to be woken for is the successor's
         assert engine.board(d, "claim", "w", "a1", str(seq))[:2] == (0, "")  # the next poll, off an older roster
         assert len(board_posts(d)) == count
@@ -6605,7 +6669,8 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", "@w One more case")
         seq = board_posts(d)[-1]["seq"]
         code, _, err = engine.board(d, "claim", "w", "a1", str(seq))
-        assert code != 0 and "@w is not woken: @w-2 takes over its piece" in err, (code, err)
+        assert code != 0, (code, err)
+        assert "@w is not woken: @w-2 takes over its piece" in err, (code, err)
         assert saved(d)["members"]["w"]["handed_over"] == "heavy", saved(d)["members"]["w"]
         assert [e["trigger"] for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "handover"] == ["heavy"]
 
@@ -6620,7 +6685,9 @@ class PieceHandover(unittest.TestCase):
         d = self.crew("auto_handover=off", held=150_000)
         self.landed(d)
         said = run(d, "post", "coordinator", "--ask", "@w One more case")
-        assert "@w holds 150,000 tokens" in said and "about 15,000 a step" in said and "replace w w-2" in said, said
+        assert "@w holds 150,000 tokens" in said, said
+        assert "about 15,000 a step" in said, said
+        assert "replace w w-2" in said, said
         assert set(saved(d)["members"]) == {"coordinator", "w"}  # told, not done
         # one whose cache has run out is told as that, and a light one or a plain note is told nothing
         self.hold(d, "w", last_step_at=int(time.time()) - 301, held=110_000)
@@ -6638,7 +6705,8 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "v", "--no-ask", "--handback", "reviewed so far")
         seq = self.cold(d, "v", held=100_000)
         code, _, err = engine.board(d, "claim", "v", "v1", str(seq))
-        assert code != 0 and "@v-2 takes over" in err, (code, err)
+        assert code != 0, (code, err)
+        assert "@v-2 takes over" in err, (code, err)
         assert saved(d)["members"]["v-2"]["role"] == "verifier"
         assert [item["member"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "unstarted"] == ["v-2"]
 
@@ -6657,8 +6725,11 @@ class PieceHandover(unittest.TestCase):
         later = [*posts, {"seq": len(posts) + 1, "agent": "coordinator", "text": "@w fix it", "to": ["w"], "ask": False}]
         cold = {"last_step_at": int(now) - 301}
         finished, covered = covered, [*covered, {**later[-1], "ask": True}]
-        assert due() == "ready" and due(held=125_000) == "ready" and due(covered, held=100_000, **cold) == "cold"
-        assert due(generation=1) == "ready" and due(later) == "ready"
+        assert due() == "ready"
+        assert due(held=125_000) == "ready"
+        assert due(covered, held=100_000, **cold) == "cold"
+        assert due(generation=1) == "ready"
+        assert due(later) == "ready"
         reasons = {
             "policy off": due(policy={"auto_handover": "off"}), "no records": due(policy={"handover": "off"}),
             "closed": due(top={"closed": True}), "run paused": due(top={"paused": "wait"}),
@@ -6674,11 +6745,13 @@ class PieceHandover(unittest.TestCase):
         }
         assert not any(reasons.values()), {why: said for why, said in reasons.items() if said}
         verifier = [{**post, "outcome": "blocked"} if post.get("kind") == "ready" else post for post in posts]
-        assert due(verifier, role="verifier") == "" and due(verifier, role="verifier", **cold) == "cold"
+        assert due(verifier, role="verifier") == ""
+        assert due(verifier, role="verifier", **cold) == "cold"
         # heavy and warm: only a writer whose newest READY is accepted, at the READY figure or over it
         ready_at = next(post["seq"] for post in covered if post.get("kind") == "ready")
         accepted = {"last_landed_seq": ready_at}
-        assert due(covered, **accepted) == "heavy" and due(covered, **accepted, held=125_000) == "heavy"
+        assert due(covered, **accepted) == "heavy"
+        assert due(covered, **accepted, held=125_000) == "heavy"
         assert due(covered, **accepted, **cold) == "heavy"
         again = [*covered, {**covered[ready_at - 1], "seq": len(covered) + 1}]  # a READY since, in no accepted candidate
         light = {
@@ -6718,14 +6791,18 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", "@w-2 Rename the flag")
         run(d, "replace", "w-2", "w-3")
         text = last_post(d, brief="w-3")["text"]
-        assert "Shared brief #2: " in text and "reported in #%d" % done in text and "Rename the flag" in text, text
-        assert "Build the parser" not in text and "One more case" not in text, text
+        assert "Shared brief #2: " in text, text
+        assert "reported in #%d" % done in text, text
+        assert "Rename the flag" in text, text
+        assert "Build the parser" not in text, text
+        assert "One more case" not in text, text
 
     def test_a_finished_member_replaced_with_nothing_waiting_hands_on_no_task(self):
         d = self.finished()
         run(d, "replace", "w", "w-2")
         text = last_post(d, brief="w-2")["text"]
-        assert "none waits for you yet" in text and "Build the parser" not in text, text
+        assert "none waits for you yet" in text, text
+        assert "Build the parser" not in text, text
 
     def test_a_member_whose_work_is_not_finished_hands_on_its_whole_brief(self):
         def unreported(d):
@@ -6753,7 +6830,9 @@ class PieceHandover(unittest.TestCase):
                 run(d, "post", "coordinator", "--ask", "@w One more case")
                 run(d, "replace", "w", "w-2")
                 text = last_post(d, brief="w-2")["text"]
-                assert "Build the parser" in text and "work is done" not in text and "Read them before you start" in text, text
+                assert "Build the parser" in text, text
+                assert "work is done" not in text, text
+                assert "Read them before you start" in text, text
 
     def test_a_ready_is_a_finished_assignment_only_while_what_it_was_built_on_stands(self):
         revise, again = ("revise", "w", "--no-ask"), ("ready", "w", "--uncovered=[]")
@@ -6781,7 +6860,8 @@ class PieceHandover(unittest.TestCase):
         assert (last_post(d)["kind"], last_post(d)["uncovered"]) == ("finding", [])  # the coordinator has yet to confirm it
         run(d, "replace", "i", "i-2")
         text = last_post(d, brief="i-2")["text"]
-        assert "Find the leak" in text and "work is done" not in text, text
+        assert "Find the leak" in text, text
+        assert "work is done" not in text, text
 
     def test_a_member_briefed_again_after_its_ready_hands_on_the_new_brief(self):
         d = self.finished()
@@ -6789,7 +6869,9 @@ class PieceHandover(unittest.TestCase):
         run(d, "read", "w")  # read and asking nothing: only the brief itself can hand it on
         run(d, "replace", "w", "w-2")
         text = last_post(d, brief="w-2")["text"]
-        assert "Build the printer" in text and "Build the parser" not in text and "work is done" not in text, text
+        assert "Build the printer" in text, text
+        assert "Build the parser" not in text, text
+        assert "work is done" not in text, text
 
     def test_a_held_or_claimed_member_is_refused_before_a_handover(self):
         for fields in ({"paused": "spent"}, {"milestone_held": "1"},
@@ -6797,7 +6879,8 @@ class PieceHandover(unittest.TestCase):
             d = self.crew()
             run(d, "ready", "w", stdin="done")
             seq = self.cold(d, **fields)
-            assert engine.board(d, "claim", "w", "a1", str(seq))[2] == "" and "w-2" not in saved(d)["members"], fields
+            assert engine.board(d, "claim", "w", "a1", str(seq))[2] == "", fields
+            assert "w-2" not in saved(d)["members"], fields
 
     def test_an_impossible_handover_leaves_the_ready_and_grants_the_claim(self):
         d = self.crew()
@@ -6807,14 +6890,16 @@ class PieceHandover(unittest.TestCase):
         after = saved(d)["members"]
         assert "w-2" not in after, out
         assert {**before, "last_read_seq": 0} == {**after["w"], "last_read_seq": 0}
-        assert board_posts(d)[-1]["kind"] == "ready" and "takes over" not in out
+        assert board_posts(d)[-1]["kind"] == "ready"
+        assert "takes over" not in out
         seq, count = self.cold(d), len(board_posts(d))
         assert re.fullmatch(r"[a-f0-9]{32}\n", run(d, "claim", "w", "a1", str(seq)))
         for _ in range(3):
             assert run(d, "claim", "w", "a1", str(seq)) == ""  # the claim stands: each later poll does nothing
         assert len(board_posts(d)) == count
         refused = [event["why"] for event in board_events(d) if event.get("what") == "handover-refused"]
-        assert len(refused) == 2 and all("nothing was changed" in why for why in refused), refused
+        assert len(refused) == 2, refused
+        assert all("nothing was changed" in why for why in refused), refused
 
     def test_the_successor_gets_what_was_left_of_the_budget(self):
         d = self.crew()
@@ -6922,10 +7007,12 @@ class PieceHandover(unittest.TestCase):
         raised = re.search(r"recorded: (F\d+)", fail(r.d, "v", ["m"], "m.txt is wrong."))[1]
         run(r.d, "replace", "m", "m2", "id=a2")
         brief = last_post(r.d, brief="m2")["text"]
-        assert "commit %s. It holds %s, which had not passed" % (rejected, rejected[:12]) in brief and "sync m2" in brief, brief
+        assert "commit %s. It holds %s, which had not passed" % (rejected, rejected[:12]) in brief, brief
+        assert "sync m2" in brief, brief
         folder = self.worktree(r, "a2")
         synced = self.at(r, folder, "sync", "m2")
-        assert synced.returncode == 0 and "merged @m's commit" in synced.stdout, synced
+        assert synced.returncode == 0, synced
+        assert "merged @m's commit" in synced.stdout, synced
         self.put(r, folder, "fix.txt")
         done = self.at(r, folder, "ready", "m2", "HEAD", answers(**{raised: ("fixed", "fix.txt:1")}))
         assert done.returncode == 0, done.stderr
@@ -6949,7 +7036,8 @@ class PieceHandover(unittest.TestCase):
             assert saved(r.d)["members"]["w-2"]["synced_deps"] == {"u": upstream}
             self.put(r, folder, "src/%s.txt" % agent)
             refused = self.at(r, folder, "ready", "w-2", "HEAD").stderr
-            assert "other/b.txt" in refused and "up (" not in refused, refused
+            assert "other/b.txt" in refused, refused
+            assert "up (" not in refused, refused
         r.git("rm", "-q", "other/b.txt", cwd=folder)
         r.git("commit", "-qm", "drop", cwd=folder)
         done = self.at(r, folder, "ready", "w-2", "HEAD")
@@ -7013,7 +7101,8 @@ class PieceHandover(unittest.TestCase):
             assert self.at(r, again, "ready", "x-2", "HEAD", answers(**{raised: ("fixed", "x/good:1")})).returncode == 0
             folder = self.worktree(r, "w2")
             synced = self.at(r, folder, "sync", "w-2")
-            assert synced.returncode == 0 and "merged @x-2's commit %s" % good[:12] in synced.stdout, synced
+            assert synced.returncode == 0, synced
+            assert "merged @x-2's commit %s" % good[:12] in synced.stdout, synced
             assert ("not merged: @w's commit" in synced.stdout) is not retired_first, synced.stdout
             assert not os.path.exists(os.path.join(folder, "x", "bad"))
             self.put(r, folder, "w/a")
@@ -7027,7 +7116,8 @@ class PieceHandover(unittest.TestCase):
             r.reported("w", self.put(r, self.worktree(r, "w1"), "w/a"))
             run(r.d, "replace", "w", "w-2", "id=w2", "paths=" + paths)
             brief = last_post(r.d, brief="w-2")["text"]
-            assert ("Start from:" in brief) is merges and ("a paths= you do not hold" in brief) is not merges, brief
+            assert ("Start from:" in brief) is merges, brief
+            assert ("a paths= you do not hold" in brief) is not merges, brief
             folder = self.worktree(r, "w2")
             assert self.at(r, folder, "sync", "w-2").returncode == 0
             assert os.path.exists(os.path.join(folder, "w", "a")) is merges
@@ -7045,8 +7135,11 @@ class PieceHandover(unittest.TestCase):
             r.reported(old, commit)
             run(r.d, "replace", old, new)
         brief = last_post(r.d, brief="w-3")["text"]
-        assert "Build the parser" in brief and "Predecessor: w was retired" in brief, brief
-        assert brief.count("Start from:") == 1 and "commit %s." % commit in brief and "sync w-2" not in brief, brief
+        assert "Build the parser" in brief, brief
+        assert "Predecessor: w was retired" in brief, brief
+        assert brief.count("Start from:") == 1, brief
+        assert "commit %s." % commit in brief, brief
+        assert "sync w-2" not in brief, brief
 
     def test_a_shared_successor_is_sent_to_no_sync_and_nothing_left_says_nothing(self):
         r = self.ride()
@@ -7055,7 +7148,8 @@ class PieceHandover(unittest.TestCase):
         r.reported("m", reported)
         run(r.d, "replace", "m", "m2")
         brief = last_post(r.d, brief="m2")["text"]
-        assert reported in brief and "sync" not in brief, brief
+        assert reported in brief, brief
+        assert "sync" not in brief, brief
         run(r.d, "member", "k")
         run(r.d, "replace", "k", "k2")
         assert "predecessor_commit" not in saved(r.d)["members"]["k2"]
@@ -7067,7 +7161,20 @@ class PieceHandover(unittest.TestCase):
         self.put(r, self.worktree(r, "a1"), "a.txt")
         with engine.patched("git", side_effect=lambda *args, optional=False, **more: None if optional else (_ for _ in ()).throw(ValueError("broken index"))):
             commit, notes = board.predecessor_work(r.d, "m", saved(r.d)["members"], board_posts(r.d), None)
-        assert commit is None and "could not read @m's worktree (broken index)" in notes[0] and "unknown" in notes[0], notes
+        assert commit is None, notes
+        assert "could not read @m's worktree (broken index)" in notes[0], notes
+        assert "unknown" in notes[0], notes
+
+
+class ImportOrder(unittest.TestCase):
+    def test_each_board_module_imports_only_from_those_the_package_lists_before_it(self):
+        folder = os.path.dirname(board.__file__)
+        order = (board.__doc__ or "").split("those before it: ")[1].split(".")[0].replace("\n", " ").split(", ")
+        self.assertEqual(sorted(order), sorted(name[:-3] for name in os.listdir(folder) if name.endswith(".py") and name != "__init__.py"))
+        for at, module in enumerate(order):
+            with open(os.path.join(folder, module + ".py"), encoding="utf-8") as f:
+                taken = set(re.findall(r"^from \.(\w+) import", f.read(), re.M))
+            self.assertLessEqual(taken, set(order[:at]), module)
 
 
 class EngineRegressions(unittest.TestCase):
@@ -7242,23 +7349,27 @@ class EngineRegressions(unittest.TestCase):
         d, _ = self._fresh()
         run(d, "member", "w", "id=agent-1")
         code, out, err = self._overtaken([d, "post", "--no-ask", "w"], "stale agent post\n", lambda: run(d, "started", "w", "agent-2", "agent-1"))
-        assert code and "agent changed while reading stdin" in err, (out, err)
+        assert code, (out, err)
+        assert "agent changed while reading stdin" in err, (out, err)
         with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
             assert f.readlines() == []
         # Posting still works when sender id is unchanged, and for coordinator.
         for who in ("w", "coordinator"):
             ok = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", who], input="valid post\n", capture_output=True, text=True, timeout=10)
-            assert ok.returncode == 0 and "posted #" in ok.stdout, ok
+            assert ok.returncode == 0, ok
+            assert "posted #" in ok.stdout, ok
 
     def test_report_only_ready_rejects_stale_dependency_version_after_stdin(self):
         d, _ = self._fresh()
         enroll(d, "a", "b depends=a")
         run(d, "ready", "a", stdin="a v1")
         code, out, err = self._overtaken([d, "ready", "--no-ask", "b"], "b built on v1\n", lambda: run(d, "ready", "a", stdin="a v2"))
-        assert code and "changed while reading stdin" in err, (out, err)
+        assert code, (out, err)
+        assert "changed while reading stdin" in err, (out, err)
         assert not json.loads(run(d, "attention", "--json"))["members"]["b"]["ready"]
         ok = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b"], input="b built on v2\n", capture_output=True, text=True, timeout=10)
-        assert ok.returncode == 0 and "posted #" in ok.stdout, ok
+        assert ok.returncode == 0, ok
+        assert "posted #" in ok.stdout, ok
 
     def test_pending_ready_cannot_supersede_a_rejection_posted_while_reading(self):
         d, _ = self._fresh()
@@ -7268,7 +7379,8 @@ class EngineRegressions(unittest.TestCase):
         report, answer = "fixed\n", answers(F1=("fixed", "the retry closes the handle"))
         run(d, "ready", "w", answer, stdin=report)
         code, out, err = self._overtaken([d, "ready", "--no-ask", "w", answer], report, lambda: fail(d, "v", ["w"], ("F1", "the retry still leaks a handle")))
-        assert code and "rejected while reading stdin" in err, (out, err)
+        assert code, (out, err)
+        assert "rejected while reading stdin" in err, (out, err)
         assert not json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
         run(d, "ready", "w", answers(F1=("fixed", "both retry branches now close the handle")), stdin="fixed")
 
@@ -7476,7 +7588,8 @@ class EngineRegressions(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         # Cited mentions (from/per/see/by/in/of/via/cf. or parenthesized with #seq) wake nobody.
         run(d, "post", "coordinator", "@parser FYI from @api (post #6), per @docs #5 and @v #4")
-        assert board_posts(d)[-1]["to"] == ["parser"] and woken(d) == ["@parser"], (board_posts(d)[-1], woken(d))
+        assert board_posts(d)[-1]["to"] == ["parser"], (board_posts(d)[-1], woken(d))
+        assert woken(d) == ["@parser"], (board_posts(d)[-1], woken(d))
         # A mention without a #seq citation still wakes the member.
         run(d, "post", "coordinator", "@parser per @api")
         assert board_posts(d)[-1]["to"] == ["parser", "api"], board_posts(d)[-1]
@@ -8276,10 +8389,10 @@ class DetachedChecks(unittest.TestCase):
         with engine.patched("route_of", lambda *a: ("w", "one-owner", ["src/a.py"])):
             assert not board.rerun_no_owner("/nowhere", failed("exit"), posts)
         with engine.patched("route_of", lambda *a: (None, "many-owners", ["src/a.py"])), \
-                mock.patch.object(verify, "check_inputs", lambda *a: None):
+                mock.patch.object(verify, "check_inputs", return_value=None):
             assert not board.rerun_no_owner("/nowhere", failed("exit"), posts)
         with engine.patched("route_of", lambda *a: (None, "no-owner", [])), \
-                mock.patch.object(verify, "check_inputs", lambda *a: None):
+                mock.patch.object(verify, "check_inputs", return_value=None):
             assert board.rerun_no_owner("/nowhere", failed("exit"), posts), failed("exit")
         # The work moved on since: the candidate this failure is about holds nothing any more.
         with engine.patched("route_of", lambda *a: (None, "no-owner", [])):
@@ -8702,7 +8815,8 @@ class DetachedChecks(unittest.TestCase):
         verdict(d, "v", "blocked", candidate=cand, note="the seam was not reached")
         run(d, "replace", "v", "v-2")
         sent = [p for p in board_posts(d) if p.get("requests") == cand and "v-2" in p["to"]]
-        assert len(sent) == 1 and sent[0]["check"]["state"] == "green", sent
+        assert len(sent) == 1, sent
+        assert sent[0]["check"]["state"] == "green", sent
         assert "@v-2" in woken(d), run(d, "wake")
         verdict(d, "v-2", "pass", candidate=cand)
         assert table(d)["verified_by"] == "v-2"
@@ -11351,7 +11465,8 @@ class M4BoardTests(unittest.TestCase):
         run(d, "handover", "v", stdin=json.dumps({"dead_ends": ["replayed the retry by hand: needs a live queue"]}))
         run(d, "post", "v", "--no-ask", "--handback", "@coordinator the queue fixture is stale")
         run(d, "post", "coordinator", "--no-ask", "@v go on")
-        assert "@v" in woken(d) and not self._heavy(d)
+        assert "@v" in woken(d)
+        assert not self._heavy(d)
         run(d, "read", "coordinator")
         verdict(d, "v", "blocked", candidate=cand, note="the retry path was not reached")
         blocked = board_posts(d)[-1]
@@ -11369,7 +11484,8 @@ class M4BoardTests(unittest.TestCase):
         given = run(d, "read", "v-2")
         for part in ("rows are keyed by id", "Checks: the retry path", "needs a live queue", "test %s v-2" % cand):
             assert part in given, (part, given)
-        assert table(d)["candidate"] == cand and not self._heavy(d)
+        assert table(d)["candidate"] == cand
+        assert not self._heavy(d)
         assert board.open_gaps(saved(d)["members"], board_posts(d)) == []
         self._verify(d, "test", cand, "v-2")
         verdict(d, "v-2", "pass", candidate=cand)
@@ -11388,7 +11504,8 @@ class M4BoardTests(unittest.TestCase):
         self._step(d, "v", 310_000)
         for name in ("a", "b"):
             fail(d, "v", [name], name + ".py:1 is wrong", candidate=cand)
-            assert "reason" not in board_posts(d)[-1] and not self._heavy(d)  # another owner's verdict may follow
+            assert "reason" not in board_posts(d)[-1]
+            assert not self._heavy(d)  # another owner's verdict may follow
         verdict(d, "v", "blocked", candidate=cand, note="the seam was not reached")
         assert [p.get("rejects") for p in board_posts(d) if p.get("outcome")] == [["a"], ["b"], None]
         assert self._heavy(d)
@@ -11939,7 +12056,8 @@ class M4BoardTests(unittest.TestCase):
             run(d, "checks", "--owed")
             posted = board_posts(d)
             if content is None:  # no log names the owner's file: the coordinator gets it, and is told the log is gone
-                assert posted[-1].get("route") == "no-owner" and "(log unreadable)" in posted[-1]["text"], posted
+                assert posted[-1].get("route") == "no-owner", posted
+                assert "(log unreadable)" in posted[-1]["text"], posted
                 continue
             fails = [p for p in posted if p.get("outcome") == "fail"]
             assert fails, posted
@@ -12071,12 +12189,14 @@ class TaskGoals(unittest.TestCase):
                           (("push.a=x", "done=push:trust me"), "settled by its parts: push.a"),
                           (tuple("push.p%d=x" % n for n in range(41)), "with 40 parts")):
             code, _, err = engine.board(d, "goals", *args)
-            assert code and why in err, (args, err)
+            assert code, (args, err)
+            assert why in err, (args, err)
         assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "push"], "a refused command changes nothing"
         for args, why in ((("wb", "goals=nope"), "names no goal of this run: nope. Its goals are: parser, push"),
                           (("v", "role=verifier", "goals=push"), "a verifier judges every one")):
             code, _, err = engine.board(d, "member", *args)
-            assert code and why in err, (args, err)
+            assert code, (args, err)
+            assert why in err, (args, err)
         assert "wb" not in saved(d)["members"]
         run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
@@ -12103,7 +12223,8 @@ class TaskGoals(unittest.TestCase):
         """The user's own subtasks, and a member tied to the goal itself, which stands beside them under what it owns."""
         d = self._run()
         said = run(d, "goals", "parser=Dates parse", "parser.iso=ISO dates", "parser.rss=RSS dates", "push=Pushed")
-        assert "  todo       parser.iso: ISO dates" in said and "0 of 2 done" in said, said  # a part is counted in its goal
+        assert "  todo       parser.iso: ISO dates" in said, said
+        assert "0 of 2 done" in said, said  # a part is counted in its goal
         enroll(d, "wa paths=a.py goals=parser.iso", "wb paths=b.py goals=parser", "v role=verifier")
         run(d, "member", "wb", "owns=the glue")
 
@@ -12122,7 +12243,8 @@ class TaskGoals(unittest.TestCase):
         assert [part[2] for part in parser()[2]] == ["landed", "todo", "landed"], parser()
         assert parser()[0] == "work"
         run(d, "goals", "done=parser.rss:no feed has one", "done=push:https://example.test/pull/7")
-        assert parser()[0] == "landed" and "2 of 2 done" in run(d, "goals")
+        assert parser()[0] == "landed"
+        assert "2 of 2 done" in run(d, "goals")
         run(d, "goals", "open=parser.rss:the feed is down")
         assert parser()[0] == "open"
         run(d, "goals", "parser.iso=")
@@ -12140,7 +12262,8 @@ class TaskGoals(unittest.TestCase):
         run(d, "ready", "wa", "--uncovered=" + json.dumps(["the " + "x" * 80, "the retry"]), stdin="half of it")
         items = {goal["id"]: goal for goal in json.loads(run(d, "attention", "--json"))["goals"]["items"]}
         assert (items["report"]["state"], items["report"]["why"]) == ("done", ""), items
-        assert items["code"]["state"] == "open" and items["code"]["why"] == "not covered: the " + "x" * 56 + "… and 1 more", items
+        assert items["code"]["state"] == "open", items
+        assert items["code"]["why"] == "not covered: the " + "x" * 56 + "… and 1 more", items
 
     def test_a_run_with_nothing_to_land_is_finished_once_its_goals_are_settled(self):
         """An audit lands nothing, so its coordinator paused it to wait for the user, and it read as paused for good."""
@@ -12425,8 +12548,10 @@ class FreshVerifier(unittest.TestCase):
             with self.subTest(plan=plan):
                 d, seq = self._by_hand(plan, **record)
                 first = run(d, "read", "v-2")
-                assert self.COMMAND in first and "#%d: @v Candidate c1" % seq in first, first
-                assert "put your name, v-2, for the retired one's" in first and "an older word" not in first, first
+                assert self.COMMAND in first, first
+                assert "#%d: @v Candidate c1" % seq in first, first
+                assert "put your name, v-2, for the retired one's" in first, first
+                assert "an older word" not in first, first
                 assert "owed_dispatch" not in saved(d), saved(d)
                 verdict(d, "v-2", "blocked", candidate="c1", note="no boot again")
                 assert self.COMMAND in run(d, "read", "v-3")  # and the one after it
@@ -12617,43 +12742,54 @@ class WhatWasNotCovered(unittest.TestCase):
         _, d = self._run()
         enroll(d, "probe profile=investigator writes=0", "w paths=src", "v role=verifier")
         seq = self._finding(d, "the retry path", "the settings\nsheet", "old data")
-        assert self._items(d) == [] and self._left(d) == {"uncovered": [], "unread": [], "unguarded": [], "landed": None}  # not confirmed: `review` asks for it
+        assert self._items(d) == []
+        assert self._left(d) == {"uncovered": [], "unread": [], "unguarded": [], "landed": None}  # not confirmed: `review` asks for it
         said = run(d, "confirm", "probe", seq)
-        assert "left 3 item(s) uncovered" in said and "  2. the settings sheet\n" in said, said
-        assert "`confirm probe %s assign=<n>" % seq in said and "`confirm probe %s accept=<n>" % seq in said, said
+        assert "left 3 item(s) uncovered" in said, said
+        assert "  2. the settings sheet\n" in said, said
+        assert "`confirm probe %s assign=<n>" % seq in said, said
+        assert "`confirm probe %s accept=<n>" % seq in said, said
         item, = self._items(d)
-        assert (item["member"], item["seq"]) == ("probe", int(seq)) and "3. old data" in item["text"], item
+        assert (item["member"], item["seq"]) == ("probe", int(seq)), item
+        assert "3. old data" in item["text"], item
         run(d, "read", "coordinator")
         assert "next: settle what the report at post #%s left uncovered" % seq in run(d, "attention"), run(d, "attention")
         # Nothing is changed by a settlement that names no item, no member that could take it, or no reason.
         for wrong in ("assign=4:w", "assign=0:w", "assign=x:w", "assign=1", "assign=1:v", "assign=1:nobody", "assign=1:coordinator", "accept=1:", "accept=1,:why"):
             code, _, err = engine.board(d, "confirm", "probe", seq, "accept=2:fine", wrong)
-            assert code and err, wrong
+            assert code, wrong
+            assert err, wrong
         assert self._left(d)["uncovered"] == [{"member": "probe", "seq": int(seq), "items": ["the retry path", "the settings sheet", "old data"]}]
         said = run(d, "confirm", seq, "assign=1:w", "accept=3:no such data exists")
-        assert "left 1 item(s) uncovered" in said and "  2. the settings sheet" in said, said
+        assert "left 1 item(s) uncovered" in said, said
+        assert "  2. the settings sheet" in said, said
         assert self._left(d)["uncovered"][0]["items"] == ["the settings sheet"]
         # An item given to a member that left with nobody in its place is nobody's again.
         run(d, "member", "w", "killed=1")
         assert self._left(d)["uncovered"][0]["items"] == ["the retry path", "the settings sheet"]
         run(d, "confirm", "probe", seq, "accept=1,2:out of scope")
-        assert self._items(d) == [] and self._left(d)["uncovered"] == []
+        assert self._items(d) == []
+        assert self._left(d)["uncovered"] == []
         line = "- Not covered by @probe (report #%s): the retry path (accepted uncovered: out of scope); " % seq
-        assert line in exported(d) and "old data (accepted uncovered: no such data exists)" in exported(d), exported(d)
+        assert line in exported(d), exported(d)
+        assert "old data (accepted uncovered: no such data exists)" in exported(d), exported(d)
 
     def test_items_settled_with_the_confirm_itself_never_open_and_a_later_report_replaces_them(self):
         _, d = self._run(None, "close=user")
         enroll(d, "probe profile=investigator writes=0", "w paths=src")
         seq = self._finding(d, "the retry path")
         assert "every item" in run(d, "confirm", "probe", seq, "assign=1:w")
-        assert self._items(d) == [] and "the retry path (given to @w)" in exported(d), exported(d)
+        assert self._items(d) == [], exported(d)
+        assert "the retry path (given to @w)" in exported(d), exported(d)
         assert "uncovered" not in run(d, "confirm", "probe", self._finding(d))
-        assert "leftover" not in saved(d)["members"]["probe"] and self._items(d) == []
+        assert "leftover" not in saved(d)["members"]["probe"]
+        assert self._items(d) == []
         # An open item is asked about, and holds no close of the user's.
         run(d, "confirm", "probe", self._finding(d, "old data"))
         assert self._items(d)
         run(d, "approve", "close")
-        assert saved(d)["closed"] and self._left(d)["uncovered"][0]["items"] == ["old data"]
+        assert saved(d)["closed"]
+        assert self._left(d)["uncovered"][0]["items"] == ["old data"]
 
     def test_an_item_settled_does_not_finish_a_scope_stopped_at_the_ceiling(self):
         _, d = self._run()
@@ -12687,7 +12823,9 @@ class WhatWasNotCovered(unittest.TestCase):
         assert "  Left uncovered:\n  1. old data\n  2. the retry path\n" in run(d, "show", "--post=" + told)
         run(d, "confirm", "probe", found, "accept=1:the user dropped the sheet")
         finished, waits = look()
-        assert finished is None and "@arch's report #%s" % told in waits and "@probe" not in waits, (finished, waits)
+        assert finished is None, (finished, waits)
+        assert "@arch's report #%s" % told in waits, (finished, waits)
+        assert "@probe" not in waits, (finished, waits)
         run(d, "confirm", "arch", told, "accept=1:no such data")
         assert look()[0] is None
         run(d, "confirm", "arch", told, "accept=2:out of scope")
@@ -12697,7 +12835,8 @@ class WhatWasNotCovered(unittest.TestCase):
         assert "the settings" in last_post(d)["text"], last_post(d)["text"]  # its brief names them
         run(d, "member", "probe2", "killed=1")
         finished, waits = look()
-        assert finished is None and "@probe's report #%s" % found in waits, (finished, waits)
+        assert finished is None, (finished, waits)
+        assert "@probe's report #%s" % found in waits, (finished, waits)
 
     def _passed(self, files, change, ok: bool = True, **fields: typing.Any):
         """A run whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
@@ -12722,16 +12861,23 @@ class WhatWasNotCovered(unittest.TestCase):
         """Seen live: a pass whose note said "Test diff only skimmed" was accepted like any other."""
         files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
         _, d, _, err = self._passed(files, change, ok=False, note="Test diff only skimmed.")
-        assert "changes test files (tests/test_a.py)" in err and "unread, what" in err and "unguarded, each fix" in err and not any(p.get("outcome") for p in board_posts(d)), err
+        assert "changes test files (tests/test_a.py)" in err, err
+        assert "unread, what" in err, err
+        assert "unguarded, each fix" in err, err
+        assert not any(p.get("outcome") for p in board_posts(d)), err
         err = self._passed(files, change, ok=False, unread=[])[3]
-        assert "gives unguarded, each fix" in err and "unread" not in err, err
+        assert "gives unguarded, each fix" in err, err
+        assert "unread" not in err, err
         project, d, cand, _ = self._passed(files, change, unread=["the test diff"], unguarded=[])
         post = last_post(d, outcome="pass")
-        assert post["unread"] == ["the test diff"] and "partial" not in post and "Partial coverage, not read: the test diff" in post["text"], post
+        assert post["unread"] == ["the test diff"], post
+        assert "partial" not in post, post
+        assert "Partial coverage, not read: the test diff" in post["text"], post
         assert self._left(d)["unread"] == ["the test diff"]
         said = "candidate %s passed with partial coverage: its verifier did not read the test diff" % cand
         accepted = verified(d, project, "accept", cand)
-        assert "ACCEPTED %s" % cand in accepted and said in accepted, accepted
+        assert "ACCEPTED %s" % cand in accepted, accepted
+        assert said in accepted, accepted
         assert "- Candidate %s passed with partial coverage: @v did not read the test diff." % cand in exported(d), exported(d)
         # A shared checkout's commit writes no post: the report's own field says that it landed, and with what unread.
         assert self._left(d)["landed"] is None, "accepted, not committed"
@@ -12746,8 +12892,10 @@ class WhatWasNotCovered(unittest.TestCase):
         for change, said in (({"tests/test_a.py": "2\n"}, []), ({"a.py": "2\n"}, None)):
             project, d, cand, _ = self._passed(files, change, unread=said, unguarded=said)
             post = last_post(d, outcome="pass")
-            assert post.get("unread") == said == post.get("unguarded") and "guarded" not in post["text"], post
-            assert "partial coverage" not in verified(d, project, "accept", cand) and "partial coverage" not in exported(d)
+            assert post.get("unread") == said == post.get("unguarded"), post
+            assert "guarded" not in post["text"], post
+            assert "partial coverage" not in verified(d, project, "accept", cand)
+            assert "partial coverage" not in exported(d)
         for wrong in ("tests", [1], [""], ["x" * 201], ["x"] * 21):
             for field in ("unread", "unguarded"):
                 assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, ok=False, **{field: wrong})[3], (field, wrong)
@@ -12757,8 +12905,10 @@ class WhatWasNotCovered(unittest.TestCase):
         files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
         project, d, cand, _ = self._passed(files, change, unread=[], unguarded=["retry: the test calls the helper itself", "sheet"])
         post, listed = last_post(d, outcome="pass"), "retry: the test calls the helper itself; sheet"
-        assert "Not confirmed guarded by a test: " + listed in post["text"] and "Partial coverage" not in post["text"], post
-        assert self._left(d)["unguarded"] == ["retry: the test calls the helper itself", "sheet"] and self._left(d)["unread"] == []
+        assert "Not confirmed guarded by a test: " + listed in post["text"], post
+        assert "Partial coverage" not in post["text"], post
+        assert self._left(d)["unguarded"] == ["retry: the test calls the helper itself", "sheet"]
+        assert self._left(d)["unread"] == []
         accepted = verified(d, project, "accept", cand)
         assert "partial coverage: no test was confirmed to guard " + listed in accepted, accepted
         assert "- Candidate %s passed with fixes @v did not confirm a test guards: %s." % (cand, listed) in exported(d), exported(d)
@@ -12793,17 +12943,22 @@ class WhatWasNotCovered(unittest.TestCase):
         assert re.fullmatch(r"probe-[0-9a-f]{12}-[0-9a-f]{12}\.patch", os.path.basename(path)), said
         with open(path, encoding="utf-8") as f:
             lines = f.read().split("\n")
-        assert "1 commit(s) and 2 file(s) changed since start" in said and os.path.realpath(path) in os.path.realpath(said.split(":")[0]), said
-        assert "Change a and add c" in lines[1] and "+two" in lines and "uncommitted" not in "\n".join(lines), lines
+        assert "1 commit(s) and 2 file(s) changed since start" in said, said
+        assert os.path.realpath(path) in os.path.realpath(said.split(":")[0]), said
+        assert "Change a and add c" in lines[1], lines
+        assert "+two" in lines, lines
+        assert "uncommitted" not in "\n".join(lines), lines
         assert not os.path.exists(ran)
         for name in ("a.py", "c.py"):
             found = re.search(r"lines (\d+)-(\d+)  %s$" % re.escape(name), said, re.M)
             assert found, (name, said)
             first, last = map(int, found.groups())
-            assert lines[first - 1] == "diff --git a/%s b/%s" % (name, name) and last <= len(lines), (name, said)
+            assert lines[first - 1] == "diff --git a/%s b/%s" % (name, name), (name, said)
+            assert last <= len(lines), (name, said)
         # Another comparison leaves the file whose ranges were given as it was; the same one is written again in place.
         other = run(d, "diff", "probe", "HEAD").split(": ")[0]
-        assert other != path and run(d, "diff", "probe", "start").split(": ")[0] == path
+        assert other != path
+        assert run(d, "diff", "probe", "start").split(": ")[0] == path
         with open(path, encoding="utf-8") as f:
             assert f.read().split("\n") == lines
         os.unlink(other)
@@ -12811,7 +12966,9 @@ class WhatWasNotCovered(unittest.TestCase):
         git("add", "b.py")
         git("commit", "-qm", "Change b")
         said = run(d, "diff", "probe", "start..HEAD~1")
-        assert "1 commit(s) and 2 file(s) changed in start..HEAD~1" in said and "b.py" not in said and said.split(": ")[0] == path, said
+        assert "1 commit(s) and 2 file(s) changed in start..HEAD~1" in said, said
+        assert "b.py" not in said, said
+        assert said.split(": ")[0] == path, said
         assert "1 commit(s) and 1 file(s) changed in HEAD~1..HEAD" in run(d, "diff", "probe", "HEAD~1..HEAD")
         assert "2 commit(s) and 3 file(s)" in run(d, "diff", "probe", "start..HEAD")
         # A base that is an option or no commit writes nothing, and a member with a shell runs Git itself.
@@ -12840,7 +12997,8 @@ class WhatWasNotCovered(unittest.TestCase):
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
         enroll(d, "probe profile=investigator writes=0")
         said = run(d, "diff", "probe", "app:HEAD~1")
-        assert "1 commit(s) and 1 file(s) changed since app:HEAD~1" in said and re.search(r"lines \d+-\d+  app/a\.py$", said, re.M), said
+        assert "1 commit(s) and 1 file(s) changed since app:HEAD~1" in said, said
+        assert re.search(r"lines \d+-\d+  app/a\.py$", said, re.M), said
         with open(said.split(": ")[0], encoding="utf-8") as f:
             assert "Change app" in f.read()
         with open(run(d, "diff", "probe", "deps:HEAD~1..HEAD").split(": ")[0], encoding="utf-8") as f:
@@ -12850,6 +13008,39 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "such as app:HEAD~1. They are: app, deps" in err, (wrong, err)
         for wrong in ("app:--output=x", "app:", "app:HEAD~1...HEAD", "app:deps:HEAD"):
             assert "base is one branch" in engine.board(d, "diff", "probe", wrong)[2], wrong
+
+    def test_a_diff_of_two_clones_at_the_same_commits_goes_to_two_files(self):
+        project = engine.folder(self)
+        git = engine.repository(os.path.join(project, "app"), {"a.py": "one\n"})
+        write(os.path.join(project, "app", "a.py"), "two\n")
+        git("commit", "-qam", "Change it")
+        shutil.copytree(os.path.join(project, "app"), os.path.join(project, "deps"))
+        d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
+        enroll(d, "probe profile=investigator writes=0")
+        paths = [run(d, "diff", "probe", base).split(": ")[0] for base in ("app:HEAD~1", "deps:HEAD~1", "app:HEAD~1")]
+        self.assertEqual(paths[0], paths[2])
+        for name, path in zip(("app", "deps"), paths):
+            with open(path, encoding="utf-8") as f:
+                self.assertIn("+++ b/%s/a.py" % name, f.read())
+
+    def test_a_diff_below_a_repositorys_root_holds_the_projects_folder_alone(self):
+        root = engine.folder(self)
+        git = engine.repository(root, {"mine/a.py": "one\n", "other/secret.py": "one\n"})
+        for name in ("mine/a.py", "other/secret.py"):
+            write(os.path.join(root, name), "two\n")
+        git("commit", "-qam", "Change both")
+        write(os.path.join(root, "other", "secret.py"), "three\n")
+        git("commit", "-qam", "Change the other")
+        d = run(os.path.join(root, "mine", ".swarm", "one"), "init", "One").strip()
+        enroll(d, "probe profile=investigator writes=0")
+        said = run(d, "diff", "probe", "HEAD~2")
+        self.assertIn("1 commit(s) and 1 file(s) changed", said)
+        self.assertIn("nor is anything outside mine/", said)
+        with open(said.split(": ")[0], encoding="utf-8") as f:
+            patch = f.read()
+        self.assertIn("mine/a.py", patch)
+        self.assertNotIn("secret", patch)
+        self.assertNotIn("Change the other", patch)
 
 
 class AgentCoordinator(unittest.TestCase):
@@ -12865,11 +13056,13 @@ class AgentCoordinator(unittest.TestCase):
             assert saved(d)["policy"]["coordinator"] == expected, (policy, saved(d)["policy"])
             for value in ("session", "agent"):
                 code, _, err = engine.board(d, "limit", "coordinator=" + value)
-                assert code and "coordinator= is set at init" in err, (value, err)
+                assert code, (value, err)
+                assert "coordinator= is set at init" in err, (value, err)
             assert saved(d)["policy"]["coordinator"] == expected, saved(d)["policy"]
         with tempfile.TemporaryDirectory() as temp:
             code, _, err = engine.board(os.path.join(temp, ".swarm", "bad"), "init", "Bad", "coordinator=lead")
-            assert code and "coordinator" in err, err
+            assert code, err
+            assert "coordinator" in err, err
 
     def test_a_new_run_gets_a_coordinator_agent_and_a_roster_that_names_none_reads_as_the_session(self):
         """The default is init's alone: a run made before it, or a roster written by hand, has no agent anyone started."""
@@ -12888,6 +13081,15 @@ class AgentCoordinator(unittest.TestCase):
         run(d, "started", "coordinator", "agent-c1", "")
         return d
 
+    def test_a_page_is_marked_read_only_for_the_agent_that_was_shown_it(self):
+        d = self._team()
+        run(d, "post", "parser", "--ask", stdin="@coordinator which grammar?")
+        mark = ("read", "coordinator", "--through=1")
+        self._refused("no longer coordinates", d, *mark, "--holder=agent-c0")
+        self._refused("--holder is for --through only", d, "read", "coordinator", "--holder=agent-c1")
+        run(d, *mark, "--holder=agent-c1")
+        self.assertEqual(saved(d)["members"]["coordinator"]["last_read_seq"], 1)
+
     def _summary(self, d):
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             return f.read()
@@ -12895,7 +13097,8 @@ class AgentCoordinator(unittest.TestCase):
     def _refused(self, words, d, *args, **kw):
         before = saved(d)
         code, _, err = engine.board(d, *args, **kw)
-        assert code and words in err, (args, code, err)
+        assert code, (args, code, err)
+        assert words in err, (args, code, err)
         assert saved(d) == before, args
 
     def test_one_agent_at_a_time_holds_the_lease(self):
@@ -13084,7 +13287,8 @@ class AgentCoordinator(unittest.TestCase):
         plain = self._fresh()
         run(plain, "member", "lead", "role=worker")  # in a session run it is a name like any other
         run(plain, "post", "coordinator", "--no-ask", "@lead go")
-        assert board_posts(plain)[-1]["to"] == ["lead"] and board_posts(plain)[-1]["agent"] == "coordinator"
+        assert board_posts(plain)[-1]["to"] == ["lead"]
+        assert board_posts(plain)[-1]["agent"] == "coordinator"
 
     def test_the_leaders_steps_are_charged_to_it_and_counted_in_the_run(self):
         d = self._team()

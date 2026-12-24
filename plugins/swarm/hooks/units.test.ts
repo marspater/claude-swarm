@@ -3503,17 +3503,20 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
     ['f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"', '/tmp/T/pr.md'],
     ['f="$TMPDIR/a"; sleep 1 & wait; for i in "$x" b; do echo $i > "$f"; done', '/tmp/T/a'],
     ['d=${TMPDIR}/x; echo a > ${d}/b.md', '/tmp/T/x/b.md'], ['S=$TMPDIR; echo a >> "$S"/b', '/tmp/T/b'], ['f="$TMPDIR/a" && echo x > "$f.md"', '/tmp/T/a.md'],
+    ['f="$TMPDIR/a" &&\n  cat > "$f" <<EOF\nx\nEOF\necho done', '/tmp/T/a'],
   ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
   // The variable moved, the name set again, or a path no reader follows.
   for (const command of [
     'read TMPDIR <<< /project/src; echo x > $TMPDIR/a', 'for TMPDIR in /project/src; do echo x > $TMPDIR/a; done', 'unset TMPDIR; echo x > $TMPDIR/project/src/a',
     'printf -v TMPDIR /project/src; echo x > "$TMPDIR/a"', 'TMPDIR+=/../../project; echo x > "$TMPDIR/a"', ': ${TMPDIR::=/project/src}; echo x > $TMPDIR/a',
     'f=$TMPDIR/a; f=/project/src/a; echo x > $f', 'f=$TMPDIR/a; read f <<< /project/src/a; echo x > $f', 'f=$TMPDIR/a; : ${f::=/project/src/a}; echo x > $f',
-    'f=$TMPDIR/a; : ${f[$i]:=x}; echo x > $f', 'f=$TMPDIR/a; printf -vf /project/src/a; echo x > $f', 'f=$TMPDIR/a; eval "f=/project/src/a"; echo x > $f',
+    'f=$TMPDIR/a; f[g[0]]=src/out; echo x > "$f"', 'f=$TMPDIR/a; : ${f[$i]:=x}; echo x > $f', 'f=$TMPDIR/a; printf -vf /project/src/a; echo x > $f', 'f=$TMPDIR/a; eval "f=/project/src/a"; echo x > $f',
     'f=$TMPDIR/a; for f in /project/src/a; do echo x > $f; done', 'true || f=$TMPDIR/a; echo x > $f', 'f=$TMPDIR/a | true; echo x > $f', 'f=$TMPDIR/a & echo x > $f',
     'f=$TMPDIR/../project/src/a; echo x > $f', 'f=$TMPDIRX/a; echo x > $f', 'f=/project/src/a; echo x > $f', "f='$TMPDIR/a'; echo x > $f",
     'f=$TMPDIR/a; echo x > src/$f', 'f=$TMPDIR/a; echo x > $fx', 'f=$TMPDIR/a; echo x > $f:h', "f=$TMPDIR/a; echo x > '$f'/b", 'path=$TMPDIR/a; echo x > $path',
     'f=$TMPDIR/a; bash -c \'echo x > "$f"\'',
+    // A line after the one that sets it: bash runs it with the old value when the name is read-only.
+    ...['f=$TMPDIR/a\necho x > $f', 'f=$TMPDIR/a;\necho x > $f', 'f=$TMPDIR/a && true\necho x > $f', 'f=$TMPDIR/a; true;  \n\necho x > $f', 'f=$TMPDIR/a # note\necho x > $f'],
     // A name held in another variable, for each builtin that sets one, its option's value attached or not.
     ...['wait -n -p "$g"', 'wait -np"$g"', 'read -a"$g"', 'printf -v"$g" x', 'vared "$g"', 'integer "$g"', 'zstat -A "$g" x'].map(sets => `f="$TMPDIR/a"; g=f; sleep 1 & ${sets}; echo x > "$f"`),
     // One expansion in another is not followed: read to its end from each opener, a deep one took 9 s at 48 KB.

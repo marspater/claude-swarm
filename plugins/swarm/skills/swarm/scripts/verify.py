@@ -26,10 +26,10 @@ from typing import Any, Callable, NamedTuple, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
-from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
+from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, withdrawn_in, writes
 
-RUN_CLOSED = "the run is closed"
+NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
 
@@ -130,7 +130,7 @@ def toplevel(project: "Path | str", *, deadline: "float | None" = None) -> "byte
     except GitTimeout:
         raise
     except ValueError as error:
-        if "not a git repository" in str(error) or "Git is required" in str(error):
+        if NO_REPOSITORY in str(error) or "Git is required" in str(error):
             return None
         raise ValueError(f"git could not read {project}: {error}") from None
 
@@ -772,7 +772,7 @@ def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes:
     deadline = None if timeout is None else time.monotonic() + timeout
     found = repository(project, deadline=deadline)
     if found is None:
-        raise ValueError("not a git repository")
+        raise ValueError(NO_REPOSITORY)
     skip = not_source(found, run_data, deadline=deadline)
     entries = git(project, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
                   ALL_SUBMODULES, index=git_index, timeout=time_left(deadline)).split(b"\0")
@@ -1668,7 +1668,7 @@ def shared_hygiene(run, project, recorded, allowed):
     # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    if found is not None and git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True):
+    if found is not None and git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True):
         check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
 
 
@@ -2487,7 +2487,7 @@ def base_checkout(project, candidate):
     found = repository(project)
     if found is None:
         raise ValueError("Git names no repository for the project")
-    base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True) or b"").decode().strip()
+    base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True) or b"").decode().strip()
     if not base:
         raise ValueError("the project has no starting commit to measure a candidate's failures against")
     return base, (lambda checkout: checkout / Path(candidate["path"]).relative_to(found[0]))
@@ -2698,7 +2698,7 @@ START_WHERE = {"checks": "folder", "apart": "apart"}
 def start_commit(project, onto=None):
     """(the commit PROJECT's folder holds, or "", and why no quick check can be measured there, or ""). ONTO is the
     plan's `--base`: the folder is that commit's files only when its HEAD is that commit."""
-    found = git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
+    found = git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
     if not found:
         return "", "the project has no starting commit (no repository, or no commit yet)"
     head = found.decode().strip()
@@ -3061,7 +3061,7 @@ def settle_left(store: "dict[str, Any]", project: Path, root: Path) -> None:
     for run, commands in sorted(store["pending"].items()):
         # minus_pending takes each command out of this very list: walked as it changes, a second marker for one run was
         # never settled, and its leftovers kept refusing shared candidates.
-        for command in list(commands):
+        for command in commands.copy():
             note_left(store, project, root, command, run)  # an unread folder keeps it: note_left records it so
             minus_pending(store, run, command)
 
@@ -3145,7 +3145,7 @@ def record_output(run: Path, project: Path, candidate: "dict[str, Any]", output:
     checks included."""
     found = repository(project)
     if found is None:
-        raise ValueError("not a git repository")
+        raise ValueError(NO_REPOSITORY)
     store = read_leftovers(project, run)
     by = {"run": str(run), "candidate": candidate["candidate"]}
     store["output"].update({name: {**entry, **by} for name, entry in output.items()})
@@ -4138,7 +4138,7 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
                          % ", ".join("@" + shown(name) for name in writers))
     found = repository(Path(candidate["path"]))
     if found is None:
-        raise ValueError("not a git repository")
+        raise ValueError(NO_REPOSITORY)
     refuse_other_writers(run, found[0], created, start)
     at_rest = files_at_rest(run, rested, start)
     budget, output = LeftBudget(), {}
@@ -4236,7 +4236,9 @@ def detached_checks(run, project, identifier, token):
             except (OSError, ValueError) as error:
                 if output:  # not on record, they are source: the next candidate would take them
                     changed = tree_changes(run, candidate, str(error))
-        cause = "dirty" if changed else "superseded" if superseded(run, candidate) else None
+        cause = "dirty" if changed else None
+        if not changed and superseded(run, candidate):
+            cause = "superseded"
         return conclude(run, candidate, *outcome(results, cause), results, changed=changed, output=capped(written))
 
 

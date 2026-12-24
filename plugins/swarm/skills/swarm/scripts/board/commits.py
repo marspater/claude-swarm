@@ -1,4 +1,5 @@
 """Git as the board asks it: a member's own commits, what they build on, and work on branches beside the run."""
+import hashlib
 import json
 import os
 import re
@@ -227,6 +228,9 @@ def write_diff(d, name, base):
 
     def ask(*args, optional=False):
         return (git(home, *args, optional=optional) or b"").decode(errors="replace")
+    # A project below its repository's root: what lies beside it is not the run's.
+    within = ask("rev-parse", "--show-prefix").rstrip("\n")
+    scope = ("--", ".") if within else ()
     commit = ask("rev-parse", "--verify", "--quiet", first_ref + "^{commit}", optional=True).strip()
     tip = ask("rev-parse", "--verify", "--quiet", (last_ref or "HEAD") + "^{commit}", optional=True).strip()
     if dots:
@@ -238,9 +242,9 @@ def write_diff(d, name, base):
         if not since:
             raise ValueError("%s is no commit this project's HEAD shares history with" % base)
         start = since[0]
-    log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..%s" % (start, tip))
+    log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..%s" % (start, tip), *scope)
     patch = ask("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
-                "--src-prefix=a/" + inside, "--dst-prefix=b/" + inside, start, tip)
+                "--src-prefix=a/" + inside, "--dst-prefix=b/" + inside, start, tip, *scope)
     since_what = "in" if dots else "since"
     head = ["Commits %s %s (%s), newest first:" % (since_what, base, start[:12]), *log.splitlines(), ""]
     lines = head + patch.split("\n")
@@ -248,15 +252,17 @@ def write_diff(d, name, base):
     os.makedirs(folder, exist_ok=True)
     if os.path.islink(folder):  # members can write in the run folder: a link there would send the file anywhere
         raise OSError("diffs in the run folder is a link")
-    # Named by what it compares: the ranges an earlier answer gave stay right while the member reads by them.
-    path = os.path.join(folder, "%s-%s-%s.patch" % (name, start[:12], tip[:12]))
+    # Named by what it compares: the ranges an earlier answer gave stay right while the member reads by them. Two clones
+    # hold the same commits, so a repository below the project is part of the name.
+    clone = hashlib.sha256(nested.encode("utf-8", "surrogateescape")).hexdigest()[:8] + "-" if nested else ""
+    path = os.path.join(folder, "%s-%s%s-%s.patch" % (name, clone, start[:12], tip[:12]))
     atomic_write(path, "\n".join(lines))
     # A line of a file's text starts with a blank, "+" or "-", so only Git's own header starts so.
     starts = [at for at, line in enumerate(lines, 1) if at > len(head) and line.startswith("diff --git ")]
     ends = [at - 1 for at in starts[1:]] + [len(lines)]
     listed = ["  lines %d-%d  %s" % (first, last, lines[first - 1].rsplit(" b/", 1)[-1]) for first, last in zip(starts, ends)]
-    return ["%s: %d commit(s) and %d file(s) changed %s %s, %d lines. Uncommitted edits are not in it." % (
-                path, len(log.splitlines()), len(starts), since_what, base, len(lines)),
+    return ["%s: %d commit(s) and %d file(s) changed %s %s, %d lines. Uncommitted edits are not in it%s." % (
+                path, len(log.splitlines()), len(starts), since_what, base, len(lines), ", nor is anything outside " + shown(within) if within else ""),
             *listed[:DIFF_LISTED],
             *(["  and %d more: Grep the file for ^diff --git" % (len(listed) - DIFF_LISTED)] if len(listed) > DIFF_LISTED else []),
             *(["Read the ranges you need with offset and limit, never the whole file at once."] if starts else [])]

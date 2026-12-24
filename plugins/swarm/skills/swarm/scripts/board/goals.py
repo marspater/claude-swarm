@@ -9,8 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any, Container, Iterable, Tuple
 
-from .journal import ASKS_NOTHING, COORDINATOR, LEAD
-from .metrics import stamp_of
+from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
 from .posts import latest_reports, verdict_word
 from .roster import assigned, briefed, landed_commit, own_report, successor, writes
 from .text import plain

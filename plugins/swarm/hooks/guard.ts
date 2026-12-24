@@ -1331,7 +1331,7 @@ function globNames(word: string, file: string): boolean {
 }
 
 // The shell's own folder, the one path a session knows: filled in where a run folder is typed from it.
-const PWD_REF = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
+const PWD_REF = /\$\{PWD\}|\$PWD(?!\w)/g
 // A `$PWD` part on its own, in either spelling: the one expansion a session can supply, so never what a refusal names.
 const PWD_PART = /^(?:\$\{PWD\}|\$PWD)$/
 // What no reading fills in where a run folder is typed: a variable, a substitution or backquote, a glob, or `~`'s home
@@ -1347,7 +1347,7 @@ function unreadablePart(dir: string, trusted: boolean): string | undefined {
   return dir.split('/').find(part => !(trusted && PWD_PART.test(part)) && UNREADABLE_PART.test(part))
 }
 // A variable or substitution as a quoted word still expands it: its name, where it has one, else the `$` alone.
-const QUOTED_EXPANSION = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/
+const QUOTED_EXPANSION = /^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})/
 /**
  * What a double-quoted run TYPED holds that the shell still expands, from its opening quote at FROM, and the index past
  * its closing quote. An escaped character and a backquote stand as written; everything else is a double quote's.
@@ -1402,7 +1402,7 @@ function literalPwd(typed: string): boolean {
  * by the caller, which alone knows the session's own folder.
  */
 function unreadableTyped(typed: string): string | undefined {
-  return shellSyntax(typed).replaceAll(PWD_REF, '').match(UNREADABLE_PART)?.[0]
+  return UNREADABLE_PART.exec(shellSyntax(typed).replaceAll(PWD_REF, ''))?.[0]
 }
 
 /**
@@ -1686,7 +1686,7 @@ export function cacheFolderOf(target: string, checkout: string): string | undefi
   const segments = rel.split('/')
   const at = segments.findIndex(seg => WRITE_CACHE_DIRS.has(seg))
   if (at < 0) return undefined
-  if (segments.slice(0, at).some(seg => seg === SWARM_FOLDER)) return undefined
+  if (segments.slice(0, at).includes(SWARM_FOLDER)) return undefined
   const normCheckout = normalizePath(checkout)
   return [normCheckout === '/' ? '' : normCheckout, ...segments.slice(0, at + 1)].join('/')
 }
@@ -1745,8 +1745,8 @@ export function runsInlineProgram(command: string): boolean {
 // https://regex101.com/?flavor=javascript&regex=%5E0%3F%3C%28%3F%21%5B%3C%28%26%3E%5D%29&flags=gm&testString=%3Cx.py%0A0%3Cx.py%0A%3C%3CEOF%0A%3C%28ls%29%0A%3C%263%0A2%3Cx
 const INPUT_FILE = /^0?<(?![<(&>])/
 // The scripts that are an interpreter's own input, and the runners whose `run` comes before the script.
-const INPUT_SCRIPTS: readonly string[] = ['-', '/dev/stdin', '/dev/fd/0']
-const SCRIPT_RUNNERS: readonly string[] = ['bun', 'deno']
+const INPUT_SCRIPTS: ReadonlySet<string> = new Set(['-', '/dev/stdin', '/dev/fd/0'])
+const SCRIPT_RUNNERS: ReadonlySet<string> = new Set(['bun', 'deno'])
 const RUN_WORD = 'run'
 // Python's option that names a module to run, alone or last in a cluster: "-m", "-Bm"; rejects "-c", "--m" and "m".
 // https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Am&flags=gm&testString=-m%0A-Bm%0A-c%0A--m%0Am
@@ -1763,9 +1763,9 @@ function readsProgram(option: RegExp, program: string, args: readonly string[], 
   const valued = INTERPRETER_VALUES.find(([name]) => name.test(program))?.[1] ?? []
   for (let k = 0; k < args.length; k++) {
     const word = args[k]!
-    if (option.test(word) || INPUT_SCRIPTS.includes(word)) return true
-    if (word === END_OF_OPTIONS) return k + 1 < args.length ? INPUT_SCRIPTS.includes(args[k + 1]!) : isFed
-    if (k === 0 && word === RUN_WORD && SCRIPT_RUNNERS.includes(program)) continue
+    if (option.test(word) || INPUT_SCRIPTS.has(word)) return true
+    if (word === END_OF_OPTIONS) return k + 1 < args.length ? INPUT_SCRIPTS.has(args[k + 1]!) : isFed
+    if (k === 0 && word === RUN_WORD && SCRIPT_RUNNERS.has(program)) continue
     if (!/^[-+]/.test(word)) return false
     if (MODULE_OPTION.test(word) && PYTHON_NAMES.some(name => program.startsWith(name))) return false
     // Its value is the next word, which is no option of its own (`-W ignore`, `-X dev`).
@@ -2755,13 +2755,14 @@ const ARITHMETIC = '(('
 function mayRebind(stmt: Statement, name: string): boolean {
   if (stmt.unread || ASSIGNING_EXPANSION.test(stmt.text)) return true
   const words = shellWords(stmt.text)
-  // NAME as an assignment or a descriptor's variable. For f: matches "f=x", "f+=x", "f[0]=x", "{f}>x"; rejects "$f", "--f=x", "gf=x".
-  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24-%5D%29f%28%3F%3A%5C%5B%5B%5E%5C%5D%5D%2A%5C%5D%29%3F%5C%2B%3F%3D%7C%28%3F%3C%21%5C%24%29%5C%7Bf%5C%7D%5B%3C%3E%5D&flags=gm&testString=f%3Dx%0Af%2B%3Dx%0Af%5B0%5D%3Dx%0A%7Bf%7D%3Ex%0A%24f%0A--f%3Dx%0Agf%3Dx
-  const assigns = new RegExp(`(?<![\\w$-])${name}(?:\\[[^\\]]*\\])?\\+?=|(?<!\\$)\\{${name}\\}[<>]`)
+  // NAME as an assignment or a descriptor's variable. A subscript counts by its opening bracket: it may hold others.
+  // For f: matches "f=x", "f+=x", "f[0]=x", "f[g[0]]=x", "{f}>x"; rejects "$f", "--f=x", "gf=x".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24-%5D%29f%28%3F%3A%5C%5B%7C%5C%2B%3F%3D%29%7C%28%3F%3C%21%5C%24%29%5C%7Bf%5C%7D%5B%3C%3E%5D&flags=gm&testString=f%3Dx%0Af%2B%3Dx%0Af%5B0%5D%3Dx%0Af%5Bg%5B0%5D%5D%3Dx%0A%7Bf%7D%3Ex%0A%24f%0A--f%3Dx%0Agf%3Dx
+  const assigns = new RegExp(String.raw`(?<![\w$-])${name}(?:\[|\+?=)|(?<!\$)\{${name}\}[<>]`)
   if (assigns.test(stmt.text) || assigns.test(words.join(' '))) return true
   // NAME ending a word, with no `$` before it. For f: matches "f", "-vf", "g=f"; rejects "$f", "${f}" and "f.md".
   // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%24%7C%5C%24%5C%7B%29f%24&flags=gm&testString=f%0A-vf%0Ag%3Df%0A%24f%0A%24%7Bf%7D%0Af.md
-  const named = new RegExp(`(?<!\\$|\\$\\{)${name}$`)
+  const named = new RegExp(String.raw`(?<!\$|\$\{)${name}$`)
   const sets = words.some(word => VARIABLE_SETTERS.has(word)) ||
     (words.some(word => VARIABLE_PRINTERS.has(word)) && words.some(word => word.startsWith(PRINTF_VARIABLE)))
   if (sets && words.some(word => named.test(word))) return true
@@ -2770,7 +2771,7 @@ function mayRebind(stmt: Statement, name: string): boolean {
     ? words.slice(at + 1).some(isBuiltName) : false)) return true
   // NAME with no `$` before it, inside arithmetic, which may set it (`((f++))`). Matches "f"; rejects "$f" and "of".
   // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24%5D%29f%28%3F%21%5Cw%29&flags=gm&testString=f%0A%24f%0Aof
-  return stmt.text.includes(ARITHMETIC) && new RegExp(`(?<![\\w$])${name}(?!\\w)`).test(stmt.text)
+  return stmt.text.includes(ARITHMETIC) && new RegExp(String.raw`(?<![\w$])${name}(?!\w)`).test(stmt.text)
 }
 
 /**
@@ -2778,6 +2779,8 @@ function mayRebind(stmt: Statement, name: string): boolean {
  * (`f="$TMPDIR/a" && x > "$f"`), so that path is read as if it were spelled. Only a name this can follow: one no
  * statement of the line (REST and NESTED) may set again. Any other `$f` stays a variable, which no reader names.
  * A script the line hands on (`$(…)`, `bash -c`) keeps its own text, so a `$f` in it is still refused.
+ * Only on the line that sets it: where the name is read-only the assignment fails, and bash, which gives up the rest
+ * of that line, runs the next one with the old value.
  */
 function withHeldTmpPaths(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean): readonly Statement[] {
   const held = new Map<string, string>()
@@ -2791,12 +2794,14 @@ function withHeldTmpPaths(top: readonly Statement[], nested: readonly Statement[
     if (!PLAIN_NAME.test(name) || ZSH_NAMES.has(name)) break
     if (held.size >= HELD_NAMES) return top
     held.set(name, `\${TMPDIR}${path}`)
+    if (stmt.endsLine) return top
   }
   const rest = top.slice(lead)
   if (!held.size || isUnread) return top
   const others = [...rest, ...nested]
   for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
-  const spelled = rest.map(stmt => ({ ...stmt, text: spellHeld(stmt.text, held) }))
+  const last = rest.findIndex(stmt => stmt.endsLine)
+  const spelled = rest.map((stmt, at) => last < 0 || at <= last ? { ...stmt, text: spellHeld(stmt.text, held) } : stmt)
   return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
 }
 // The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.

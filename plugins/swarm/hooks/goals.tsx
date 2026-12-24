@@ -84,7 +84,7 @@ function goalBody($: EngineInterface, e: AnyRenderEvent, goal: Goal, left: reado
       {left.length > 0 && disclosure($, e, { key: `goal-left-${goal.id}`, label: `${counted(left.length, 'part')} not covered`, isOpen: isListed, onPress: () => props.onToggle(leftKey) })}
       {isListed && left.length > 0 && (
         <Box key={`goal-left-list-${goal.id}`} flexDirection="column" paddingLeft="md" minWidth={0}>
-          {left.slice(0, LEFT_SHOWN).map(text => <Text size="caption" dimColor wrap="truncate-end">{text}</Text>)}
+          {left.slice(0, LEFT_SHOWN).map(text => <Text key={`goal-left-${goal.id}-${text}`} size="caption" dimColor wrap="truncate-end">{text}</Text>)}
           {left.length > LEFT_SHOWN && <Text size="caption" dimColor>{`and ${left.length - LEFT_SHOWN} more`}</Text>}
         </Box>
       )}

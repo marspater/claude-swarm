@@ -1331,14 +1331,16 @@ class VerifyRegressions(Folders):
         state = json.loads(members_path.read_text())
         with (Path(board) / "board.jsonl").open(encoding="utf-8") as journal:
             ready = {post["agent"]: post["seq"] for post in map(json.loads, journal) if post.get("kind") == "ready"}
-        assert "accepted_seq" in state and state["accepted_seq"] >= ready["late"] > ready["w"], (state, ready)
+        assert "accepted_seq" in state, (state, ready)
+        assert state["accepted_seq"] >= ready["late"] > ready["w"], (state, ready)
         assert state["members"]["w"]["last_landed_seq"] == ready["w"], state
         assert "last_landed_seq" not in state["members"]["late"], state
         del state["accepted_seq"], state["members"]["w"]["last_landed_seq"]
         members_path.write_text(json.dumps(state))
         run(*gate, "accept", cand["candidate"])
         again = json.loads(members_path.read_text())
-        assert "accepted_seq" in again and again["members"]["w"]["last_landed_seq"] == ready["w"], again
+        assert "accepted_seq" in again, again
+        assert again["members"]["w"]["last_landed_seq"] == ready["w"], again
 
     def test_accept_keeps_the_landed_commit_as_the_runs_start_with_no_ready_between(self):
         for mode in ("isolated", "shared"):
@@ -1371,7 +1373,8 @@ class VerifyRegressions(Folders):
         run(*gate, "commit", cand, "-m", "land")
         path = Path(board) / "verification.json"
         table = json.loads(path.read_text())
-        assert table["landed"] == g("rev-parse", "HEAD") and table["landed_at"], table
+        assert table["landed"] == g("rev-parse", "HEAD"), table
+        assert table["landed_at"], table
         path.write_text(json.dumps({**table, "landed_at": 1000}))
         assert "Nothing to commit" in run(*gate, "commit", cand, "-m", "again")
         assert json.loads(path.read_text())["landed_at"] == 1000
@@ -2307,7 +2310,8 @@ class VerifyRegressions(Folders):
         assert g("diff", "--cached", "--summary") == "mode change 100644 => 100755 file.txt"
         g("reset", "-q", "--", "file.txt")
         assert "COMMITTED" in run(*gate, "commit", cand, "-m", "land after close")
-        assert g("show", "HEAD:file.txt") == "newer" and g("status", "--porcelain") == ""
+        assert g("show", "HEAD:file.txt") == "newer"
+        assert g("status", "--porcelain") == ""
 
     def test_a_retried_accept_and_commit_after_a_shared_landing_still_stand(self):
         """The landing moves HEAD past the commit the candidate was prepared on: a retried accept or commit read that as
@@ -2319,12 +2323,14 @@ class VerifyRegressions(Folders):
         run(*gate, "accept", cand)
         assert "COMMITTED" in run(*gate, "commit", cand, "-m", "land")
         landed = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True, env=NO_GIT_ENV).strip()
-        assert landed and "Already accepted %s" % cand in run(*gate, "accept", cand)
+        assert landed
+        assert "Already accepted %s" % cand in run(*gate, "accept", cand)
         assert "Nothing to commit: HEAD already holds the verified files" in run(*gate, "commit", cand, "-m", "land again")
         # A change made after the landing is still a change: the reading is of the commit it landed, not of any HEAD.
         (proj / "file.txt").write_text("changed since\n")
         refused = subprocess.run([*gate, "commit", cand, "-m", "land once more"], capture_output=True, text=True, env=NO_GIT_ENV)
-        assert refused.returncode != 0 and "source files changed after acceptance" in refused.stderr, refused.stderr
+        assert refused.returncode != 0, refused.stderr
+        assert "source files changed after acceptance" in refused.stderr, refused.stderr
 
     def test_settle_left_names_every_pending_command_of_one_run(self):
         """minus_pending took each command out of the list being walked: a second marker for one run never settled, and
@@ -2370,7 +2376,9 @@ class VerifyRegressions(Folders):
             gate, cand, _ = self._landing(proj, check % "v3")
             refused = attempt(*gate, "accept", cand)
             why = refused.stderr
-            assert refused.returncode and "Swarm's run data or a linked worktree" in why and extra in why, refused
+            assert refused.returncode, refused
+            assert "Swarm's run data or a linked worktree" in why, refused
+            assert extra in why, refused
             remedy = re.search(r"Run `(git reset -q -- [^`]+)`", why)
             subprocess.run(remedy[1], shell=True, cwd=proj, check=True, capture_output=True)
             assert g("diff", "--cached", "--name-only") == ""
@@ -2827,7 +2835,8 @@ class VerifyRegressions(Folders):
         # A second commit of what landed finds HEAD already holding it: no change to what was accepted, and nothing
         # to commit (the retry used to be refused as "source files changed after acceptance").
         again = subprocess.run(landing, shell=True, cwd=proj, capture_output=True, text=True)
-        assert again.returncode == 0 and "Nothing to commit: HEAD already holds the verified files" in again.stdout, (again.stdout, again.stderr)
+        assert again.returncode == 0, (again.stdout, again.stderr)
+        assert "Nothing to commit: HEAD already holds the verified files" in again.stdout, (again.stdout, again.stderr)
 
     # A check's output goes to a log under the run folder; the verifier sees a summary and a bounded tail.
 
@@ -4318,9 +4327,11 @@ class LandingDataLoss(Folders):
         # An accepted candidate the prepare changed nothing of stays on the table: a second one would only re-run
         # the checks it passed, so none is recorded.
         reprepared = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--keep-standing"))
-        assert reprepared.get("standing") and reprepared["candidate"] == first["candidate"], reprepared
+        assert reprepared.get("standing"), reprepared
+        assert reprepared["candidate"] == first["candidate"], reprepared
         current = json.loads((board / "verification.json").read_text())
-        assert current.get("accepted") and current["candidate"] == first["candidate"], current
+        assert current.get("accepted"), current
+        assert current["candidate"] == first["candidate"], current
         # If verification.json is accepted while run_plan runs, dispatch must not post a test command for it.
         (board / "verification-plan.json").write_text(json.dumps(["shared", "--check", "true"]))
         real = subprocess.run
@@ -4670,9 +4681,9 @@ class LandingDataLoss(Folders):
         pids, groups = [], []
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             self.addCleanup(signal.signal, number, signal.getsignal(number))
-        with mock.patch.object(verify, "_descendant_snapshot_with_identities", lambda _pid: next(found, snapshots[-1])), \
+        with mock.patch.object(verify, "_descendant_snapshot_with_identities", side_effect=lambda _pid: next(found, snapshots[-1])), \
                 mock.patch.object(verify.os, "kill", killer(pids, set())), mock.patch.object(verify.os, "killpg", killer(groups, set())), \
-                mock.patch.object(verify.time, "monotonic", lambda: clock[0]), mock.patch.object(verify.time, "sleep", sleep), \
+                mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(verify.time, "sleep", sleep), \
                 mock.patch.object(verify.sys, "stderr", err):
             verify.cleanup(proc)
         return pids, groups, err.getvalue()
@@ -4684,7 +4695,8 @@ class LandingDataLoss(Folders):
             pids, groups, _ = verify._descendant_snapshot_with_identities(10)
         assert {10, 11, 12} <= pids and groups == {10, 11} - {os.getpgrp()}, (pids, groups)
         killed, killed_groups, said = self._cleaned_up([({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"})], stubborn=(12,))
-        assert (12, signal.SIGTERM) in killed and (12, signal.SIGKILL) in killed, killed
+        assert (12, signal.SIGTERM) in killed, killed
+        assert (12, signal.SIGKILL) in killed, killed
         assert (11, signal.SIGTERM) in killed_groups, killed_groups
         assert "12" in said, said
 
@@ -7148,7 +7160,8 @@ class M4VerifyTests(Folders):
 
     def _refused_as_changed(self, *command):
         refused = attempt(sys.executable, SCRIPTS / "verify.py", *command)
-        assert refused.returncode and "symlinked dependencies changed" in refused.stderr, refused
+        assert refused.returncode, refused
+        assert "symlinked dependencies changed" in refused.stderr, refused
 
     def test_a_test_refuses_a_linked_folder_changed_before_or_during_it(self):
         proj, board, cand = self._linked("true")

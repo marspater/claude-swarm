@@ -856,8 +856,9 @@ export function drawGraph(
     const dot = statusGlyph(status, px, true, hashSeed(member.name))
     // Under the pill, in the count badge's own small type: the live name reads first, and how many it took to get
     // here reads as an aside. A graph with no folded chain pays no byte for it.
+    const genText = chain && esc(`${chain.root} · gen ${replacements}`)
     const gen = chain === undefined ? ''
-      : `<text class="count" y="${PILL_HEIGHT / 2 + 11}" dy=".35em" opacity=".72">${esc(`${chain.root} · gen ${replacements}`)}</text>`
+      : `<text class="count" y="${PILL_HEIGHT / 2 + 11}" dy=".35em" opacity=".72">${genText}</text>`
     return (
       `<g class="node${scls ? ` ${scls}` : ''}" transform="translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})">` +
       `<title>${esc(title)}</title>${coordHex}<rect class="pill${emphasis}${silent > 0 ? ' quiet' : ''}" ${rect}/>` +

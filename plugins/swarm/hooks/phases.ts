@@ -83,7 +83,7 @@ const INTRO: Record<Phase, string> = {
   rework: 'Rework is open on this run, so its reference follows, sent once: read references/rework.md no more.',
   milestones: 'The run is at a milestone step, so its reference follows, sent once: read references/milestones.md no more.',
   finishing: 'The run is at its landing and closing step, so its reference follows, sent once: read references/finishing.md no more.',
-  investigations: 'This is a read-only investigation, so its reference follows, sent once: read references/investigations.md no more.',
+  investigations: 'Findings are open on this run, so the reference for them follows, sent once: read references/investigations.md no more.',
 }
 
 /** The text a wake gains, and the phases it inlined: `text` is '' when this wake opens nothing new. */
