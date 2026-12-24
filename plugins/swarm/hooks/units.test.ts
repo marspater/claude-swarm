@@ -4607,6 +4607,9 @@ test('an approval and a landing name what they settle, what they do not, and wha
   const goals = { registered: true, items: [{ label: 'Dates parse', state: 'verified' }, { label: 'Pushed', state: 'todo' }] }
   expect(details({ readyToAccept: 'c2', policy: { accept: 'user' }, goals })).toEqual(['Candidate c2. 1 of 2 goals verified. Not verified: Pushed'])
   expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals })).toEqual(['0 of 2 goals done. Not done: Dates parse, Pushed'])
+  // A run may hold twenty goals: a notice names three and counts the rest.
+  const many = { registered: true, items: ['A', 'B', 'C', 'D', 'E'].map(label => ({ label, state: 'verified' })) }
+  expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals: many })).toEqual(['0 of 5 goals done. Not done: A, B, C and 2 more'])
   expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' } })).toEqual(['Not read by the verifier: b.py; c.py'])
 })
 

@@ -29,6 +29,8 @@ const COMMIT_SHOWN = 7
 const COMMAND_SHOWN = 40
 const REASON_SHOWN = 80
 const UNREAD_SHOWN = 160
+// How many goals a notice names of those left over: the Goals tab has them all.
+const GOALS_NAMED = 3
 const PERCENT = 100
 const SETTLED: ReadonlySet<GoalState> = new Set(['landed', 'done'])
 const VERIFIED: ReadonlySet<GoalState> = new Set([...SETTLED, 'verified'])
@@ -84,8 +86,9 @@ const isAnyWorking = (shown: Pick<Swarm, 'members'>): boolean => shown.members.s
 
 /** `goalText`, and the registered goals that did not get as far: `4 of 5 goals done. Not done: Pushed to the PR`. */
 function tally(goals: Goals | undefined, reached: ReadonlySet<GoalState>, word: string): string {
-  const left = goals?.registered ? goals.items.filter(goal => !reached.has(goal.state)) : []
-  return [goalText(goals, reached, word), left.length ? `Not ${word}: ${left.map(goal => goal.label).join(', ')}` : ''].filter(Boolean).join('. ')
+  const left = goals?.registered ? goals.items.filter(goal => !reached.has(goal.state)).map(goal => goal.label) : []
+  const more = left.length > GOALS_NAMED ? ` and ${left.length - GOALS_NAMED} more` : ''
+  return [goalText(goals, reached, word), left.length ? `Not ${word}: ${left.slice(0, GOALS_NAMED).join(', ')}${more}` : ''].filter(Boolean).join('. ')
 }
 
 /** What the pass of CANDIDATE left unread, by its verdict's own field, for whoever decides on that work; '' for nothing. */
