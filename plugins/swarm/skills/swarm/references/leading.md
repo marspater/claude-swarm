@@ -54,13 +54,13 @@ While the coordinator holds the run, these are yours and the board refuses you i
 | --- | --- |
 | A post to `@coordinator` | The user's words, and answers to its questions |
 | `pause` with a reason, and `resume` | The user wants the work to stop for now, or to go on after a pause. Nothing is delivered while a run is paused, so post the user's answer first, then resume |
-| `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume` |
+| `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume`. The coordinator hears of it with its next wake: post nothing about it |
 | `/swarm-approve accept`, `/swarm-approve close` | The user types these; tell them which, and what it approves |
 | `/swarm-kill` | The user types it to end the run at once |
 
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
 
-**When the coordinator changes.** At about 70,000 tokens it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
+**When the coordinator changes.** At about 120,000 tokens, with no candidate about to land, it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
 
 ## The end
 

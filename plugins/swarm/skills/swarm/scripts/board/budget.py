@@ -218,6 +218,11 @@ def cold_wake(member, now):
     return last is not None and now - last > CACHE_TTL_SECONDS
 
 
+def read_whole(held: int, read: int, wrote: int) -> bool:
+    """Whether a step that held HELD tokens found no cache: it READ almost none of them back, and WROTE most anew."""
+    return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
+
+
 def heavy(name, member, posts, cap_val=None):
     """Whether waking NAME would only pay for its context again: a member past its context stop whose report is
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost.

@@ -801,7 +801,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       lease.handing = 'filed'
       return engine.answer(`${OWNED}/handovers/coordinator-1.json`)
     }
-    if (action === 'revoke' && lease.id !== args[0]) lease.revoked = args[1]
+    if (action === 'revoke' && lease.id !== args[0]) Object.assign(lease, { revoked: args[1], refusal: args[2] })
     if (action === 'revoke' && lease.id === args[0]) {
       reach.promptsAtRevoke = engine.seen.prompts.length
       delete lease.id

@@ -8,7 +8,7 @@ from .budget import (
     used_by,
 )
 from .candidate import (
-    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, open_gates, ready_to_accept,
+    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import project_is_repo
@@ -290,6 +290,8 @@ def attention(state, posts, d=None):
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
               "commit_owed": commit_owed,
+              # The candidate whose checks, verdict, accept or commit is due: a coordinator is not replaced meanwhile.
+              "landing": commit_owed or (None if closed else landing_candidate(cand_table, ready, posts)),
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.

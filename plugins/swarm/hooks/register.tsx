@@ -1094,6 +1094,8 @@ let roleTaken: RoleWake | undefined
 let newHolder = ''
 // What must reach that agent and is on no post: a request from the pane, a member's closing words the board could not take.
 let roleNotes: string[] = []
+// The run's limits as the agent HOLDER was last told them: a change rides on its next wake and is no reason for one.
+let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<string, string>> } | undefined
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
 let leadPause = ''
@@ -1177,6 +1179,8 @@ async function loseRole($: EngineInterface, dir: string, holder: string, why: st
   $.clock.after(0, () => void refresh($))
   return true
 }
+/** Whether the board's report allows a fresh coordinator now: none while a candidate is about to land, and none on a board that did not answer. */
+const mayReplaceRole = (dir: string): boolean => lastReport?.dir === dir && !lastReport.report.landing
 /** Whether the agent that coordinates is given nothing more in this poll: a wake of its is under way or sent again now, or it lost the role. */
 async function roleWaits($: EngineInterface, dir: string, holder: string, entry: Roster[string] | undefined, now: number, through: number, mayRestart: boolean): Promise<boolean> {
   if (entry?.handing) {
@@ -1215,6 +1219,8 @@ function isHandoffOver(isBusy: boolean, entry: Roster[string] | undefined, now: 
   handoffAt ||= now
   return now - handoffAt >= HANDOFF_MS
 }
+// The most characters kept of what refused a successor's start.
+const REFUSAL_CHARS = 400
 // The runs whose successor is being started by a poll: the next one starts no second.
 const succeeding = new Set<string>()
 /** Starts the next coordinator of a run whose last one handed over. One that cannot be started gives the run back to the leader. */
@@ -1227,10 +1233,17 @@ async function succeed($: EngineInterface, dir: string, state: CoordinatorState,
     const record = await boardCommand($, dir, ['revoke', former, ROLLOVER])
     if (record.exitCode !== 0 || epoch !== generation || isEnding) return
     const prompt = successorPrompt({ dir, project: dir.slice(0, dir.lastIndexOf('/.swarm/')), scripts: `${$.plugin.root}/skills/swarm/scripts` }, posts, record.stdout.trim())
-    const started = await startRole($, dir, () => $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: COORDINATOR_MODEL }))
-      .catch((): AgentSpawnResult => ({ deny: 'the host started no agent' }))
+    // What the host answered, kept apart: `startRole` answers the same for an agent it stopped and for none.
+    let launched: AgentSpawnResult | undefined
+    const launch = async (): Promise<AgentSpawnResult> => {
+      launched = await $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: COORDINATOR_MODEL })
+      return launched
+    }
+    const started = await startRole($, dir, launch)
+      .catch((error: unknown): AgentSpawnResult => ({ deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }))
     if (epoch !== generation || isEnding || started.agentId) return
-    await boardCommand($, dir, ['revoke', former, 'start-failed'])
+    const refusal = started.deny ?? (launched?.agentId ? 'The board did not record the started agent, so it was stopped.' : 'The host answered with no agent and no reason.')
+    await boardCommand($, dir, ['revoke', former, 'start-failed', head(clean(refusal).trim(), REFUSAL_CHARS)])
     await syncOwnedState($, dir)
     $.clock.after(0, () => void refresh($))
   } catch {
@@ -2879,6 +2892,13 @@ function unreadNotice($: EngineInterface, dir: string): string {
 }
 
 const NOTHING_INLINED: PhaseInlining = { text: '', opened: [] }
+/** The line that tells the agent HOLDER which of the run's LIMITS are new to it, '' for none. One in its first turn reads them itself. */
+function limitsChanged(holder: string, limits: Readonly<Record<string, string>> = {}): string {
+  const told = limitsTold?.holder === holder ? limitsTold.limits : limits
+  limitsTold = { holder, limits }
+  const names = [...new Set([...Object.keys(told), ...Object.keys(limits)])].filter(name => told[name] !== limits[name])
+  return names.length ? `The run's limits changed: ${names.map(name => `${name}=${limits[name] ?? 'none'}`).join(', ')}. This needs no answer.` : ''
+}
 /** Names the turn a wake starts in this conversation; an agent's own turn takes its name from `roleWake`. */
 function nameTurn(holder: string | undefined, trigger: string, source: string): void {
   if (holder !== undefined) return
@@ -2894,7 +2914,7 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
-      text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused. Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
+      text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${entry?.refusal ? ` What refused the start: "${clean(entry.refusal)}".` : ''} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) }] : []),
@@ -3237,7 +3257,8 @@ async function refresh($: EngineInterface): Promise<void> {
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
     const isChanging = owned !== '' && !state.closed && holder === undefined && role?.revoked === ROLLOVER && !state.paused && !isSpent
     if (isChanging && isFresh()) void succeed($, dir, state, full.posts)
-    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent)
+    if (holder !== undefined && limitsTold?.holder !== holder) limitsChanged(holder, state.limits)
+    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent && mayReplaceRole(dir))
     if (holder !== undefined && role?.handing && isFresh() && isRoleBusy(agents, holder) && isHandoffOver(true, role, now) && await loseRole($, dir, holder, ROLLOVER)) {
       await retireLateSpawn($, holder)
     }
@@ -3530,6 +3551,10 @@ async function refresh($: EngineInterface): Promise<void> {
     if (askNotes) {
       notices.push(...roleNotes)
       roleNotes = []
+    }
+    if (notices.length > 0 && holder !== undefined) {
+      const changed = limitsChanged(holder, state.limits)
+      if (changed) notices.push(changed)
     }
     if (notices.length > 0) {
       const headings: [unknown, string][] = [[askRelay, 'Delivering board mentions'], [answerThrough, 'Unread board mentions'], [askSpawn, 'Members ready to start'], [askNotes, 'A note for you']]

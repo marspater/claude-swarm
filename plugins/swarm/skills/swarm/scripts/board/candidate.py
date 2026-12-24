@@ -36,6 +36,19 @@ def candidate_stands(table: "dict | None", ready: dict) -> bool:
                     for name, seen in table["inputs"].items()))
 
 
+def landing_candidate(table: "dict | None", ready: dict, posts: "list[dict]") -> "str | None":
+    """The candidate on the way to landing: it stands, its checks run or are green, and no verdict went against it. Its
+    checks, its verdict or its accept is what the run waits for then. None for any other."""
+    if not isinstance(table, dict) or not candidate_stands(table, ready):
+        return None
+    check = check_of(table)
+    if check and check.get("state") not in (*LIVE_CHECK, GATE_PASSED):
+        return None
+    name = table.get("candidate")
+    judged = next((post["outcome"] for post in reversed(posts) if post.get("outcome") and post.get("candidate") == name), "pass")
+    return name if judged == "pass" else None
+
+
 # verify.py's refusal while another verification action holds the checkout, and how long a waiter waits it out.
 BUSY = "another verification action is already running"
 

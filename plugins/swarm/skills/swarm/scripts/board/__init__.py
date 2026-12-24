@@ -16,7 +16,7 @@ from common import path_covers  # noqa: E402
 from .budget import DEFAULT_BUDGET, allocation, budget_bound, budget_usage, cold_wake, heavy, parse_tools_detail, usage_key
 from .candidate import (
     FAILING, GATE_RUNNING_PREFIX, JSON_EXT, checks_running, gate_file, gate_waiter_running, held_verifiers,
-    open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
+    landing_candidate, open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
     TURN_FILES, table_of, verifier_gone, waiter_running,
 )
 from .commands import ARG_COUNTS, close_by_policy, main, peeked_line

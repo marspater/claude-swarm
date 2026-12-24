@@ -29,7 +29,7 @@ def take(state: dict, address: str, expected: str) -> bool:
         return False
     if entry.get("id", "") != expected or entry.get("id"):
         raise ValueError("another agent holds the coordinator's role: it is revoked first")
-    for key in (*AGENT_STATE, "revoked", "handing", "dead_ends"):
+    for key in (*AGENT_STATE, "revoked", "refusal", "handing", "dead_ends"):
         entry.pop(key, None)
     entry["id"] = address
     return True
@@ -46,9 +46,10 @@ def ask_record(state: dict, address: str) -> bool:
     return True
 
 
-def revoke(state: dict, address: str, why: str) -> bool:
+def revoke(state: dict, address: str, why: str, refusal: str = "") -> bool:
     """Takes the lease from the agent at ADDRESS and keeps the address, so its calls are refused. Asked again with
-    nobody in its place, only the reason changes (a rollover whose successor did not start). True when STATE changed."""
+    nobody in its place, only the reason changes (a rollover whose successor did not start, and the REFUSAL its start
+    met: words for a person, which nothing decides on). True when STATE changed."""
     entry = state["members"][COORDINATOR]
     if why not in REVOKED:
         raise ValueError("revoke takes an agent address and why: %s" % ", ".join(REVOKED))
@@ -62,6 +63,9 @@ def revoke(state: dict, address: str, why: str) -> bool:
     elif entry.get("id") or entry.get("revoked") == why:
         return False
     entry["revoked"] = why
+    entry.pop("refusal", None)
+    if refusal:
+        entry["refusal"] = refusal
     return True
 
 

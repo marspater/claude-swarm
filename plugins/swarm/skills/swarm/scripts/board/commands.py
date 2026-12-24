@@ -39,7 +39,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
        board.py DIR handing ID                    mark that the coordinator's agent ID was asked for its handoff record: the hooks' own, with coordinator=agent
-       board.py DIR revoke ID WHY                 take the coordinator's role from agent ID (unreachable, rollover or start-failed): the hooks' own, with coordinator=agent
+       board.py DIR revoke ID WHY [REFUSAL]       take the coordinator's role from agent ID (unreachable, rollover or start-failed, with what refused the successor's start): the hooks' own, with coordinator=agent
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1)
@@ -92,7 +92,7 @@ from common import atomic_write, path_covers
 
 from .budget import (
     DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, TURNS_KEPT, USAGE_DETAIL, allocation, budget_bound, budget_envelope,
-    budget_pause, budget_usage, charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget,
+    budget_pause, budget_usage, charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget, read_whole,
     parse_tools_detail, pause_over_budget, progress, raise_to_envelope, readdressed, room_left, spent, usage_key,
     usage_keys, used_by,
 )
@@ -148,7 +148,7 @@ from .wakes import WAKE_ATTEMPTS, WAKE_LEASE_SECONDS, ignored, unwoken_of
 
 ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
-    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 2), "handing": (1, 1), "member": (1, None),
+    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (1, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
@@ -244,6 +244,10 @@ def account(d, args):
         # on the step either way: the log then holds what the board decided, warm or cold, instead of a gap a later
         # reader has to guess a TTL and a cache write from.
         cold = steps_here and cold_wake(stepped, now)
+        if cold and actor == COORDINATOR and detail and detail[6]:
+            # Its cache may hold for an hour (`cacheTtl` in its agent file, a main conversation on a subscription): past
+            # five minutes only the counts tell whether it did.
+            cold = read_whole(int(detail[6]), int(detail[4]), int(detail[3]))
         if steps_here:
             stepped["last_step_at"] = now
         if detail:
@@ -2045,9 +2049,10 @@ def main(argv):
             save(d, state)
 
         elif cmd == "revoke":  # the hooks' own: a coordinator's agent loses the role before anyone else acts in it
-            if revoke(state, args[0], args[1]):
+            if revoke(state, *args):
                 save(d, state)
-                event(d, "transition", what="coordinator-revoked", why=args[1])
+                refusal = {"refusal": args[2]} if args[2:] and args[2] else {}
+                event(d, "transition", what="coordinator-revoked", why=args[1], **refusal)
             if args[1] == ROLLOVER:  # the handoff record its successor is started on, asked again after a reload too
                 print(close_record(d, state))
 
@@ -2440,6 +2445,8 @@ def main(argv):
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
                 print("policy: " + ", ".join("%s=%s" % (k, "off" if v is None else v) for k, v in policy))
+            if changes and led_by_agent(state) and members[COORDINATOR].get("id"):
+                print("The coordinator is told of the limits with its next wake: post nothing about them.")
             for error in limit_errors(state):
                 print("over limit: " + error)
 
@@ -4295,7 +4302,7 @@ def main(argv):
                 print(f"Usage: {amount} tokens{envelope_note(state)}")
             for name, m in members.items():
                 mine = [p["seq"] for p in posts if p["agent"] == name]
-                extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped"})
+                extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped", "refusal"})
                 print("  @%-14s last post %-5s unread mentions %d  %s" % (name, "#%d" % mine[-1] if mine else "-", len(unread(name)), extra))
             edges = Counter((p["agent"], n) for p in posts for n in p["to"])
             for (a, b), count in edges.most_common():

@@ -1,6 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
+import { RESTART_AT } from './lease'
 import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
@@ -4241,7 +4242,8 @@ const successors = (on: On): Record<string, unknown>[] => {
   })
   return started
 }
-const HEAVY = { id: 'c1', held: 70_000 }
+const HEAVY = { id: 'c1', held: RESTART_AT }
+const UNSTARTED = 'revoke c1 start-failed The host answered with no agent and no reason.'
 const rolesOf = (led: Led): string[] => led.board().filter(command => /^(?:handing|handover|revoke|started)/.test(command))
 
 test('a coordinator at its restart size files its record in one turn, and a successor is started on it', async ($, on) => {
@@ -4260,7 +4262,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   await $.turn.complete({ answer: 'The lexer is next.', durationMs: 1, isAborted: false, turnId: 'c1-last', reason: 'answer', agentId: 'c1' } as never)
   led.agents[0]!.status = 'completed'
   await led.clock.advance(4000)
-  expect(rolesOf(led)).toEqual(['handing c1', 'handover coordinator', 'revoke c1 rollover', 'revoke c1 rollover', 'revoke c1 start-failed'])
+  expect(rolesOf(led)).toEqual(['handing c1', 'handover coordinator', 'revoke c1 rollover', 'revoke c1 rollover', UNSTARTED])
   expect(led.seen.commands.find(command => command.startsWith('event turn-end'))).toContain('"kept":"The lexer is next."')
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
@@ -4291,7 +4293,7 @@ for (const { name, lost, turn } of HANDOFFS) {
     }
     for (let i = 0; i < 170 && !started.length; i++) await led.clock.advance(2000)
     await led.clock.advance(1)
-    expect([led.sends.length, started.length, rolesOf(led)]).toEqual([1, 1, ['handing c1', 'revoke c1 rollover', 'revoke c1 rollover', 'revoke c1 start-failed']])
+    expect([led.sends.length, started.length, rolesOf(led)]).toEqual([1, 1, ['handing c1', 'revoke c1 rollover', 'revoke c1 rollover', UNSTARTED]])
     expect(String(started[0]?.prompt)).toContain('It left no handoff record.')
     expect(led.stopped).toEqual(turn === 'hangs' ? ['c1'] : [])
   })
@@ -4306,7 +4308,7 @@ test('while a successor is starting no second one is, and nobody else is woken f
   const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
   led.list.push({ agent: 'parser', to: ['coordinator'], text: '@coordinator Which dialect?', ask: true })
   for (let i = 0; i < 10; i++) await led.clock.advance(2000)
-  expect([asked, led.sends.length, led.seen.prompts, rolesOf(led).filter(command => command.endsWith('start-failed'))]).toEqual([1, 0, [], []])
+  expect([asked, led.sends.length, led.seen.prompts, rolesOf(led).filter(command => command.includes('start-failed'))]).toEqual([1, 0, [], []])
 })
 
 test('a successor that cannot be started gives the run back to this conversation, which is told', async ($, on) => {
@@ -4315,12 +4317,13 @@ test('a successor that cannot be started gives the run back to this conversation
   await restRole($, led)
   led.agents[0]!.status = 'completed'
   for (let i = 0; i < 40 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
-  expect([started.length, rolesOf(led).at(-1), led.seen.prompts.length]).toEqual([1, 'revoke c1 start-failed', 1])
+  expect([started.length, rolesOf(led).at(-1), led.seen.prompts.length]).toEqual([1, UNSTARTED, 1])
   expect(led.seen.prompts[0]).toContain('its successor could not be started')
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'member', name: 'ui', options: ['role=worker'] })).deny).toBeUndefined()
 })
 
-for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: 69_999 }, {}], ['in a paused run', HEAVY, { paused: 'the user asked', paused_by: 'pause' }],
+for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: RESTART_AT - 1 }, {}], ['at what one held that was replaced at a loss', { id: 'c1', held: 78_622 }, {}],
+  ['in a paused run', HEAVY, { paused: 'the user asked', paused_by: 'pause' }],
   ['in a run past its budget', HEAVY, { usage: { tokens: { coordinator: 3_000_000 } } }]] as const) {
   test(`a coordinator ${name} is not asked to hand over`, async ($, on) => {
     const started = successors(on)
@@ -4330,6 +4333,47 @@ for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: 
     expect([rolesOf(led), started]).toEqual([[], []])
   })
 }
+
+test('what refused a successor\'s start is logged and told to the leader', async ($, on) => {
+  on('agent.spawn', () => ({ deny: 'Concurrent subagent limit reached' }))
+  const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
+  for (let i = 0; i < 10 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
+  expect(rolesOf(led).at(-1)).toBe('revoke c1 start-failed Concurrent subagent limit reached')
+  expect(led.seen.prompts[0]).toContain('What refused the start: "Concurrent subagent limit reached".')
+})
+
+test('a coordinator past its restart size is not replaced while a candidate is about to land', async ($, on) => {
+  const started = successors(on)
+  const led = await ledRun($, on, HEAVY)
+  led.report.landing = 'c-1'
+  await restRole($, led)
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([rolesOf(led), led.sends, started]).toEqual([[], [], []])
+  led.report.landing = null
+  led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
+  for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+  expect([rolesOf(led), led.sends.length]).toEqual([['handing c1'], 1])
+})
+
+test('a changed limit rides on the coordinator\'s next wake, once, and wakes nobody by itself', async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  await led.clock.advance(4000)
+  led.state.limits = { budget: '5000000' }
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([led.sends, led.seen.prompts]).toEqual([[], []])
+  const wakes = async (turnId: string): Promise<string> => {
+    led.list.push(ASKED)
+    led.reach.during = startsTurn($, turnId)
+    const before = led.sends.length
+    for (let i = 0; i < 15 && led.sends.length === before; i++) await led.clock.advance(2000)
+    await endsTurn($, turnId)
+    return led.sends[before]?.text ?? 'none'
+  }
+  expect(await wakes('c1-one')).toContain('The run\'s limits changed: budget=5000000.')
+  const next = await wakes('c1-two')
+  expect([next.includes('Unread board mentions'), next.includes('limits changed')]).toEqual([true, false])
+})
 
 test('hooks reloaded between two coordinators start the successor the roster says is due', async ($, on) => {
   const started = successors(on)

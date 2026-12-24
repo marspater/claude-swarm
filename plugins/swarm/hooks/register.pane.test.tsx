@@ -4361,7 +4361,7 @@ test('a run an agent coordinates draws its leader and its coordinator on cards o
   const state = {
     title: 'Demo', policy: { coordinator: 'agent' } as Record<string, string>, usage: { tokens: { coordinator: 9000, lead: 4000 } },
     members: {
-      coordinator: { role: 'coordinator', id: 'c1', held: 71_000, last_read_seq: 0 } as Record<string, unknown>,
+      coordinator: { role: 'coordinator', id: 'c1', held: 121_000, last_read_seq: 0 } as Record<string, unknown>,
       parser: { role: 'worker', id: 'a1', last_read_seq: 0 },
     },
   }
@@ -4377,7 +4377,7 @@ test('a run an agent coordinates draws its leader and its coordinator on cards o
   // At its restart size and at rest: the header and its card say the handover comes next, and the meter says against what.
   expect(await drawn(/^The coordinator has the run · hands over next$/)).toBe(true)
   expect([await drawn(/^Leader$/), await drawn(/^@coordinator$/), await drawn(/^hands over to a fresh coordinator next$/)]).toEqual([true, true, true])
-  expect(await drawn(/^context 71k · restarts at 70k$/)).toBe(true)
+  expect(await drawn(/^context 121k · restarts at 120k$/)).toBe(true)
   expect([await drawn(/^standing by · 4k tokens$/), await drawn(/^waiting · 9k tokens$/)]).toEqual([true, true])
   // The team's groups hold the team alone: the coordinator is on no second card.
   expect((await ui.findAll({ type: 'Text', text: /^@?coordinator$/ })).length).toBe(1)

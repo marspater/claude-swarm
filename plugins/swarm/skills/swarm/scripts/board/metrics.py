@@ -9,8 +9,8 @@ import sys
 from collections import Counter
 
 from .budget import (
-    CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, COLD_WRITE_SHARE, budget_envelope, budget_usage,
-    keys_by_name, usage_keys,
+    CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, budget_envelope, budget_usage,
+    keys_by_name, read_whole, usage_keys,
 )
 from .candidate import LIVE_CHECK
 from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
@@ -497,7 +497,7 @@ def cold_step(ev, gap):
         return ev["cold"] is True or ev["cold"] == 1
     read, wrote = ev.get("cache_read"), ev.get("cache_write")
     if type(read) is int and type(wrote) is int:
-        return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
+        return read_whole(held, read, wrote)
     return gap is not None and gap > CACHE_TTL_SECONDS
 
 

@@ -772,6 +772,8 @@ export type Roster = Record<
     /** The coordinator's, with `coordinator=agent`: agents that had the role, and why the last one lost it, until another has it. */
     former?: readonly string[]
     revoked?: string
+    /** What refused the start of its successor, in the host's words or Swarm's: shown and logged, never decided on. */
+    refusal?: string
     /** How far its handoff is: `asked` for its record, or `filed` (board/lease.py). */
     handing?: string
     /** The usage keys of the addresses it ran under before this one (board.py `readdressed`). */
@@ -819,6 +821,8 @@ export type Report = {
   gates?: unknown
   policy?: Policy
   ready_to_accept?: string | null
+  /** The candidate whose checks, verdict, accept or commit is due. */
+  landing?: string | null
   /** Whose word an accept waits for now: the run's policy, as a started milestone narrows it. */
   accept?: Policy['accept']
   coordinator_wake?: { seq: number; trigger: string } | null

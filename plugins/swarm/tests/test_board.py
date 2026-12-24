@@ -12068,6 +12068,66 @@ class AgentCoordinator(unittest.TestCase):
         entry = saved(d)["members"]["coordinator"]
         assert (entry["id"], entry["former"], entry.get("revoked")) == ("agent-c2", ["agent-c1"], None), entry
 
+    def test_what_refused_a_successors_start_is_kept_until_another_agent_has_the_role(self):
+        d = self._team()
+        run(d, "revoke", "agent-c1", "rollover")
+        run(d, "revoke", "agent-c1", "start-failed", "Concurrent subagent limit reached")
+        assert saved(d)["members"]["coordinator"]["refusal"] == "Concurrent subagent limit reached"
+        logged = [one for one in board_events(d) if one.get("what") == "coordinator-revoked"]
+        assert [one.get("refusal") for one in logged] == [None, "Concurrent subagent limit reached"], logged
+        run(d, "started", "coordinator", "agent-c2", "")
+        assert "refusal" not in saved(d)["members"]["coordinator"]
+
+    def test_a_candidate_about_to_land_is_reported_until_something_speaks_against_it(self):
+        d = self._team()
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        run(d, "ready", "parser", stdin="done")
+        seq = board_posts(d)[-1]["seq"]
+        table = {"candidate": "c1", "path": os.path.dirname(os.path.dirname(d)), "mode": "shared", "digest": "0" * 64,
+                 "inputs": {"parser": [seq, None]}}
+
+        def landing(**change):
+            put_table(d, {**table, **change})
+            # Off the files alone: a check record with no waiter behind it is one `attention` would start again.
+            return board.landing_candidate(board.table_of(d), board.readiness(saved(d)["members"], board_posts(d)), board_posts(d))
+
+        assert landing() == "c1"  # its verdict is awaited
+        assert json.loads(run(d, "attention", "--json"))["landing"] == "c1"
+        assert [landing(check={"state": state}) for state in ("queued", "running", "green", "red", "stuck")] == ["c1", "c1", "c1", None, None]
+        assert (landing(verified_by="v"), landing(accepted=True)) == ("c1", None)
+        assert landing(inputs={"parser": [seq - 1, None]}) is None  # a report it holds counts no more
+        landing()
+        verdict(d, "v", "blocked", candidate="c1", note="no simulator")
+        assert landing() is None  # the reports stand, and the pass is not coming
+        fail(d, "v", ["parser"], "broken", candidate="c1")
+        assert landing() is None
+        assert json.loads(run(d, "attention", "--json"))["landing"] is None
+
+    def test_the_leader_is_told_that_the_coordinator_hears_of_a_limit(self):
+        said = "with its next wake: post nothing"
+        assert said in run(self._team(), "limit", "--raise", "budget=5000000")
+        assert said not in run(self._fresh(), "limit", "--raise", "budget=5000000")
+
+    def test_the_coordinators_agent_asks_for_an_hour_of_prompt_cache(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents", "coordinator.md")
+        with open(path, encoding="utf-8") as f:
+            head = f.read().split("---")[1]
+        assert "\nexperimental:\n  cacheTtl: 1h\n" in head, head  # Claude Code reads it inside that map alone
+
+    def test_a_coordinators_step_is_cold_by_what_it_read_not_by_five_minutes_alone(self):
+        d = self._team()
+
+        def step(turn, silence, detail):
+            state = saved(d)
+            state["members"]["coordinator"]["last_step_at"] = int(time.time()) - silence
+            put_saved(d, state)
+            run(d, "account", "%064x" % turn, "coordinator", "900", detail)
+            return board_events(d)[-1]["cold"]
+
+        assert step(1, 700, "wake:4,100,69000,50,69104") == 0  # its cache holds for an hour
+        assert step(2, 700, "wake:4,69000,0,50,69004") == 1
+        assert step(3, 10, "wake:4,69000,0,50,69004") == 0  # a changed prefix, not a wait
+
     def test_a_conversation_that_takes_the_run_over_revokes_an_agent_it_cannot_reach(self):
         d = self._team()
         run(d, "bind", "a" * 64)

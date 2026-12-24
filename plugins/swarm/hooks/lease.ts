@@ -49,7 +49,7 @@ export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.
 /** The same of a board command typed in Bash, where a post names its sender. */
 export const leaderMayRun = (call: ParsedBoardCall): boolean => leaderMay(call.action, call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
 
-/** The most characters of one board page the agent that coordinates reads, and of one Bash output: a full page is a tenth of what it may hold. */
+/** The most characters of one board page the agent that coordinates reads, and of one Bash output. */
 export const ROLE_PAGE = 16_000
 // Of a clipped output, the share kept from its start: an exit error or a stack trace ends it.
 const CLIP_HEAD = 0.5
@@ -121,8 +121,10 @@ export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept'
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
   !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))
 
-/** What the coordinator's agent may hold before a fresh one takes its place, at rest: read again at each step, more costs more than a start. */
-export const RESTART_AT = 70_000
+// A restart cost 74k (seen live: 26k for the handover turn, 48k until its successor held 46k and rested). A step reads what is held at a
+// tenth: at 120k a fresh one saves 0.1 * (120k - 46k) = 7.4k a step, so it pays within ten steps, about three wakes; at 70k it takes 31.
+/** What the coordinator's agent may hold before a fresh one takes its place, at rest and with no candidate about to land. */
+export const RESTART_AT = 120_000
 /** What the hooks ask of an agent that holds HELD, in the one turn it gets for it. */
 export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
   `Your context is at ${held}, so a fresh coordinator takes your place when this turn ends, whether or not you leave a record. ` +
