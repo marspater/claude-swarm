@@ -47,7 +47,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
 
-**You are woken only for what the user must settle:** a post to `@lead` that asks, a budget pause, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user in plain words with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
+**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user in plain words with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
 
 While the coordinator holds the run, these are yours and the board refuses you its other writes:
 

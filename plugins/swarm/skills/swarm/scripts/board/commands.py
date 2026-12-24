@@ -3781,17 +3781,25 @@ def main(argv):
                 save(d, state)
                 say_open()
                 return
+            latest = latest_reports(posts).get(name, {})
+            uncovered = [{"text": " ".join(str(one).split()), "status": "open"}
+                         for one in (latest["uncovered"] if isinstance(latest.get("uncovered"), list) else [])]
+            if (settling and uncovered and latest.get("kind") == "ready" and str(latest["seq"]) == args[1] and not state.get("closed")
+                    and member.get("role") == "worker" and not member.get("killed") and not writes(member)):
+                # An architect's or a report writer's READY is no finding to confirm, yet what it left out is settled the same way.
+                member["leftover"] = {"seq": latest["seq"], "items": settle(uncovered)}
+                save(d, state)
+                say_open()
+                return
             if state.get("closed") or member.get("role") != "worker" or member.get("killed") or kind_of(member) != "investigator":
                 sys.exit("only findings from active investigators on an open run can be confirmed")
-            latest = latest_reports(posts).get(name, {})
             if latest.get("kind") != "finding" or str(latest["seq"]) != args[1]:
                 sys.exit("only the investigator's latest unconfirmed finding can be confirmed")
             through = readiness(members, posts)
             if unmet(member, members, through, latest["seq"]) or any(through[dep]["seq"] > latest["seq"] for dep in dependencies(member) if dep in through):
                 sys.exit("the finding's prerequisites changed; ask for an updated finding")
             recipients = [dep for dep, entry in team_of(members).items() if name in dependencies(entry) or entry.get("role") == "verifier"]
-            uncovered = latest["uncovered"] if isinstance(latest.get("uncovered"), list) else []
-            entries = settle([{"text": " ".join(str(one).split()), "status": "open"} for one in uncovered])
+            entries = settle(uncovered)
             member.pop("leftover", None)  # an earlier report's: this one says what is left now
             if entries:
                 member["leftover"] = {"seq": latest["seq"], "items": entries}

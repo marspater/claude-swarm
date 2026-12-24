@@ -51,8 +51,8 @@ def handover_verified(candidate_obj, name, revision):
 
 
 def handover_remaining(member, posts, name):
-    """The uncovered list of NAME's newest READY, or None."""
-    mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") == "ready"]
+    """The uncovered list of NAME's newest READY or FINDING, or None."""
+    mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") in ("ready", "finding")]
     newest = mine_ready[-1] if mine_ready else None
     return list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
 

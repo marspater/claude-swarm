@@ -8,7 +8,7 @@ from collections import Counter
 from .journal import ASKS_NOTHING, COMMIT, COORDINATOR, REPORT_KINDS, VERIFICATION_FILE, is_handback
 from .roster import (
     FAMILIES, assigned, assignment_start, briefed, dependencies, family, has_pending_milestones, held, kind_of,
-    model_of, open_gaps, soft, successor, targets, team_of, writes,
+    model_of, open_gaps, open_leftovers, soft, successor, targets, team_of, writes,
 )
 from .text import NAME, body_lines, mentions, one_of, plain, unfenced
 
@@ -51,6 +51,11 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
     return True
 
 
+def newest_report(posts: "list[dict]") -> "int | None":
+    """The seq of a member's newest report or hand-back, or None. The coordinator's word on one (`confirm`) is no report."""
+    return max((post["seq"] for post in posts if post.get("agent") != COORDINATOR and (post.get("kind") in REPORT_KINDS or is_handback(post))), default=None)
+
+
 def unaddressed_gaps(members, posts):
     """The ceiling scopes still open that no coordinator post has answered since: [(name, its statement's number)].
     A member that stopped at the ceiling leaving `uncovered` items, with no successor down its `replaced_by` chain that
@@ -62,6 +67,13 @@ def unaddressed_gaps(members, posts):
         # statement-less one has no number of its own to reply to: `answer_boundary` is only the time it must come
         # after, and the post that boundary lands on may belong to another member, so a reply to that one answers that
         # member and not this gap (2026-12-20: `re=[2]` cleared @ab's gap by answering @cd).
+        kept = members[name].get("leftover")
+        if members[name].get("replaced_by"):
+            heir = members.get(successor(name, members))
+            if isinstance(heir, dict) and not heir.get("killed"):
+                continue  # a live successor holds the piece, and its own statement is judged in its turn
+        elif isinstance(kept, dict) and kept.get("seq") == seq and not open_leftovers(name, members, posts):
+            continue  # each item it left out was given to a member or accepted
         boundary = seq if seq is not None else answer_boundary(members[name], posts, name)
         answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > boundary
                     and (name in post.get("to", []) or (seq is not None and seq in (post.get("re") or [])))]
@@ -768,7 +780,10 @@ def edges(posts):
 
 def show(post):
     head = "#%d %s @%s -> %s" % (post["seq"], post["time"][11:19], post["agent"], " ".join("@" + t for t in post["to"]) or "-")
-    return head + "\n" + "\n".join("  " + line for line in body_lines(post["text"])) + "\n"
+    left = post["uncovered"] if isinstance(post.get("uncovered"), list) else []
+    # Numbered as `confirm` counts them, so one call settles them.
+    listed = ["Left uncovered:"] + ["%d. %s" % (at, " ".join(str(one).split())) for at, one in enumerate(left, 1)] if left else []
+    return head + "\n" + "\n".join("  " + line for line in [*body_lines(post["text"]), *listed]) + "\n"
 
 
 def report_label(seq: "int | None") -> str:

@@ -223,9 +223,10 @@ export type LeadOccasion =
   | { readonly on: 'pause'; readonly paused_by: string | null }
   | { readonly on: 'closed'; readonly closed_by: string | null; readonly killed: boolean }
   | { readonly on: 'revoked'; readonly why: string }
+  | { readonly on: 'finished' }
 /** Why the leader is woken. */
-export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked'
-const BUDGET_PAUSES: readonly (string | null)[] = ['budget', 'milestone-budget']
+export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
+const USER_PAUSES: readonly (string | null)[] = ['budget', 'milestone-budget', 'pause']
 
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
 // worker's to fix.
@@ -408,10 +409,12 @@ const LEAD_WAKES: { readonly [K in LeadOccasion['on']]: (occasion: Extract<LeadO
     return post.approval?.what === 'close' && policy.close === 'user' ? 'approval' : null
   },
   accept: ({ policy }) => policy.accept === 'user' ? 'approval' : null,
-  pause: occasion => BUDGET_PAUSES.includes(occasion.paused_by) ? 'pause' : null,
+  pause: occasion => USER_PAUSES.includes(occasion.paused_by) ? 'pause' : null,
   closed: occasion => occasion.closed_by === 'user' || occasion.killed ? null : 'closed',
   // A rollover has a successor on its way.
   revoked: ({ why }) => why && why !== ROLLOVER ? 'revoked' : null,
+  // Every report is in and nothing is left to do or to land: an audit ends here, with no candidate to say so.
+  finished: () => 'finished',
 }
 /**
  * Whether OCCASION wakes the leader of a run an agent coordinates, and under what trigger, or null: what only the user
@@ -910,6 +913,8 @@ export type Report = {
   commit_owed?: string | null
   /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. */
   resting?: boolean
+  /** The newest report of a run with nothing left to do and nothing to land, or null. */
+  ended?: number | null
   /** What the result does not cover: confirmed reports' unsettled items, and what the verifier did not read of the candidate it passed. */
   left_open?: {
     readonly uncovered: readonly { readonly member: string; readonly seq: number; readonly items: readonly string[] }[]

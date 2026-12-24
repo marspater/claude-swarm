@@ -2005,7 +2005,7 @@
   {"name": "accept_preapproved", "occasion": {"on": "accept", "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "preapproved", "close": "coordinator", "coordinator": "agent"}}, "expect": null},
   {"name": "pause_budget", "occasion": {"on": "pause", "paused_by": "budget"}, "expect": "pause"},
   {"name": "pause_milestone_budget", "occasion": {"on": "pause", "paused_by": "milestone-budget"}, "expect": "pause"},
-  {"name": "pause_pause", "occasion": {"on": "pause", "paused_by": "pause"}, "expect": null},
+  {"name": "pause_pause", "occasion": {"on": "pause", "paused_by": "pause"}, "expect": "pause"},
   {"name": "pause_check", "occasion": {"on": "pause", "paused_by": "check"}, "expect": null},
   {"name": "pause_milestone_boundary", "occasion": {"on": "pause", "paused_by": "milestone-boundary"}, "expect": null},
   {"name": "pause_unknown", "occasion": {"on": "pause", "paused_by": null}, "expect": null},
@@ -2016,7 +2016,8 @@
   {"name": "revoked_unreachable", "occasion": {"on": "revoked", "why": "unreachable"}, "expect": "revoked"},
   {"name": "revoked_start_failed", "occasion": {"on": "revoked", "why": "start-failed"}, "expect": "revoked"},
   {"name": "revoked_rollover", "occasion": {"on": "revoked", "why": "rollover"}, "expect": null},
-  {"name": "revoked_never", "occasion": {"on": "revoked", "why": ""}, "expect": null}
+  {"name": "revoked_never", "occasion": {"on": "revoked", "why": ""}, "expect": null},
+  {"name": "finished", "occasion": {"on": "finished"}, "expect": "finished"}
  ],
  "context_stop": [
   {"kind": "worker", "cap": null, "stop": null},

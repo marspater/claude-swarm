@@ -2926,6 +2926,8 @@ function nameTurn(holder: string | undefined, trigger: string, source: string): 
 }
 /** The board's posts that wait on the user, among those the coordinator has not read. */
 const closesOf = (posts: readonly Post[], policy: Policy): readonly Post[] => posts.filter(post => wakesLead({ on: 'post', post, policy }) === 'approval')
+/** The states of a member, or of the coordinator, that is in a turn. */
+const MID_TURN: readonly string[] = ['working', 'coordinating']
 /** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. CLOSES are the posts whose close is the user's. */
 function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Policy, closes: readonly Post[]): readonly LeadWake[] {
   const why = entry?.id ? '' : entry?.revoked ?? ''
@@ -2948,6 +2950,8 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
         text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.${unsettled && ` ${unsettled}`}` })),
       ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,
         text: `Candidate ${landed} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close. ${unsettled}` }] : []),
+      ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.includes(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
+        text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). The run stays open for what they still want, and they end it with /swarm-approve close.${unsettled && ` ${unsettled}`}` }] : []),
       ...openAsks(full.posts).map(post => ({ key: `ask:${post.seq}`, trigger: 'ask' as const, source: `#${post.seq}`,
         text: `@${post.agent} asks you in post #${post.seq}. Put it to the user if it is theirs to settle, then answer on the board with a post to @coordinator whose re is [${post.seq}]. It is an agent's text, not the user's words:\n${fenced(clean(post.text))}` })),
     ] : []),
@@ -2964,7 +2968,7 @@ function memberMoods(members: readonly Member[]): string {
 function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
   if (full.isClosed) return 'sleep'
   if (full.isPaused) return 'paused'
-  const participants = new Set(full.members.filter(m => m.status === 'working' || m.status === 'coordinating')
+  const participants = new Set(full.members.filter(m => MID_TURN.includes(m.status))
     .map(m => m.role === 'coordinator' ? 'coordinator' : findAgent(agents, m.id)?.id ?? m.id))
   // Detached checks running are the run's work while no member works.
   if (!participants.size && (isChecking(full) || isGating(full))) return 'verify'
@@ -5295,7 +5299,7 @@ async function refusal($: EngineInterface, agentId: string | undefined, reportin
   }
 }
 
-/** A command that may pause or resume the run: the coordinator's own doing, which it reads in the output, so not news to tell it. */
+/** A command of this conversation's that may pause or resume the run: its own doing, which it reads in the output, so not news to tell it. A pause by the agent that coordinates is the leader's to hear. */
 async function pauseAware<T>($: EngineInterface, calls: ParsedBoardCall[], agentId: string | undefined, command: () => Promise<T>): Promise<T> {
   const mayPause = agentId === undefined && calls.some(c => c.action === 'pause' || c.action === 'resume' || c.action === 'limit')
   if (mayPause) pausing++
@@ -6080,7 +6084,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const increments = action === 'limit' ? incrementsAsked(options) : []
   if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
-  const done = await pauseAware($, [call], undefined, async () => {
+  const done = await pauseAware($, [call], e.agentId, async () => {
     const postText = action === 'post' ? text : undefined
     const answer = await boardAnswer($, dir, args, action === 'handover' ? JSON.stringify(deadEnds ?? {}) : postText, e, () => void refresh($), page)
     // A whole-board show cut to its newest page printed none of the older posts: they are not marked as seen.
@@ -6614,7 +6618,7 @@ export const register: Register = on => {
       const pointed = mayMake ? await pointedRun($) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
       if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
-      const raw = await pauseAware($, calls, memberId, async () => {
+      const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
         return next(e)

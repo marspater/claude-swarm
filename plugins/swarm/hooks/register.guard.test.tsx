@@ -4195,6 +4195,7 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a question put to the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead May I drop IE?', ask: true }) }, lead: 'May I drop IE?' },
   { name: 'a post that tells the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Halfway.', ask: false }) } },
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
+  { name: 'a pause of the coordinator\'s own', happens: led => { Object.assign(led.state, { paused: 'the report is saved', paused_by: 'pause' }) }, lead: 'is paused: the report is saved' },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
   { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'], unguarded: ['retry'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests\nThe verifier did not confirm that a test guards: retry' },
@@ -4207,6 +4208,8 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a landing the coordinator closes', happens: led => { led.list.push(LANDED) }, agent: 'read coordinator' },
   { name: 'the run closed by its coordinator', happens: led => { led.state.closed = true }, lead: 'the coordinator closed the run' },
   { name: 'the run closed by the user', happens: led => { led.state.closed = true; led.report.closed_by = 'user' } },
+  { name: 'a run with nothing left to do and nothing to land', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; for (const one of led.agents) one.status = 'completed'; Object.assign(led.report, { ended: 2 }) }, lead: 'The run is finished' },
+  { name: 'a finished run whose last member still ends its turn', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; Object.assign(led.report, { ended: 2 }) } },
   { name: 'a finding', happens: led => { led.list.push({ agent: 'parser', to: ['coordinator'], text: '@coordinator FINDING', ask: false, kind: 'finding' }) }, agent: 'read coordinator' },
 ]
 for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
@@ -4219,6 +4222,34 @@ for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
     for (let i = 0; i < 8; i++) await led.clock.advance(2000)
     const told = [led.seen.prompts, led.sends.map(send => send.text)].map((texts, at) => [texts.length, [lead, agent][at] === undefined || texts[0]?.includes([lead, agent][at]!)])
     expect(told).toEqual([[lead ? 1 : 0, true], [agent ? 1 : 0, true]])
+  })
+}
+
+test('the leader hears of a finished run once, when the coordinator\'s own turn is over', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
+  await restRole($, led)
+  await led.clock.advance(2000)
+  for (const one of led.agents) one.status = one.id === 'c1' ? 'running' : 'completed'
+  await $.turn.start({ text: '', turnId: 'c1-last', agentId: 'c1' } as never)
+  led.state.accepted_seq = 1
+  Object.assign(led.report, { ended: 2 })
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  led.agents[0]!.status = 'completed'
+  await endsTurn($, 'c1-last')
+  for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts.map(text => text.includes('The run is finished'))).toEqual([true])
+})
+
+for (const [who, agentId, told] of [['the leader', undefined, 0], ['the coordinator\'s agent', 'c1', 1]] as const) {
+  test(`a pause made by ${who} is ${told ? 'told to the leader' : 'no news to it'}`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
+    await restRole($, led)
+    await led.clock.advance(2000)
+    Object.assign(led.state, { paused: 'a break', paused_by: 'pause' })
+    await asked($, { tool: 'mcp__swarm__board', action: 'pause', text: 'a break', ...(agentId && { agentId }) })
+    for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+    expect(led.seen.prompts.filter(text => text.includes('is paused: a break'))).toHaveLength(told)
   })
 }
 

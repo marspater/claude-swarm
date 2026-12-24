@@ -17,7 +17,7 @@ from .handover import handover_path
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
     SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
-    stronger, unanswered, unmet, unread_of, pass_coverage, verdict_word,
+    newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
     accept_policy, cap, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
@@ -310,10 +310,13 @@ def attention(state, posts, d=None):
         cand_id = check_now["candidate"] if isinstance(check_now, dict) else ""
         check_state = check_now["state"] if isinstance(check_now, dict) else ""
         quiet = {"key": "%d:%s:%s" % (last_seq, cand_id, check_state),
-                 "waiting_on": sorted({item["kind"] for item in items})}
+                 "waiting_on": sorted({item["kind"] for item in items}) + [
+                     "what @%s's report #%d left uncovered (settle it with confirm)" % gap for gap in unaddressed_gaps(members, posts) if gap[1]]}
     report = {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
               "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
+              # The newest report of a run with nothing left to do and nothing to land: its leader is told once for each.
+              "ended": newest_report(posts) if done else None,
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
               "commit_owed": commit_owed,

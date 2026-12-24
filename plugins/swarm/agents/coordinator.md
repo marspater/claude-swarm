@@ -41,7 +41,7 @@ It is the user's to settle when:
 - a member needs a model or an effort above its type's default that neither the charter nor a `rework` item allows;
 - the rework of a piece must stop (`rework.md`; `pause` the run first), or a member's own budget needs a raise.
 
-Do not post progress, a finished run, a budget pause or an approval that is the user's (`accept=user`, `close=user`): the hooks tell the leader of those. `limit --raise`, `accept` and `close` policies and `context_cap` are the user's figures and terms, and you never set them.
+Do not post progress, a finished run, a pause or an approval that is the user's (`accept=user`, `close=user`): the hooks tell the leader of those. `limit --raise`, `accept` and `close` policies and `context_cap` are the user's figures and terms, and you never set them.
 
 ## The board
 

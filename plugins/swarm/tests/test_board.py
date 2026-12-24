@@ -12600,6 +12600,38 @@ class WhatWasNotCovered(unittest.TestCase):
         run(d, "read", "coordinator")
         assert "@probe stopped" in engine.board(d, "close")[2]  # a successor's report, or the user's word, closes that
 
+    def test_an_audit_is_finished_once_what_its_reports_left_out_is_settled(self):
+        """Seen live: every item was settled, the run still counted as idle for `heavy` alone, and its leader was never told."""
+        _, d = self._run(None, "close=user")
+        names = ("probe", "arch")
+        enroll(d, "probe profile=investigator writes=0", "arch profile=architect writes=0")
+        for at, name in enumerate(names, 1):  # each stops at the ceiling
+            run(d, "started", name, "agent-" + name, "")
+            run(d, "account", "%064x" % at, hashlib.sha256(("swarm-agent:agent-" + name).encode()).hexdigest(), "30", "start:2,1000,291000,50,292002")
+
+        def look():
+            run(d, "read", "coordinator")
+            report = json.loads(run(d, "attention", "--json"))
+            return report["ended"], " ".join((report["quiet"] or {}).get("waiting_on", ["nothing"]))
+        found = self._finding(d, "the settings\nsheet")
+        run(d, "ready", "arch", "--uncovered=" + json.dumps(["old data", "the retry path"]), stdin="The proposal")
+        told = str(last_post(d, kind="ready")["seq"])
+        # Shown with the numbers `confirm` takes, and named by the idle wake until each item is settled.
+        assert "  Left uncovered:\n  1. old data\n  2. the retry path\n" in run(d, "show", "--post=" + told)
+        run(d, "confirm", "probe", found, "accept=1:the user dropped the sheet")
+        finished, waits = look()
+        assert finished is None and "@arch's report #%s" % told in waits and "@probe" not in waits, (finished, waits)
+        run(d, "confirm", "arch", told, "accept=1:no such data")
+        assert look()[0] is None
+        run(d, "confirm", "arch", told, "accept=2:out of scope")
+        assert look() == (int(told), "nothing")
+        # A successor takes the items with the piece. One that leaves with no report leaves them open.
+        run(d, "replace", "probe", "probe2")
+        assert "the settings" in last_post(d)["text"], last_post(d)["text"]  # its brief names them
+        run(d, "member", "probe2", "killed=1")
+        finished, waits = look()
+        assert finished is None and "@probe's report #%s" % found in waits, (finished, waits)
+
     def _passed(self, files, change, ok: bool = True, **fields: typing.Any):
         """A run whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
         project, d = self._run(files)
