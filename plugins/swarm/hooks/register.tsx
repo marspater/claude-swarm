@@ -4930,7 +4930,7 @@ function noteOwnStep(agentId: string, usage: (Spent & { readonly model?: string 
 const ownSpentOf = (agentId: string): ReadonlyMap<string, Spent> | undefined =>
   startsSeen.has(agentId) && !stepsMissed.has(agentId) ? ownSteps.get(agentId) : undefined
 /** An agent and its spending at one moment: the host's total by model, and its own steps' (`ownSpentOf`). */
-interface UsageReading { readonly agent?: AgentInfo; readonly perModel?: Parameters<typeof advisorSpent>[0]; readonly ownSpent?: ReadonlyMap<string, Spent> }
+interface UsageReading { readonly agent?: AgentInfo; readonly perModel?: NonNullable<Parameters<typeof advisorSpent>[0]>; readonly ownSpent?: ReadonlyMap<string, Spent> }
 /**
  * Both totals, copied together. Asked for as a step ends: a charge can wait in its queue while the member goes on, and
  * the host counts a step before these hooks do, so a total read at the charge would hold a step missing from the other.

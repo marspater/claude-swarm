@@ -12148,7 +12148,10 @@ class TaskGoals(unittest.TestCase):
         run(d, "post", "coordinator", "--no-ask", stdin="@helper the build is green again")
         run(d, "ready", "helper", stdin="my own piece, once more")
         assert self._goals(d)["wired"][0] == "work", "a word that briefs nobody gives @helper no part to report on"
-        run(d, "post", "coordinator", "--brief=helper", stdin="@helper BRIEF\nWire the OPML path too")
+        run(d, "post", "coordinator", "--no-ask", "--brief=helper", stdin="@helper BRIEF\nTidy the settings")
+        run(d, "ready", "helper", stdin="the settings are tidy")
+        assert self._goals(d)["wired"][0] == "work", "a brief that cites no report is on other work"
+        run(d, "post", "coordinator", "--no-ask", "--re=1", "--brief=helper", stdin="@helper BRIEF\nWire the OPML path too")
         assert self._goals(d)["wired"][0] == "work"
         run(d, "ready", "helper", stdin="the path is wired")
         assert self._goals(d)["wired"][0] == "done"
@@ -12799,7 +12802,7 @@ class WhatWasNotCovered(unittest.TestCase):
         _, d = self._run(None, "close=user")
         enroll(d, "probe profile=investigator writes=0", "w paths=src")
         seq = self._finding(d, "the retry path")
-        assert "every item" in run(d, "confirm", "probe", seq, "assign=1:w")
+        assert "Brief @w on its part with re=%s:" % seq in run(d, "confirm", "probe", seq, "assign=1:w")
         assert self._items(d) == [], exported(d)
         assert "the retry path (given to @w)" in exported(d), exported(d)
         assert "uncovered" not in run(d, "confirm", "probe", self._finding(d))

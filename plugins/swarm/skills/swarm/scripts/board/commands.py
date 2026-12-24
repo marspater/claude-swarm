@@ -3800,7 +3800,8 @@ def main(argv):
                 elif member.get("leftover"):
                     given = sorted({item["to"] for item in member["leftover"]["items"] if item.get("status") == "assigned"})
                     print("every item @%s's report #%d left uncovered is settled%s" % (name, member["leftover"]["seq"], (
-                        ". Brief %s on its part: only a report after that brief counts for it" % ", ".join("@" + to for to in given)) if given else ""))
+                        ". Brief %s on its part with re=%d: only a report after that brief counts for it" % (
+                            ", ".join("@" + to for to in given), member["leftover"]["seq"])) if given else ""))
             held = member.get("leftover")
             if settling and isinstance(held, dict) and str(held.get("seq")) == args[1]:  # confirmed before
                 if state.get("closed"):

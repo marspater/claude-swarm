@@ -111,7 +111,7 @@ The hooks record each member's address. For one that `status` shows without an i
 
 - **Steer with posts, never with `SendMessage`.** What you say outside the board is in no export and no successor's brief. `SendMessage` is only for a relay notice: send the exact message it gives to the address it names.
 - **A file request** from a writer: `grant` with `paths` and `re`.
-- **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. What it left uncovered stays open until you settle each item, by `options`: `assign=1,2:<member>` (then brief that member) or `accept=3:<reason>`.
+- **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. What it left uncovered stays open until you settle each item, by `options`: `assign=1,2:<member>` (then brief that member, with the report's number in `re`) or `accept=3:<reason>`.
 - **A failed check with no single owner, or a disputed finding**: the ruling is yours. Assign the fix, or rule and tell both sides.
 - **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, start it, and retire it with `killed=1` once it has answered.
 - **An unreachable member**: `retry` once. If it is listed again, replace it.

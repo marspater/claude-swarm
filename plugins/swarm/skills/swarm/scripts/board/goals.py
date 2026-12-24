@@ -94,11 +94,11 @@ def in_short(texts: list[str]) -> str:
 
 def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> bool:
     """Whether a part REPORT left out is with another member that has not reported since it was briefed on it: a report
-    counts once a post after the assignment briefs that member, by its `brief` field. One sent before that is on its
-    earlier work, whatever else it was written meanwhile."""
+    counts once a post after the assignment briefs that member and cites REPORT, by its `brief` and `re` fields. One
+    sent before that is on other work, whatever else the member was briefed on meanwhile."""
     def is_awaited(item: dict[str, Any]) -> bool:
         holder = successor(str(item.get("to")), members)
-        told = next((post["seq"] for post in posts if post["seq"] > (item.get("at") or 0)
+        told = next((post["seq"] for post in posts if post["seq"] > (item.get("at") or 0) and report["seq"] in post.get("re", [])
                      and any(successor(name, members) == holder for name in briefed(post))), None)
         return told is None or not any(
             post["agent"] == holder and post.get("kind") in ("ready", "finding") and post["seq"] > told for post in posts)
