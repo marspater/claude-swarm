@@ -203,12 +203,15 @@ test('the pane opens on what waits for the person, and its Goals tab lists each 
   expect(await text()).toContain('No goals were registered')
   expect(await text()).toContain('the export wiring')
 
-  // What the verifier passed without reading is on its verdict; one that read everything has nothing to say.
+  // What the verifier could not vouch for is on its verdict; one that covered everything has nothing to say.
   await run.next(() => {
-    for (const unread of [[], ['Tests/ExportTests.swift']]) run.list.push({ agent: 'verifier', to: ['coordinator'], text: 'the pass', outcome: 'pass', candidate: 'c1', ask: false, unread })
+    for (const listed of [{ unread: [], unguarded: [] }, { unread: ['Tests/ExportTests.swift'], unguarded: ['the retry'] }]) {
+      run.list.push({ agent: 'verifier', to: ['coordinator'], text: 'the pass', outcome: 'pass', candidate: 'c1', ask: false, ...listed })
+    }
   })
   await pane.press({ key: 'tab-board' })
-  expect((await pane.findAll({ type: 'Text', text: /^Not read by the verifier/ })).map(line => line.text)).toEqual(['Not read by the verifier: Tests/ExportTests.swift'])
+  expect((await pane.findAll({ type: 'Text', text: /^(?:Not read by the verifier|No test confirmed)/ })).map(line => line.text))
+    .toEqual(['Not read by the verifier: Tests/ExportTests.swift', 'No test confirmed to guard: the retry'])
 })
 
 test('the leader registers the goals and asks how they stand, before an agent coordinates the run and after', async ($, on) => {

@@ -4597,11 +4597,11 @@ test('the run line names each state of a run from its fields, and counts goals, 
   ] as const) expect([fields, line(fields)]).toEqual([fields, text])
 })
 
-test('an approval and a landing name what they settle, what they do not, and what the pass left unread', () => {
-  const posts = [{ seq: 3, agent: 'v', to: [], outcome: 'pass', candidate: 'c1', unread: ['b.py', 'c.py'] }]
+test('an approval and a landing name what they settle, what they do not, and what the pass could not vouch for', () => {
+  const posts = [{ seq: 3, agent: 'v', to: [], outcome: 'pass', candidate: 'c1', unread: ['b.py', 'c.py'], unguarded: ['the retry'] }]
   // Cast: a wait reads only these fields of a snapshot.
   const details = (fields: object): string[] => userWaits({ dir: '/r', members: [], posts, ...fields } as unknown as Swarm).map(wait => wait.detail)
-  expect(details({ readyToAccept: 'c1', policy: { accept: 'user' } })).toEqual(['Candidate c1. Not read by the verifier: b.py; c.py'])
+  expect(details({ readyToAccept: 'c1', policy: { accept: 'user' } })).toEqual(['Candidate c1. Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
   expect(details({ readyToAccept: 'c2', policy: { accept: 'user' } })).toEqual(['Candidate c2'])
   // Before the landing no goal is done yet: an approval counts what the candidate verified, a landing what is in the project.
   const goals = { registered: true, items: [{ label: 'Dates parse', state: 'verified' }, { label: 'Pushed', state: 'todo' }] }
@@ -4610,7 +4610,7 @@ test('an approval and a landing name what they settle, what they do not, and wha
   // A run may hold twenty goals: a notice names three and counts the rest.
   const many = { registered: true, items: ['A', 'B', 'C', 'D', 'E'].map(label => ({ label, state: 'verified' })) }
   expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals: many })).toEqual(['0 of 5 goals done. Not done: A, B, C and 2 more'])
-  expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' } })).toEqual(['Not read by the verifier: b.py; c.py'])
+  expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' } })).toEqual(['Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
 })
 
 test('the snapshot carries the words of a pause somebody made, what refused a coordinator\'s start and a candidate about to land', () => {

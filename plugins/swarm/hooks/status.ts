@@ -1,6 +1,6 @@
 // Where a run stands, in the person's words: one source for the status line under the prompt, the band's badge, the
 // pane's header and the notices. Pure, and read off the snapshot's fields alone: nothing here costs a model step.
-import type { GoalState, Goals, ReturnReason, Swarm } from '../types'
+import type { GoalState, Goals, Post, ReturnReason, Swarm } from '../types'
 import { COORDINATOR, LEAD, isTeamWorking, openAsks } from './lease'
 import { acceptPolicy, ageOf, isChecking, isGating, tokensUsed } from './roster'
 import { clip, compact, counted } from './text'
@@ -28,7 +28,7 @@ const SECONDS_PER_MINUTE = 60
 const COMMIT_SHOWN = 7
 const COMMAND_SHOWN = 40
 const REASON_SHOWN = 80
-const UNREAD_SHOWN = 160
+const COVERAGE_SHOWN = 160
 // How many goals a notice names of those left over: the Goals tab has them all.
 const GOALS_NAMED = 3
 const PERCENT = 100
@@ -91,10 +91,15 @@ function tally(goals: Goals | undefined, reached: ReadonlySet<GoalState>, word: 
   return [goalText(goals, reached, word), left.length ? `Not ${word}: ${left.slice(0, GOALS_NAMED).join(', ')}${more}` : ''].filter(Boolean).join('. ')
 }
 
-/** What the pass of CANDIDATE left unread, by its verdict's own field, for whoever decides on that work; '' for nothing. */
-function unreadText(posts: Swarm['posts'], candidate: string | null | undefined): string {
-  const unread = posts.findLast(post => post.outcome === 'pass' && post.candidate === candidate)?.unread
-  return unread?.length ? clip(`Not read by the verifier: ${unread.join('; ')}`, UNREAD_SHOWN) : ''
+/** What VERDICT says its verifier could not vouch for, a line for each field that lists something. */
+export const coverageLines = (verdict: Pick<Post, 'unread' | 'unguarded'>): readonly string[] => [
+  ...(verdict.unread?.length ? [`Not read by the verifier: ${verdict.unread.join('; ')}`] : []),
+  ...(verdict.unguarded?.length ? [`No test confirmed to guard: ${verdict.unguarded.join('; ')}`] : []),
+]
+/** `coverageLines` of the pass of CANDIDATE, for whoever decides on that work; '' for nothing. */
+function coverageText(posts: Swarm['posts'], candidate: string | null | undefined): string {
+  const pass = posts.findLast(post => post.outcome === 'pass' && post.candidate === candidate)
+  return pass ? coverageLines(pass).map(line => clip(line, COVERAGE_SHOWN)).join('. ') : ''
 }
 
 /** What waits on the person in SHOWN, the first thing to do first; none in a closed run. */
@@ -111,11 +116,11 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
     // A boundary Swarm compacts at moves on by itself.
     ...(paused && !(shown.pauseCause === 'boundary' && shown.policy?.milestone_compact === 'on')
       ? [{ ...paused, key: `${PAUSE_KEY}${shown.pauseCause ?? 'other'}:${shown.milestoneBoundary?.accepted ?? ''}`, seq: 0, detail: shown.pauseReason ?? '' }] : []),
-    ...(isAccept ? [{ kind: 'accept' as const, key: `accept:${shown.readyToAccept}`, seq: 0, detail: [`Candidate ${shown.readyToAccept}`, tally(shown.goals, VERIFIED, 'verified'), unreadText(shown.posts, shown.readyToAccept)].filter(Boolean).join('. '), what: 'the work is verified and waits for approval', step: '/swarm-approve accept' }] : []),
+    ...(isAccept ? [{ kind: 'accept' as const, key: `accept:${shown.readyToAccept}`, seq: 0, detail: [`Candidate ${shown.readyToAccept}`, tally(shown.goals, VERIFIED, 'verified'), coverageText(shown.posts, shown.readyToAccept)].filter(Boolean).join('. '), what: 'the work is verified and waits for approval', step: '/swarm-approve accept' }] : []),
     ...(standing?.kind === 'returned' ? [{ kind: 'returned' as const, key: `returned:${shown.lead?.former ?? 0}:${standing.why}`, seq: 0,
       what: RETURNED_WHAT[standing.why], detail: shown.lead?.refusal ? `What refused the start: ${shown.lead.refusal}` : '', step: 'ask in the chat for a new coordinator' }] : []),
     ...(isClose ? [{ kind: 'close' as const, key: `close:${landed.candidate}`, seq: 0,
-      what: `the work landed${landed.commit ? ` as ${landed.commit.slice(0, COMMIT_SHOWN)}` : ''}`, detail: [tally(shown.goals, SETTLED, 'done'), unreadText(shown.posts, landed.candidate)].filter(Boolean).join('. '), step: '/swarm-approve close, or ask for more' }] : []),
+      what: `the work landed${landed.commit ? ` as ${landed.commit.slice(0, COMMIT_SHOWN)}` : ''}`, detail: [tally(shown.goals, SETTLED, 'done'), coverageText(shown.posts, landed.candidate)].filter(Boolean).join('. '), step: '/swarm-approve close, or ask for more' }] : []),
     ...(shown.lead ? openAsks(shown.posts).map(post => ({ kind: 'question' as const, key: `question:${post.seq}`, seq: post.seq,
       what: `@${post.agent} asks a question (#${post.seq})`, detail: '', step: 'answer in the chat' })) : []),
   ]

@@ -11663,11 +11663,11 @@ class TaskGoals(unittest.TestCase):
         run(d, "ready", "wb", stdin="done b")
         cand = self._pass(d)
         assert self._goals(d) == {"parser": ("verified", 3), "both": ("verified", 3), "push": ("todo", 0)}
-        # A pass that names what its verifier did not read says so beside each goal it settles.
+        # A pass that names what its verifier could not vouch for says so beside each goal it settles.
         with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
             said = f.read()
-        write(os.path.join(d, "board.jsonl"), said.replace('"outcome": "pass"', '"unread": ["b.py"], "outcome": "pass"'))
-        assert "the verifier did not read: b.py" in run(d, "goals")
+        write(os.path.join(d, "board.jsonl"), said.replace('"outcome": "pass"', '"unread": ["b.py", "c.py"], "unguarded": ["the retry"], "outcome": "pass"'))
+        assert "the verifier did not read: b.py, c.py; no test was confirmed to guard: the retry" in run(d, "goals")
         write(os.path.join(d, "board.jsonl"), said)
         assert json.loads(run(d, "attention", "--json"))["landed"] is None
         verified(d, self.project, "accept", cand)  # shared: accepted, and still uncommitted

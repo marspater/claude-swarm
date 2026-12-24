@@ -22,6 +22,8 @@ RECORDS = ("done", "open")  # what a command records of a goal, so no goal's own
 STEPS = ("todo", "work", "reported", "verified", "landed", "done")
 SETTLED = ("landed", "done")
 CLOSED_WHY = "the run closed before this was finished"
+# What a pass says its verifier could not vouch for, by the verdict's own field.
+CAVEATS = {"unread": "the verifier did not read", "unguarded": "no test was confirmed to guard"}
 
 
 def goals_of(state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -132,8 +134,10 @@ class Board:
                        for name, value in (inputs if isinstance(inputs, dict) else {}).items()}
         passes = [post["seq"] for post in posts if post.get("candidate") == candidate.get("candidate") and verdict_word(post) == "VERIFIED"]
         self.passed = passes[-1] if passes and candidate.get("verified_by") and holds else 0
-        unread = next((post.get("unread") for post in posts if post["seq"] == self.passed), None)
-        self.unread = "the verifier did not read: " + "; ".join(map(str, unread)) if isinstance(unread, list) and unread else ""
+        verdict = next((post for post in posts if post["seq"] == self.passed), {})
+        listed = {words: verdict.get(field) for field, words in CAVEATS.items()}
+        self.caveat = "; ".join("%s: %s" % (words, ", ".join(map(str, some))) for words, some in listed.items()
+                                if isinstance(some, list) and some)
 
     def piece(self, name: str) -> tuple[str, int, str]:
         """(step or "open", the post that shows it, why it is left open) for owner NAME."""
@@ -158,9 +162,9 @@ class Board:
         in_candidate = self.inputs.get(name) == report["seq"]
         if member.get("last_landed_seq") == report["seq"]:
             # A later candidate still holds this READY; only an accepted one can owe the commit that puts it in the project.
-            return ("verified" if in_candidate and self.is_owed else "landed"), (self.passed if in_candidate else 0) or seq, self.unread if in_candidate else ""
+            return ("verified" if in_candidate and self.is_owed else "landed"), (self.passed if in_candidate else 0) or seq, self.caveat if in_candidate else ""
         if in_candidate and self.passed:
-            return "verified", self.passed, self.unread
+            return "verified", self.passed, self.caveat
         return "reported", seq, ""
 
     def standing(self, owners: list[str], record: Any) -> tuple[str, int, str]:

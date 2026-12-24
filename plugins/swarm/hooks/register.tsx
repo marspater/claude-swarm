@@ -19,7 +19,7 @@ import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcas
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView, RunLine, WaitBanner, budgetShares } from './goals'
-import { PAUSE_KEY, bandLine, goalCount, noticeOf, runLine, runPhase, userWaits } from './status'
+import { PAUSE_KEY, bandLine, coverageLines, goalCount, noticeOf, runLine, runPhase, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -8692,7 +8692,7 @@ export const register: Register = on => {
                   {isOpen && kind?.covered && (
                     <Text size="caption" color="warning">{`Partial pass of ${kind.covered.map(name => `@${name}`).join(', ') || 'some workers'}: their pieces only, not the run's pass.`}</Text>
                   )}
-                  {Boolean(post.unread?.length) && <Text size="caption" color="warning" wrap="wrap">{`Not read by the verifier: ${post.unread?.join('; ')}`}</Text>}
+                  {coverageLines(post).map(line => <Text key={line} size="caption" color="warning" wrap="wrap">{line}</Text>)}
                   {postText !== '' && (
                     <Box flexShrink={1} minWidth={0}>
                       <Markdown text={formatMarkdown(postText)} />
