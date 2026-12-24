@@ -132,13 +132,13 @@ from .posts import (
 )
 from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, INHERITED, INIT_ONLY_POLICY,
-    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, TOKEN_POLICY, accept_policy,
+    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors,
     has_pending_milestones, held_refusal, hold_milestones, is_protected, keeps_accepted_milestone, kind_of,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
-    next_milestone_context, next_name, off_claims, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
-    roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
+    next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
+    reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
 from .store import load, save
@@ -2169,6 +2169,8 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            if previous.get("id") and writes({**previous, "killed": None}) and not writes({**member, "killed": None}):
+                member["wrote"] = "1"  # it reads from now on, and what it wrote before stays its own
             why = tie_refusal(state, member) if {"goals", "role"} & changes.keys() else None
             if why:
                 sys.exit(why)
@@ -2274,6 +2276,11 @@ def main(argv):
             save(d, state)
             if created and (short := outgrown(state)):
                 print("note: " + short)
+            if {"paths", "writes", "profile"} & changes.keys() and claims(member) and only_reads(member) and not member.get("killed"):
+                tokens = reading_size(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(member))
+                print("@%s has about %dk tokens to read in its paths=%s" % (name, round(tokens / 1000), (
+                    ". One member reads about %dk and still has room to report: split the scope, or tell the user what will be left out"
+                    % (SCOPE_TOKENS // 1000)) if tokens > SCOPE_TOKENS else ""))
             if changes.get("killed"):
                 run_plan(COORDINATOR)  # so may a retirement, of the last worker that was not ready
 

@@ -3918,7 +3918,12 @@ test('hardening: transitive predecessor chain, overlapping paths, spawnIsolation
     'a-3': { role: 'worker', last_read_seq: 1 },
     x: { role: 'worker', id: 'x-old', killed: '1', paths: 'src/api', last_read_seq: 1 },
     y: { role: 'worker', paths: 'src/api/routes.ts', last_read_seq: 1 },
-    wt: { role: 'worker', last_read_seq: 1 },
+    wt: { role: 'worker', paths: 'src/read', last_read_seq: 1 },
+    // What a reader's paths= name is what it reads: it held no file, and one that starts takes none.
+    'r-old': { role: 'worker', writes: '0', id: 'r-old', killed: '1', paths: 'src/read', last_read_seq: 1 },
+    reader: { role: 'worker', writes: '0', paths: 'src/api', last_read_seq: 1 },
+    'was-writer': { role: 'worker', writes: '0', wrote: '1', id: 'x-old', killed: '1', paths: 'src/turned', last_read_seq: 1 },
+    late: { role: 'worker', paths: 'src/turned', last_read_seq: 1 },
     exact: { role: 'worker', model: 'claude-opus-4-6', last_read_seq: 1 },
   })
   const { answer, board } = owning(on, {
@@ -3929,7 +3934,7 @@ test('hardening: transitive predecessor chain, overlapping paths, spawnIsolation
     if (e.argv.includes('started')) startedCalls.push([...e.argv.slice(4)])
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [agent('a-old', 'a', 'waiting'), agent('x-old', 'x')] as never }))
+  on('agent.list', () => ({ value: [agent('a-old', 'a', 'waiting'), agent('x-old', 'x'), agent('r-old', 'r-old')] as never }))
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'wt-1' }))
   let wtSpawn: Awaited<ReturnType<typeof $.agent.spawn>> | undefined
   on('tool.call', async (_, e) => {
@@ -3958,6 +3963,13 @@ test('hardening: transitive predecessor chain, overlapping paths, spawnIsolation
     provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
   })
   expect(pathDeny.deny).toContain('@x, which previously owned overlapping paths, is still running as agent x-old')
+
+  const startOf = (name: string) => $.agent.spawn({
+    tool_use_id: `t-${name}`, prompt: 'Use the board.', description: `@${name}: go`, subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect((await startOf('reader')).deny ?? '').not.toContain('previously owned overlapping paths')
+  expect((await startOf('late')).deny).toContain('@was-writer, which previously owned overlapping paths')
 
   // Exact model guidance does not tell coordinator to pass exact ID.
   const modelDeny = await $.agent.spawn({

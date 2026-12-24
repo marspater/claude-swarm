@@ -1,6 +1,6 @@
 // The Swarm pane and its session hooks. board.py owns the board files.
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult } from 'claude-code'
+import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DE
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -4860,6 +4860,25 @@ const advisorTaken = new Map<string, ReturnType<typeof advisorSpent>>()
  * on now is not the only one that cannot be billed apart, and a member resumed on another model keeps the earlier one.
  */
 const advisorOwnModels = new Map<string, Set<string>>()
+/** What each agent's own steps spent, by the model that answered: the host's per-agent total less this is its advisor's. */
+const ownSteps = new Map<string, Map<string, Spent>>()
+// The agents these hooks saw start, and those with a step whose usage they did not see: only the first without the
+// second have steps that add up to all of their own.
+const startsSeen = new Set<string>()
+const stepsMissed = new Set<string>()
+/** Adds one step's usage to its agent's own; a step that gave none leaves the sum short for good. */
+function noteOwnStep(agentId: string, usage: (Spent & { readonly model?: string }) | null | undefined): void {
+  if (!usage?.model) {
+    stepsMissed.add(agentId)
+    return
+  }
+  const byModel = ownSteps.get(agentId) ?? new Map<string, Spent>()
+  byModel.set(usage.model, addSpent(byModel.get(usage.model), usage))
+  ownSteps.set(agentId, byModel)
+}
+/** The agent's own spending by model, or undefined where it is not known whole. */
+const ownSpentOf = (agentId: string): ReadonlyMap<string, Spent> | undefined =>
+  startsSeen.has(agentId) && !stepsMissed.has(agentId) ? ownSteps.get(agentId) : undefined
 function noteOwnModel(agentId: string, model: string): Set<string> {
   const seen = advisorOwnModels.get(agentId) ?? new Set<string>()
   if (model) seen.add(model)
@@ -4895,13 +4914,16 @@ async function advised(
   const member = memberOfAgent(agentId)?.[0] ?? agentId
   // The agent's own usage, one entry per model (`AgentInfo.usage` from host 2.1.334 on; the declarations this plugin is
   // type-checked against are older, hence the cast). An advisor on the member's own model id adds to the member's own
-  // entry, and a host with no `usage` gives none: no figure of the advisor's can be read, and its calls say so. Seen
+  // entry: its share is what the member's steps do not account for, known only where these hooks saw them all. Elsewhere,
+  // and on a host with no `usage`, no figure of the advisor's can be read, and its calls say so. Seen
   // live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why.
   const agent = agents.find(one => one.id === agentId)
   const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
   // Why the advisor's tokens could not be charged apart, so the export prints it rather than implying the host failed.
   const own = noteOwnModel(agentId, ownModel)
-  const gap = advisorGap(model, own, perModel !== undefined)
+  // Read after the host's total, so a step that ended meanwhile is taken off rather than charged as the advisor's.
+  const ownSpent = ownSpentOf(agentId)
+  const gap = advisorGap(model, own, perModel !== undefined, ownSpent !== undefined)
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
       member, model,
@@ -4926,7 +4948,7 @@ async function advised(
     if (expectedEpoch !== sessionEpoch || isEnding) return
     advisorTaken.set(agentId, { input_tokens: row?.[1] ?? 0, cache_creation_input_tokens: row?.[2] ?? 0, cache_read_input_tokens: row?.[3] ?? 0, output_tokens: row?.[4] ?? 0, model: '' })
   }
-  const spent = advisorSpent(perModel, families, own, familyOf)
+  const spent = advisorSpent(perModel, families, own, familyOf, ownSpent)
   const owed = owedOf(spent, advisorTaken.get(agentId))
   if (owed.amount <= 0) return
   const taken = await account($, turnId, `${turnId}:${index}:advisor`, agentId, owed.amount, owner, expectedEpoch, owed.detail, spent.model, 'advisor', [...families].filter(family => Object.hasOwn(LATEST, family)))
@@ -6273,6 +6295,9 @@ export const register: Register = on => {
     advisorUsers.clear()
     advisorTaken.clear()
     advisorOwnModels.clear()
+    ownSteps.clear()
+    startsSeen.clear()
+    stepsMissed.clear()
     agentModels.clear()
     pathsLogged.clear()
     isFrosted = false  // the look is the session's: the next one's scene is heard of as it is drawn
@@ -7157,10 +7182,11 @@ export const register: Register = on => {
           return { deny: `@${prevName}, which @${named} replaces, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
         }
       }
-      const memberPaths = parsePaths(member.paths)
+      // The paths= of a member that only reads are no claim: it neither waits for a retired writer nor holds one back.
+      const memberPaths = holdsClaim(member) ? parsePaths(member.paths) : []
       if (memberPaths.length > 0) {
         for (const [killedName, entry] of Object.entries(state.members)) {
-          if (!entry.killed || !entry.id || visited.has(killedName)) continue
+          if (!entry.killed || !entry.id || visited.has(killedName) || !(entry.wrote === '1' || holdsClaim({ ...entry, killed: undefined }))) continue
           if (!pathsOverlap(memberPaths, parsePaths(entry.paths))) continue
           const before = findAgent(liveAgents, entry.id)
           if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
@@ -7295,6 +7321,7 @@ export const register: Register = on => {
           strangers.delete(started.agentId)
           if (started.teammateId) strangers.delete(started.teammateId)
           agentRuns.set(started.agentId, owned)
+          startsSeen.add(started.agentId)
           if (started.model) agentModels.set(started.agentId, started.model)
           rosterMiss = undefined
           if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
@@ -7411,10 +7438,19 @@ export const register: Register = on => {
     }
     // This step's usage counts the reads made before it, not one it makes while it still streams.
     const readsBefore = readsBy.get(e.agentId ?? '') ?? 0
-    const response = yield* next(e)
+    let isAnswered = false
+    let response: TurnStepResult
+    try {
+      response = yield* next(e)
+      isAnswered = true
+    } finally {
+      // A step cut off is in the host's total and in no usage these hooks see.
+      if (!isAnswered && e.agentId !== undefined) stepsMissed.add(e.agentId)
+    }
     try {
       if (sEpoch !== sessionEpoch || isEnding) return response
       const spent = response.usage
+      if (e.agentId !== undefined) noteOwnStep(e.agentId, spent)
       const now = await $.clock.now()
       if (sEpoch !== sessionEpoch || isEnding) return response
       const consults = (response.serverToolUses ?? []).filter(use => use.name === 'advisor')
@@ -7716,6 +7752,9 @@ export const register: Register = on => {
     advisorUsers.clear()
     advisorTaken.clear()
     advisorOwnModels.clear()
+    ownSteps.clear()
+    startsSeen.clear()
+    stepsMissed.clear()
     agentModels.clear()
     pathsLogged.clear()
     isFrosted = false  // the look is the session's: the next one's scene is heard of as it is drawn

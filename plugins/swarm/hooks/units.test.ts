@@ -2101,6 +2101,9 @@ test('an advisor call\'s reason is the same-model one whenever the id is one the
   // the figure can be read: another known id with usage reported is charged, and says nothing of the kind
   expect(advisorGap('claude-fable-5-2', new Set(['claude-sonnet-5-6']), true)).toBeUndefined()
   expect(advisorGap('', new Set(), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  // nor on the member's own model, once all the member's own steps are known to take off the total
+  expect(advisorGap('claude-opus-5-6', opus, true, true)).toBeUndefined()
+  expect(advisorGap('claude-opus-5-6', opus, false, true)).toEqual({ reason: 'same model as the member', noFigure: false })
 })
 
 // Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family
@@ -2116,6 +2119,10 @@ test('advisor spend skips every id the member ran on, not only the one it runs o
   // the current id alone would have billed the member's earlier 900 as the advisor's
   expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(940)
   expect(advisorSpent(usage, 'sonnet', own, familyOf).input_tokens).toBe(0)
+  // with the member's own steps known, what they do not account for is the advisor's, and never less than nothing
+  const steps = new Map([['claude-opus-5-6', { input_tokens: 300, output_tokens: 7, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }]])
+  expect(advisorSpent(usage, 'opus', own, familyOf, steps)).toMatchObject({ input_tokens: 640, output_tokens: 0 })
+  expect(advisorSpent(usage, 'sonnet', own, familyOf, steps).input_tokens).toBe(0)
 })
 
 test('a not-started bee keeps its pips and its antenna inside the icon at the peak of its motion', () => {

@@ -219,7 +219,8 @@ def refusal_lines(log, cell):
 
 
 # Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
-# and the host keys usage by model id, so the two share one entry and no figure of the advisor's can be told apart.
+# and the host keys usage by model id, so the two share one entry, which only hooks that saw every step of the member
+# can take apart: these did not (a reload, a restart, a step cut off).
 # `host`: the host reported no per-agent usage at all. `advisor` and `member`: one side's model id was unknown, so no
 # entry could be read for it.
 ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL, ADVISOR_MEMBER = "own", "host", "advisor", "member"

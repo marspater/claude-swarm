@@ -1,9 +1,12 @@
 """The members and what the roster says of them: policy, profiles, paths, dependencies, milestones, assignments."""
 import contextlib
+import itertools
 import json
 import os
 import re
+import stat
 import sys
+from typing import Iterator
 
 from common import path_covers
 
@@ -427,8 +430,42 @@ def writes(entry):
 
 
 def may_have_written(member: dict) -> bool:
-    """Whether MEMBER, retired since or not, may have written files: anyone but a member that only reads."""
-    return bool(claims(member)) or writes({**member, "killed": None})
+    """Whether MEMBER, retired since or not, may have written files: anyone but a member that only reads and always did
+    (`wrote`). The paths= of one that only reads are what it reads."""
+    return member.get("wrote") == "1" or writes({**member, "killed": None}) or (bool(claims(member)) and not only_reads(member))
+
+
+def only_reads(member: dict) -> bool:
+    """Whether MEMBER is a worker registered to read: a specialist, or writes=0."""
+    return member.get("role") == "worker" and (member.get("writes") == "0" or kind_of(member) in READ_ONLY)
+
+
+SCOPE_FILES = 20_000  # the most files `reading_size` counts
+SCOPE_BYTES_PER_TOKEN = 2.0  # hooks/roster.ts BYTES_PER_TOKEN
+SCOPE_TOKENS = 60_000  # what one member reads in full and still has room to trace and report
+
+
+def files_below(top: str) -> "Iterator[str]":
+    """The files in folder TOP and below it, or TOP itself when it is one, with every hidden name left out."""
+    if not os.path.isdir(top):
+        yield top
+    for folder, folders, files in os.walk(top):  # follows no link
+        folders[:] = [name for name in folders if not name.startswith(".")]
+        yield from (os.path.join(folder, name) for name in files if not name.startswith("."))
+
+
+def reading_size(home: str, paths: "list[str]") -> int:
+    """The tokens of the regular files PATHS name below the project HOME, each counted once and no link followed."""
+    root = os.path.realpath(home)
+    tops = [os.path.join(root, path) for path in paths]
+    # A link on the way may lead out of the project.
+    inside = (name for top in tops if os.path.realpath(top) == os.path.normpath(top) for name in files_below(top))
+    sizes = {}
+    for name in itertools.islice(inside, SCOPE_FILES):
+        with contextlib.suppress(OSError):  # gone since it was listed, or never there
+            status = os.lstat(name)
+            sizes[name] = status.st_size if stat.S_ISREG(status.st_mode) else 0
+    return int(sum(sizes.values()) / SCOPE_BYTES_PER_TOKEN)
 
 
 def off_claims(name, member, members, files):

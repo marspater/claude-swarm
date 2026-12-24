@@ -2940,18 +2940,20 @@ for (const works of [true, false]) test(`a compaction the session's own call can
 
 /** Member @parser (agent a1) of a run whose host names ADVISOR as the advisor's model and reports USAGE for the member:
  *  `step` runs one of its model steps, on `now.model`, with an advisor call in it while `now.consulted`. */
-const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[]) => {
+const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[], member: Readonly<Record<string, unknown>> = { id: 'a1' }) => {
+  const parser: Record<string, unknown> = { ...member }
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }),
     roster: () => JSON.stringify({
       title: 'Demo swarm', usage: { tokens: {} },
-      members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
+      members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', ...parser, last_read_seq: 1 } },
     }),
   })
   const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use' }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
   on('process.run', (_, e) => {
+    if (e.argv[3] === 'started') parser.id = e.argv[5]
     if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
     if (e.argv[3] !== 'account') return answer(board(e))
     details.push(String(e.argv[7]))
@@ -3008,6 +3010,29 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   now.advisor = 'sonnet'
   await step(2)
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
+})
+
+test('an advisor on the member\'s own model is charged what the member\'s steps leave of the host\'s total, once these hooks saw them all', async ($, on) => {
+  const total = spent('claude-opus-5-6', 4)
+  const { now, advisorLines, details, clock, step } = consulting($, on, [total], {})
+  on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
+  await settle(clock, $)
+  expect((await $.agent.spawn({
+    tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })).deny).toBeUndefined()
+  await step(0)
+  now.consulted = true
+  total.input_tokens = 708
+  await step(1)
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1 }])
+  const charges = () => details.filter(one => one.startsWith('advisor:'))
+  expect(charges()).toEqual(['advisor:700,0,0,0'])
+  // the member's next step is its own, and is not charged as the advisor's
+  now.consulted = false
+  total.input_tokens = 712
+  await step(2)
+  expect(charges()).toEqual(['advisor:700,0,0,0'])
 })
 
 test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {

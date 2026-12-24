@@ -545,7 +545,7 @@ export const isWindingDown = (used: number, budget: number) => budget > 0 && use
 
 // What a model step reports it spent, and what that is charged against a budget as it is billed: fresh tokens whole,
 // cached reads at a tenth.
-type Spent = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number }
+export type Spent = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number }
 const weigh = (spent: Spent | undefined) => spent === undefined ? 0
   : (spent.input_tokens || 0) + (spent.cache_creation_input_tokens || 0) + (spent.output_tokens || 0) + Math.round((spent.cache_read_input_tokens || 0) * 0.1)
 // `sum` is what the steps reported, `charged` what the board took, and `endCharged` its share of that under END reports.
@@ -567,15 +567,20 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
  * has run on is skipped, not only the one it runs on now: a member resumed on another model still has the earlier
  * entry, and charging it as the advisor's would bill its own tokens twice.
  * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
+ * With OWN_SPENT, all the member's own steps spent by model, an entry both share is the advisor's less that.
+ * shortcut: the host's total also holds the member's compactions and retries on that model, which count as the advisor's
+ * here; split them if a member is ever seen to compact.
  */
-export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string): Spent & { model: string } {
+export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string, ownSpent?: ReadonlyMap<string, Spent>): Spent & { model: string } {
   const total = { ...none(), model: '' }
   const families = typeof advisorFamily === 'string' ? new Set([advisorFamily]) : advisorFamily
   const own = typeof ownModels === 'string' ? (ownModels === '' ? new Set<string>() : new Set([ownModels])) : ownModels
   for (const entry of usage ?? []) {
     const family = familyOf(entry.model)
-    if (!family || !families.has(family) || own.has(entry.model)) continue
-    for (const kind of KINDS) total[kind] += positive(entry[kind])
+    if (!family || !families.has(family)) continue
+    const mine = own.has(entry.model) ? ownSpent?.get(entry.model) : none()
+    if (!mine) continue
+    for (const kind of KINDS) total[kind] += Math.max(0, positive(entry[kind]) - mine[kind])
     total.model = entry.model
   }
   return total
@@ -584,14 +589,20 @@ export function advisorSpent(usage: readonly (Partial<Spent> & { model: string }
  * Why an advisor call carries no charge of its own, and whether the export counts it as a call the host gave no figure
  * for, or undefined where the figure could be told apart. The same model id on both sides answers the question on its
  * own: the host holds one usage entry for both and no upgrade can split it, whether or not it reported the usage this
- * time. Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
+ * time. Only the member's own steps can, where all of them are known (IS_MEASURED). Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
  */
-export function advisorGap(model: string, ownModels: ReadonlySet<string>, hasUsage: boolean): { reason: string; noFigure: boolean } | undefined {
-  if (model !== '' && ownModels.has(model)) return { reason: 'same model as the member', noFigure: false }
+export function advisorGap(model: string, ownModels: ReadonlySet<string>, hasUsage: boolean, isMeasured = false): { reason: string; noFigure: boolean } | undefined {
+  if (model !== '' && ownModels.has(model)) return hasUsage && isMeasured ? undefined : { reason: 'same model as the member', noFigure: false }
   if (!hasUsage) return { reason: 'host reported none', noFigure: true }
   if (model === '') return { reason: 'advisor model unknown', noFigure: true }
   if (ownModels.size === 0) return { reason: 'member model unknown', noFigure: true }
   return undefined
+}
+/** A and B together. */
+export function addSpent(a: Spent | undefined, b: Partial<Spent>): Spent {
+  const sum = none()
+  for (const kind of KINDS) sum[kind] = (a?.[kind] ?? 0) + positive(b[kind])
+  return sum
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {
@@ -805,6 +816,8 @@ export type Roster = Record<
     group?: string
     profile?: string
     writes?: string
+    /** '1' for a member that wrote before it was set to read only. */
+    wrote?: string
     /** `1` for a consultant: it advises the coordinator and contributes nothing to the candidate. */
     consult?: string
     model?: string

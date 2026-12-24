@@ -4246,6 +4246,30 @@ class BoardRegressions(unittest.TestCase):
         assert saved(d)["members"]["v"]["reviews"] == "b2"
         run(d, "replace", "c", "c2", "reviews=b2", ok=False)  # checked on a replacement as on a member
 
+    def test_a_reader_is_told_the_size_of_what_it_is_to_read(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        os.makedirs(os.path.join(home, "core", ".cache"))
+        for name, size in (("core/a.c", 50_000), ("core/b.c", 100_000), ("core/.cache/o", 900_000), ("lone.c", 8_000)):
+            with open(os.path.join(home, name), "w") as f:
+                f.write("x" * size)
+        os.symlink(os.path.join(home, "core"), os.path.join(home, "linked"))
+        said = run(d, "member", "probe", "profile=investigator", "paths=core,core/a.c,linked,gone.c")
+        assert "@probe has about 75k tokens to read" in said and "One member reads about 60k" in said, said
+        small = run(d, "member", "note", "writes=0", "paths=lone.c")
+        assert "about 4k tokens" in small and "One member reads" not in small, small
+        assert "tokens to read" not in run(d, "member", "w", "paths=core")
+        # what a reader reads is no claim: a writer may own the same files
+        assert "tokens to read" not in run(d, "member", "note", "size=s")
+
+    def test_only_a_member_that_ever_wrote_may_have_written(self):
+        d = self.init_run()
+        enroll(d, "probe profile=investigator paths=src", "note writes=0 paths=src", "w paths=lib id=id-w", "new paths=doc", "v role=verifier paths=src")
+        run(d, "member", "w", "writes=0")
+        run(d, "member", "new", "writes=0")  # never started, so it wrote nothing
+        members = saved(d)["members"]
+        assert {name for name, member in members.items() if name != "coordinator" and board.may_have_written(member)} == {"w", "v"}, members
+
     def test_a_brief_says_what_each_writer_it_reaches_may_edit(self):
         d = self.init_run()
         enroll(d, "w paths=src/a.py,docs", "bare", "probe profile=investigator", "note writes=0 paths=lib", "v role=verifier")
