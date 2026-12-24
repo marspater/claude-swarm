@@ -485,7 +485,7 @@ const PDF_PAGES = /^(\d+)(?:-(\d+))?$/
 /** How many pages a PDF Read's `pages` asks for: the most one Read returns when it cannot be told. */
 function pdfPages(pages: unknown): number {
   if (pages === undefined) return PDF_PAGES_WHOLE
-  const asked = PDF_PAGES.exec(String(pages).trim())
+  const asked = typeof pages === 'string' ? PDF_PAGES.exec(pages.trim()) : null
   const count = asked ? Number(asked[2] ?? asked[1]) - Number(asked[1]) + 1 : PDF_PAGES_MAX
   return count >= 1 ? Math.min(count, PDF_PAGES_MAX) : PDF_PAGES_MAX
 }

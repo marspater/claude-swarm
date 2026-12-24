@@ -7133,7 +7133,7 @@ class EngineRegressions(unittest.TestCase):
         assert stale() == []
         run(d, "member", "v", "killed=1")
         assert stale() == [], stale()
-        assert board.verifier_gone(d, table(d)) is None
+        assert board.verifier_gone(table(d)) is None
         os.remove(os.path.join(d, ".stale-pass.json"))
         summary = exported(d)
         assert "no longer an active verifier" not in summary, summary

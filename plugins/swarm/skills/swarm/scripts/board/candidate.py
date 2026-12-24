@@ -533,7 +533,7 @@ def stale_pass(d, candidate, closed=False):
     if closed:
         return candidate.get("stale")
     import verify  # late: verify.py imports this module
-    if (retired := verifier_gone(d, candidate)):
+    if (retired := verifier_gone(candidate)):
         return retired
     try:
         verify.check_current(verify.Path(d), candidate)
@@ -542,7 +542,7 @@ def stale_pass(d, candidate, closed=False):
     return None
 
 
-def verifier_gone(d, candidate):
+def verifier_gone(candidate):
     """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
     only from a verifier active when it gave it (verify.pass_holds), so neither does anything that judges one here."""
     import verify  # late: verify.py imports this module
@@ -560,7 +560,7 @@ def recent_stale_pass(d, candidate, count):
     while the candidate, its attempt and the number of posts are the same, since it reads every source file.
     shortcut: an edit no post reports shows up to STALE_CHECK_S late here; `accept` and a VERIFIED post always check
     anew. Upgrade to a stat-based fingerprint if that delay is ever felt."""
-    if (retired := verifier_gone(d, candidate)):  # a retirement adds no post, so the kept answer would not see it
+    if (retired := verifier_gone(candidate)):  # a retirement adds no post, so the kept answer would not see it
         return retired
     key, path = [candidate.get("candidate"), candidate.get("attempt"), count], os.path.join(d, ".stale-pass.json")
     try:
