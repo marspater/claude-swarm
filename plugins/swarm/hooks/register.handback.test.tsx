@@ -155,7 +155,10 @@ test('spend guards: a read-only member past the context ceiling may only report,
     '/project/.swarm/tasks/linked.ts': '/project/src/linked.ts',
     '/data/runs/tasks/linked.ts': '/project/src/linked.ts',
   }
-  on('fs.stat', (_, e) => symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' })
+  on('fs.stat', (_, e) => {
+    if (e.path === '/project/src/a.ts') return { value: { size: 1, mtimeMs: 1 } as never }
+    return symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' }
+  })
   const { seen, answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['scout', 'builder'], text: '@scout @builder BRIEF' },
       ...(ready ? [{ agent: 'scout', to: ['coordinator'], text: ready, kind: 'ready' }] : []),
@@ -1001,6 +1004,83 @@ test('CR3-6: /swarm-kill compaction resets sawSwarmCommand so a later memory-sta
   await clock.advance(10)
   const memInit = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py /project/.swarm init "After kill"` })
   expect((memInit.context ?? []).some(c => c.includes('A run was made'))).toBe(true)
+})
+
+test('spend guards: a read that would take a member past its stop is refused before it runs, with the step\'s other reads counted', async ($, on) => {
+  const specialist = { role: 'worker', profile: 'investigator', writes: '0', last_read_seq: 1 }
+  const state = {
+    title: 'Sweep', policy: EVERY_WAKE,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      scout: { ...specialist, id: 'scout-1' },
+      racer: { ...specialist, id: 'racer-1' },
+      ver: { role: 'verifier', id: 'ver-1', last_read_seq: 1 },
+      builder: { role: 'worker', id: 'builder-1', paths: 'src', isolated: '0', last_read_seq: 1 },
+    },
+  }
+  // 125,000 bytes are 50k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
+  const sizes: Record<string, number | undefined> = {
+    '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/long.log': 90_000_000,
+    '/project/shot.png': 3_000_000, '/project/nosize.ts': undefined,
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['scout'], text: '@scout BRIEF' }),
+    roster: () => JSON.stringify(state),
+    read: path => path === '/project/long.log' ? `${'x'.repeat(39)}\n`.repeat(4 * 1024 * 1024 / 40) : path === '/project/a.ts' ? `${'x'.repeat(124)}\n`.repeat(1000) : undefined,
+  })
+  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], mtimeMs: 1 } as never } : { deny: 'unavailable' })
+  on('process.run', (_, e) => answer(board(e)))
+  idleHost(on, agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder'))
+  let held = 0
+  let during: (() => Promise<unknown>) | undefined
+  on('turn.step', async function* (_, e) {
+    await during?.()
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      usage: { model: 'm', input_tokens: 0, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: held } }
+  })
+  let index = 0
+  const step = async (agentId: string, holds: number) => {
+    held = holds
+    for await (const _ of $.turn.step({ turnId: agentId, index: index++, model: 'm', messageCount: 1, agentId })) { /* no chunks */ }
+  }
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const reads = async (agentId: string, ...calls: (readonly [file: string, slice?: { limit?: number; offset?: number; allow_large?: boolean }])[]) =>
+    (await Promise.all(calls.map(([file, slice]) => toolCall($, { tool: 'Read', file_path: `/project/${file}`, ...slice, agentId } as ToolInput)))).map(result => result.deny)
+  const refused = expect.stringContaining('This read does not fit, so nothing was read')
+  // a slice of it would be refused the same way, so none is advised
+  const unsized = expect.stringMatching(/^The size of this file could not be read, so nothing was read: (?!.*slice).*Check the path, or report with ready/)
+
+  const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
+    { name: 'the third of a batch crosses the stop', holds: 80_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
+    { name: 'the next step\'s usage takes the place of the sum', holds: 100_000, calls: [['a.ts'], ['b.ts']], expected: [undefined, undefined] },
+    { name: 'a huge file whole', holds: 30_000, calls: [['long.log']], expected: [refused] },
+    { name: 'a slice of it, near its head and past what the hooks read', holds: 30_000, calls: [['long.log', { limit: 200 }], ['long.log', { offset: 2_000_000, limit: 200 }]], expected: [undefined, undefined] },
+    { name: 'a slice too long to fit', holds: 30_000, calls: [['long.log', { limit: 50_000 }], ['long.log', { offset: 2_000_000, limit: 50_000 }]], expected: [refused, refused] },
+    { name: 'the lines asked for: 125 bytes each, 400 of them 20k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
+    { name: 'a limit that is no count reads the whole file', holds: 160_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
+    { name: 'an image counts by its own cap, not its bytes', holds: 190_000, calls: [['shot.png']], expected: [undefined] },
+    { name: 'an unreadable size near the stop', holds: 176_000, calls: [['gone.ts'], ['nosize.ts']], expected: [unsized, unsized] },
+    { name: 'an unreadable size far from it', holds: 100_000, calls: [['gone.ts'], ['nosize.ts']], expected: [undefined, undefined] },
+    { name: 'an unreadable size with the host\'s own cap lifted', holds: 30_000, calls: [['gone.ts', { allow_large: true }]], expected: [unsized] },
+    { name: 'a writer under no cap', agentId: 'builder-1', holds: 190_000, calls: [['a.ts'], ['long.log'], ['gone.ts']], expected: [undefined, undefined, undefined] },
+  ]
+  for (const { name, agentId = 'scout-1', holds, calls, expected } of rows) {
+    await step(agentId, holds)
+    expect([name, await reads(agentId, ...calls)]).toEqual([name, expected])
+  }
+
+  // what is refused says the figures and the way out, a verifier's its own
+  await step('scout-1', 120_000)
+  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 50k tokens to the 170k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
+  await step('ver-1', 290_000)
+  expect((await reads('ver-1', ['a.ts']))[0]).toMatch(/past your stop of 300k\. Read a slice with limit, or give your verdict/)
+  // a read the step makes while it still streams is no part of the usage it reports
+  during = () => reads('racer-1', ['a.ts'])
+  await step('racer-1', 110_000)
+  during = undefined
+  expect(await reads('racer-1', ['b.ts'])).toEqual([refused])
 })
 
 test('CR3-7: tailed board does not filter out unaddressed specialist with depends based on incomplete tail', async ($, on) => {
