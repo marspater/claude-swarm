@@ -12,6 +12,7 @@ from .candidate import (
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import project_is_repo
+from .goals import goals_view, landed_view
 from .handover import handover_path
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
@@ -213,6 +214,11 @@ def attention(state, posts, d=None):
                           owed.get("failed") or "the background step that waits for the verification lock ended before "
                           "the lock was free")})
     closed = bool(state.get("closed"))
+    is_accepted = isinstance(candidate, dict) and bool(candidate.get("accepted"))
+    # A project that is no Git work tree has no commit to wait for.
+    is_landed = is_accepted and bool(landed_commit(candidate) or not project_is_repo(d))
+    holds = not any(item["kind"] == "stale" for item in items) and not (closed and isinstance(candidate, dict) and candidate.get("stale"))
+    goals = goals_view(state, posts, ready, candidate, holds, is_landed)
     if closed:  # a finished run asks for nothing: what was left open is history
         items, asked = [], {}
     view = {name: {"type": kind_of(member), "model": model_of(member), "effort": effort_of(member),
@@ -316,6 +322,8 @@ def attention(state, posts, d=None):
               # close. `landed` is the candidate that landed: a shared checkout's commit writes no post that says so.
               "left_open": {"uncovered": leftovers, **pass_coverage(posts, last_cand),
                             "landed": last_cand if not closed and landed_commit(last_table) and not has_pending_milestones(state) else None},
+              # Where the task stands, for the person: each goal's state, and the work that is in the project.
+              "goals": goals, "landed": landed_view(state, posts, candidate, is_landed, has_pending_milestones(state)),
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.

@@ -2,7 +2,7 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, Goals, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
@@ -31,6 +31,7 @@ const CHECKS_WORKING: ReadonlySet<CheckState> = new Set(['queued', 'running'])
 const CHECK_WORDS = {
   queued: 'queued', running: 'running', green: 'passed', 'code-failure': 'failed', timeout: 'timed out', infrastructure: 'could not run',
 } as const satisfies Record<CheckState, string>
+const MS_PER_SECOND = 1000
 const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_HOUR = 3600
 const isCheckState = (value: unknown): value is CheckState => (CHECK_STATES as readonly unknown[]).includes(value)
@@ -50,7 +51,33 @@ export function checkOf(value: unknown): CandidateCheck | null {
     reason: cleanOrNull(value.reason),
     class: cleanOrNull(value.class),
     tries: seconds(value.tries) ?? 1,
+    ...stepOf(value.step),
   }
+}
+
+/** The running check's place, kept only when whole: a board that marks none leaves the field out. */
+function stepOf(value: unknown): Pick<CandidateCheck, 'step'> {
+  if (!isRecord(value) || typeof value.command !== 'string') return {}
+  const [index, count, started] = [seconds(value.index), seconds(value.count), seconds(value.started)]
+  return index && count && started ? { step: { index, count, started, command: clean(value.command) } } : {}
+}
+
+const GOAL_STATES = Object.freeze(['todo', 'work', 'reported', 'verified', 'landed', 'done', 'open'] as const satisfies readonly GoalState[])
+const isGoalState = (value: unknown): value is GoalState => (GOAL_STATES as readonly unknown[]).includes(value)
+
+/** `attention --json`'s `goals`, each kept only in its own shape; undefined when the board reports none. */
+export function goalsOf(value: unknown): Goals | undefined {
+  if (!isRecord(value) || !Array.isArray(value.items)) return undefined
+  const items = value.items.filter(isRecord).flatMap(goal => typeof goal.id === 'string' && typeof goal.label === 'string' && isGoalState(goal.state)
+    ? [{ id: clean(goal.id), label: clean(goal.label), state: goal.state, seq: seconds(goal.seq) ?? 0, why: cleanOrNull(goal.why) ?? '',
+         owners: Array.isArray(goal.owners) ? goal.owners.map(owner => clean(String(owner))) : [] }] : [])
+  return { registered: value.registered === true, items }
+}
+
+/** `attention --json`'s `landed`, or null while no accepted work is in the project. */
+export function landingOf(value: unknown): Landing | null {
+  if (!isRecord(value) || typeof value.candidate !== 'string') return null
+  return { candidate: clean(value.candidate), commit: cleanOrNull(value.commit), at: seconds(value.at), final: value.final === true }
 }
 
 export const DEFAULT_POLICY: Policy = {
@@ -397,7 +424,7 @@ export const isChecking = (swarm: Pick<Swarm, 'check' | 'isClosed'>): boolean =>
 export const isGating = (swarm: Pick<Swarm, 'gates' | 'isClosed'>): boolean =>
   !swarm.isClosed && (swarm.gates?.length ?? 0) > 0
 
-const ageOf = (elapsed: number): string => {
+export const ageOf = (elapsed: number): string => {
   const whole = Math.max(0, Math.floor(elapsed))
   if (whole < SECONDS_PER_MINUTE) return `${whole}s`
   if (whole < SECONDS_PER_HOUR) return `${Math.floor(whole / SECONDS_PER_MINUTE)}m`
@@ -862,6 +889,10 @@ export type Report = {
   coordinator_wake?: { seq: number; trigger: string } | null
   quiet?: { key: string; waiting_on: string[] } | null
   closed_by?: string | null
+  /** Where the task's goals stand and the landed candidate, unchecked as the board wrote them (see `goalsOf`, `landingOf`). */
+  goals?: unknown
+  landed?: unknown
+  commit_owed?: string | null
   /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. */
   resting?: boolean
   /** What the result does not cover: confirmed reports' unsettled items, and what the verifier did not read of the candidate it passed. */
@@ -891,13 +922,15 @@ export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string 
 // no READY, and its card had no status where every other had one.
 /** Opens a member's detail when it is its last report: the pane colours such a detail by its verdict. */
 export const LAST_REPORT = 'Last report:'
+/** What a member the advisor limit paused says: no raised budget lifts that pause. */
+const ADVISOR_SPENT = 'its advisor calls are spent'
 const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
 
 // What a member that is not working is waiting for, in words.
-export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false): string {
+export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false, pausedBy: unknown = undefined): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
   // Said while it still works too: its next tool call is refused.
-  if (isMemberPaused) return 'its token budget is spent'
+  if (isMemberPaused) return pausedBy === 'advisor' ? ADVISOR_SPENT : 'its token budget is spent'
   if (status === 'working') return ''
   if (status === 'unreachable') return 'cannot be woken'
   if (status === 'stopped') return 'its agent was stopped'
@@ -1107,6 +1140,7 @@ export function parse(
     closed?: boolean
     paused?: string
     paused_by?: string
+    started_at?: unknown
     members?: Roster
     milestones?: unknown
   } & BudgetState
@@ -1198,7 +1232,7 @@ export function parse(
     // A closed run names each member's outcome; an open one its state, and its last report when the state says nothing.
     const closedDetail = status !== 'closed' || isCoordinator ? '' : lastReport ?? 'No outcome recorded'
     const openDetail = isZombie ? `still ${zombie.status} (${zombie.id})`
-      : detailOf(status, hint, isMemberPaused) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
+      : detailOf(status, hint, isMemberPaused, member.paused_by) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
     return {
       name,
       id: member.id,
@@ -1236,6 +1270,8 @@ export function parse(
     isClosed,
     isPaused: Boolean(state.paused),
     ...(cause ? { pauseCause: cause } : {}),
+    // Only a pause somebody made has words of a person's or the coordinator's: the others are told from their cause.
+    ...(cause === 'other' && typeof state.paused === 'string' ? { pauseReason: clean(state.paused) } : {}),
     ...(!isClosed && report?.resting === true ? { isResting: true as const } : {}),
     posts: kept,
     total: Math.max(posts.length, posts.at(-1)?.seq ?? 0),
@@ -1247,6 +1283,7 @@ export function parse(
     ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
+    ...standingOfTask(state, report, posts, roster),
     gates: isClosed || !Array.isArray(report?.gates) ? [] : report.gates.filter(isRecord).flatMap(g =>
       typeof g.member === 'string' && typeof g.seq === 'number' && Number.isSafeInteger(g.seq) && typeof g.commit === 'string' &&
       typeof g.state === 'string' && typeof g.token === 'string'
@@ -1261,12 +1298,36 @@ export function parse(
   }
 }
 
+/** What the run's status is told from besides its members: the goals, the landing, the reports still owed and its start. */
+function standingOfTask(state: { readonly started_at?: unknown }, report: Report | undefined, posts: readonly Post[], roster: Roster): Partial<Swarm> {
+  const goals = goalsOf(report?.goals)
+  const written = Date.parse(posts[0]?.seq === 1 ? posts[0].time : '')
+  const startedAt = (seconds(state.started_at) ?? 0) * MS_PER_SECOND || written
+  const workers = entriesOf(report?.members).filter(([name]) => {
+    const member = memberNamed(roster, name)
+    return member && (member.role ?? 'worker') === 'worker' && !member.killed && member.consult !== '1'
+  })
+  return {
+    ...(goals && { goals }),
+    ...(report?.landed !== undefined && { landed: landingOf(report.landed) }),
+    ...(report?.commit_owed && { isCommitOwed: true as const }),
+    ...(startedAt && { startedAt }),
+    readiness: { ready: workers.filter(([, hint]) => hint.ready).length, of: workers.length },
+  }
+}
+
 /** The snapshot's `lead`, for a run an agent coordinates: none in any other, so nothing of theirs is drawn differently. */
 function leadOf(state: { policy?: Partial<Policy>; members?: Roster }, report: Report | undefined, agents: AgentInfo[]): Pick<Swarm, 'lead'> {
   if (normalizePolicy(report?.policy ?? state.policy).coordinator !== 'agent') return {}
   const entry = state.members?.coordinator
   const held = typeof entry?.held === 'number' && entry.id ? entry.held : undefined
-  return { lead: { state: standingOf(entry, findAgent(agents, entry?.id)?.status), ...(held !== undefined && { held }) } }
+  return { lead: {
+    state: standingOf(entry, findAgent(agents, entry?.id)?.status),
+    ...(held !== undefined && { held }),
+    ...(entry?.former?.length && { former: entry.former.length }),
+    ...(typeof entry?.refusal === 'string' && entry.refusal && { refusal: clean(entry.refusal) }),
+    ...(report?.landing && { isLanding: true as const }),
+  } }
 }
 
 const INACTIVE_STATUSES = new Set(['waiting', NOT_IN_SESSION, IDLE, 'not started', 'killed', 'closed'])

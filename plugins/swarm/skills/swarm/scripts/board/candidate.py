@@ -465,7 +465,10 @@ def check_view(d, state):
     if not check:
         return None
     view = {key: check.get(key) for key in ("token", "state", "queued", "started", "finished", "reason", "tries")}
-    return {"candidate": table.get("candidate"), **view, "class": failing_class(check)}
+    running = running_record(d) if check.get("state") == "running" else {}
+    # Which of the checks runs now, as verify.py marks it beside the process: none once another run's mark is left.
+    step = running.get("step") if running.get("token") == check.get("token") else None
+    return {"candidate": table.get("candidate"), **view, "class": failing_class(check), "step": step}
 
 
 def paths_said(found):

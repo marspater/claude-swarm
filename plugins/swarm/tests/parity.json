@@ -1832,7 +1832,7 @@
    "expect": "VERIFIED"
   }
  ],
- "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "grant", "handing", "handover", "init", "kill", "limit", "locate", "member", "milestone", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
+ "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "goals", "grant", "handing", "handover", "init", "kill", "limit", "locate", "member", "milestone", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
  "effort": [["worker", "", "medium"], ["worker", "s", "low"], ["worker", "l", "high"], ["investigator", "s", "low"], ["investigator", "l", "high"], ["architect", "s", "medium"], ["architect", "l", "high"], ["explorer", "s", "low"], ["verifier", "m", "medium"]],
  "defaults": {"worker": ["sonnet", "medium"], "verifier": ["sonnet", "medium"], "explorer": ["haiku", "medium"], "investigator": ["opus", "medium"], "architect": ["opus", "high"], "designer": ["opus", "high"]},
  "edges": [
@@ -1877,7 +1877,7 @@
   {"post": {"seq": 6, "agent": "w", "text": "Parser done.", "kind": "ready"}, "expect": "READY"}
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
- "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export"], "verify": ["prepare", "accept", "commit"]},
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export", "goals"], "verify": ["prepare", "accept", "commit"]},
  "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},

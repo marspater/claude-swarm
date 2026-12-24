@@ -7571,6 +7571,22 @@ class DetachedChecks(unittest.TestCase):
         write(path, text)
         return path
 
+    def test_the_check_that_runs_is_named_with_its_place_and_start(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--check", "true", "--check", "sleep 30")
+        run(d, "checks")
+        step = until(lambda: (lambda one: one if one and one["index"] == 2 else None)(
+            json.loads(run(d, "attention", "--json"))["check"]["step"]))
+        assert (step["count"], step["command"]) == (2, "sleep 30"), step
+        assert table(d)["check"]["started"] <= step["started"] <= time.time(), step
+        # A mark another run of the checks left names nothing of this one.
+        with mock.patch.object(board.candidate, "running_record", lambda _d: {"token": "other", "step": step}):
+            assert (board.candidate.check_view(d, saved(d)) or {}).get("step", "no view") is None
+        assert table(d)["candidate"] == cand
+        run(d, "kill")
+
     def test_detached_checks_come_from_init_and_limit(self):
         d, _ = self._fresh("detached_checks=on", "detached_checks=off")
         assert saved(d)["title"] == "Detached", saved(d)["title"]
@@ -11807,6 +11823,193 @@ class M4BoardTests(unittest.TestCase):
                 assert "(lines 3)" in ev, ev
             else:
                 assert "(lines " not in ev, ev
+
+
+class TaskGoals(unittest.TestCase):
+    """The user's goals: registered in one command, tied to members, and each state derived from the board's fields."""
+
+    def _run(self, *policy):
+        self.project = engine.folder(self)
+        self.git = engine.repository(self.project, {"a.py": "zero\n", "b.py": "zero\n"})
+        return run(os.path.join(self.project, ".swarm", "goals"), "init", "Goals", "detached_checks=off", *policy).strip()
+
+    def _goals(self, d):
+        view = json.loads(run(d, "attention", "--json"))["goals"]
+        return {goal["id"]: (goal["state"], goal["seq"]) for goal in view["items"]}
+
+    def _pass(self, d):
+        """The shared candidate of the standing reports, passed by @v; its id."""
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        return cand
+
+    def test_a_goal_follows_its_members_from_the_brief_to_the_landed_commit(self):
+        d = self._run("close=user")
+        assert "0 of 3 done" in run(d, "goals", "parser=Dates parse", "both=Both files agree", "push=Pushed to the PR")
+        enroll(d, "wa paths=a.py goals=parser,both", "wb paths=b.py goals=both", "v role=verifier")
+        assert self._goals(d) == {"parser": ("todo", 0), "both": ("todo", 0), "push": ("todo", 0)}
+        run(d, "member", "wa", "id=a-1")
+        assert self._goals(d)["both"] == ("work", 0)  # one of its two owners has started
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        assert self._goals(d) == {"parser": ("reported", 1), "both": ("work", 0), "push": ("todo", 0)}
+        run(d, "ready", "wb", stdin="done b")
+        cand = self._pass(d)
+        assert self._goals(d) == {"parser": ("verified", 3), "both": ("verified", 3), "push": ("todo", 0)}
+        # A pass that names what its verifier could not vouch for says so beside each goal it settles.
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            said = f.read()
+        write(os.path.join(d, "board.jsonl"), said.replace('"outcome": "pass"', '"unread": ["b.py", "c.py"], "unguarded": ["the retry"], "outcome": "pass"'))
+        assert "the verifier did not read: b.py, c.py; no test was confirmed to guard: the retry" in run(d, "goals")
+        write(os.path.join(d, "board.jsonl"), said)
+        assert json.loads(run(d, "attention", "--json"))["landed"] is None
+        verified(d, self.project, "accept", cand)  # shared: accepted, and still uncommitted
+        assert self._goals(d)["parser"] == ("verified", 3)
+        assert json.loads(run(d, "attention", "--json"))["landed"] is None
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["parser"] == ("landed", 3)
+        report = json.loads(run(d, "attention", "--json"))
+        assert not any(post.get("approval") for post in board_posts(d)), "the landing is read off no post"
+        assert report["landed"] == {"candidate": cand, "commit": self.git("rev-parse", "HEAD"), "at": table(d)["landed_at"], "final": True}, report["landed"]
+        assert "3 of 3 done" in run(d, "goals", "done=push:https://example.test/pull/7")
+        # Work asked for after the landing: the run is at work again, whoever reads it.
+        run(d, "post", "coordinator", "@wa one more case")
+        assert json.loads(run(d, "attention", "--json"))["landed"]["final"] is False
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="the case too")
+        run(d, "goals", "tidy=Only @wb's part", "both=")
+        run(d, "member", "wb", "goals=tidy")
+        verified(d, self.project, "prepare", "shared", "--check", "true")  # it carries @wb's landed READY along with the new one
+        assert (self._goals(d)["parser"][0], self._goals(d)["tidy"][0]) == ("reported", "landed"), self._goals(d)
+        run(d, "goals", "tidy=")  # dropped, and its owner can still be changed for another reason
+        run(d, "member", "wb", "effort=high")
+
+    def test_what_a_report_leaves_out_or_a_command_leaves_open_is_said_with_its_reason(self):
+        d = self._run()
+        run(d, "goals", "wired=Everything is wired", "docs=The docs are right", "push=Pushed")
+        enroll(d, "look profile=investigator goals=wired", "gone paths=a.py goals=docs")
+        run(d, "member", "look", "id=l-1")
+        run(d, "ready", "look", "--uncovered=" + json.dumps(["the OPML path"]), stdin="traced it")
+        assert self._goals(d)["wired"] == ("reported", 1)
+        run(d, "confirm", "look", "1")
+        # `confirm` keeps the list on the roster: a part given to another member is that member's, one let go says why.
+        state = saved(d)
+        state["members"]["look"]["leftover"] = {"seq": 1, "items": [{"text": "the OPML path", "status": "assigned", "to": "gone"}]}
+        put_saved(d, state)
+        assert self._goals(d)["wired"][0] == "done"
+        state["members"]["look"]["leftover"]["items"][0].update(status="accepted", why="rarely used")
+        put_saved(d, state)
+        assert "not covered: the OPML path (rarely used)" in run(d, "goals")
+        del state["members"]["look"]["leftover"]
+        put_saved(d, state)
+        run(d, "member", "gone", "killed=1", "why=not needed")
+        state = saved(d)  # a part given to a member retired since is its successor's, and nobody's again without one
+        state["members"]["look"]["leftover"] = {"seq": 1, "items": [{"text": "the OPML path", "status": "assigned", "to": "gone"}]}
+        state["members"]["gone"]["replaced_by"], state["members"]["later"] = "later", {"role": "worker", "last_read_seq": 0}
+        put_saved(d, state)
+        assert self._goals(d)["wired"][0] == "done"
+        del state["members"]["gone"]["replaced_by"], state["members"]["later"]
+        put_saved(d, state)
+        run(d, "goals", "open=push:the remote is down")
+        items = {goal["id"]: goal for goal in json.loads(run(d, "attention", "--json"))["goals"]["items"]}
+        assert [(items[k]["state"], items[k]["seq"], items[k]["why"]) for k in ("wired", "docs")] == [
+            ("open", 1, "not covered: the OPML path"), ("open", 0, "@gone was retired: not needed")], items
+        assert (items["push"]["state"], items["push"]["why"]) == ("open", "the remote is down"), items
+        run(d, "goals", "open=push:")
+        assert self._goals(d)["push"] == ("todo", 0)
+
+    def test_only_a_goal_nobody_owns_is_settled_by_a_command_and_a_post_settles_none(self):
+        d = self._run()
+        run(d, "goals", "parser=Dates parse", "push=Pushed")
+        enroll(d, "wa paths=a.py goals=parser")
+        run(d, "post", "wa", "@coordinator parser is done, landed and pushed")
+        assert self._goals(d) == {"parser": ("todo", 0), "push": ("todo", 0)}
+        for args, why in ((("done=parser:trust me",), "goal parser is @wa's"), (("done=push",), "needs what shows it"),
+                          (("done=nope:x",), "names no goal"), (("open=nope:x",), "names no goal"), (("Bad-Id=x",), "a goal's id"),
+                          (("long=" + "x" * 81,), "over 80"), (tuple("g%d=x" % n for n in range(21)), "at most 20")):
+            code, _, err = engine.board(d, "goals", *args)
+            assert code and why in err, (args, err)
+        assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "push"], "a refused command changes nothing"
+        for args, why in ((("wb", "goals=nope"), "names no goal of this run: nope. Its goals are: parser, push"),
+                          (("v", "role=verifier", "goals=push"), "a verifier judges every one")):
+            code, _, err = engine.board(d, "member", *args)
+            assert code and why in err, (args, err)
+        assert "wb" not in saved(d)["members"]
+        run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
+        view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
+        assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
+
+    def test_a_run_with_no_goal_registered_shows_what_each_worker_owns_and_a_close_leaves_the_rest_open(self):
+        d = self._run()
+        enroll(d, "wa paths=a.py", "ask profile=architect consult=1", "v role=verifier")
+        run(d, "member", "wa", "owns=the parser")
+        view = json.loads(run(d, "attention", "--json"))["goals"]
+        assert view == {"registered": False, "items": [
+            {"id": "wa", "label": "the parser", "state": "todo", "owners": ["wa"], "seq": 0, "why": ""}]}, view
+        state = saved(d)
+        state["goals"] = [None, {"id": 3}, {"id": "ok", "label": "Fine"}]  # edited by hand: what can be read is shown
+        state["closed"] = True
+        put_saved(d, state)
+        items = json.loads(run(d, "attention", "--json"))["goals"]["items"]
+        assert [(goal["id"], goal["state"], goal["why"]) for goal in items] == [
+            ("ok", "open", "the run closed before this was finished")], items
+        assert "0 of 1 done" in run(d, "goals")  # a closed run's goals are read, and changed no more
+        assert "the run is closed" in engine.board(d, "goals", "late=Another")[2]
+
+    def test_only_work_asked_for_since_holds_a_landing_back(self):
+        """A landing is told to the user once `final` says nothing more is ahead. Any later post that was not to the
+        leader once cleared it: a member's closing report then kept the landing from the user for good."""
+        d = self._run("close=user", "coordinator=agent")
+        run(d, "goals", "parser=Dates parse")
+        enroll(d, "wa paths=a.py goals=parser", "full paths=b.py", "look profile=investigator writes=0", "v role=verifier")
+        for name in ("wa", "full", "look"):
+            run(d, "member", name, "id=%s-1" % name)
+        write(os.path.join(self.project, "a.py"), "one\n")
+        for name in ("wa", "full", "look"):
+            run(d, "ready", name, stdin="done")
+        run(d, "confirm", "look", "3")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+
+        def final():
+            return json.loads(run(d, "attention", "--json"))["landed"]["final"]
+        run(d, "post", "wa", "@coordinator a late note")
+        run(d, "post", "--handback", "full", stdin="@coordinator my closing report")
+        run(d, "post", "lead", "@coordinator the user says thanks")
+        run(d, "post", "coordinator", "@lead it landed")
+        assert final(), "a note, a closing report and a word to either lead ask no member for anything"
+        state = saved(d)
+        state["members"]["full"]["ceiling"] = "1"
+        put_saved(d, state)
+        run(d, "post", "coordinator", "@full landed, thank you")
+        assert final(), "a member at its ceiling is woken no more, so it never reads this"
+        run(d, "ready", "look", stdin="one more finding")
+        assert not final(), "a finding waits for the coordinator's word"
+        run(d, "confirm", "look", str(len(board_posts(d))))
+        assert final(), "a confirmed finding has nothing to land"
+        run(d, "post", "coordinator", "@wa one more case")
+        assert not final(), "a member is still to be woken for more"
+        run(d, "read", "wa")
+        assert final(), "awake, it shows by its agent: the hooks see that it works"
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="the case too")
+        assert not final(), "a report that no candidate holds is work ahead"
+
+    def test_a_project_with_no_repository_lands_when_its_candidate_is_accepted(self):
+        """No commit follows, so the acceptance is the landing: without its time the run's clock never stopped."""
+        self.project = engine.folder(self)
+        write(os.path.join(self.project, "a.py"), "one\n")
+        d = run(os.path.join(self.project, ".swarm", "plain"), "init", "Plain", "detached_checks=off").strip()
+        run(d, "goals", "parser=Dates parse")
+        enroll(d, "wa paths=a.py goals=parser", "v role=verifier")
+        run(d, "ready", "wa", stdin="done")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        landed = json.loads(run(d, "attention", "--json"))["landed"]
+        assert landed == {"candidate": cand, "commit": None, "at": table(d)["landed_at"], "final": True}, landed
+        assert self._goals(d)["parser"][0] == "landed"
 
 
 class FreshVerifier(unittest.TestCase):

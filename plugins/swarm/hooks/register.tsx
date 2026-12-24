@@ -12,12 +12,14 @@ import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END,
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
-import { CoordinatorCard, HolderLine, LeaderCard, RETURN_TOASTS, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, lostRole, openAsks, reachOf, successorPrompt } from './lease'
+import { CoordinatorCard, HolderLine, LeaderCard, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { GoalsView, RunLine, WaitBanner, budgetShares } from './goals'
+import { PAUSE_KEY, bandLine, coverageLines, goalCount, noticeOf, runLine, runPhase, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -38,7 +40,8 @@ const NO_RUN_AGENT = 'swarm: agents run only inside a Swarm run the user started
 const NO_RUN_BOARD = 'There is no Swarm run here: the board tool works only inside a Swarm run the user started with /swarm:swarm.'
 
 
-const TABS: Tab[] = ['board', 'attention', 'members', 'graph']
+const TABS: Tab[] = ['board', 'attention', 'members', 'graph', 'goals']
+const BUDGET_INKS = { accent: undefined, success: undefined, warning: 'warning', error: 'error' } as const satisfies Record<BarTone, 'warning' | 'error' | undefined>
 const REPLAY_FRAME_MS = 1200
 
 // Every new graph source reloads the host's sandboxed frame, and members report statuses many times a second.
@@ -434,8 +437,13 @@ function windUp(dir: string, used: number, budget: number): void {
 }
 // What the pane last saw of a led run's coordinator, so that a change is drawn as one: who has the run, its state, its context.
 let leadSeen: { dir: string; holder?: Seen<HolderSpot>; kind?: Seen<Standing['kind']>; held?: Seen<number | undefined> } = { dir: '' }
-// The return of a run to its leader that was toasted, by run, coordinators so far and reason: each is said once.
-let returnToasted = ''
+// The line pinned under the prompt, the snapshot it was drawn from, and what the person was told of the run: each wait
+// once, by its key. A run left paused by a press in the pane is no news to who pressed.
+let statusShown = ''
+let statusSeen: Swarm | undefined
+let waitsRun = ''
+const waitsTold = new Set<string>()
+let isPausedHere = false
 // The check run last said to be running, by its run and token, and how long the run before it took: said once each.
 let checksToasted = ''
 let checksTook: { dir: string; seconds: number } | undefined
@@ -1670,7 +1678,7 @@ async function invoke($: EngineInterface): Promise<void> {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks'] },
+          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks', 'goals'] },
           member: { type: 'string', description: 'show: member filter.' },
           seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
           text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
@@ -1693,7 +1701,7 @@ async function invoke($: EngineInterface): Promise<void> {
           title: { type: 'string', description: 'init: run title.' },
           name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
           newName: { type: 'string', description: 'replace: successor name.' },
-          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace/confirm: key=value opts.' },
+          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace/confirm/goals: key=value opts.' },
           out: { type: 'string', description: 'export: output path (default: summary.md).' },
           paths: { type: 'string', description: 'grant: paths' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
@@ -3251,12 +3259,6 @@ async function refresh($: EngineInterface): Promise<void> {
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null &&
       (holder === undefined ? post.agent !== LEAD : wakesLead({ on: 'post', post, policy }) === null))
     const role = state.members.coordinator
-    const standing = full.lead?.state
-    const returned = owned && standing?.kind === 'returned' ? `${dir}\n${role?.former?.length ?? 0}\n${standing.why}` : ''
-    if (returned && standing?.kind === 'returned' && returned !== returnToasted) {
-      returnToasted = returned
-      $.ui.toast(RETURN_TOASTS[standing.why])
-    }
     // Checks that run while nobody's turn does are the run still working: said once per check run, at no model turn's
     // cost. Without it a run waiting on them read as finished (seen 2026-12-23).
     const check = full.check
@@ -3653,11 +3655,66 @@ async function refresh($: EngineInterface): Promise<void> {
     }
   } finally {
     isPolling = false
+    if (epoch === generation && !isEnding) await tellStanding($).catch(() => undefined)
     if (isRefreshOwed) {
       isRefreshOwed = false
       $.clock.after(0, () => void refresh($))
     }
   }
+}
+
+// Under this many columns the band has room for its button alone.
+const BAND_LINE_COLUMNS = 50
+// How long a notice that needs the person stays up: a toast's own four seconds pass unseen beside other work.
+const WAIT_TOAST_MS = 20_000
+
+/**
+ * Tells the person where the run this conversation drives stands: the line under the prompt, and a notice for each thing
+ * that waits on them. Drawn from the poll's own snapshot: no model step, no prompt, no text in the conversation.
+ */
+async function tellStanding($: EngineInterface): Promise<void> {
+  const dir = await read($, run)
+  const shown = snapshot
+  if (!dir || shown?.isClosed) return pinStatus($, '')
+  // Not read yet, or the last poll failed: the line keeps what it said.
+  if (shown?.dir !== dir) return
+  // The poll keeps on its snapshot no word of a report that failed: the pane is told apart, and so is this line.
+  const line = runLine({ ...shown, attentionUnavailable: lastReport?.dir !== dir }, await $.clock.now())
+  // The run's age moves with nothing on the board: what is drawn from it is drawn again with the line.
+  if (line !== statusShown && shown === statusSeen) invalidateRender($, 'status')
+  statusSeen = shown
+  pinStatus($, line)
+  tellWaits($, shown)
+}
+
+function pinStatus($: EngineInterface, line: string): void {
+  if (line === statusShown) return
+  statusShown = line
+  $.ui.status(line || undefined)
+}
+
+function tellWaits($: EngineInterface, shown: Swarm): void {
+  const waits = userWaits(shown)
+  // On the first look at a run (a resumed session) the person is here: a toast is enough.
+  const isFirstLook = waitsRun !== shown.dir
+  if (isFirstLook) waitsTold.clear()
+  waitsRun = shown.dir
+  // A pause that ended may come again under the same key; a landing told once stays told while a turn comes and goes.
+  const standing = new Set(waits.map(wait => wait.key))
+  for (const key of waitsTold) if (key.startsWith(PAUSE_KEY) && !standing.has(key)) waitsTold.delete(key)
+  if (!shown.isPaused) isPausedHere = false
+  for (const wait of waits.filter(one => !waitsTold.has(one.key))) {
+    waitsTold.add(wait.key)
+    const text = noticeOf(wait, shown)
+    if (!text || (wait.kind === 'pause' && isPausedHere)) continue
+    $.ui.toast(text, { timeoutMs: WAIT_TOAST_MS })
+    if (!isFirstLook) void notifyPerson($, text, wait.kind)
+  }
+}
+
+/** The system's own notification, which reaches someone who left the window. One the host refuses costs nothing: the toast is up. */
+async function notifyPerson($: EngineInterface, text: string, key: string): Promise<void> {
+  await $.ui.notify(text, { key: `swarm-${key}` }).catch(() => undefined)
 }
 
 
@@ -5545,6 +5602,7 @@ async function pausedWhy($: EngineInterface, dir: string): Promise<string> {
 async function control($: EngineInterface, dir: string, ...steps: string[][]): Promise<void> {
   if (dir === '' || dir !== await read($, run)) return
   const mayPause = steps.some(args => args[0] === 'pause' || args[0] === 'resume' || args[0] === 'limit')
+  if (mayPause) isPausedHere = true
   if (mayPause) pausing++  // what the person does from the pane is not news to tell the coordinator
   try {
     for (const [index, args] of steps.entries()) {
@@ -5999,6 +6057,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'resume': return [action, ...when(name, name)]
       case 'handover': return [action, name]
       case 'export': return [action, ...when(e.out, `--out=${e.out?.trim()}`)]
+      case 'goals': return [action, ...options]
       default: return [action]
     }
   })()
@@ -6211,6 +6270,10 @@ export const register: Register = on => {
     pluginBoardScript = normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`)
     forgetKills()
     talk = browsed = undefined
+    pinStatus($, '')
+    statusSeen = undefined
+    waitsRun = ''
+    isPausedHere = false
     const saved = await $.store.get(TEAMMATES).catch(() => undefined)
     for (const [id, address] of Object.entries(saved && typeof saved === 'object' ? saved : {})) {
       if (typeof address === 'string') teammates.set(id, address)
@@ -7950,8 +8013,11 @@ export const register: Register = on => {
       return next(e)
     }
     const shown = await read($, swarm)
-    const offset = e.surface !== 'terminal' ? phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), await $.clock.now().catch(() => 0)) : 0
-    return shortcut($, e, isFrosted, false, shown, offset)
+    const now = await $.clock.now().catch(() => 0)
+    const offset = e.surface !== 'terminal' ? phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), now) : 0
+    // The terminal has the pinned status line for this; the app may draw none. A narrow band leaves it to the button's badge.
+    const line = e.props.bodyColumns >= BAND_LINE_COLUMNS && shown.dir && shown.dir === await read($, run) ? bandLine(shown, now) : ''
+    return shortcut($, e, isFrosted, false, shown, offset, false, line)
   })
 
   // A look is another plugin's to set, and nothing reads it back: it is heard of as the app asks for its scene to be
@@ -8163,6 +8229,8 @@ export const register: Register = on => {
     if (tally) logEvent($, shown.dir, 'render', { ...tally })
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`
+    // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
+    const isDriven = !browsed && !shown.isClosed && (await read($, run)) === shown.dir
     if (e.props.placement === 'widget') {
       // Minimised: nothing of the pane is in view, so no live animation is started for it.
       isPaneOpen = false
@@ -8178,6 +8246,8 @@ export const register: Register = on => {
             <Text dimColor>No swarm</Text>
           ) : shown.isClosed ? (
             <Text dimColor>Closed</Text>
+          ) : userWaits(shown).some(wait => wait.kind !== 'pause') ? (
+            <Text color="warning" weight="medium">{isDriven ? 'Needs you' : 'Waits for the user'}</Text>
           ) : shown.isPaused ? (
             <Text color="warning" weight="medium">Paused</Text>
           ) : active > 0 ? (
@@ -8278,11 +8348,9 @@ export const register: Register = on => {
         onPress: () => update($, hideRetired, isOn => !isOn),
       })
 
-    // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
-    const isDriven = !browsed && !shown.isClosed && (await read($, run)) === shown.dir
     // A run an agent coordinates: who has it, on the header and on two cards of their own. No other run has `lead`.
     const led = shown.lead
-    const room = { held: led?.held, restartAt: RESTART_AT }
+    const room = { held: led?.held, restartAt: RESTART_AT, isLanding: led?.isLanding }
     const stageOf = (): RunStage => {
       if (shown.isClosed) return 'closed'
       return shown.isPaused ? 'paused' : 'open'
@@ -8722,6 +8790,7 @@ export const register: Register = on => {
                   {isOpen && kind?.covered && (
                     <Text size="caption" color="warning">{`Partial pass of ${kind.covered.map(name => `@${name}`).join(', ') || 'some workers'}: their pieces only, not the run's pass.`}</Text>
                   )}
+                  {coverageLines(post).map(line => <Text key={line} size="caption" color="warning" wrap="wrap">{line}</Text>)}
                   {postText !== '' && (
                     <Box flexShrink={1} minWidth={0}>
                       <Markdown text={formatMarkdown(postText)} />
@@ -8768,11 +8837,13 @@ export const register: Register = on => {
             })}
           </Box>
         )
+    } else if (current === 'goals') {
+      body = GoalsView($, e, { goals: shown.goals, isUnavailable: Boolean(shown.attentionUnavailable), columns, onOpenPost: openPost })
     } else if (current === 'attention') {
       // A kind this version does not know is still shown, uncoloured.
       const tone = (kind: string) =>
         ['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'].includes(kind) ? 'error' : kind === 'paused' || kind === 'member_paused' ? 'warning'
-          : ['unread', 'review', 'uncovered', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch'].includes(kind) ? 'warning' : undefined
+          : ['unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch', 'uncovered'].includes(kind) || kind.startsWith(LEAD_ITEM) ? 'warning' : undefined
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]
@@ -8800,7 +8871,9 @@ export const register: Register = on => {
             const itemKey = count === 0 ? baseKey : `${baseKey}-${count}`
             // Every item can be put in front of the coordinator: the kinds below have a request of their own, a
             // paused run waits for the person, and an ignored member is retried on the board itself.
-            const isPlainAsk = !['unreachable', 'review', 'rework', 'paused', 'ignored', 'member_paused'].includes(item.kind)
+            // What waits on the person is theirs: the coordinator can be asked for none of it.
+            const isPersons = item.kind.startsWith(LEAD_ITEM)
+            const isPlainAsk = !isPersons && !['unreachable', 'review', 'rework', 'paused', 'ignored', 'member_paused'].includes(item.kind)
             const hasActions = item.seq > 0 || (isDriven && (
               item.kind === 'unreachable' ||
               item.kind === 'member_paused' ||
@@ -9239,7 +9312,7 @@ export const register: Register = on => {
         const asks: readonly (readonly [unknown, LeadWait])[] = [
           [shown.pauseCause === 'budget' || shown.pauseCause === 'milestone-budget', 'budget'],
           [shown.readyToAccept && shown.policy?.accept === 'user', 'accept'],
-          [shown.policy?.close === 'user' && shown.posts.some(post => post.approval?.what === 'close'), 'close'],
+          [shown.policy?.close === 'user' && awaitsClose(shown), 'close'],
           [openAsks(shown.posts).length, 'question'],
         ]
         return asks.filter(([waits]) => waits).map(([, what]) => what)
@@ -9498,10 +9571,12 @@ export const register: Register = on => {
     ].filter(Boolean).join(' · ')
     // A run that waits on the person says so, in place of counts that read as work going on.
     const waitSummaries: Readonly<Partial<Record<RunWait, string>>> = {
-      accept: `Ready to accept ${shown.readyToAccept} · ${isDriven ? 'waiting for you: /swarm-approve accept' : 'waiting for the user to accept it'}`,
       rest: `Landed · open for follow-ups${isDriven ? REST_CLOSE[shown.policy?.close ?? 'coordinator'] : ''}`,
     }
-    const waitSummary = waitSummaries[runWaitOf(shown)]
+    const postCount = counted(shown.total ?? shown.posts.length, 'post')
+    // The banner above says what the run waits for: no line says it twice, and none counts the members it left idle.
+    const isBannered = userWaits(shown).length > 0 && !working
+    const waitSummary = isBannered ? postCount : waitSummaries[runWaitOf(shown)]
     // First that holds names the run's state; an open, unpaused run says what it waits for, else what its members do.
     const headerState = ([
       [shown.isClosed, 'Closed'],
@@ -9531,6 +9606,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" minWidth={0}>
+        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, onOpenPost: openPost })}
         <Box flexDirection="row" alignItems="center" columnGap="sm" minWidth={0}>
           {/* A narrow pane gives the title the hive's room while keeping exact integer pixel scaling (1x or 2x).
               The host clamps no lines, so a title longer than two lines of its column is cut at a word. */}
@@ -9546,24 +9622,18 @@ export const register: Register = on => {
                 })}
               </Box>
             )}
+            {RunLine($, e, { shown, now, isDriven })}
             <Text dimColor tabular wrap="truncate-end">
               {headerState}
               {!shown.isClosed && failed > 0 && <Text color="error" weight="medium">{` · ${failed} failed`}</Text>}
               {!shown.isClosed && stopped > 0 && <Text color="error" weight="medium">{` · ${stopped} stopped`}</Text>}
-              {checks && ` · ${checks}`}
+              {checks && runPhase(shown, now).on !== 'checks' && ` · ${checks}`}
               {shown.milestones?.length ? ' · ' : ''}
               {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' })}
-              {` · ${counted(shown.total ?? shown.posts.length, 'post')}`}
-              {total > 0 ? ` · ${compact(total)}${shown.budget > 0 ? ` of ${compact(shown.budget)}` : ''} tokens` : ''}
-              {shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''}
-              {!HeaderArt && shown.budget > 0 && (
-                <Text color={budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : undefined} dimColor={budgetRatio < 0.75}>
-                  {` (${Math.round(budgetRatio * 100)}%)`}
-                </Text>
-              )}
+              {headerState !== postCount && ` · ${postCount}`}
             </Text>
-            {/* Its own line, wrapped whole: the only word on why the Run row's resume is disabled. */}
-            {pauseReason && <Text size="caption" color="warning" wrap="wrap">{pauseReason}</Text>}
+            {/* Its own line, wrapped whole, where the banner opens on something else: the only word on why the Run row's resume is disabled. */}
+            {pauseReason && !userWaits(shown)[0]?.key.startsWith(PAUSE_KEY) && <Text size="caption" color="warning" wrap="wrap">{pauseReason}</Text>}
             {leadProps && HolderLine($, e, { ...leadProps, holder: leadSeen.holder })}
             {HeaderArt && shown.budget > 0 && (
               <Box flexDirection="row" alignItems="center" columnGap="xs">
@@ -9577,6 +9647,13 @@ export const register: Register = on => {
                   {`${Math.round(budgetRatio * 100)}%`}
                 </Text>
               </Box>
+            )}
+            {budgetShares(shown) !== '' && (
+              <Text key="budget-shares" size="caption" dimColor tabular wrap="wrap">
+                {/* The desktop says the share beside its bar. */}
+                {!HeaderArt && shown.budget > 0 ? <Text color={BUDGET_INKS[budgetTone]}>{`${budgetPercent}% spent: `}</Text> : 'Spent by '}
+                {budgetShares(shown)}
+              </Text>
             )}
           </Box>
         </Box>
@@ -9623,7 +9700,8 @@ export const register: Register = on => {
             const hasUrgent = hasAlert && shown.attention.some(item =>
               ['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'].includes(item.kind),
             )
-            const tabLabel = `${name[0]?.toUpperCase()}${name.slice(1)}${hasAlert ? ` ${shown.attention.length}` : ''}`
+            const settled = name === 'goals' ? goalCount(shown.goals) : undefined
+            const tabLabel = `${name[0]?.toUpperCase()}${name.slice(1)}${hasAlert ? ` ${shown.attention.length}` : ''}${settled ? ` ${settled.done}/${settled.of}` : ''}`
             const onTabPress = async () => {
               closeTalk($)
               if (name !== current) {

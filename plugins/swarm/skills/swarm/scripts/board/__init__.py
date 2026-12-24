@@ -4,7 +4,7 @@ What verify.py and the tests read off `board` is re-exported here; a module of t
 defines a name, never from here. `board.py` beside this folder is the entry point.
 
 Each module imports only from those before it: text, journal, roster, budget, posts, commits, wakes, candidate, store,
-waiters, handover, triage, metrics, commands. verify.py imports this package, so a module takes verify inside a function.
+waiters, handover, goals, triage, metrics, commands. verify.py imports this package, so a module takes verify inside a function.
 """
 import sys
 

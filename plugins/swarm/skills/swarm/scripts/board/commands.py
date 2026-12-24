@@ -1,10 +1,11 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
-       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
+       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
        board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
+       board.py DIR goals [ID=LABEL ...] [done=ID:EVIDENCE] [open=ID:REASON]  register what the user asked for, a short label each, and print where each stands (an empty label drops one). member NAME goals=ID[,ID] ties the members whose work settles it, and the board derives its state; done= records an outward action no member owns, with what shows it; open= says why one is left open (open=ID: takes that back)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
        board.py DIR attention [--json]            what needs someone: a paused run or member, unread posts, unanswered questions, findings to review, rework, disputed findings, heavy spend, loops, unstarted, unreachable, ignoring or blocked members, stale verification, conflicting commits
        board.py DIR retry NAME                    let delivery try an unreachable or unresponsive member again
@@ -112,6 +113,7 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart, write_diff,
 )
+from .goals import change_goals, goals_text, tie_refusal
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
@@ -159,7 +161,7 @@ ARG_COUNTS = {
     "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 2),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
-    "event": (1, 2), "checks": (0, 1),
+    "event": (1, 2), "checks": (0, 1), "goals": (0, None),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
     "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
 }
@@ -881,7 +883,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
+        if state.get("closed") and (cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"} or (cmd == "goals" and args)):
             sys.exit("the run is closed")
 
         def unread(name):
@@ -1846,6 +1848,9 @@ def main(argv):
             if entry.get("role") != "verifier" and "after_checks" not in given:
                 entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
             validate_member(new, entry, given, members)
+            why = tie_refusal(state, entry) if {"goals", "role"} & given.keys() else None
+            if why:
+                sys.exit(why + "; nothing was changed")
             if "reviews" in given:
                 set_reviews(entry, given["reviews"], members)
             elif entry.get("role") != "verifier":
@@ -2163,6 +2168,9 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            why = tie_refusal(state, member) if {"goals", "role"} & changes.keys() else None
+            if why:
+                sys.exit(why)
             if {"paths", "apart"} & changes.keys():
                 # Not named `repeated`: that is a function this command reads elsewhere, and a local would hide it.
                 done_apart = repeats_work(d, state, name, member)
@@ -2696,6 +2704,12 @@ def main(argv):
                     b_txt = (" budget %d, used %d" % (ms_b, ms_u)) if ms_b else ""
                     a_txt = (" accept %s" % ms["accept"]) if ms.get("accept") else ""
                     print("milestone %s %s%s%s" % (ms["name"], ms["stage"], b_txt, a_txt))
+
+        elif cmd == "goals":
+            if args:
+                change_goals(state, args, len(posts))
+                save(d, state)
+            print(goals_text(attention(state, posts, d)["goals"]))
 
         elif cmd == "attention":
             if args and args != ["--json"]:

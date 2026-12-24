@@ -8,6 +8,8 @@ Acceptance rechecks worker readiness and the source fingerprint. In isolated run
 
 When `accept` refuses, do what the refusal prints, and prepare and test a new candidate if the checkout changed. If the user's checkout moved or has pending changes, report the gap and keep their files intact. A candidate built with `--base` on another ref is not accepted into the checkout: deliver the verified commits from the members' branches, as pull requests when the user asked for them, and say in your report that nothing was merged locally.
 
+An outward step the user asked for and no member owns (a push, a comment on an issue) is recorded once it is done, so the goals the user follows show it: `BOARD goals done=<goal>:<address or commit>`, or the board tool's `goals` with `options: ["done=push:<address>"]`.
+
 ## Done is not closed
 
 For code and design work the work is done after `VERIFY accept` (or `VERIFY commit` in shared mode), or, with milestones, after the final one lands. For read-only work it is done after the workers' reports and the agreed cross-checks.
