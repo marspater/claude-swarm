@@ -377,6 +377,20 @@ def changes_by_worker(d, table, posts):
     return owners
 
 
+# A test file, by a folder or a name every common runner uses: "tests/a.py", "src/__tests__/a.ts", "test_a.py", "a.test.ts",
+# "a_test.go", "FooTests.swift". Not "latest.py", "contest/a.py" or "src/testing.ts".
+TEST_FILE = re.compile(r"(?:^|/)(?:[Tt]ests?|__tests__|[Ss]pecs?)/|(?:^|/)test_[^/]*$|[._-](?:tests?|spec)\.[^/.]+$|(?:Tests?|Spec)\.[^/.]+$")
+
+
+def changed_tests(d, table):
+    """The test files candidate TABLE changes, sorted; none where Git cannot say (no repository)."""
+    import verify  # late: verify.py imports this module
+    try:
+        return [path for path in verify.changed_names(os.path.dirname(os.path.dirname(os.path.abspath(d))), table) if TEST_FILE.search(path)]
+    except ValueError:
+        return []
+
+
 def route_of(d, table, failing, posts):
     """(owner or None, why, the named files the owners changed) for a code failure. Fails closed: whatever cannot be
     read sends it to the coordinator."""

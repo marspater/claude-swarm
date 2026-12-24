@@ -278,6 +278,9 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // the finding's number names its investigator: board.py resolves it (seen 2026-12-07: refused for the missing name)
   await tool({ action: 'confirm', seq: 4 })
   expect(last('confirm')?.args).toBe('confirm 4')
+  // what a finding left uncovered is settled with it, by the item's number
+  await tool({ action: 'confirm', name: 'probe', seq: 4, options: ['assign=1:w', 'accept=2:no data yet'] })
+  expect(last('confirm')?.args).toBe('confirm probe 4 assign=1:w accept=2:no data yet')
   // the two views the skill documents reach the board; any other option is refused with the forms that work
   await tool({ action: 'read', options: ['--headers'] })
   expect(last('read')?.args.endsWith('--attention --headers')).toBe(true)
@@ -361,6 +364,9 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, text: 'see the log' })).deny).toBeUndefined()
   // a verdict names the posts it answers as a post does, and never asks
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', re: [4, 7] })).deny).toBeUndefined()
+  expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] })).deny).toBeUndefined()
+  // a member with no shell has the engine write a branch's changes to a file it can read
+  expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
   expect((await as('alice-1', { action: 'ready', text: 'Fixed.', answers: answered, declares: ['rewrite:a.ts'] })).deny).toBeUndefined()
   // whether it asks, what it answers and what it left out are fields too; [] is a report that left nothing out
@@ -375,6 +381,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} revise des --no-ask fixing the spacing`, stdin: undefined },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
+    { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
+    { args: `${OWNED} diff inv origin/main`, stdin: undefined },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
     { args: `${OWNED} post des --no-ask`, stdin: '@alice done' },
@@ -417,6 +425,9 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those, verdict and grant.')
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await as('alice-1', { action: 'post', text: 'hi', uncovered: [] })).deny).toBe('uncovered belongs to the ready action.')
+  expect((await as('ver-1', { action: 'post', text: 'hi', unread: [] })).deny).toBe('unread belongs to the verdict action.')
+  expect((await as('inv-1', { action: 'diff' })).deny).toContain('diff needs base')
+  expect((await as('inv-1', { action: 'read', base: 'main' })).deny).toBe('base belongs to the diff action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
   // the board's refusals of them are told in the tool's words
   expect((await as('alice-1', { action: 'ready', text: 'owed' })).deny).toBe('@alice stopped at the context ceiling, so its report says what it left out: uncovered ["<what it did not reach>"], or uncovered [] when it covered everything. Nothing was posted')
@@ -3558,6 +3569,11 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
   expect(['held init', await bash('R=/p/board.py; $R /project/.swarm/x init t')]).toEqual(['held init', ''])
   expect(['printed init beside a source',
     await bash("R=$(echo 'board.py X init title'); source /tmp/cleanup.sh")]).toEqual(['printed init beside a source', expect.stringContaining('cannot name')])
+  // Every reason in one refusal: the second would otherwise cost a second step at the run's largest context.
+  const both = await bash("S=/tmp/x; cat a > $S/body.md; python3 -c 'print(1)'")
+  expect([both.includes('cannot name'), both.includes('inline program'), both.includes('cat > "$TMPDIR/notes.md"')]).toEqual([true, true, true])
+  expect(['held temporary path', await bash('f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"')]).toEqual(['held temporary path', ''])
+  expect(['moved TMPDIR', await bash('read TMPDIR <<< /project/src; echo x > $TMPDIR/a')]).toEqual(['moved TMPDIR', expect.stringContaining('cannot name')])
   // The board's and the verifier's own commands, read-only ones, and writes outside the checkout or into a cache pass.
   for (const command of [`python3 /p/board.py "${OWNED}" post coordinator 'note' --no-ask`, `python3 /p/verify.py "${OWNED}" /project commit c1`,
     'python3 -B tests/check.py', 'bun test hooks/units.test.ts', 'claude plugin test .', 'git fetch', 'git status', 'git diff --stat',
@@ -3900,6 +3916,11 @@ test('while an agent coordinates, this conversation posts to it, stops the run a
     `cd /project && ${COORDINATED} dispatch`, `echo "$(${COORDINATED} dispatch)"`, `bash -c '${COORDINATED.replaceAll('"', '')} dispatch'`, `python3 /p/verify.py "${OWNED}" /project commit c1`]) {
     expect([command, Boolean((await asked($, { tool: 'Bash', command })).deny)]).toEqual([command, true])
   }
+  // Seen live: two actions of its own, refused for the variables that held the script and the run folder.
+  const held = (await asked($, { tool: 'Bash', command: `B=/p/board.py; R=${OWNED}; python3 $B $R limit --raise && python3 $B $R status` })).deny
+  expect(held).toContain('Type the board script and the run folder in full')
+  expect(held).toContain('`python3 $B $R status`')
+  expect((await asked($, { tool: 'Bash', command: `${COORDINATED} status && ${COORDINATED} close` })).deny).toContain('Yours, and allowed when sent without the rest')
   expect((await asked($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('does not edit project files')
   expect((await board('limit', { options: ['budget=9000000'] })).deny).toContain('the budget is the user\'s')
   expect([ran, commands()]).toEqual([[], []])
@@ -4176,8 +4197,13 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
+  { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'], unguarded: ['retry'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests\nThe verifier did not confirm that a test guards: retry' },
   { name: 'a pass the coordinator accepts', happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'coordinator' }); led.state.accepted_seq = 1 } },
   { name: 'a landing that close=user leaves open', policy: { close: 'user' }, happens: led => { led.list.push(LANDED) }, lead: '/swarm-approve close' },
+  { name: 'a landing that leaves part of the work uncovered', policy: { close: 'user' }, happens: led => { Object.assign(led.report, { left_open: { uncovered: [{ member: 'parser', seq: 1, items: ['the retry path'] }], unread: ['tests'] } }); led.list.push(LANDED) }, lead: "@parser's report #1 did not cover: the retry path\nThe verifier passed it without reading: tests" },
+  { name: 'a shared landing that leaves part of the work uncovered, which no post says', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; Object.assign(led.report, { left_open: { uncovered: [{ member: 'parser', seq: 1, items: ['the retry path'] }], unread: [], landed: 'c-1' } }) }, lead: "@parser's report #1 did not cover: the retry path" },
+  { name: 'a shared landing that covers everything', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; Object.assign(led.report, { left_open: { uncovered: [], unread: [], landed: 'c-1' } }) } },
+  { name: 'a close that leaves part of the work uncovered', happens: led => { led.state.closed = true; Object.assign(led.report, { left_open: { uncovered: [], unread: ['tests'] } }) }, lead: 'The verifier passed it without reading: tests' },
   { name: 'a landing the coordinator closes', happens: led => { led.list.push(LANDED) }, agent: 'read coordinator' },
   { name: 'the run closed by its coordinator', happens: led => { led.state.closed = true }, lead: 'the coordinator closed the run' },
   { name: 'the run closed by the user', happens: led => { led.state.closed = true; led.report.closed_by = 'user' } },

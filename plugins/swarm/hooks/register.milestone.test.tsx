@@ -1999,6 +1999,7 @@ test('member Bash write guard: a $TMPDIR target is resolved, so a link under it 
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
   expect(await bash('echo x > "$TMPDIR/link/.swarm/r/members.json"')).toContain('.swarm/')
+  expect(await bash('f="$TMPDIR/link/.swarm/r/members.json"; echo x > "$f"')).toContain('.swarm/')
   expect(await bash('echo x > "$TMPDIR/out.log" && cp a ${TMPDIR}/b')).toBeUndefined()
 })
 
@@ -2253,7 +2254,7 @@ test('a verifier is stopped at 300k whatever context_cap says, told its verdict 
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'u1' })).deny).toBeUndefined()
   for (const call of [{ tool: 'Read', file_path: '/project/a.ts' }, { tool: 'Bash', command: 'git diff' }]) {
     const deny = (await toolCall($, { ...call, agentId: 'v1' } as never)).deny ?? ''
-    expect(deny).toMatch(/dead_ends.*past the ceiling of 300k.*handback true.*fail verdict for each owner.*outcome "blocked".*in text/s)
+    expect(deny).toMatch(/dead_ends.*past the ceiling of 300k.*handback true.*fail verdict for each owner.*outcome "blocked".*in unread/s)
     expect(deny).not.toContain('ready action')
   }
   for (const call of [

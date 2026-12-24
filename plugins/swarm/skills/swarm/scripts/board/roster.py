@@ -749,6 +749,26 @@ def open_gaps(members, posts):
             if isinstance(member, dict) and member.get("ceiling") and member.get("role") != "verifier" and not covered(name)]
 
 
+def open_leftovers(name, members, posts):
+    """[(number, text)] of what NAME's confirmed report left uncovered and nobody has settled: `confirm` keeps the
+    items in the member's `leftover`, {"seq", "items": [{"text", "status": "open", "assigned" or "accepted", "to", "at",
+    "why"}]}. One given to a member that was retired since, with nobody in its place and no report after it, is open
+    again. A replaced member's items went to its successor with the piece."""
+    member = members.get(name)
+    left = member.get("leftover") if isinstance(member, dict) else None
+    if not isinstance(left, dict) or member.get("replaced_by"):
+        return []
+
+    def is_settled(item):
+        if item.get("status") != "assigned":
+            return item.get("status") == "accepted"
+        holder = successor(item.get("to"), members)
+        entry = members.get(holder)
+        return isinstance(entry, dict) and (not entry.get("killed") or any(
+            post["agent"] == holder and post.get("kind") in {"ready", "finding"} and post["seq"] > item.get("at", 0) for post in posts))
+    return [(number, item["text"]) for number, item in enumerate(left["items"], 1) if not is_settled(item)]
+
+
 def owes_uncovered(name, members):
     """Why NAME's READY must carry `uncovered`, or None: it stopped at the context ceiling, or it took over the scope of
     one that did, and its newest report is what says whether that scope is finished, now and after any later report."""

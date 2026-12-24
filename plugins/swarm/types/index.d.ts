@@ -121,6 +121,10 @@ export type Post = {
   ask?: boolean
   re?: number[]
   uncovered?: string[]
+  /** What a verifier did not read of the candidate its verdict names: a pass that lists some has partial coverage. */
+  unread?: string[]
+  /** The fixes whose new test it did not confirm reaches the changed code. */
+  unguarded?: string[]
   /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Other posts have none. */
   handback?: true
   /** The members a coordinator's post briefs, comma-joined (`post --brief`). */
@@ -263,13 +267,15 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' |
+      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' |
         'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks'
       member?: string
       seq?: number
       text?: string
       /** ready: the full commit id the report covers. */
       commit?: string
+      /** diff: the ref whose changes up to HEAD are written to a file. */
+      base?: string
       /** verdict: the outcome, the candidate it answers, the workers a fail rejects, its defects and its rulings. */
       outcome?: VerdictOutcome
       candidate?: string
@@ -286,6 +292,10 @@ declare module 'claude-code' {
       brief?: string
       /** ready: what the report left out, [] when it covered everything. */
       uncovered?: string[]
+      /** verdict: what the verifier did not read, [] when it read everything. */
+      unread?: string[]
+      /** verdict: each fix whose new test was not confirmed to reach the changed code, [] when every one was. */
+      unguarded?: string[]
       title?: string
       name?: string
       newName?: string

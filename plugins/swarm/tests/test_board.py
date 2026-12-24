@@ -2764,7 +2764,7 @@ class BoardRegressions(unittest.TestCase):
         lines = summary.split("## Run closeout\n\n", 1)[1].split("\n\n", 1)[0].split("\n")
         assert len(lines) == 3, lines
         assert "@state (report #%d) stopped at the context ceiling" % state in lines[0], lines
-        assert lines[1] == "- Not covered by @state (report #%d): the settings sheet." % state, lines
+        assert lines[1] == "- Not covered by @state (report #%d): the settings sheet (never settled)." % state, lines
         assert lines[2].startswith("- Where the budget went: @"), summary
         assert "(retired: user chose a team of five)" in summary, summary
         # 4. A member that finished its scope despite the ceiling leaves no gap.
@@ -10381,7 +10381,7 @@ class M3BoardTests(unittest.TestCase):
         decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
-        read_only = {"read", "show", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
+        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
         not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve"}
         actions = set(board.ARG_COUNTS)
@@ -12126,6 +12126,181 @@ class FreshVerifier(unittest.TestCase):
         roster = saved(d)
         assert not roster["members"]["v"].get("killed"), roster["members"]["v"]
         assert "v-2" not in roster["members"], sorted(roster["members"])
+
+
+class WhatWasNotCovered(unittest.TestCase):
+    """What a confirmed report left uncovered, what a verdict did not read, and the diff a member with no shell asks for."""
+
+    def _run(self, files=None, *policy):
+        project = os.path.realpath(engine.folder(self))
+        engine.repository(project, files)
+        return project, run(os.path.join(project, ".swarm", "r"), "init", "Coverage", "detached_checks=off", *policy).strip()
+
+    def _finding(self, d, *uncovered):
+        run(d, "ready", "probe", "--uncovered=" + json.dumps(list(uncovered)), stdin="FINDING the retry runs twice")
+        return str(last_post(d, kind="finding")["seq"])
+
+    def _items(self, d):
+        return [item for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "uncovered"]
+
+    def _left(self, d):
+        return json.loads(run(d, "attention", "--json"))["left_open"]
+
+    def test_a_confirmed_report_keeps_what_it_left_uncovered_open_until_each_item_is_settled(self):
+        """Seen live: an audit's confirmed report named five areas it had not reached, and nothing asked for them again."""
+        _, d = self._run()
+        enroll(d, "probe profile=investigator writes=0", "w paths=src", "v role=verifier")
+        seq = self._finding(d, "the retry path", "the settings\nsheet", "old data")
+        assert self._items(d) == [] and self._left(d) == {"uncovered": [], "unread": [], "unguarded": [], "landed": None}  # not confirmed: `review` asks for it
+        said = run(d, "confirm", "probe", seq)
+        assert "left 3 item(s) uncovered" in said and "  2. the settings sheet\n" in said, said
+        assert "`confirm probe %s assign=<n>" % seq in said and "`confirm probe %s accept=<n>" % seq in said, said
+        item, = self._items(d)
+        assert (item["member"], item["seq"]) == ("probe", int(seq)) and "3. old data" in item["text"], item
+        run(d, "read", "coordinator")
+        assert "next: settle what the report at post #%s left uncovered" % seq in run(d, "attention"), run(d, "attention")
+        # Nothing is changed by a settlement that names no item, no member that could take it, or no reason.
+        for wrong in ("assign=4:w", "assign=0:w", "assign=x:w", "assign=1", "assign=1:v", "assign=1:nobody", "assign=1:coordinator", "accept=1:", "accept=1,:why"):
+            code, _, err = engine.board(d, "confirm", "probe", seq, "accept=2:fine", wrong)
+            assert code and err, wrong
+        assert self._left(d)["uncovered"] == [{"member": "probe", "seq": int(seq), "items": ["the retry path", "the settings sheet", "old data"]}]
+        said = run(d, "confirm", seq, "assign=1:w", "accept=3:no such data exists")
+        assert "left 1 item(s) uncovered" in said and "  2. the settings sheet" in said, said
+        assert self._left(d)["uncovered"][0]["items"] == ["the settings sheet"]
+        # An item given to a member that left with nobody in its place is nobody's again.
+        run(d, "member", "w", "killed=1")
+        assert self._left(d)["uncovered"][0]["items"] == ["the retry path", "the settings sheet"]
+        run(d, "confirm", "probe", seq, "accept=1,2:out of scope")
+        assert self._items(d) == [] and self._left(d)["uncovered"] == []
+        line = "- Not covered by @probe (report #%s): the retry path (accepted uncovered: out of scope); " % seq
+        assert line in exported(d) and "old data (accepted uncovered: no such data exists)" in exported(d), exported(d)
+
+    def test_items_settled_with_the_confirm_itself_never_open_and_a_later_report_replaces_them(self):
+        _, d = self._run(None, "close=user")
+        enroll(d, "probe profile=investigator writes=0", "w paths=src")
+        seq = self._finding(d, "the retry path")
+        assert "every item" in run(d, "confirm", "probe", seq, "assign=1:w")
+        assert self._items(d) == [] and "the retry path (given to @w)" in exported(d), exported(d)
+        assert "uncovered" not in run(d, "confirm", "probe", self._finding(d))
+        assert "leftover" not in saved(d)["members"]["probe"] and self._items(d) == []
+        # An open item is asked about, and holds no close of the user's.
+        run(d, "confirm", "probe", self._finding(d, "old data"))
+        assert self._items(d)
+        run(d, "approve", "close")
+        assert saved(d)["closed"] and self._left(d)["uncovered"][0]["items"] == ["old data"]
+
+    def test_an_item_settled_does_not_finish_a_scope_stopped_at_the_ceiling(self):
+        _, d = self._run()
+        enroll(d, "probe profile=investigator writes=0")
+        run(d, "started", "probe", "agent-probe", "")
+        run(d, "account", "%064x" % 1, hashlib.sha256(b"swarm-agent:agent-probe").hexdigest(), "30", "start:2,1000,291000,50,292002")
+        assert saved(d)["members"]["probe"].get("ceiling") == "1", saved(d)
+        seq = self._finding(d, "the settings sheet")
+        assert "to give an item to" in engine.board(d, "confirm", "probe", seq, "assign=1:probe")[2]  # it is woken no more
+        run(d, "confirm", "probe", seq, "accept=1:the user dropped the sheet")
+        run(d, "read", "coordinator")
+        assert "@probe stopped" in engine.board(d, "close")[2]  # a successor's report, or the user's word, closes that
+
+    def _passed(self, files, change, ok: bool = True, **fields: typing.Any):
+        """A run whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
+        project, d = self._run(files)
+        enroll(d, "w", "v role=verifier")
+        for name, text in change.items():
+            write(os.path.join(project, name), text)
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(verified(d, project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, project, "test", cand, "v")
+        code, out, err = engine.board(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, **fields}))
+        assert (code == 0) == ok, (out, err)
+        return project, d, cand, err
+
+    def test_a_pass_of_changed_tests_says_what_was_not_read_and_the_acceptor_hears_it(self):
+        """Seen live: a pass whose note said "Test diff only skimmed" was accepted like any other."""
+        files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
+        _, d, _, err = self._passed(files, change, ok=False, note="Test diff only skimmed.")
+        assert "changes test files (tests/test_a.py)" in err and "unread, what" in err and "unguarded, each fix" in err and not any(p.get("outcome") for p in board_posts(d)), err
+        err = self._passed(files, change, ok=False, unread=[])[3]
+        assert "gives unguarded, each fix" in err and "unread" not in err, err
+        project, d, cand, _ = self._passed(files, change, unread=["the test diff"], unguarded=[])
+        post = last_post(d, outcome="pass")
+        assert post["unread"] == ["the test diff"] and "partial" not in post and "Partial coverage, not read: the test diff" in post["text"], post
+        assert self._left(d)["unread"] == ["the test diff"]
+        said = "candidate %s passed with partial coverage: its verifier did not read the test diff" % cand
+        accepted = verified(d, project, "accept", cand)
+        assert "ACCEPTED %s" % cand in accepted and said in accepted, accepted
+        assert "- Candidate %s passed with partial coverage: @v did not read the test diff." % cand in exported(d), exported(d)
+        # A shared checkout's commit writes no post: the report's own field says that it landed, and with what unread.
+        assert self._left(d)["landed"] is None, "accepted, not committed"
+        verified(d, project, "commit", cand, "-m", "Change a and its test")
+        assert self._left(d) == {"uncovered": [], "unread": ["the test diff"], "unguarded": [], "landed": cand}
+        run(d, "read", "coordinator")
+        run(d, "close")
+        assert self._left(d)["unread"] == ["the test diff"], "the leader's wake at the close carries it"
+
+    def test_a_pass_that_read_everything_or_changes_no_test_says_nothing_more(self):
+        files = {"a.py": "1\n", "tests/test_a.py": "1\n"}
+        for change, said in (({"tests/test_a.py": "2\n"}, []), ({"a.py": "2\n"}, None)):
+            project, d, cand, _ = self._passed(files, change, unread=said, unguarded=said)
+            post = last_post(d, outcome="pass")
+            assert post.get("unread") == said == post.get("unguarded") and "guarded" not in post["text"], post
+            assert "partial coverage" not in verified(d, project, "accept", cand) and "partial coverage" not in exported(d)
+        for wrong in ("tests", [1], [""], ["x" * 201], ["x"] * 21):
+            for field in ("unread", "unguarded"):
+                assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, ok=False, **{field: wrong})[3], (field, wrong)
+
+    def test_a_fix_whose_test_was_not_confirmed_to_guard_it_is_told_to_the_acceptor(self):
+        """Seen live: three of five fixes landed with a test that never reached them, one calling the new helper itself."""
+        files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
+        project, d, cand, _ = self._passed(files, change, unread=[], unguarded=["retry: the test calls the helper itself", "sheet"])
+        post, listed = last_post(d, outcome="pass"), "retry: the test calls the helper itself; sheet"
+        assert "Not confirmed guarded by a test: " + listed in post["text"] and "Partial coverage" not in post["text"], post
+        assert self._left(d)["unguarded"] == ["retry: the test calls the helper itself", "sheet"] and self._left(d)["unread"] == []
+        accepted = verified(d, project, "accept", cand)
+        assert "partial coverage: no test was confirmed to guard " + listed in accepted, accepted
+        assert "- Candidate %s passed with fixes @v did not confirm a test guards: %s." % (cand, listed) in exported(d), exported(d)
+
+    def test_which_changed_files_are_tests(self):
+        from board.candidate import TEST_FILE
+        for name in ("tests/a.py", "src/__tests__/a.ts", "pkg/test/a.go", "test_a.py", "a.test.ts", "a_test.go", "b-spec.js", "FooTests.swift", "spec/a.rb"):
+            assert TEST_FILE.search(name), name
+        for name in ("latest.py", "contest/a.py", "src/testing.ts", "attestation.go", "inspect.py", "src/a.py"):
+            assert not TEST_FILE.search(name), name
+
+    def test_a_member_with_no_shell_gets_a_branchs_diff_as_a_file(self):
+        project, d = self._run({"a.py": "one\n", "b.py": "same\n"})
+        git = engine.git_in(project)
+        git("branch", "start")
+        # What the repository's own configuration would start: an external diff, and a textconv for a file's type.
+        ran = os.path.join(project, ".git", "ran")
+        script = os.path.join(project, ".git", "helper")
+        write(script, "#!/bin/sh\necho x >> '%s'\n" % ran)
+        os.chmod(script, 0o700)
+        git("config", "diff.external", script)
+        git("config", "diff.py.textconv", script)
+        write(os.path.join(project, ".git", "info", "attributes"), "*.py diff=py\n")
+        write(os.path.join(project, "a.py"), "two\n")
+        write(os.path.join(project, "c.py"), "diff --git a/x b/x\n")
+        git("add", "a.py", "c.py")
+        git("commit", "-qm", "Change a and add c")
+        write(os.path.join(project, "b.py"), "uncommitted\n")
+        enroll(d, "probe profile=investigator writes=0", "w paths=src")
+        said = run(d, "diff", "probe", "start")
+        path = os.path.join(d, "diffs", "probe.patch")
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        assert "1 commit(s) and 2 file(s) changed since start" in said and os.path.realpath(path) in os.path.realpath(said.split(":")[0]), said
+        assert "Change a and add c" in lines[1] and "+two" in lines and "uncommitted" not in "\n".join(lines), lines
+        assert not os.path.exists(ran)
+        for name in ("a.py", "c.py"):
+            found = re.search(r"lines (\d+)-(\d+)  %s$" % re.escape(name), said, re.M)
+            assert found, (name, said)
+            first, last = map(int, found.groups())
+            assert lines[first - 1] == "diff --git a/%s b/%s" % (name, name) and last <= len(lines), (name, said)
+        # A base that is an option, a range or no commit writes nothing, and a member with a shell runs Git itself.
+        for wrong in ("--output=%s" % ran, "start..HEAD", "nowhere", "", "-p"):
+            assert "no diff was written" in engine.board(d, "diff", "probe", wrong)[2], wrong
+        assert "runs git itself" in engine.board(d, "diff", "w", "start")[2]
+        assert not os.path.exists(ran)
 
 
 class AgentCoordinator(unittest.TestCase):

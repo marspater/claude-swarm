@@ -23,7 +23,7 @@ A post reaches the members it mentions: `@name` for one member, `@group` for a n
 
 Stopped at the context ceiling, at a cap, or told a step was denied for context: `handover` with `dead_ends` first, then `ready` with `uncovered` for what is left (`[]` when the scope is finished). The Handover section below has the shape of both.
 
-Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, and read whole files or large ranges with the Read tool rather than paging small slices across turns.
+Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, and read whole files or large ranges with the Read tool rather than paging small slices across turns. For a branch's changes, `diff` with `base` writes a patch file you can Read in ranges. If you have the `advisor` tool, call it alone in its response.
 
 Your final reply in each turn is one line pointing to the board; the detail belongs on the board. When your turn ends right after a board report, with no other tool after it, this reply is kept in a file beside that post and never reaches the board or the coordinator: anything the board must know goes in the report or in a new post.
 

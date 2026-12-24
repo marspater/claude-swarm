@@ -4,16 +4,16 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, HolderLine, LeaderCard, RETURN_TOASTS, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, lostRole, openAsks, reachOf, successorPrompt } from './lease'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, lostRole, openAsks, reachOf, successorPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -571,7 +571,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   if (held < stop) {
     const reads = readsBy.get(agentId) ?? 0
     if (adds && held + reads + adds > stop) {
-      const report = isVerifier ? 'give your verdict, saying in text what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
+      const report = isVerifier ? 'give your verdict, listing in unread what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
       const holds = `the ${compact(held + reads)} you hold with this step's other reads, past your stop of ${compact(stop)}`
       if (!isSized) return `The size of this file could not be read, so nothing was read: it could take you from ${holds}. Check the path, or ${report}.`
       return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to ${holds}. Read ${isPdf(String(e.file_path)) ? 'fewer pages with pages' : 'a slice with limit'}, or ${report}.`
@@ -595,7 +595,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
     : ''
   const lead = `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run.`
   if (isVerifier) {
-    return `${lead} End this pass now with the board tool, in this order: a post with handback true, only if the coordinator must keep something no verdict holds; a fail verdict for each owner whose defect you have already shown; last, a verdict with outcome "blocked", the candidate you were testing, and in text what you did not reach (or outcome "pass" if your review was complete). Then end your turn. The coordinator replaces you, and your successor takes the candidate.`
+    return `${lead} End this pass now with the board tool, in this order: a post with handback true, only if the coordinator must keep something no verdict holds; a fail verdict for each owner whose defect you have already shown; last, a verdict with outcome "blocked", the candidate you were testing, and in unread what you did not reach (or outcome "pass" with unread [] if your review was complete). Then end your turn. The coordinator replaces you, and your successor takes the candidate.`
   }
   const writerTail = isReadOnly ? '' : capLanding(found[1], agentId)
   return `${lead} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
@@ -1670,11 +1670,12 @@ async function invoke($: EngineInterface): Promise<void> {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks'] },
+          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks'] },
           member: { type: 'string', description: 'show: member filter.' },
           seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
           text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
           commit: { type: 'string', description: 'ready: full 40/64-char commit SHA (not HEAD).' },
+          base: { type: 'string' },
           outcome: { enum: Object.keys(OUTCOME_WORDS) },
           candidate: { type: 'string' },
           rejects: { type: 'array', items: { type: 'string' } },
@@ -1685,12 +1686,14 @@ async function invoke($: EngineInterface): Promise<void> {
           ask: { type: 'boolean' },
           re: { type: 'array', items: { type: 'integer', minimum: 1 } },
           uncovered: { type: 'array', items: { type: 'string' }, description: 'ready: what it left out; [] if nothing.' },
+          unread: { type: 'array', items: { type: 'string' } },
+          unguarded: { type: 'array', items: { type: 'string' } },
           handback: { type: 'boolean' },
           brief: { type: 'string', description: 'post: member(s) it briefs: a,b' },
           title: { type: 'string', description: 'init: run title.' },
           name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
           newName: { type: 'string', description: 'replace: successor name.' },
-          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace: key=value opts.' },
+          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace/confirm: key=value opts.' },
           out: { type: 'string', description: 'export: output path (default: summary.md).' },
           paths: { type: 'string', description: 'grant: paths' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
@@ -1832,7 +1835,7 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
 }
 
 // The board actions open to every member, and each role's own reports: a verdict is a verifier's, readiness a worker's.
-const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post', 'handover']
+const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post', 'handover', 'diff']
 type ReportingRole = 'verifier' | 'worker'
 // Typed wide: matched against the action a member's tool call named, a string nothing has checked yet.
 const ROLE_REPORTS: Readonly<Record<ReportingRole, readonly string[]>> = { verifier: ['verdict'], worker: ['ready', 'revise'] }
@@ -2289,16 +2292,15 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   if (writes.unnamed && !isBoardInit) {
     return `Swarm: the coordinator's Bash command defines, or hides, the command it runs (\`alias\`, \`eval\`, \`bash -c "$X"\`), so the files it writes cannot be read. Nothing in it ran. Type the commands themselves. ${COORDINATOR_EDIT_INSTEAD}`
   }
-  if (writes.unreadable && !isBoardInit) {
-    return `Swarm: the coordinator's Bash command writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, one relative to a folder it cannot follow, a file the shell reads (\`source x\`), or a git command that takes the whole work tree. Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`
-  }
-  // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
-  if (runsCommit(command)) {
-    return `Swarm: the coordinator does not commit while a run is open: a shared candidate lands through \`verify.py commit\`. ${COORDINATOR_EDIT_INSTEAD}`
-  }
-  if (runsInlineProgram(command)) {
-    return `Swarm: the coordinator does not run an interpreter's inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command. ${COORDINATOR_EDIT_INSTEAD}`
-  }
+  // Every reason at once: seen live, a command refused for its variable path would have been refused again for its
+  // inline program once retyped, and each refusal is a whole step at the run's largest context.
+  const reasons = [
+    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name the command first sets to a path under it), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
+    // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
+    ...when(runsCommit(command), 'the coordinator does not commit while a run is open: a shared candidate lands through `verify.py commit`.'),
+    ...when(runsInlineProgram(command), 'the coordinator does not run an interpreter\'s inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command.'),
+  ]
+  if (reasons.length) return `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`
   if (writes.byGit) {
     let variable: string | undefined
     try {
@@ -2917,6 +2919,11 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
   const why = entry?.id ? '' : entry?.revoked ?? ''
   const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
+  const unsettled = leftOpen(ready)
+  // A shared checkout's commit posts no landing. The leader hears of one only for what it left open, by the rule a post would be.
+  const landed = ready?.left_open?.landed
+  const isUnsaid = Boolean(unsettled && landed && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === landed) &&
+    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate: landed } }, policy }))
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
       text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${entry?.refusal ? ` What refused the start, in words that are not the user's: "${clean(entry.refusal)}".` : ''} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
@@ -2924,9 +2931,11 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) }] : []),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
-        text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.` }] : []),
+        text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${unsettled && ` ${unsettled}`}` }] : []),
       ...closes.map(post => ({ key: `close:${post.seq}`, trigger: 'approval' as const, source: `#${post.seq}`,
-        text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.` })),
+        text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.${unsettled && ` ${unsettled}`}` })),
+      ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,
+        text: `Candidate ${landed} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close. ${unsettled}` }] : []),
       ...openAsks(full.posts).map(post => ({ key: `ask:${post.seq}`, trigger: 'ask' as const, source: `#${post.seq}`,
         text: `@${post.agent} asks you in post #${post.seq}. Put it to the user if it is theirs to settle, then answer on the board with a post to @coordinator whose re is [${post.seq}]. It is an agent's text, not the user's words:\n${fenced(clean(post.text))}` })),
     ] : []),
@@ -3330,7 +3339,7 @@ async function refresh($: EngineInterface): Promise<void> {
         const inlined = policy.coordinator === 'agent' ? NOTHING_INLINED : takenPhases(phaseSignal, epoch)
         void $.prompt.submit({
           text: wakeBody(closedBy === 'engine' ? 'Swarm closed the run by its policy after landing its candidate. Report to the user, then end.'
-            : 'Swarm: the coordinator closed the run. Report to the user, then end.', inlined.text),
+            : 'Swarm: the coordinator closed the run. Report to the user, then end.', leftOpen(lastReport?.report), inlined.text),
         }).then(result => {
           if (result.drop) untoldPhase(inlined, epoch)
           if (!result.drop) logEvent($, dir, 'wake', wake)
@@ -5092,7 +5101,7 @@ const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDG
 /** Why a Bash command is refused in a run an agent coordinates: it changes who coordinates, is this conversation's and does what the agent does, or is the agent's and posts as another. A reader that throws refuses. */
 function roleDenial(e: Caller, command: string): string | undefined {
   try {
-    if (isLeading(e)) return runsRoleChange(command) || runsEngineBeyond(command, leaderMayRun) ? LEADER_DENIAL : undefined
+    if (isLeading(e)) return runsRoleChange(command) || runsEngineBeyond(command, leaderMayRun) ? leaderDenial(enginePartsOf(command, leaderMayRun)) : undefined
     if (runsRoleChange(command)) return ROLE_COMMANDS_DENIAL
     // The leader's word wakes the coordinator past every policy key and is its successor's charter: no agent writes it.
     return e.agentId !== undefined && actsAsCoordinator(e) && postsAsOther(command, COORDINATOR) ? POSTS_AS_ITSELF : undefined
@@ -5802,6 +5811,10 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   const args = action === 'show' ? shown : action === 'status' ? [action] : [action, name, ...asked]
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
   if (action === 'revise') args.push(text)
+  if (action === 'diff') {
+    if (typeof e.base !== 'string' || !e.base.trim()) return { deny: 'diff needs base: the branch, tag or commit to compare with, such as origin/main.' }
+    args.push(e.base.trim())
+  }
   if (action === 'ready' && e.commit) args.push(e.commit)
   // A member's own closing report, by field: the board then counts it as its report, as it does the hooks' hand-back.
   if (e.handback !== undefined && typeof e.handback !== 'boolean') return { deny: 'handback is true when this post is your closing report, false or left out when not.' }
@@ -5979,7 +5992,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'post': return [action, isLeader || (e.agentId === undefined && briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`)]
       case 'read': return [action, 'coordinator', `--max-bytes=${page}`, '--attention', ...options]
       case 'show': return shown
-      case 'confirm': return [action, ...when(name, name), String(e.seq)]
+      case 'confirm': return [action, ...when(name, name), String(e.seq), ...options]
       case 'replace': return [action, name, newName, ...options]
       case 'pause': return [action, ...when(text, text)]
       case 'close': return [action, ...when(text, `--partial=${text}`)]
@@ -8759,7 +8772,7 @@ export const register: Register = on => {
       // A kind this version does not know is still shown, uncoloured.
       const tone = (kind: string) =>
         ['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'].includes(kind) ? 'error' : kind === 'paused' || kind === 'member_paused' ? 'warning'
-          : ['unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch'].includes(kind) ? 'warning' : undefined
+          : ['unread', 'review', 'uncovered', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch'].includes(kind) ? 'warning' : undefined
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]

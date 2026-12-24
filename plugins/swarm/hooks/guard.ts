@@ -1039,20 +1039,42 @@ export function postsAsOther(command: string, sender: string): boolean {
  * script or action cannot be read counts: a refusal costs a retyped command, a miss would write as another role.
  */
 export function runsEngineBeyond(command: string, allows: (call: ParsedBoardCall) => boolean): boolean {
-  if (isOverlong(command)) return true
-  if (!SHELL_META.test(command) && !command.includes('board') && !command.includes('verify')) return false
+  const parts = enginePartsOf(command, allows)
+  return parts === undefined || Boolean(parts.refused.length || parts.unread.length)
+}
+
+/** The statements of a command that run the board's or the verifier's script: board calls ALLOWS takes, others, and those whose script or action cannot be read. */
+export interface EngineParts { readonly allowed: readonly string[]; readonly refused: readonly string[]; readonly unread: readonly string[] }
+// The longest part a refusal quotes.
+const PART_CHARS = 160
+/** COMMAND's engine statements by what ALLOWS says of them, each as typed; undefined for a command no reader takes. */
+export function enginePartsOf(command: string, allows: (call: ParsedBoardCall) => boolean): EngineParts | undefined {
+  if (isOverlong(command)) return undefined
+  if (!SHELL_META.test(command) && !command.includes('board') && !command.includes('verify')) return { allowed: [], refused: [], unread: [] }
   const { statements, isCut, expand } = possibleCommands(command)
-  if (isCut) return true
+  if (isCut) return undefined
   const runs = (text: string, words: readonly string[], script: string, file: string, name: string, pattern: RegExp): boolean => {
     const { at, ambiguous } = findScriptAt(words, file, pattern, expand)
     if (at >= 0) return launches(words.map((word, i) => i === at ? file : word), file) !== undefined
     return (ambiguous || runsModule(words, name, expand) || pattern.test(text)) && launches(words, file, script) !== undefined
   }
-  return statements.some(({ text, words, script }) => {
+  const kindOf = ({ text, words, script }: typeof statements[number]): keyof EngineParts | undefined => {
     const calls = boardCalls(text)
-    if (calls.length) return !calls.every(allows)
-    return runs(text, words, script, 'board.py', 'board', BOARD_PY) || runs(text, words, script, VERIFY_SCRIPT, 'verify', VERIFY_PY)
-  })
+    if (calls.length) return calls.every(allows) ? 'allowed' : 'refused'
+    if (runs(text, words, script, VERIFY_SCRIPT, 'verify', VERIFY_PY)) return words.some(word => VERIFY_PY.test(word)) ? 'refused' : 'unread'
+    return runs(text, words, script, 'board.py', 'board', BOARD_PY) ? 'unread' : undefined
+  }
+  const read = statements.map(statement => ({ kind: kindOf(statement), said: quotedPart(statement.text) }))
+  const partsOf = (kind: keyof EngineParts): string[] => [...new Set(read.filter(part => part.kind === kind).map(part => part.said))]
+  return { allowed: partsOf('allowed'), refused: partsOf('refused'), unread: partsOf('unread') }
+}
+// Any run of blanks: "a \n b" → "a b"; "ab" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=a%20%20b%0Aab
+const BLANKS = /\s+/g
+/** A statement on one line, as a refusal quotes it. */
+function quotedPart(text: string): string {
+  const line = text.trim().replace(BLANKS, ' ')
+  return line.length > PART_CHARS ? `${line.slice(0, PART_CHARS)}…` : line
 }
 
 // The engine's file name part as a word of its own, read off the raw text. Matches "python3 /p/board.py /r x" and
@@ -1593,7 +1615,7 @@ export const UNRESOLVED_PATH = /[$`~*?[{]/
  * outside CHECKOUT.
  */
 /** What the coordinator does with a change of its own while a run is open: the run is the user's to end. */
-export const COORDINATOR_EDIT_INSTEAD = 'Register a worker for the change, or post it to the member that owns the file. Write a file of your own outside the project, under $TMPDIR. Your own edits are refused until the run is closed.'
+export const COORDINATOR_EDIT_INSTEAD = 'Register a worker for the change, or post it to the member that owns the file. Write a file of your own outside the project, under $TMPDIR, its path spelled in the command (`cat > "$TMPDIR/notes.md"`). Your own edits are refused until the run is closed.'
 
 export function coordinatorEdit(target: string, checkout: string): string | undefined {
   const rawTarget = target.trim()
@@ -1954,7 +1976,8 @@ function readsUnseenFile(script: string): boolean {
     if (words.some((word, k) => (k < at || SETS_NAMED.has(name)) && STARTUP_VARIABLE.test(word))) return true
     return SHELLS.test(name) && words.slice(at + 1).some(word => STARTUP_FILE.test(word))
   })
-}/**
+}
+/**
  * Whether SCRIPT may change the environment in a way no word of it names: a variable set under a built name, or a file
  * read that may set any. Read off the text as typed and as its words decode (`"sou"rce x`).
  */
@@ -2678,6 +2701,96 @@ function changesDir(stmt: Statement): boolean {
   return wrapperChdir || DIR_COMMANDS.has(baseName(words[at]))
 }
 
+// A name given a path under `$TMPDIR`, as a whole statement: `f="$TMPDIR/pr.md"` → f, "/pr.md"; `d=${TMPDIR}` → d, "".
+// Rejects `f=/p/x`, `f="$TMPDIR/$X"` and `f="$TMPDIR/a b"`.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%5BA-Za-z_%5D%5Cw%2A%29%3D%28%22%3F%29%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%29%28%28%3F%3A%5C%2F%5B%5Cw.-%5D%2B%29%2A%5C%2F%3F%29%5C2%24&flags=gm&testString=f%3D%22%24TMPDIR%2Fpr.md%22%0Ad%3D%24%7BTMPDIR%7D%0Af%3D%2Fp%2Fx%0Af%3D%22%24TMPDIR%2F%24X%22%0Af%3D%22%24TMPDIR%2Fa%20b%22
+const TMP_ASSIGNMENT = /^([A-Za-z_]\w*)=("?)(?:\$TMPDIR|\$\{TMPDIR\})((?:\/[\w.-]+)*\/?)\2$/
+// A name no shell keeps for itself: lowercase, or one capital. Matches "f", "body_2", "S"; rejects "SECONDS", "_" and "PWD".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5Ba-z%5D%5Ba-z0-9_%5D%2A%7C%5BA-Z%5D%29%24&flags=gm&testString=f%0Abody_2%0AS%0ASECONDS%0A_%0APWD
+const PLAIN_NAME = /^(?:[a-z][a-z0-9_]*|[A-Z])$/
+// The lowercase names zsh sets by itself, or reads as something else than a plain value.
+const ZSH_NAMES: ReadonlySet<string> = new Set(['argv', 'status', 'pipestatus', 'dirstack', 'match', 'mbegin', 'mend', 'path', 'cdpath', 'fpath', 'signals', 'options', 'aliases', 'functions', 'commands', 'parameters'])
+// What sets a variable it names in an operand. `printf` and `print` do only with `-v`.
+const VARIABLE_SETTERS: ReadonlySet<string> = new Set(['read', 'mapfile', 'readarray', 'getopts', 'unset', 'export', 'declare', 'typeset', 'local', 'readonly', 'let', 'wait',
+  'for', 'foreach', 'select', 'coproc', 'vared', 'zparseopts', 'integer', 'float', 'private', 'zmodload', 'sysread', 'strftime', 'zstat', 'zformat'])
+const VARIABLE_PRINTERS: ReadonlySet<string> = new Set(['printf', 'print'])
+// An expansion that may assign, by itself or through zsh's flags. Matches "${f:=x}", "${(P)g::=x}", and one that holds
+// another, which it does not follow: "${f[$i]:=x}"; rejects "${f}" and "${f:-x}". A "$" ends each try, so a run of "${" costs linear time.
+// https://regex101.com/?flavor=javascript&regex=%5C%24%5C%7B%5B%5E%7D%24%5D%2A%5B%3D%28%24%5D&flags=gm&testString=%24%7Bf%3A%3Dx%7D%0A%24%7B%28P%29g%3A%3A%3Dx%7D%0A%24%7Bf%5B%24i%5D%3A%3Dx%7D%0A%24%7Bf%7D%0A%24%7Bf%3A-x%7D
+const ASSIGNING_EXPANSION = /\$\{[^}$]*[=($]/
+const ARITHMETIC = '(('
+
+/** Whether STMT may give the variable NAME another value. Over-reads: the command is then refused, never let through. */
+function mayRebind(stmt: Statement, name: string): boolean {
+  if (stmt.unread || ASSIGNING_EXPANSION.test(stmt.text)) return true
+  const words = shellWords(stmt.text)
+  // NAME as an assignment or a descriptor's variable. For f: matches "f=x", "f+=x", "f[0]=x", "{f}>x"; rejects "$f", "--f=x", "gf=x".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24-%5D%29f%28%3F%3A%5C%5B%5B%5E%5C%5D%5D%2A%5C%5D%29%3F%5C%2B%3F%3D%7C%28%3F%3C%21%5C%24%29%5C%7Bf%5C%7D%5B%3C%3E%5D&flags=gm&testString=f%3Dx%0Af%2B%3Dx%0Af%5B0%5D%3Dx%0A%7Bf%7D%3Ex%0A%24f%0A--f%3Dx%0Agf%3Dx
+  const assigns = new RegExp(`(?<![\\w$-])${name}(?:\\[[^\\]]*\\])?\\+?=|(?<!\\$)\\{${name}\\}[<>]`)
+  if (assigns.test(stmt.text) || assigns.test(words.join(' '))) return true
+  // NAME ending a word, with no `$` before it. For f: matches "f", "-vf", "g=f"; rejects "$f", "${f}" and "f.md".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%24%7C%5C%24%5C%7B%29f%24&flags=gm&testString=f%0A-vf%0Ag%3Df%0A%24f%0A%24%7Bf%7D%0Af.md
+  const named = new RegExp(`(?<!\\$|\\$\\{)${name}$`)
+  const sets = words.some(word => VARIABLE_SETTERS.has(word)) ||
+    (words.some(word => VARIABLE_PRINTERS.has(word)) && words.some(word => word.startsWith(PRINTF_VARIABLE)))
+  if (sets && words.some(word => named.test(word))) return true
+  // The same under a name built when the line runs (`read $G`, `unset "$G"`), which may be this one.
+  if (words.some((word, at) => SETS_NAMED.has(word) || word === 'unset' || (sets && VARIABLE_PRINTERS.has(word))
+    ? words.slice(at + 1).some(after => !after.startsWith('-') && isBuiltName(after)) : false)) return true
+  // NAME with no `$` before it, inside arithmetic, which may set it (`((f++))`). Matches "f"; rejects "$f" and "of".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24%5D%29f%28%3F%21%5Cw%29&flags=gm&testString=f%0A%24f%0Aof
+  return stmt.text.includes(ARITHMETIC) && new RegExp(`(?<![\\w$])${name}(?!\\w)`).test(stmt.text)
+}
+
+/**
+ * TOP without the assignments that lead it, each `$f` and `${f}` they name replaced by the `$TMPDIR` path it holds
+ * (`f="$TMPDIR/a" && x > "$f"`), so that path is read as if it were spelled. Only a name this can follow: one no
+ * statement of the line (REST and NESTED) may set again. Any other `$f` stays a variable, which no reader names.
+ * A script the line hands on (`$(…)`, `bash -c`) keeps its own text, so a `$f` in it is still refused.
+ */
+function withHeldTmpPaths(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean): readonly Statement[] {
+  const held = new Map<string, string>()
+  let lead = 0
+  for (; lead < top.length; lead++) {
+    const stmt = top[lead]!
+    const found = TMP_ASSIGNMENT.exec(stmt.text.trim())
+    // In a pipeline or the background the assignment happens in a subshell; after `||` nothing is sure to run.
+    if (!found || stmt.inner?.length || stmt.unread || !FOLLOWS_ON.has(stmt.next)) break
+    const [, name = '', , path = ''] = found
+    if (!PLAIN_NAME.test(name) || ZSH_NAMES.has(name)) break
+    if (held.size >= HELD_NAMES) return top
+    held.set(name, `\${TMPDIR}${path}`)
+  }
+  const rest = top.slice(lead)
+  if (!held.size || isUnread) return top
+  const others = [...rest, ...nested]
+  for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
+  const spelled = rest.map(stmt => ({ ...stmt, text: spellHeld(stmt.text, held) }))
+  return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
+}
+// The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.
+const HELD_NAMES = 8
+// The longest a command may be with its names spelled out: a long path named often grows past any cap, and thousands of
+// short ones cost the readers seconds. Past it the names stay as typed, and are refused.
+const HELD_CHARS = 32_768
+// What may stand between an assignment and the statement after it for both to run in this shell, in order.
+const FOLLOWS_ON: ReadonlySet<Statement['next']> = new Set(['', '&&', ';'])
+// A variable at the head of the text, with what follows it when zsh would read that as a modifier or a subscript:
+// "$f.md" → "$f", "${f}/a" → "${f}", "$f:h" → "$f:". Rejects "$1" and "${f:-x}".
+// https://regex101.com/?flavor=javascript&regex=%5C%24%28%3F%3A%28%5BA-Za-z_%5D%5Cw%2A%29%7C%5C%7B%28%5BA-Za-z_%5D%5Cw%2A%29%5C%7D%29%28%5B%3A%5B%5D%3F%29&flags=gm&testString=%24f.md%0A%24%7Bf%7D%2Fa%0A%24f%3Ah%0A%241%0A%24%7Bf%3A-x%7D
+const VARIABLE_AT = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})([:[]?)/y
+/** TEXT with each variable of HELD the shell expands replaced by its value. */
+function spellHeld(text: string, held: ReadonlyMap<string, string>): string {
+  // One pass: rebuilt at each sign, 11,000 of them cost seconds.
+  const { said, from } = [...expandingSigns(text)].reduce<{ readonly said: string; readonly from: number }>((done, at) => {
+    VARIABLE_AT.lastIndex = at
+    const [whole = '', bare, braced, modifier = ''] = VARIABLE_AT.exec(text) ?? []
+    const value = held.get(bare ?? braced ?? '')
+    return value === undefined || modifier ? done : { said: done.said + text.slice(done.from, at) + value, from: at + whole.length }
+  }, { said: '', from: 0 })
+  return said + text.slice(from)
+}
+
 /**
  * The files a member's Bash command writes, as far as its text names them: redirections and the operands of the
  * commands `writeOperands` lists, in the command itself and in every script it runs (`sh -c`, `eval`, a substitution).
@@ -2706,14 +2819,14 @@ function changesDir(stmt: Statement): boolean {
 export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true; heldInit?: true } {
   const scripts = scriptsRun(command)
-  const top = scanShell(command)
+  const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
+  const top = withHeldTmpPaths(scanShell(command), nested, scripts.includes(UNREAD))
   const held = heldBoardNames(command)
   const isHeldInit = (stmt: Statement): boolean => held.length > 0 && runsHeldInitStatement(stmt, held)
   // The statement the init runs in, and a statement that is nothing else than the substitution holding it (`R=$(… init …)`).
   const holdsInit = (stmt: Statement): boolean => held.length > 0 && (stmt.inner ?? []).some(body => scanShell(body).some(isHeldInit))
   const led = leadingFolders(top, cwd, tmpDir)
   const rest = top.slice(led.lead)
-  const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
   // Fail closed: one change of folder this does not follow, and no relative target is known.
   const isLost = [...rest, ...nested].some(changesDir)
   // Each statement with what it writes, so the one held init can be told from the neighbours it is no excuse for.
@@ -2739,8 +2852,13 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   // A file the shell reads may `cd`, redefine a command or write anywhere, and a line that only reads one names no target
   // to warn it by: `source ./cleanup.sh` is refused on its own, with no other write in it to be read beside.
   const readsFile = scripts.some(readsUnseenFile)
+  // `$TMPDIR` is the hooks' own only while the line leaves it alone: `read TMPDIR <<< /project/src; x > $TMPDIR/a` writes
+  // in the checkout. Asked only when a target may have come from it.
+  const tmpRoot = tmpDir.replace(TRAILING_SLASHES, '')
+  const movesTmpDir = command.includes(TMPDIR_NAME) && targets.some(target => target.startsWith(tmpRoot)) &&
+    [...top, ...nested].some(stmt => mayRebind(stmt, TMPDIR_NAME))
   // What an unnamed command does not explain: a write this cannot name for any other reason, which no init excuses.
-  const hidesWrites = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable && !f.unnamed) ||
+  const hidesWrites = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || movesTmpDir || found.some(f => f.unreadable && !f.unnamed) ||
     movesGitPaths || readsFile
   const unreadable = hidesWrites || found.some(f => f.unreadable)
   const firm = new Set(found.flatMap(f => f.firm))

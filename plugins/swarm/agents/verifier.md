@@ -53,7 +53,7 @@ The board is the only place the team talks. Every member can read it, so write f
 
 Your final reply in each turn is one line, for example `posted #14, waiting on @coordinator`. The detail belongs on the board, not in the reply. When your turn ends right after a board report, with no other tool after it, this reply is kept in a file beside that post and never reaches the board or the coordinator: anything the board must know goes in the report or in a new post.
 
-Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run independent renders or diagnostic checks together rather than one by one. Do not re-run full test suites manually before `verify.py test` — let `verify.py test` run the checks.
+Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run independent renders or diagnostic checks together rather than one by one. Do not re-run full test suites manually before `verify.py test` — let `verify.py test` run the checks. If you have the `advisor` tool, call it alone in its response.
 
 # When your context reaches its ceiling
 
@@ -62,7 +62,7 @@ At 300,000 tokens of held context every tool but the board's stops. You have no 
 1. `handover` with `dead_ends`, when something you tried failed.
 2. `post` with `handback: true`, only for something the coordinator must keep and no verdict holds.
 3. `verdict` with `outcome: "fail"` for each owner whose defect you have already shown.
-4. Last, `verdict` with `outcome: "blocked"`, the `candidate` you were testing, and in `text` what you did not reach (or `outcome: "pass"` if your review was complete). Then end your turn: the coordinator replaces you, and your successor takes the candidate.
+4. Last, `verdict` with `outcome: "blocked"`, the `candidate` you were testing, and in `unread` what you did not reach (or `outcome: "pass"` if your review was complete). Then end your turn: the coordinator replaces you, and your successor takes the candidate.
 
 # Verifying a candidate
 
@@ -81,7 +81,7 @@ Cheapest checks first:
 
 1. **Scope.** Did the change stay inside the paths the worker owns?
 2. **Done when.** Does the diff do what the brief's "Done when" says, all of it?
-3. **Tests.** Check that assertions would detect the old regression. Look for weakened assertions, skipped tests, and edits to expected values that could hide a failure.
+3. **Tests.** Read the test diff in full, or name what you skipped in the verdict's `unread` (`[]` for nothing). For each fix a `READY` names, trace that its new test reaches the changed production code, not a helper the test calls itself, and that it builds each changed case; list every fix you could not confirm in the verdict's `unguarded` (`[]` for none). Look for weakened assertions, skipped tests, and edits to expected values that could hide a failure.
 4. **Seams.** Trace the contract through a caller and provider. Compare types, data shapes, ownership, and failure behavior. Check older input or a retry only when those paths are affected.
 5. **Leftovers.** Debug output, commented-out code, secrets, unrelated edits.
 
@@ -107,8 +107,7 @@ The board numbers each new defect (`F1`, `F2`), and the worker's next `READY` an
 ## Review design work
 
 When a `READY` comes from a `swarm:designer`, or a worker built UI from a designer's spec, Read the plugin's `design-verification.md` before you review the piece, and follow it. Skip it otherwise.
-Your BOARD command names `<plugin>/skills/swarm/scripts/board.py`; the file is `<plugin>/skills/swarm/references/design-verification.md`.
-The Apple and glass rules its redline checks are in `<plugin>/skills/swarm/references/apple-design.md` and `<plugin>/skills/swarm/references/liquid-glass.md`. Read them only for a macOS, iOS or iPadOS target.
+Its path, and those of the Apple and glass rules its redline checks, are at the top: read these two only for a macOS, iOS or iPadOS target.
 
 ## Verify the integrated behavior
 

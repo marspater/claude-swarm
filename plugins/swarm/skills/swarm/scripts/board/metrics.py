@@ -15,8 +15,8 @@ from .budget import (
 from .candidate import LIVE_CHECK
 from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
 from .lease import led_by_agent
-from .posts import CAUSES
-from .roster import assigned, detached, kind_of, own_report, policy_of
+from .posts import CAUSES, pass_coverage
+from .roster import assigned, detached, kind_of, open_leftovers, own_report, policy_of
 
 
 def conversation_of(state: dict) -> str:
@@ -102,8 +102,25 @@ def closeout(state, posts, log, landed):
     for name, member in members.items():
         report = None if name == COORDINATOR or member.get("replaced_by") else own_report(name, assigned(member, posts))
         left = report.get("uncovered") if report else None
-        if isinstance(left, list) and left:
-            lines.append("- Not covered by @%s (report #%d): %s." % (name, report["seq"], "; ".join(one_line(one) for one in left)))
+        if report and isinstance(left, list) and left:
+            held = member.get("leftover") if isinstance(member.get("leftover"), dict) else {}
+            fates = held["items"] if held.get("seq") == report["seq"] else []
+            still = {number for number, _ in open_leftovers(name, members, posts)}
+
+            def fate(number):
+                if number > len(fates) or number in still:
+                    return " (never settled)" if fates else ""
+                return " (given to @%s)" % fates[number - 1]["to"] if fates[number - 1]["status"] == "assigned" else (
+                    " (accepted uncovered: %s)" % one_line(fates[number - 1]["why"]))
+            lines.append("- Not covered by @%s (report #%d): %s." % (
+                name, report["seq"], "; ".join(one_line(one) + fate(number) for number, one in enumerate(left, 1))))
+    for candidate in dict.fromkeys(post.get("candidate") for post in posts if post.get("outcome") == "pass"):
+        by = next(post["agent"] for post in reversed(posts) if post.get("outcome") == "pass" and post.get("candidate") == candidate)
+        said = pass_coverage(posts, candidate)
+        if said["unread"]:
+            lines.append("- Candidate %s passed with partial coverage: @%s did not read %s." % (candidate, by, "; ".join(map(one_line, said["unread"]))))
+        if said["unguarded"]:
+            lines.append("- Candidate %s passed with fixes @%s did not confirm a test guards: %s." % (candidate, by, "; ".join(map(one_line, said["unguarded"]))))
     tokens = state.get("usage", {}).get("tokens", {})
     keys = {name: ks for name, ks in keys_by_name(members).items() if name in (COORDINATOR, LEAD) or members[name].get("id")}
     by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()

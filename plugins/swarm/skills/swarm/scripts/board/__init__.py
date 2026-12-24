@@ -30,7 +30,7 @@ from .metrics import (
 )
 from .posts import (
     ANSWERS, CAUSES, KIND_WORDS, OUTCOMES, RULINGS, answers_of, edges, idle_complete, journal_view,
-    latest_reports, ledger, readiness, rejected, rework, rulings_in, unaddressed_gaps, verdict_word,
+    latest_reports, ledger, readiness, rejected, rework, rulings_in, unaddressed_gaps, coverage_note, verdict_word,
 )
 from .roster import (
     CONTEXT_STOP, DEFAULTS, LATEST, MEMBER_CAP, POLICY, POLICY_TAIL, accept_policy, assigned, assignment_start,
@@ -64,7 +64,7 @@ __all__ = [
     "record_suppressed", "rejected", "rejects_ready", "rerun_no_owner", "resting", "retire_milestone_members",
     "rework", "route_of", "rulings_in", "running_record", "sameness_measured", "save", "shown", "sized_effort",
     "start_note", "stop_gate", "successor", "superseded_checks", "suppression_of", "table_of", "targets",
-    "unaddressed_gaps", "unfenced", "unquoted", "usage_key", "validate_member", "verdict_word", "verifier_gone",
+    "unaddressed_gaps", "unfenced", "unquoted", "coverage_note", "usage_key", "validate_member", "verdict_word", "verifier_gone",
     "verifier_rework", "waiter_running", "wakes_coordinator", "wakes_lead", "warm_over_ttl", "withdrawn_in", "work_apart",
     "write_handover", "writes",
 ]

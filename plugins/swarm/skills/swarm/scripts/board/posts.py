@@ -531,7 +531,7 @@ def verdict_findings(given, outcome):
 
 def verdict_fields(raw):
     """The verdict action's input, a JSON object, checked for shape: {"outcome", "candidate", "rejects", "findings",
-    "rulings", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
+    "rulings", "unread", "unguarded", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
     the caller's to check, under the lock."""
     try:
         given = json.loads(raw)
@@ -539,9 +539,9 @@ def verdict_fields(raw):
         raise ValueError("a verdict is a JSON object") from None
     if not isinstance(given, dict):
         raise ValueError("a verdict is a JSON object")
-    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "note"}
+    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "unread", "unguarded", "note"}
     if extra:
-        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings and note, not %s" % ", ".join(sorted(extra)))
+        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings, unread, unguarded and note, not %s" % ", ".join(sorted(extra)))
     outcome = one_of(given.get("outcome"), tuple(OUTCOMES), "outcome")
     candidate = given.get("candidate")
     if candidate is not None and (not isinstance(candidate, str) or not re.fullmatch(r"[\w.-]{1,100}", candidate)):
@@ -552,7 +552,39 @@ def verdict_fields(raw):
     if not isinstance(note, str):
         raise ValueError("note is text")
     return {"outcome": outcome, "candidate": candidate, "rejects": rejects, "raised": raised, "ruled": ruled,
-            "note": plain(note.strip(), "note", NOTE_MAX)}
+            **{field: coverage_given(field, given.get(field)) for field in COVERAGE}, "note": plain(note.strip(), "note", NOTE_MAX)}
+
+
+# What a verdict says its verifier could not vouch for, by field: what each lists, for a refusal, and how a note says it.
+COVERAGE = {
+    "unread": ('what you did not read, such as ["tests"], or [] when you read all of it', "its verifier did not read"),
+    "unguarded": ('each fix whose new test you did not confirm reaches the changed code, such as ["retry: the test calls the helper '
+                  'itself"], or [] when every one does', "no test was confirmed to guard"),
+}
+# What one such list may hold: so many entries, each so long.
+COVERAGE_MAX, COVERAGE_CHARS = 20, 200
+
+
+def coverage_given(field, value):
+    """A verdict's list FIELD (`COVERAGE`), [] for nothing, None when the verdict does not say."""
+    if value is None:
+        return None
+    if (not isinstance(value, list) or len(value) > COVERAGE_MAX
+            or not all(isinstance(one, str) and one.strip() and len(one) <= COVERAGE_CHARS for one in value)):
+        raise ValueError("%s is a list of %s: at most %d entries of %d characters" % (field, COVERAGE[field][0], COVERAGE_MAX, COVERAGE_CHARS))
+    return [" ".join(one.split()) for one in value]
+
+
+def pass_coverage(posts, candidate):
+    """What the newest pass of CANDIDATE lists under each field of COVERAGE: a pass with partial coverage when any does."""
+    last = next((post for post in reversed(posts) if post.get("outcome") == "pass" and post.get("candidate") == candidate), {})
+    return {field: last.get(field) or [] for field in COVERAGE}
+
+
+def coverage_note(posts, candidate):
+    """The line that tells whoever accepts CANDIDATE that its pass is partial in coverage, or ''."""
+    said = ["%s %s" % (COVERAGE[field][1], "; ".join(left)) for field, left in pass_coverage(posts, candidate).items() if left]
+    return "note: candidate %s passed with partial coverage: %s" % (candidate, ". Also, ".join(said)) if said else ""
 
 
 def verdict_text(given, candidate, line=""):
@@ -560,6 +592,10 @@ def verdict_text(given, candidate, line=""):
     a bullet with its id, each ruling on a line of its own, then the note. LINE follows a pass's candidate id."""
     head = " ".join("@" + name for name in given["rejects"]) or "@" + COORDINATOR
     lines = [" ".join(part for part in (head, OUTCOMES[given["outcome"]], candidate, line) if part)]
+    if given.get("unread"):  # a verdict the board itself writes names none
+        lines.append("%s: %s" % ("Partial coverage, not read" if given["outcome"] == "pass" else "Not read", "; ".join(given["unread"])))
+    if given.get("unguarded"):
+        lines.append("Not confirmed guarded by a test: %s" % "; ".join(given["unguarded"]))
     for entry in given["raised"]:
         body = entry["evidence"].replace("\n", "\n  ")
         lines.append("- %s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
