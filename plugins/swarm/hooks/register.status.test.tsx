@@ -189,6 +189,11 @@ test('the header tells an ended run and its next step, and its Details the figur
   expect((await pane.find({ key: 'run-details' }))?.props.label).toBe('Details: open')
   await pane.press({ key: 'run-details' })
   expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
+  // Something else waits as well: the banner has it first, and the landing beneath it. Neither hides the other.
+  await run.next(() => { run.list.push({ agent: 'wiring', to: ['lead'], text: '@lead which glossary?', ask: true }) })
+  expect(await textAt(pane, 'needs-you')).toMatch(/^NEEDS YOU@wiring asks .*Also: the work landed as 69f4fb7 · \/swarm-approve close, or ask for more/s)
+  await run.next(() => { run.list.pop() })
+  expect(await headOf(pane)).toEqual(ended)
   // More asked for: the run is at work again, and nothing is to close.
   await run.next(() => { run.agents[1]!.status = 'running' })
   expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 1 of 2 goals/), undefined, undefined])

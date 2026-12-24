@@ -36,11 +36,13 @@ export interface WaitBannerProps {
 }
 /**
  * What waits on the person, above everything else on the pane: the first thing large, any other in a line of its own. A
- * run that is over is told by the header's own first lines.
+ * run that is over and waits for nothing but its close is told by the header's own first lines.
  */
 export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, onOpenPost }: WaitBannerProps): Drawing {
-  const [first, ...rest] = userWaits(shown).filter(wait => wait.kind !== 'close')
+  const waits = userWaits(shown)
+  const [first, ...others] = waits.filter(wait => wait.kind !== 'close')
   if (!first) return null
+  const rest = [...others, ...waits.filter(wait => wait.kind === 'close')]
   const { Box, Text } = $.ui.resolve(e)
   const isPause = first.key.startsWith(PAUSE_KEY)
   const heading = isDriven ? 'NEEDS YOU' : 'WAITS FOR THE USER'
