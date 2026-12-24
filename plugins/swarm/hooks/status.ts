@@ -19,7 +19,7 @@ export interface UserWait {
   readonly step: string
 }
 /** ON names what the text already says, so no line beside it says it again. */
-export interface RunPhase { readonly text: string; readonly tone: RunTone; readonly on?: 'checks' }
+export interface RunPhase { readonly text: string; readonly tone: RunTone; readonly on?: 'checks' | 'members' }
 
 /** Opens the key of every wait a pause makes. */
 export const PAUSE_KEY = 'pause:'
@@ -141,7 +141,8 @@ const inShort = (wait: UserWait): string => wait.kind === 'pause' && wait.detail
 /** Whether a verdict on the candidate on the table was given: its checks then wait for no one's. */
 const isJudged = ({ check, posts }: Pick<Swarm, 'check' | 'posts'>): boolean => posts.some(post => post.outcome !== undefined && post.candidate === check?.candidate)
 const FAILED_CHECKS: ReadonlySet<string> = new Set(['code-failure', 'timeout', 'infrastructure'])
-const readyText = (shown: Swarm): string => shown.readiness?.of ? `, ${shown.readiness.ready} of ${shown.readiness.of} ready` : ''
+const readyCount = (shown: Swarm): string => shown.readiness?.of ? `${shown.readiness.ready} of ${shown.readiness.of} ready` : ''
+const readyText = (shown: Swarm): string => shown.readiness?.of ? `, ${readyCount(shown)}` : ''
 
 /**
  * What the run does now, the first that holds: what waits on the person outranks the work that goes on. IS_DRIVEN: this
@@ -162,7 +163,7 @@ export function runPhase(shown: Swarm, now: number, isDriven = true, age: typeof
     [isChecking(shown), () => checkText(shown, now, age), 'good', 'checks'],
     [isVerifying && isGreen, () => 'checks passed, verifying', 'good', 'checks'],
     [isVerifying, () => 'verifying', 'good'],
-    [working.length, () => `${counted(working.length, 'member')} working${readyText(shown)}`, 'good'],
+    [working.length, () => `${counted(working.length, 'member')} working${readyText(shown)}`, 'good', 'members'],
     [isGating(shown), () => 'checking a member\'s commit', 'good'],
     [shown.readyToAccept || shown.isCommitOwed, () => 'verified, landing', 'good'],
     [shown.check && FAILED_CHECKS.has(shown.check.state), () => 'checks failed', 'bad', 'checks'],
@@ -190,11 +191,16 @@ export const runLine = (shown: Swarm, now: number, isDriven = true, age: typeof 
 export const runFigures = (shown: Swarm, now: number): string =>
   [goalText(shown.goals), budgetText(shown), elapsedText(shown, now)].filter(Boolean).join(' · ')
 
-/** What the band says beside its button, whose badge names the phase: what waits or which check runs, then the figures. */
+/**
+ * What the band says beside its button: the run's one line, less what the button's badge says itself (that something
+ * waits, and how many members work). The app may draw no status line, so a phase left out here is seen nowhere.
+ */
 export function bandLine(shown: Swarm, now: number): string {
   if (!shown.dir || shown.isClosed) return ''
   const [first] = userWaits(shown)
-  return [first ? inShort(first) : checkText(shown, now), runFigures(shown, now)].filter(Boolean).join(' · ')
+  const phase = runPhase(shown, now)
+  const doing = phase.on === 'members' ? readyCount(shown) : phase.text
+  return [first ? inShort(first) : doing, runFigures(shown, now)].filter(Boolean).join(' · ')
 }
 
 /** The notice of WAIT, for a toast and the system's own; none for a question, which wakes the leader. */

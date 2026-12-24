@@ -15,7 +15,7 @@ import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './moti
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
-import { runLine, userWaits } from './status'
+import { bandLine, runLine, userWaits } from './status'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -4569,8 +4569,8 @@ test('the run line names each state of a run from its fields, and counts goals, 
     members: [{ name: 'coordinator', role: 'coordinator', status: 'idle' }, { name: 'w', role: 'worker', id: 'w1', status: 'waiting' }], startedAt: 60_000, readiness: { ready: 1, of: 3 } }
   const [worker, verifier] = [{ name: 'w', role: 'worker', id: 'w1', status: 'working' }, { name: 'v', role: 'verifier', id: 'v1', status: 'working' }]
   const landed = { candidate: 'c1', commit: '69f4fb7ef79505250b7018ab407e7c4c31425efb', at: 180, final: true }
-  // Cast: the line reads only these fields of a snapshot.
-  const line = (fields: object): string => runLine({ ...base, ...fields } as unknown as Swarm, 3_660_000)
+  // Cast: both lines read only these fields of a snapshot.
+  const lines = (fields: object): string[] => [runLine, bandLine].map(say => say({ ...base, ...fields } as unknown as Swarm, 3_660_000))
   const tail = ' · 6k of 10k tokens · 1h 0m'
   for (const [fields, text] of [
     [{ members: [] }, `started, no member at work yet${tail}`],
@@ -4597,7 +4597,11 @@ test('the run line names each state of a run from its fields, and counts goals, 
     [{ goals: { registered: true, items: [{ state: 'landed' }, { state: 'done' }, { state: 'open' }] } }, `waiting, 1 of 3 ready · 2 of 3 goals done${tail}`],
     [{ goals: { registered: false, items: [{ state: 'work' }] } }, `waiting, 1 of 3 ready · 0 of 1 scopes done${tail}`],
     [{ isClosed: true }, 'closed · 6k of 10k tokens'],
-  ] as const) expect([fields, line(fields)]).toEqual([fields, text])
+  ] as const) {
+    // The band's badge says that the run waits and how many work: its caption has the rest, in every state of an open run.
+    const caption = 'isClosed' in fields ? '' : text.replace(/^(?:needs you: |paused: |1 member working, )/, '')
+    expect([fields, ...lines(fields)]).toEqual([fields, text, caption])
+  }
 })
 
 test('an approval and a landing name what they settle, what they do not, and what the pass could not vouch for', () => {
