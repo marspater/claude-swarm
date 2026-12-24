@@ -1135,11 +1135,13 @@ function forgetRoleWakes(): void {
 /**
  * Whether the agent HOLDER is in a turn: one its hooks saw start and not end, unless the host says that agent is at
  * rest. A wake it was told of counts from the host's word alone, should its hooks not have run.
+ * `waiting` is said of two agents: one at rest while members it started run, and one inside an Agent call, whose task
+ * still runs. Read as at rest, the second was woken as it started a member, and that stopped its next call (seen live, 2026-12-24).
  */
 function isRoleBusy(agents: readonly AgentInfo[], holder: string): boolean {
-  const status = agents.find(agent => agent.id === holder || agent.teammateId === holder)?.status ?? ''
+  const agent = agents.find(one => one.id === holder || one.teammateId === holder)
   const isSeen = coordinatorTurn?.agentId !== undefined || roleWake?.stage === 'sent' || newHolder === holder
-  return isSeen && AGENT_BUSY.has(status)
+  return isSeen && agent !== undefined && (AGENT_BUSY.has(agent.status) || (agent.status === 'waiting' && agent.taskStatus === 'running'))
 }
 /** Sends the wake kept for HOLDER, claimed on the board first as a member's is. One that fails leaves its claim to run out, and the poll tries again. */
 async function sendRoleWake($: EngineInterface): Promise<void> {

@@ -4089,6 +4089,20 @@ test('a wake of the coordinator\'s goes to the agent that holds the role, claime
   expect(led.seen.prompts).toEqual([])
 })
 
+test('the coordinator agent is not woken while it starts a member, and is once its turn ended with that member at work', async ($, on) => {
+  const led = await ledRun($, on)
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  // Inside an Agent call the host says `waiting` of it, and that its task runs.
+  Object.assign(led.agents[0]!, { status: 'waiting', taskStatus: 'running' })
+  led.list.push(ASKED)
+  await led.clock.advance(20_000)
+  expect(led.sends).toEqual([])
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1-first', reason: 'answer', agentId: 'c1' } as never)
+  led.agents[0]!.taskStatus = 'completed'
+  await led.clock.advance(12_000)
+  expect(led.sends.map(send => send.to)).toContain('c1')
+})
+
 test('a page a wake carries is marked read when the agent\'s turn starts, not when the message goes out', async ($, on) => {
   const led = await ledRun($, on)
   await restRole($, led)
