@@ -751,16 +751,17 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
   const isRefusing = { started: false }
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
-  // `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
-  const reach = { isLost: false, promptsAtRevoke: -1 }
+  // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void> } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
   const page = { text: '' }
   // The board commands that ran, without the debug log's lines.
   const board = () => engine.seen.commands.filter(command => !/^(?:event|attention|account|agent-run) /.test(command))
-  on('session.send', (_, e) => {
+  on('session.send', async (_, e) => {
     sends.push({ to: e.to, text: e.text, after: engine.seen.commands.findLast(command => command.startsWith('claim')) })
+    await reach.during?.()
     return reach.isLost ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('process.run', async (_, e) => {
@@ -774,7 +775,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       lease.wake_claim = { token: 'c'.repeat(32), seq: Number(args[2]), attempts: (claim?.attempts ?? 0) + 1, until: at + 15 }
       return engine.answer('c'.repeat(32))
     }
-    if (action === 'woke') {
+    if (action === 'woke' && claim) {
       delete lease.wake_claim
       lease.told = { seq: Number(args[1]), at, times: ((lease.told as { times: number } | undefined)?.times ?? 0) + 1 }
     }

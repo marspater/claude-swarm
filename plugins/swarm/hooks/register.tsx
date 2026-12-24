@@ -1085,8 +1085,11 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
 }
 let heldNamed = 0
 /** A wake on its way to the agent that coordinates, kept until a turn of its starts: the board page it carries is marked read only then. */
-interface RoleWake { readonly dir: string; readonly holder: string; readonly text: string; readonly through: number; readonly carried?: number; readonly trigger: string; readonly source: string; readonly isSent: boolean }
+interface RoleWake { readonly dir: string; readonly holder: string; readonly text: string; readonly through: number; readonly carried?: number; readonly trigger: string; readonly source: string; readonly stage: 'kept' | 'sending' | 'sent' }
 let roleWake: RoleWake | undefined
+// The wake a turn of the agent's started on while its send was still unanswered: the host starts that turn inside the call
+// (seen live: each wake went out twice). The answer settles it: its page is read once delivered, and one that failed is kept again.
+let roleTaken: RoleWake | undefined
 // The holder still in its first turn, which may have started before the board named it: it reads the board itself.
 let newHolder = ''
 // What must reach that agent and is on no post: a request from the pane, a member's closing words the board could not take.
@@ -1098,7 +1101,7 @@ let leadHold = 0
 /** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
 function forgetRoleWakes(): void {
   if (roleNotes.length) notesOwed.push(...roleNotes)
-  roleWake = undefined
+  roleWake = roleTaken = undefined
   roleNotes = []
   phaseTold = new Set<Phase>()
   prompted = hinted = noticeHold = noticeFailures = noticeRetry = noticeDroppedThrough = 0
@@ -1110,7 +1113,7 @@ function forgetRoleWakes(): void {
  */
 function isRoleBusy(agents: readonly AgentInfo[], holder: string): boolean {
   const status = agents.find(agent => agent.id === holder || agent.teammateId === holder)?.status ?? ''
-  const isSeen = coordinatorTurn?.agentId !== undefined || roleWake?.isSent === true || newHolder === holder
+  const isSeen = coordinatorTurn?.agentId !== undefined || roleWake?.stage === 'sent' || newHolder === holder
   return isSeen && AGENT_BUSY.has(status)
 }
 /** Sends the wake kept for HOLDER, claimed on the board first as a member's is. One that fails leaves its claim to run out, and the poll tries again. */
@@ -1118,6 +1121,12 @@ async function sendRoleWake($: EngineInterface): Promise<void> {
   const wake = roleWake
   if (!wake) return
   const epoch = generation
+  const sending: RoleWake = { ...wake, stage: 'sending' }
+  // Kept again for the next poll, unless the role or the run was let go meanwhile.
+  const keep = (): void => {
+    if (roleWake === sending || (roleTaken === sending && !roleWake)) roleWake = wake
+    if (roleTaken === sending) roleTaken = undefined
+  }
   try {
     const seq = String(wake.through)
     const reserved = await boardCommand($, wake.dir, ['claim', COORDINATOR, wake.holder, seq])
@@ -1127,12 +1136,21 @@ async function sendRoleWake($: EngineInterface): Promise<void> {
       await boardCommand($, wake.dir, ['unclaim', COORDINATOR, seq, token])
       return
     }
+    roleWake = sending
     const { isDelivered } = await $.session.send({ to: wake.holder.includes('@') ? teammateName(wake.holder) : { agentId: wake.holder }, text: wake.text })
-    if (!isDelivered) return
-    if (roleWake === wake) roleWake = { ...wake, isSent: true }
+    if (!isDelivered) {
+      keep()
+      return
+    }
+    if (roleWake === sending) roleWake = { ...wake, stage: 'sent' }
+    if (roleTaken === sending) {
+      roleTaken = undefined
+      markRoleWake($, wake)
+    }
     await boardCommand($, wake.dir, ['woke', COORDINATOR, seq, token])
     logEvent($, wake.dir, 'wake', { member: COORDINATOR, trigger: wake.trigger, source: wake.source })
   } catch {
+    keep()
     // The claim runs out and counts as an attempt; past the last one the role goes back to the leader.
   }
 }
@@ -1140,10 +1158,10 @@ async function sendRoleWake($: EngineInterface): Promise<void> {
 // https://regex101.com/?flavor=javascript&regex=%5E%5Ba-f0-9%5D%7B32%7D%24&flags=gm&testString=0123456789abcdef0123456789abcdef%0Ataken%20over
 const CLAIM_TOKEN = /^[a-f0-9]{32}$/
 /** Hands WAKE to whoever coordinates: a prompt of this conversation, or a message to the agent that holds the role, which the board's claims see through. */
-function handWake($: EngineInterface, text: string, to: Omit<RoleWake, 'text' | 'isSent' | 'holder'> & { readonly holder: string | undefined }): Promise<{ readonly drop?: unknown }> {
+function handWake($: EngineInterface, text: string, to: Omit<RoleWake, 'text' | 'stage' | 'holder'> & { readonly holder: string | undefined }): Promise<{ readonly drop?: unknown }> {
   const { holder } = to
   if (holder === undefined) return $.prompt.submit({ text })
-  roleWake = { ...to, holder, text, isSent: false }
+  roleWake = { ...to, holder, text, stage: 'kept' }
   const sent = async (): Promise<{ readonly drop?: undefined }> => {
     await sendRoleWake($)
     return {}
@@ -1481,7 +1499,7 @@ function resetMonitoring(): void {
   startupReads.clear()
   mentionHolds.clear()
   relayRun = relayHinted = relayPrompted = ''
-  roleWake = undefined
+  roleWake = roleTaken = undefined
   roleNotes = []
   leadTold.clear()
   leadPause = ''
@@ -2794,14 +2812,18 @@ async function peekUnread($: EngineInterface, dir: string): Promise<CarriedPage 
   }
 }
 
-/** The wake that started the coordinating agent's turn, if a delivered one did: the page it carried is read from here on. */
+/** Marks read the page a delivered wake carried, once a turn of the agent's started on it. */
+function markRoleWake($: EngineInterface, { dir, carried }: RoleWake): void {
+  if (carried !== undefined) void markCarried($, dir, carried, () => { hinted = Math.min(hinted, carried - 1) })
+}
+/** The wake that started the coordinating agent's turn, sent or still on its way out: it is no longer kept, so no poll sends it again. */
 function takeRoleWake($: EngineInterface): RoleWake | undefined {
   noticeHold = 0
-  const wake = roleWake?.isSent ? roleWake : undefined
-  if (!wake) return undefined
+  const wake = roleWake
+  if (!wake || wake.stage === 'kept') return undefined
   roleWake = undefined
-  const { dir, carried } = wake
-  if (carried !== undefined) void markCarried($, dir, carried, () => { hinted = Math.min(hinted, carried - 1) })
+  if (wake.stage === 'sending') roleTaken = wake
+  else markRoleWake($, wake)
   return wake
 }
 

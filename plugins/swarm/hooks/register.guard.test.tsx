@@ -4057,6 +4057,72 @@ test('a page a wake carries is marked read when the agent\'s turn starts, not wh
   expect(marks()).toEqual(['read coordinator --max-bytes=16000 --through=2'])
 })
 
+/** What the host does inside a send: it starts the turn TURN of the agent's before it answers. */
+const startsTurn = ($: Parameters<typeof toolCall>[0], turnId: string) => async (): Promise<void> => {
+  await $.turn.start({ text: '', turnId, agentId: 'c1' } as never)
+}
+const endsTurn = async ($: Parameters<typeof toolCall>[0], turnId: string): Promise<void> => {
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId, reason: 'answer', agentId: 'c1' } as never)
+}
+/** A run whose coordinator rests, with one post to it that its wake carries. */
+const owedRole = async ($: Parameters<typeof toolCall>[0], on: On) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  led.list.push(ASKED)
+  led.page.text = '#2 @parser: Which grammar?\npeeked through=2 new=1 remaining=0\n'
+  return { ...led, marks: () => led.board().filter(command => command.includes('--through=')) }
+}
+
+test('a wake whose turn starts before the host answers the send is taken by that turn, and sent once', async ($, on) => {
+  const led = await owedRole($, on)
+  led.reach.during = startsTurn($, 'c1-next')
+  await led.clock.advance(12_000)
+  expect(led.marks()).toEqual(['read coordinator --max-bytes=16000 --through=2'])
+  await endsTurn($, 'c1-next')
+  for (let i = 0; i < 20; i++) await led.clock.advance(2000)
+  expect([led.sends.length, led.marks().length]).toEqual([1, 1])
+  expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-next'))).toContain('"wake":"unread"')
+})
+
+test('a turn that starts during a send the host then fails marks nothing read, and the wake is sent again', async ($, on) => {
+  const led = await owedRole($, on)
+  led.reach.isLost = true
+  led.reach.during = startsTurn($, 'c1-other')
+  await led.clock.advance(12_000)
+  await endsTurn($, 'c1-other')
+  expect([led.sends.length, led.marks()]).toEqual([1, []])
+  led.reach.isLost = false
+  led.reach.during = startsTurn($, 'c1-next')
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([led.sends.length, led.sends[1]?.text === led.sends[0]?.text, led.marks().length]).toEqual([2, true, 1])
+})
+
+for (const isLost of [true, false]) {
+  test(`a wake on its way out when another agent takes the role is neither kept nor marked for that one, ${isLost ? 'undelivered' : 'delivered'}`, async ($, on) => {
+    on('agent.spawn', () => ({ model: 'x', agentId: 'c2' }))
+    const led = await owedRole($, on)
+    const answer = gate()
+    led.reach.isLost = isLost
+    led.reach.during = async () => {
+      await startsTurn($, 'c1-next')()
+      await answer.wait()
+    }
+    await led.clock.advance(12_000)
+    led.state.members.coordinator = { role: 'coordinator', last_read_seq: 1, former: ['c1'], revoked: 'unreachable' }
+    await led.clock.advance(2000)
+    await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: x', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6' } as never)
+    led.agents.push(agent('c2', '@coordinator: x', 'completed', 'coordinator'))
+    await turnOf($, 'c2-first', 'c2')
+    led.reach.during = undefined
+    answer.open()
+    await led.clock.advance(1)
+    led.reach.isLost = false
+    expect(led.marks()).toEqual([])
+    for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+    expect(led.sends.map(send => send.to)).toEqual(['c1', 'c2'])
+  })
+}
+
 for (const [how, isLost] of [['no message reaches', true], ['no message starts a turn of', false]] as const) {
   test(`a coordinator ${how} loses the role on the board before this conversation is woken in its place`, async ($, on) => {
     const led = await ledRun($, on)
@@ -4184,9 +4250,9 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   led.list[0]!.text = '@coordinator BRIEF\nKeep the API stable.'
   led.list.push({ agent: 'lead', to: ['coordinator'], text: '@coordinator The lexer first.', ask: false })
   await restRole($, led)
+  led.reach.during = startsTurn($, 'c1-last')
   await led.clock.advance(4000)
   expect([rolesOf(led), led.sends.length, led.sends[0]?.text.includes('Hand over now')]).toEqual([['handing c1'], 1, true])
-  await $.turn.start({ text: '', turnId: 'c1-last', agentId: 'c1' } as never)
   led.agents[0]!.status = 'running'
   await led.clock.advance(20_000)  // not before that turn is over
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'handover', name: 'coordinator', dead_ends: ['Pinned the grammar: two dialects'], agentId: 'c1' })).deny).toBeUndefined()
@@ -4196,6 +4262,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   await led.clock.advance(4000)
   expect(rolesOf(led)).toEqual(['handing c1', 'handover coordinator', 'revoke c1 rollover', 'revoke c1 rollover', 'revoke c1 start-failed'])
   expect(led.seen.commands.find(command => command.startsWith('event turn-end'))).toContain('"kept":"The lexer is next."')
+  expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
   expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'claude-sonnet-5-6'])
   for (const words of [`Run folder: ${OWNED}`, 'Project: /project', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
