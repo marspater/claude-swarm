@@ -2883,7 +2883,7 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) }] : []),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
-        text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.` }] : []),
+        text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${unsettled && ` ${unsettled}`}` }] : []),
       ...closes.map(post => ({ key: `close:${post.seq}`, trigger: 'approval' as const, source: `#${post.seq}`,
         text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.${unsettled && ` ${unsettled}`}` })),
       ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,

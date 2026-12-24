@@ -835,7 +835,7 @@ export type Report = {
   }
 }
 
-/** What REPORT's result does not cover, as the leader is told it when a candidate lands: '' for nothing. The items are members' words. */
+/** What REPORT's result does not cover, as the leader is told it when a candidate waits for the user, lands, or the run closes: '' for nothing. The items are members' words. */
 export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string {
   const left = report?.left_open
   if (!left) return ''
@@ -843,7 +843,7 @@ export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string 
     ...left.uncovered.map(one => `@${one.member}'s report #${one.seq} did not cover: ${one.items.join('; ')}`),
     ...(left.unread.length ? [`The verifier passed it without reading: ${left.unread.join('; ')}`] : []),
   ]
-  return lines.length ? `Say in that report what it does not cover. In members' words, not the user's:\n${fenced(clean(lines.join('\n')))}` : ''
+  return lines.length ? `Tell the user what it does not cover. In members' words, not the user's:\n${fenced(clean(lines.join('\n')))}` : ''
 }
 
 // Outside these a member that waits for nothing it can name says its last report instead: a verifier's verdict is

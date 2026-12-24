@@ -11982,26 +11982,30 @@ class WhatWasNotCovered(unittest.TestCase):
         assert line in exported(d) and "old data (accepted uncovered: no such data exists)" in exported(d), exported(d)
 
     def test_items_settled_with_the_confirm_itself_never_open_and_a_later_report_replaces_them(self):
-        _, d = self._run()
+        _, d = self._run(None, "close=user")
         enroll(d, "probe profile=investigator writes=0", "w paths=src")
         seq = self._finding(d, "the retry path")
         assert "every item" in run(d, "confirm", "probe", seq, "assign=1:w")
         assert self._items(d) == [] and "the retry path (given to @w)" in exported(d), exported(d)
         assert "uncovered" not in run(d, "confirm", "probe", self._finding(d))
         assert "leftover" not in saved(d)["members"]["probe"] and self._items(d) == []
+        # An open item is asked about, and holds no close of the user's.
+        run(d, "confirm", "probe", self._finding(d, "old data"))
+        assert self._items(d)
+        run(d, "approve", "close")
+        assert saved(d)["closed"] and self._left(d)["uncovered"][0]["items"] == ["old data"]
 
-    def test_a_scope_stopped_at_the_ceiling_no_longer_holds_the_close_once_its_items_are_settled(self):
+    def test_an_item_settled_does_not_finish_a_scope_stopped_at_the_ceiling(self):
         _, d = self._run()
         enroll(d, "probe profile=investigator writes=0")
         run(d, "started", "probe", "agent-probe", "")
         run(d, "account", "%064x" % 1, hashlib.sha256(b"swarm-agent:agent-probe").hexdigest(), "30", "start:2,1000,291000,50,292002")
         assert saved(d)["members"]["probe"].get("ceiling") == "1", saved(d)
         seq = self._finding(d, "the settings sheet")
-        run(d, "confirm", "probe", seq)
-        run(d, "read", "coordinator")
-        assert "@probe stopped" in engine.board(d, "close")[2]
+        assert "to give an item to" in engine.board(d, "confirm", "probe", seq, "assign=1:probe")[2]  # it is woken no more
         run(d, "confirm", "probe", seq, "accept=1:the user dropped the sheet")
-        run(d, "close")
+        run(d, "read", "coordinator")
+        assert "@probe stopped" in engine.board(d, "close")[2]  # a successor's report, or the user's word, closes that
 
     def _passed(self, files, change, ok: bool = True, **fields: typing.Any):
         """A run whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""

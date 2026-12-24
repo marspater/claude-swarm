@@ -726,8 +726,7 @@ def open_gaps(members, posts):
     whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
     on its current assignment, a report whose `uncovered` field is []. A REVISE, a report with outstanding items or
     with no `uncovered` field, and a hand-back (work ran after the report, and it carries no `uncovered`) leave it open.
-    A verifier gives no READY, so it leaves no gap: the candidate still waits for its verdict. Nor does a confirmed
-    report with every uncovered item settled, each given to a member or accepted with a reason (`open_leftovers`)."""
+    A verifier gives no READY, so it leaves no gap: the candidate still waits for its verdict."""
     mine = {}
     for post in posts:  # indexed once: a long chain of replacements reads each member's posts once
         mine.setdefault(post["agent"], []).append(post)
@@ -741,12 +740,7 @@ def open_gaps(members, posts):
         seen = set()
         while isinstance(members.get(name), dict) and name not in seen:
             seen.add(name)
-            last = newest.get(name) or {}
-            if last.get("uncovered") == []:
-                return True
-            left = members[name].get("leftover")
-            if (isinstance(left, dict) and last.get("seq") == left.get("seq") and not members[name].get("replaced_by")
-                    and not open_leftovers(name, members, posts)):
+            if (newest.get(name) or {}).get("uncovered") == []:
                 return True
             name = members[name].get("replaced_by")
         return False

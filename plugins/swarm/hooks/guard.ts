@@ -2758,28 +2758,37 @@ function withHeldTmpPaths(top: readonly Statement[], nested: readonly Statement[
     if (!found || stmt.inner?.length || stmt.unread || !FOLLOWS_ON.has(stmt.next)) break
     const [, name = '', , path = ''] = found
     if (!PLAIN_NAME.test(name) || ZSH_NAMES.has(name)) break
+    if (held.size >= HELD_NAMES) return top
     held.set(name, `\${TMPDIR}${path}`)
   }
   const rest = top.slice(lead)
   if (!held.size || isUnread) return top
   const others = [...rest, ...nested]
   for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
-  return rest.map(stmt => ({ ...stmt, text: spellHeld(stmt.text, held) }))
+  const spelled = rest.map(stmt => ({ ...stmt, text: spellHeld(stmt.text, held) }))
+  return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
 }
+// The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.
+const HELD_NAMES = 8
+// The longest a command may be with its names spelled out: a long path named often grows past any cap, and thousands of
+// short ones cost the readers seconds. Past it the names stay as typed, and are refused.
+const HELD_CHARS = 32_768
 // What may stand between an assignment and the statement after it for both to run in this shell, in order.
 const FOLLOWS_ON: ReadonlySet<Statement['next']> = new Set(['', '&&', ';'])
 // A variable at the head of the text, with what follows it when zsh would read that as a modifier or a subscript:
 // "$f.md" → "$f", "${f}/a" → "${f}", "$f:h" → "$f:". Rejects "$1" and "${f:-x}".
-// https://regex101.com/?flavor=javascript&regex=%5E%5C%24%28%3F%3A%28%5BA-Za-z_%5D%5Cw%2A%29%7C%5C%7B%28%5BA-Za-z_%5D%5Cw%2A%29%5C%7D%29%28%5B%3A%5B%5D%3F%29&flags=gm&testString=%24f.md%0A%24%7Bf%7D%2Fa%0A%24f%3Ah%0A%241%0A%24%7Bf%3A-x%7D
-const VARIABLE_AT = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})([:[]?)/
+// https://regex101.com/?flavor=javascript&regex=%5C%24%28%3F%3A%28%5BA-Za-z_%5D%5Cw%2A%29%7C%5C%7B%28%5BA-Za-z_%5D%5Cw%2A%29%5C%7D%29%28%5B%3A%5B%5D%3F%29&flags=gm&testString=%24f.md%0A%24%7Bf%7D%2Fa%0A%24f%3Ah%0A%241%0A%24%7Bf%3A-x%7D
+const VARIABLE_AT = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})([:[]?)/y
 /** TEXT with each variable of HELD the shell expands replaced by its value. */
 function spellHeld(text: string, held: ReadonlyMap<string, string>): string {
-  // From the end, so the places before stay where they were.
-  return [...expandingSigns(text)].reverse().reduce((said, at) => {
-    const [whole = '', bare, braced, modifier] = VARIABLE_AT.exec(said.slice(at)) ?? []
+  // One pass: rebuilt at each sign, 11,000 of them cost seconds.
+  const { said, from } = [...expandingSigns(text)].reduce<{ readonly said: string; readonly from: number }>((done, at) => {
+    VARIABLE_AT.lastIndex = at
+    const [whole = '', bare, braced, modifier = ''] = VARIABLE_AT.exec(text) ?? []
     const value = held.get(bare ?? braced ?? '')
-    return value === undefined || modifier ? said : said.slice(0, at) + value + said.slice(at + whole.length)
-  }, text)
+    return value === undefined || modifier ? done : { said: done.said + text.slice(done.from, at) + value, from: at + whole.length }
+  }, { said: '', from: 0 })
+  return said + text.slice(from)
 }
 
 /**

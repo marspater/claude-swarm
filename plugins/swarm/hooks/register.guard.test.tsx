@@ -3895,6 +3895,11 @@ test('while an agent coordinates, this conversation posts to it, stops the run a
     `cd /project && ${COORDINATED} dispatch`, `echo "$(${COORDINATED} dispatch)"`, `bash -c '${COORDINATED.replaceAll('"', '')} dispatch'`, `python3 /p/verify.py "${OWNED}" /project commit c1`]) {
     expect([command, Boolean((await asked($, { tool: 'Bash', command })).deny)]).toEqual([command, true])
   }
+  // Seen live: two actions of its own, refused for the variables that held the script and the run folder.
+  const held = (await asked($, { tool: 'Bash', command: `B=/p/board.py; R=${OWNED}; python3 $B $R limit --raise && python3 $B $R status` })).deny
+  expect(held).toContain('Type the board script and the run folder in full')
+  expect(held).toContain('`python3 $B $R status`')
+  expect((await asked($, { tool: 'Bash', command: `${COORDINATED} status && ${COORDINATED} close` })).deny).toContain('Yours, and allowed when sent without the rest')
   expect((await asked($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('does not edit project files')
   expect((await board('limit', { options: ['budget=9000000'] })).deny).toContain('the budget is the user\'s')
   expect([ran, commands()]).toEqual([[], []])
@@ -4105,6 +4110,7 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
+  { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests' },
   { name: 'a pass the coordinator accepts', happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'coordinator' }); led.state.accepted_seq = 1 } },
   { name: 'a landing that close=user leaves open', policy: { close: 'user' }, happens: led => { led.list.push(LANDED) }, lead: '/swarm-approve close' },
   { name: 'a landing that leaves part of the work uncovered', policy: { close: 'user' }, happens: led => { Object.assign(led.report, { left_open: { uncovered: [{ member: 'parser', seq: 1, items: ['the retry path'] }], unread: ['tests'] } }); led.list.push(LANDED) }, lead: "@parser's report #1 did not cover: the retry path\nThe verifier passed it without reading: tests" },

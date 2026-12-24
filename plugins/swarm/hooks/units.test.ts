@@ -3481,10 +3481,14 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
     'f=$TMPDIR/a; bash -c \'echo x > "$f"\'',
     // One expansion in another is not followed: read to its end from each opener, a deep one took 9 s at 48 KB.
     'f=$TMPDIR/a; echo "${${${x}}}" > $f',
+    // Nor is a path that, spelled at each of its uses, outgrows the longest command.
+    `f=$TMPDIR/${'a'.repeat(1000)}; echo ${'$f '.repeat(40)}> $f`,
+    // Nor are more names than a person sets: each is looked for in every statement, and 5,000 took 12 s.
+    `${Array.from({ length: 9 }, (_, at) => `x${at}=$TMPDIR/a; `).join('')}echo x > $x1`,
   ]) {
     // A file named for the unexpanded `$f` is in the project: what matters is that none is read as a temporary one.
     const { targets, unreadable } = read(command)
-    expect([command, unreadable || targets.every(target => target.startsWith('/project/'))]).toEqual([command, true])
+    expect([command, unreadable || (targets.length > 0 && targets.every(target => target.startsWith('/project/')))]).toEqual([command, true])
   }
 })
 

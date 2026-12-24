@@ -3688,7 +3688,7 @@ def main(argv):
                         sys.exit("@%s's report left %d item(s) uncovered: there is no item %d. Nothing was changed" % (name, len(entries), max(at)))
                     if how == "assign":
                         to = known(rest)
-                        if to == COORDINATOR or members[to].get("role") != "worker" or members[to].get("killed") or members[to].get("consult") == "1":
+                        if to == COORDINATOR or members[to].get("role") != "worker" or members[to].get("killed") or members[to].get("ceiling") or members[to].get("consult") == "1":
                             sys.exit("@%s is no active worker, investigator, explorer or architect to give an item to. Nothing was changed" % to)
                         fate = {"status": "assigned", "to": to, "at": len(posts)}
                     else:
