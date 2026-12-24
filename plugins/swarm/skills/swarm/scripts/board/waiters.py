@@ -163,7 +163,8 @@ def recorded_group(pgid, written):
         # Every process, looked up here: PGID was read from a file, so it is never an argument.
         listed = subprocess.run(["ps", "-A", "-o", "pid=,etime="], capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL).stdout
-        elapsed = {pid: age for pid, age in (line.split() for line in listed.splitlines() if len(line.split()) == 2)}.get(str(pid_int), "")
+        pairs = (line.split() for line in listed.splitlines())
+        elapsed = {pair[0]: pair[1] for pair in pairs if len(pair) == 2}.get(str(pid_int), "")
         days, _, clock = elapsed.rpartition("-")
         seconds = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(":"))))
     except (OSError, ValueError):  # no such process, or ps could not say
