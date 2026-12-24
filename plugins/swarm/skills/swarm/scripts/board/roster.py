@@ -726,7 +726,8 @@ def open_gaps(members, posts):
     whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
     on its current assignment, a report whose `uncovered` field is []. A REVISE, a report with outstanding items or
     with no `uncovered` field, and a hand-back (work ran after the report, and it carries no `uncovered`) leave it open.
-    A verifier gives no READY, so it leaves no gap: the candidate still waits for its verdict."""
+    A verifier gives no READY, so it leaves no gap: the candidate still waits for its verdict. Nor does a confirmed
+    report with every uncovered item settled, each given to a member or accepted with a reason (`open_leftovers`)."""
     mine = {}
     for post in posts:  # indexed once: a long chain of replacements reads each member's posts once
         mine.setdefault(post["agent"], []).append(post)
@@ -740,12 +741,37 @@ def open_gaps(members, posts):
         seen = set()
         while isinstance(members.get(name), dict) and name not in seen:
             seen.add(name)
-            if (newest.get(name) or {}).get("uncovered") == []:
+            last = newest.get(name) or {}
+            if last.get("uncovered") == []:
+                return True
+            left = members[name].get("leftover")
+            if (isinstance(left, dict) and last.get("seq") == left.get("seq") and not members[name].get("replaced_by")
+                    and not open_leftovers(name, members, posts)):
                 return True
             name = members[name].get("replaced_by")
         return False
     return [(name, (newest.get(name) or {}).get("seq")) for name, member in members.items()
             if isinstance(member, dict) and member.get("ceiling") and member.get("role") != "verifier" and not covered(name)]
+
+
+def open_leftovers(name, members, posts):
+    """[(number, text)] of what NAME's confirmed report left uncovered and nobody has settled: `confirm` keeps the
+    items in the member's `leftover`, {"seq", "items": [{"text", "status": "open", "assigned" or "accepted", "to", "at",
+    "why"}]}. One given to a member that was retired since, with nobody in its place and no report after it, is open
+    again. A replaced member's items went to its successor with the piece."""
+    member = members.get(name)
+    left = member.get("leftover") if isinstance(member, dict) else None
+    if not isinstance(left, dict) or member.get("replaced_by"):
+        return []
+
+    def is_settled(item):
+        if item.get("status") != "assigned":
+            return item.get("status") == "accepted"
+        holder = successor(item.get("to"), members)
+        entry = members.get(holder)
+        return isinstance(entry, dict) and (not entry.get("killed") or any(
+            post["agent"] == holder and post.get("kind") in {"ready", "finding"} and post["seq"] > item.get("at", 0) for post in posts))
+    return [(number, item["text"]) for number, item in enumerate(left["items"], 1) if not is_settled(item)]
 
 
 def owes_uncovered(name, members):

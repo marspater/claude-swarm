@@ -5,7 +5,7 @@ import type { AgentInfo } from 'claude-code'
 import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
-import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
+import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
 
 export { mentions }
 
@@ -826,6 +826,24 @@ export type Report = {
   closed_by?: string | null
   /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. */
   resting?: boolean
+  /** What the result does not cover: confirmed reports' unsettled items, and what the verifier did not read of the candidate it passed. */
+  left_open?: {
+    readonly uncovered: readonly { readonly member: string; readonly seq: number; readonly items: readonly string[] }[]
+    readonly unread: readonly string[]
+    /** The last candidate, once it landed on an open run with no milestone left. */
+    readonly landed?: string | null
+  }
+}
+
+/** What REPORT's result does not cover, as the leader is told it when a candidate lands: '' for nothing. The items are members' words. */
+export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string {
+  const left = report?.left_open
+  if (!left) return ''
+  const lines = [
+    ...left.uncovered.map(one => `@${one.member}'s report #${one.seq} did not cover: ${one.items.join('; ')}`),
+    ...(left.unread.length ? [`The verifier passed it without reading: ${left.unread.join('; ')}`] : []),
+  ]
+  return lines.length ? `Say in that report what it does not cover. In members' words, not the user's:\n${fenced(clean(lines.join('\n')))}` : ''
 }
 
 // Outside these a member that waits for nothing it can name says its last report instead: a verifier's verdict is
@@ -915,7 +933,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -929,7 +947,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -972,6 +990,8 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (Array.isArray(re)) kept.re = re.filter((seq): seq is number => Number.isSafeInteger(seq) && seq > 0)
   const left = names(uncovered)
   if (left) kept.uncovered = left
+  const skipped = names(unread)
+  if (skipped) kept.unread = skipped
   if (handback === true) kept.handback = true
   if (typeof brief === 'string' && brief) kept.brief = clean(brief)
   const checked = checkOf(check)

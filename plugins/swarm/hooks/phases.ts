@@ -42,7 +42,7 @@ export type PhaseSignal = {
 
 const VERIFICATION_ITEMS: ReadonlySet<string> = new Set(['checks', 'dispatch', 'stale'])
 const REWORK_ITEMS: ReadonlySet<string> = new Set(['rework', 'dispute'])
-const INVESTIGATION_ITEMS: ReadonlySet<string> = new Set(['review'])
+const INVESTIGATION_ITEMS: ReadonlySet<string> = new Set(['review', 'uncovered'])
 
 const kindsIn = (signal: PhaseSignal, kinds: ReadonlySet<string>): boolean =>
   signal.items.some(item => kinds.has(item.kind))

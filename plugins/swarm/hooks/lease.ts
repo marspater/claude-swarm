@@ -1,6 +1,7 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
 import type { ParsedBoardCall } from './command'
+import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
 import type { Roster } from './roster'
@@ -44,6 +45,18 @@ export const INIT_IS_THE_LEADERS = 'A new run is made by the user\'s conversatio
 // What the leader may still ask of the board while an agent coordinates: the run's own stops and figures, and views that mark nothing.
 const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'show', 'status', 'plan', 'attention', 'export']
 export const LEADER_DENIAL = `Nothing ran: an agent coordinates this run, and the team is its to direct. You may post to it (text starting @coordinator), ${LEADER_ACTIONS.slice(1).join(', ')}. The user ends the run with /swarm-kill or /swarm-approve close.`
+/** LEADER_DENIAL with what each part of the refused command was, so the allowed ones are sent again in one call. */
+export function leaderDenial(parts: EngineParts | undefined): string {
+  if (!parts) return LEADER_DENIAL
+  const { allowed, refused, unread } = parts
+  const list = (said: readonly string[]): string => said.map(part => `\`${part}\``).join(', ')
+  return [
+    LEADER_DENIAL,
+    ...(refused.length ? [`Not yours in this command: ${list(refused)}.`] : []),
+    ...(unread.length ? [`Not readable: ${list(unread)}. Type the board script and the run folder in full, not in variables, or use the board tool.`] : []),
+    ...(allowed.length ? [`Yours, and allowed when sent without the rest: ${list(allowed)}.`] : []),
+  ].join(' ')
+}
 /** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to lift, the run's is not. */
 export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !(action === 'resume' && name)
 /** The same of a board command typed in Bash, where a post names its sender. */

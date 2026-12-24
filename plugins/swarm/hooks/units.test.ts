@@ -1,20 +1,20 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { leadItems, standingOf } from './lease'
+import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { shortcutBadge } from './view'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -3460,6 +3460,61 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   for (const command of ['ls | xargs rm', 'rm -f src/*.orig', 'touch ~/x', 'export TMPDIR=/project/src; echo x > $TMPDIR/a']) {
     expect([command, read(command).unreadable]).toEqual([command, true])
   }
+})
+
+test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR is that path, and nothing else is', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  // Seen live: the leader's `f="$TMPDIR/pr.md" && … > "$f"` was refused, and it wrote the file by other means.
+  for (const [command, target] of [
+    ['f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"', '/tmp/T/pr.md'],
+    ['d=${TMPDIR}/x; echo a > ${d}/b.md', '/tmp/T/x/b.md'], ['S=$TMPDIR; echo a >> "$S"/b', '/tmp/T/b'], ['f="$TMPDIR/a" && echo x > "$f.md"', '/tmp/T/a.md'],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
+  // The variable moved, the name set again, or a path no reader follows.
+  for (const command of [
+    'read TMPDIR <<< /project/src; echo x > $TMPDIR/a', 'for TMPDIR in /project/src; do echo x > $TMPDIR/a; done', 'unset TMPDIR; echo x > $TMPDIR/project/src/a',
+    'printf -v TMPDIR /project/src; echo x > "$TMPDIR/a"', 'TMPDIR+=/../../project; echo x > "$TMPDIR/a"', ': ${TMPDIR::=/project/src}; echo x > $TMPDIR/a',
+    'f=$TMPDIR/a; f=/project/src/a; echo x > $f', 'f=$TMPDIR/a; read f <<< /project/src/a; echo x > $f', 'f=$TMPDIR/a; : ${f::=/project/src/a}; echo x > $f',
+    'f=$TMPDIR/a; : ${f[$i]:=x}; echo x > $f', 'f=$TMPDIR/a; printf -vf /project/src/a; echo x > $f', 'f=$TMPDIR/a; eval "f=/project/src/a"; echo x > $f',
+    'f=$TMPDIR/a; for f in /project/src/a; do echo x > $f; done', 'true || f=$TMPDIR/a; echo x > $f', 'f=$TMPDIR/a | true; echo x > $f', 'f=$TMPDIR/a & echo x > $f',
+    'f=$TMPDIR/../project/src/a; echo x > $f', 'f=$TMPDIRX/a; echo x > $f', 'f=/project/src/a; echo x > $f', "f='$TMPDIR/a'; echo x > $f",
+    'f=$TMPDIR/a; echo x > src/$f', 'f=$TMPDIR/a; echo x > $fx', 'f=$TMPDIR/a; echo x > $f:h', "f=$TMPDIR/a; echo x > '$f'/b", 'path=$TMPDIR/a; echo x > $path',
+    'f=$TMPDIR/a; bash -c \'echo x > "$f"\'',
+    // One expansion in another is not followed: read to its end from each opener, a deep one took 9 s at 48 KB.
+    'f=$TMPDIR/a; echo "${${${x}}}" > $f',
+  ]) {
+    // A file named for the unexpanded `$f` is in the project: what matters is that none is read as a temporary one.
+    const { targets, unreadable } = read(command)
+    expect([command, unreadable || targets.every(target => target.startsWith('/project/'))]).toEqual([command, true])
+  }
+})
+
+test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {
+  const run = '/Users/x/project/.swarm/r'
+  const script = '/p/skills/swarm/scripts/board.py'
+  // Seen live: both actions were the leader's, held back by the variables the script and the run folder were in.
+  const held = enginePartsOf(`B=${script}; R=${run}; python3 $B $R limit --raise budget=5000000 && python3 $B $R status`, leaderMayRun)
+  expect(held?.refused).toEqual([])
+  expect(held?.unread).toEqual(['python3 $B $R limit --raise budget=5000000', 'python3 $B $R status'])
+  expect(leaderDenial(held)).toContain('Type the board script and the run folder in full')
+  const mixed = enginePartsOf(`python3 ${script} ${run} status && python3 ${script} ${run} member x killed=1`, leaderMayRun)
+  expect(mixed).toEqual({ allowed: [`python3 ${script} ${run} status`], refused: [`python3 ${script} ${run} member x killed=1`], unread: [] })
+  const said = leaderDenial(mixed)
+  expect(said).toContain(`Not yours in this command: \`python3 ${script} ${run} member x killed=1\`.`)
+  expect(said).toContain(`Yours, and allowed when sent without the rest: \`python3 ${script} ${run} status\`.`)
+  // What the parts say and what is refused are one reading.
+  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
+    expect([command.slice(0, 80), runsEngineBeyond(command, leaderMayRun)]).toEqual([command.slice(0, 80), isRefused])
+  }
+  expect(leaderDenial(undefined)).toBe(LEADER_DENIAL)
+})
+
+test('what a landed result does not cover is said by member and post, and nothing when nothing is open', () => {
+  expect(leftOpen(undefined)).toBe('')
+  expect(leftOpen({ left_open: { uncovered: [], unread: [] } })).toBe('')
+  const said = leftOpen({ left_open: { uncovered: [{ member: 'wiring', seq: 7, items: ['the retry path', 'the sheet'] }], unread: ['tests'] } })
+  expect(said).toContain("@wiring's report #7 did not cover: the retry path; the sheet\nThe verifier passed it without reading: tests")
+  expect(postFields({ unread: ['tests', 3] })).toEqual({ unread: ['tests'] })
+  expect(postFields({ unread: 'tests' })).toEqual({})
 })
 
 test('bashWriteTargets: a recursive copy or move of one folder writes the destination as a tree', () => {

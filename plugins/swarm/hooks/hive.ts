@@ -10,7 +10,7 @@ export type Mood = NonNullable<Swarm['mood']>
 // names a file, not a board call.
 export const BOARD_ACTIONS = new Set(['init', 'event', 'member', 'limit', 'grant', 'approve', 'handover', 'milestone', 'dispatch', 'plan', 'attention', 'retry', 'replace', 'post', 'read', 'show', 'ready', 'confirm',
   'revise', 'wake', 'claim', 'unclaim', 'woke', 'rearm', 'pause', 'resume', 'bind', 'restore', 'adopt', 'locate', 'agent-run', 'started', 'revoke', 'handing', 'close', 'kill',
-  'account', 'status', 'prune', 'tail', 'sync', 'export', 'verdict', 'checks'])
+  'account', 'status', 'prune', 'tail', 'sync', 'export', 'verdict', 'checks', 'diff'])
 /** The board subcommand a Bash command runs, if it runs one. */
 const boardAction = (command: string) => {
   const loose = /\bboard\.py\S*\s+\S+\s+([a-z-]+)/.exec(command)?.[1]
@@ -19,7 +19,7 @@ const boardAction = (command: string) => {
 export function toolMood(tool: string, command = ''): Mood {
   // The board first, by its subcommand: a post that mentions tests or reading is still a post.
   const board = tool === 'Bash' ? boardAction(command) : undefined
-  if (board) return ['read', 'show', 'status', 'plan', 'attention', 'wake', 'tail', 'export'].includes(board) ? 'inspect' : 'relay'
+  if (board) return ['read', 'show', 'status', 'plan', 'attention', 'wake', 'tail', 'export', 'diff'].includes(board) ? 'inspect' : 'relay'
   // A command that only looks is a lookup whatever its arguments are called: `cat test.py` runs no test.
   if (tool === 'Bash' && /^(?:git (?:diff|log|show|status)|cat|rg|ls|find|grep)\b/.test(command.trim())) return 'inspect'
   if (tool === 'Bash' && /\bverify\.py\b|\b(test|pytest|vitest|jest|unittest|check|verify)\b/.test(command)) return 'verify'

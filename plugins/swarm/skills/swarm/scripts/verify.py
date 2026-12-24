@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, unread_note, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -2450,17 +2450,22 @@ def unjudgeable_verdicts(ran):
     return verdicts
 
 
-def changed_dependency_inputs(project, candidate):
-    """The files the candidate changes against its base that are dependency inputs, sorted. An isolated candidate's
-    commits say them; a shared one holds the project's folder, which says them as it differs from its own commit."""
+def changed_names(project, candidate):
+    """The files the candidate changes against its base, sorted. An isolated candidate's commits say them; a shared one
+    holds the project's folder, which says them as it differs from its own commit."""
     worktree, commit = candidate.get("worktree"), candidate.get("commit")
     if worktree and commit:
         names = git(worktree, "diff", "--no-renames", "--name-only", "-z", candidate["base"], commit).split(b"\0")
     else:
         names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or "HEAD").split(b"\0")
                  + git(project, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-    return sorted({os.fsdecode(name) for name in names if name.rsplit(b"/", 1)[-1].decode(errors="replace")
-                   in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(name.rsplit(b"/", 1)[-1].decode(errors="replace"))})
+    return sorted({os.fsdecode(name) for name in names if name})
+
+
+def changed_dependency_inputs(project, candidate):
+    """The files the candidate changes against its base that are dependency inputs, sorted."""
+    return [name for name in changed_names(project, candidate)
+            if os.path.basename(name) in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(os.path.basename(name))]
 
 
 def base_checkout(project, candidate):
@@ -5101,11 +5106,14 @@ def _accept_locked(run, project, identifier):
 def accept(run, project, identifier):
     with board_lock(run):
         candidate, guidance, milestone_note, already_accepted = _accept_locked(run, project, identifier)
+        partly = unread_note(load(run)[1], identifier)
     if already_accepted:
         if candidate["mode"] == "isolated":
             close_landed(run)
         return
     print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
+    if partly:
+        print(partly)
     if milestone_note:
         print(milestone_note, file=sys.stderr)
     if guidance:

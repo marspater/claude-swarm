@@ -10,6 +10,7 @@ export type BoardInput = {
   seq?: number
   text?: string
   commit?: string
+  base?: string
   title?: string
   name?: string
   newName?: string
@@ -25,18 +26,19 @@ export type BoardInput = {
   ask?: unknown
   re?: unknown
   uncovered?: unknown
+  unread?: unknown
   handback?: unknown
   brief?: string
   paths?: string
   needs?: unknown
   dead_ends?: unknown
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
-  outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
-  handback: 'post', needs: 'post', dead_ends: 'handover',
-} as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post' | 'handover'>>
+  outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', unread: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
+  handback: 'post', needs: 'post', dead_ends: 'handover', base: 'diff',
+} as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post' | 'handover' | 'diff'>>
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
 const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
 /**
@@ -68,7 +70,7 @@ export const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 're
 // A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
 export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict', 'handover'])
 // What answers without changing the board: the hive shows its caller inspecting.
-export const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention']
+export const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention', 'diff']
 export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 /** A show's arguments from its `member` filter or `seq`, taken as a member would write them; a deny for any other use of the two. */
@@ -88,7 +90,7 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
-  post: [['text', 'ask'], ['re', 'brief']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name']], retry: [['name'], []],
+  post: [['text', 'ask'], ['re', 'brief']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']], checks: [[], []],
 }

@@ -531,7 +531,7 @@ def verdict_findings(given, outcome):
 
 def verdict_fields(raw):
     """The verdict action's input, a JSON object, checked for shape: {"outcome", "candidate", "rejects", "findings",
-    "rulings", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
+    "rulings", "unread", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
     the caller's to check, under the lock."""
     try:
         given = json.loads(raw)
@@ -539,9 +539,9 @@ def verdict_fields(raw):
         raise ValueError("a verdict is a JSON object") from None
     if not isinstance(given, dict):
         raise ValueError("a verdict is a JSON object")
-    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "note"}
+    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "unread", "note"}
     if extra:
-        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings and note, not %s" % ", ".join(sorted(extra)))
+        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings, unread and note, not %s" % ", ".join(sorted(extra)))
     outcome = one_of(given.get("outcome"), tuple(OUTCOMES), "outcome")
     candidate = given.get("candidate")
     if candidate is not None and (not isinstance(candidate, str) or not re.fullmatch(r"[\w.-]{1,100}", candidate)):
@@ -552,7 +552,34 @@ def verdict_fields(raw):
     if not isinstance(note, str):
         raise ValueError("note is text")
     return {"outcome": outcome, "candidate": candidate, "rejects": rejects, "raised": raised, "ruled": ruled,
-            "note": plain(note.strip(), "note", NOTE_MAX)}
+            "unread": unread_given(given.get("unread")), "note": plain(note.strip(), "note", NOTE_MAX)}
+
+
+# What one verdict may name as not read: so many entries, each so long.
+UNREAD_MAX, UNREAD_CHARS = 20, 200
+
+
+def unread_given(value):
+    """A verdict's `unread`: what the verifier did not read, [] for nothing, None when the verdict does not say."""
+    if value is None:
+        return None
+    if (not isinstance(value, list) or len(value) > UNREAD_MAX
+            or not all(isinstance(one, str) and one.strip() and len(one) <= UNREAD_CHARS for one in value)):
+        raise ValueError('unread is a list of what you did not read, such as ["tests"], or [] when you read all of it: at most '
+                         "%d entries of %d characters" % (UNREAD_MAX, UNREAD_CHARS))
+    return [" ".join(one.split()) for one in value]
+
+
+def pass_unread(posts, candidate):
+    """What the newest pass of CANDIDATE says its verifier did not read: a pass with partial coverage when any."""
+    return next((post.get("unread") or [] for post in reversed(posts)
+                 if post.get("outcome") == "pass" and post.get("candidate") == candidate), [])
+
+
+def unread_note(posts, candidate):
+    """The line that tells whoever accepts CANDIDATE that its pass is partial in coverage, or ''."""
+    unread = pass_unread(posts, candidate)
+    return "note: candidate %s passed with partial coverage: its verifier did not read %s" % (candidate, "; ".join(unread)) if unread else ""
 
 
 def verdict_text(given, candidate, line=""):
@@ -560,6 +587,8 @@ def verdict_text(given, candidate, line=""):
     a bullet with its id, each ruling on a line of its own, then the note. LINE follows a pass's candidate id."""
     head = " ".join("@" + name for name in given["rejects"]) or "@" + COORDINATOR
     lines = [" ".join(part for part in (head, OUTCOMES[given["outcome"]], candidate, line) if part)]
+    if given.get("unread"):  # a verdict the board itself writes names none
+        lines.append("%s: %s" % ("Partial coverage, not read" if given["outcome"] == "pass" else "Not read", "; ".join(given["unread"])))
     for entry in given["raised"]:
         body = entry["evidence"].replace("\n", "\n  ")
         lines.append("- %s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,

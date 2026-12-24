@@ -1,11 +1,12 @@
 """Git as the board asks it: a member's own commits, what they build on, and work on branches beside the run."""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 
-from common import clean_env, git, path_covers
+from common import atomic_write, clean_env, git, path_covers
 
 from .journal import COMMIT, VERIFICATION_FILE
 from .roster import READ_ONLY, claims, dependencies, kind_of, landed_commit, successor, writes
@@ -185,6 +186,48 @@ INTEGRATION = "integration-%s"
 APART_DAYS = 30
 APART_MOST = 20
 APART_SCAN = 200  # branch tips work_apart reads at most, the results aside
+
+
+# A ref a member may name as a diff's base: "origin/main", "v1.2", "HEAD~3", "0123abcd". Never an option ("--output=x")
+# or a range ("a..b").
+BASE_REF = re.compile(r"(?!.*\.\.)[A-Za-z0-9][\w./@{}^~+-]*")
+# The most files a diff's list names: the rest are found in the file itself.
+DIFF_LISTED = 300
+
+
+def write_diff(d, name, base):
+    """Write what the project's HEAD holds since it parted from BASE to `diffs/NAME.patch` in the run folder, for a member with
+    no shell to read in ranges, and return the lines that say where each file is in it. Commit against commit: no filter,
+    file monitor or other program a work-tree diff may start, and none for textconv or an external diff. Raises ValueError."""
+    if not BASE_REF.fullmatch(base):
+        raise ValueError("base is one branch, tag or commit, such as origin/main")
+    home = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+
+    def ask(*args, optional=False):
+        return (git(home, *args, optional=optional) or b"").decode(errors="replace")
+    commit = ask("rev-parse", "--verify", "--quiet", base + "^{commit}", optional=True).strip()
+    since = ask("merge-base", commit, "HEAD", optional=True).split() if commit else []
+    if not since:
+        raise ValueError("%s is no commit this project's HEAD shares history with" % base)
+    start = since[0]
+    log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..HEAD" % start)
+    patch = ask("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
+                "--src-prefix=a/", "--dst-prefix=b/", start, "HEAD")
+    head = ["Commits since %s (%s), newest first:" % (base, start[:12]), *log.splitlines(), ""]
+    lines = head + patch.split("\n")
+    folder = os.path.join(d, "diffs")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(os.path.abspath(folder), name + ".patch")
+    atomic_write(path, "\n".join(lines))
+    # A line of a file's text starts with a blank, "+" or "-", so only Git's own header starts so.
+    starts = [at for at, line in enumerate(lines, 1) if at > len(head) and line.startswith("diff --git ")]
+    ends = [at - 1 for at in starts[1:]] + [len(lines)]
+    listed = ["  lines %d-%d  %s" % (first, last, lines[first - 1].rsplit(" b/", 1)[-1]) for first, last in zip(starts, ends)]
+    return ["%s: %d commit(s) and %d file(s) changed since %s, %d lines. Uncommitted edits are not in it." % (
+                path, len(log.splitlines()), len(starts), base, len(lines)),
+            *listed[:DIFF_LISTED],
+            *(["  and %d more: Grep the file for ^diff --git" % (len(listed) - DIFF_LISTED)] if len(listed) > DIFF_LISTED else []),
+            *(["Read the ranges you need with offset and limit, never the whole file at once."] if starts else [])]
 
 
 def changed_files(home, revision, base, exclude):
