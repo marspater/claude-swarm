@@ -2034,7 +2034,7 @@ interface Writer {
   readonly root: string
 }
 /** One file a member writes: RAW as the call names it, VIA_BASH for a target read off a Bash command, IS_TREE for a whole folder, IS_NAME for a name that is removed. */
-interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean }
+interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean; readonly isStray?: boolean }
 /** The session's folder as given and resolved, and the target resolved. */
 interface Place { readonly normCwd: string; readonly realCwd: string; readonly realTarget: string }
 /** A target inside the repository: REL from the checkout (from the repository's root when IS_OUTSIDE the project, which lies at IN_PROJECT). */
@@ -2213,7 +2213,9 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
   const readOnly = isCache ? undefined : readOnlyAs(member)
   if (readOnly) return `@${name} is read-only (${readOnly}), so it cannot edit files in the repository.`
   if (foreign) return foreign
-  const askHint = viaBash ? ` Ask for the file with \`BOARD post ${name} --ask --needs=${rel}\`.` : ''
+  // No file the member means: asking for it would only widen its claim over a file that was meant for another folder.
+  const strayHint = ' The command also runs where the `cd` before it failed, and then writes here: name the file by its full path, or join it to the `cd` with `&&`.'
+  const askHint = target.isStray ? strayHint : viaBash ? ` Ask for the file with \`BOARD post ${name} --ask --needs=${rel}\`.` : ''
   const taken = isOutside ? undefined : claimedBy(who, rel, Boolean(target.isTree))
   if (taken) return `Path "${rel}" is claimed by @${taken.owner} (paths=${taken.claimed}), so @${name} cannot edit it.${askHint}`
   const ownPaths = parsePaths(member.paths)
@@ -2249,13 +2251,13 @@ async function resolveWritten($: EngineInterface, abs: string, isName: boolean, 
 const FOLDER_KIND = 'dir'
 /** What the roster refuses of the targets a Bash command WRITES, or nothing. */
 async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<{ deny?: string }> {
-  const { targets, trees = [], folders = [], names = [] } = writes
+  const { targets, trees = [], folders = [], names = [], strays = [] } = writes
   for (const raw of targets) {
     // A copy's destination that is a folder is not written itself: the file that lands in it is a target of its own.
     // A missing one, a file, or an answer that fails is checked as written.
     const kind = folders.includes(raw) ? (await $.fs.stat(raw).catch(() => undefined))?.kind : undefined
     if (kind === FOLDER_KIND) continue
-    const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw) })
+    const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw), isStray: strays.includes(raw) })
     if (checked.deny) return checked
   }
   return {}
@@ -2346,7 +2348,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   // Every reason at once: seen live, a command refused for its variable path would have been refused again for its
   // inline program once retyped, and each refusal is a whole step at the run's largest context.
   const reasons = [
-    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it or, before `&&`, to `$(mktemp -d)`), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
+    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it, to a literal absolute path or, before `&&`, to `$(mktemp -d)`), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
     // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
     ...when(runsCommit(command), 'the coordinator does not commit while a run is open: a shared candidate lands through `verify.py commit`.'),
     ...when(runsInlineProgram(command), 'the coordinator does not run an interpreter\'s inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command.'),

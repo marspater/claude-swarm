@@ -562,6 +562,20 @@ const MKTEMP_ASSIGNMENT = /^([A-Za-z_]\w*)=("?)\$\(mktemp -d(?: ("?)((?:\$TMPDIR
 // under the user's own temporary folder, so `..` from it leads somewhere this cannot say.
 const MKTEMP_FOLDER = '${TMPDIR}/mktemp-d'
 const PARENT = '..'
+// A name given a literal absolute path, as a whole statement: `O=/tmp/rv` → O, "/tmp/rv"; `old="/tmp/a.b/c"` → old,
+// "/tmp/a.b/c". A segment of dots alone (`..`) is refused, as is a space, which would split `$O`. Rejects `O=tmp/rv`,
+// `O=/a/../b`, `O=/a/$X` and `O="/a b"`.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%5BA-Za-z_%5D%5Cw%2A%29%3D%28%5B%22%27%5D%3F%29%28%28%3F%3A%5C%2F%28%3F%21%5C.%2B%28%3F%3A%5B%5C%2F%22%27%5D%7C%24%29%29%5B%5Cw.-%5D%2B%29%2B%29%5C2%24&flags=gm&testString=O%3D%2Ftmp%2Frv%0Aold%3D%22%2Ftmp%2Fa.b%2Fc%22%0AO%3Dtmp%2Frv%0AO%3D%2Fa%2F..%2Fb%0AO%3D%2Fa%2F%24X%0AO%3D%22%2Fa%20b%22
+const LITERAL_ASSIGNMENT = /^([A-Za-z_]\w*)=(["']?)((?:\/(?!\.+(?:[\/"']|$))[\w.-]+)+)\2$/
+// What may give a name a value from inside a here-document's body, which no statement's text holds: arithmetic (a
+// subscript's and an offset's included) and an assigning expansion run in this shell (`: <<E` over "$((f=5))"). Any `=`
+// after a brace counts, since the brace may hold another. Matches "$((f=5))", "$[f=5]", "${f:=x}" and "${a[f=5]}";
+// rejects "${f:-x}" and "a.filter((b) => b)".
+// https://regex101.com/?flavor=javascript&regex=%5C%24%5C%28%5C%28%7C%5C%24%5C%5B%7C%5C%24%5C%7B%5B%5E%5D%2A%3D&flags=g&testString=%24%28%28f%3D5%29%29%0A%24%5Bf%3D5%5D%0A%24%7Bf%3A%3Dx%7D%0A%24%7Ba%5Bf%3D5%5D%7D%0A%24%7Bx%3Af%3D5%7D%0A%24%7Bf%3A-x%7D%0Aa.filter%28%28b%29%20%3D%3E%20b%29
+const ASSIGNS_IN_BODY = /\$\(\(|\$\[|\$\{[^]*=/
+const HEREDOC_SIGN = '<<'
+/** Whether a here-document of COMMAND may set a variable where no reader of its statements sees it. */
+export const setsInHeredoc = (command: string): boolean => command.includes(HEREDOC_SIGN) && ASSIGNS_IN_BODY.test(command)
 // What stands between two statements when the second runs only where the first worked, or beside it.
 const ONLY_AFTER: ReadonlySet<Statement['next']> = new Set(['&&', '|'])
 // A name no shell keeps for itself: lowercase, or one capital. Matches "f", "body_2", "S"; rejects "SECONDS", "_" and "PWD".
@@ -640,6 +654,48 @@ export function withHeldTmpPaths(top: readonly Statement[], nested: readonly Sta
   const last = rest.findIndex(stmt => stmt.endsLine || (isMade && !ONLY_AFTER.has(stmt.next)))
   const spelled = rest.map((stmt, at) => last < 0 || at <= last ? { ...stmt, text: spellHeld(stmt.text, held) } : stmt)
   return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
+}
+/** The name a statement gives a literal absolute path, and that path; undefined for one this cannot follow. */
+export function literalAssignment(stmt: Statement): { name: string; path: string } | undefined {
+  const [, name = '', , path = ''] = LITERAL_ASSIGNMENT.exec(stmt.text.trim()) ?? []
+  return PLAIN_NAME.test(name) && !ZSH_NAMES.has(name) && !stmt.unread && FOLLOWS_ON.has(stmt.next) ? { name, path } : undefined
+}
+
+// The words that open a compound wherever they stand, zsh's `repeat 0 { x; O=/p }` among them. Over-reads: a quoted "(a" counts.
+const COMPOUND_WORDS: ReadonlySet<string> = new Set(['{', 'repeat', 'foreach', 'coproc', 'case', 'if', 'while', 'until', 'select', 'function'])
+const SUBSHELL = '('
+/** Whether STMT opens a compound command (`(`, `{`, `if`, `for`, a function): what follows it may not run, or not in this shell. */
+const opensCompound = (stmt: Statement): boolean =>
+  Boolean(stmt.unread) || unwrap(stmt.text, true).text !== stmt.text.trim() || LOOP_OR_FUNCTION.test(stmt.text) ||
+  shellWords(stmt.text).some(word => COMPOUND_WORDS.has(word) || word.startsWith(SUBSHELL))
+
+/**
+ * TOP with each `$O` and `${O}` replaced by the literal absolute path its own line gave it (`O=/tmp/rv; x > $O/a`), so
+ * the path is read as if it were spelled. Only an assignment that surely ran in this shell: it opens the command, or
+ * comes after a `;` or a newline with nothing before it that opens a compound. Only a name no other statement of the
+ * command may set, before or after, and only down to the end of its line, for the reason `withHeldTmpPaths` gives.
+ * A statement HIDES_COMMAND says runs a command it names in a variable (`T=/usr/bin/git; $T commit`) stays as typed: the
+ * other guards read the line without the value, so only its being unnamed refuses it.
+ */
+export function withHeldLiterals(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean, hidesCommand: (stmt: Statement) => boolean): readonly Statement[] {
+  if (isUnread) return top
+  const compound = top.findIndex(opensCompound)
+  const reached = compound < 0 ? top.length : compound
+  const heldAt = new Set<number>()
+  let spelled: readonly Statement[] = top
+  for (let at = 0; at < reached; at++) {
+    const found = literalAssignment(top[at]!)
+    const before = top[at - 1]
+    if (!found || (before && before.next !== ';' && !heldAt.has(at - 1))) continue
+    if (heldAt.size >= HELD_NAMES) return top
+    if ([...top.filter((_, other) => other !== at), ...nested].some(stmt => mayRebind(stmt, found.name))) continue
+    heldAt.add(at)
+    const end = top.findIndex((stmt, other) => other >= at && stmt.endsLine)
+    const held = new Map([[found.name, found.path]])
+    spelled = spelled.map((stmt, other) => other > at && (end < 0 || other <= end) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held) } : stmt)
+    if (spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS) return top
+  }
+  return spelled
 }
 // The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.
 const HELD_NAMES = 8

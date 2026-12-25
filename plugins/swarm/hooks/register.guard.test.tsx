@@ -3607,10 +3607,12 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
   expect(['printed init beside a source',
     await bash("R=$(echo 'board.py X init title'); source /tmp/cleanup.sh")]).toEqual(['printed init beside a source', expect.stringContaining('cannot name')])
   // Every reason in one refusal: the second would otherwise cost a second step at the run's largest context.
-  const both = await bash("S=/tmp/x; cat a > $S/body.md; python3 -c 'print(1)'")
+  const both = await bash("S=$(pwd); cat a > $S/body.md; python3 -c 'print(1)'")
   expect([both.includes('cannot name'), both.includes('inline program'), both.includes('cat > "$TMPDIR/notes.md"')]).toEqual([true, true, true])
   expect(['held temporary path', await bash('f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"')]).toEqual(['held temporary path', ''])
   expect(['mktemp folder', await bash('d=$(mktemp -d) && git diff > "$d/a.diff"')]).toEqual(['mktemp folder', ''])
+  expect(['held literal path', await bash('S=/tmp/x; cat a > $S/body.md')]).toEqual(['held literal path', ''])
+  expect(['held git', await bash('T=/usr/bin/git; $T commit -am x')]).toEqual(['held git', expect.stringContaining('Nothing in it ran')])
   expect(['moved TMPDIR', await bash('read TMPDIR <<< /project/src; echo x > $TMPDIR/a')]).toEqual(['moved TMPDIR', expect.stringContaining('cannot name')])
   // The board's and the verifier's own commands, read-only ones, and writes outside the checkout or into a cache pass.
   for (const command of [`python3 /p/board.py "${OWNED}" post coordinator 'note' --no-ask`, `python3 /p/verify.py "${OWNED}" /project commit c1`,
@@ -3702,6 +3704,25 @@ test('a member whose run or roster cannot be read is refused, not passed as an o
   const bash = await toolCall($, { tool: 'Bash', agentId: 'a1', command: 'echo x > src/a.ts' })
   expect(['member bash', bash.deny ?? '']).toEqual(['member bash', expect.stringContaining("could not read the run's roster")])
   expect(['ordinary agent', await edit('x1')]).toEqual(['ordinary agent', ''])
+})
+
+test('a member writes in the folder its line makes, and is told why a write that may stay in the project is refused', async ($, on) => {
+  const roster = JSON.stringify({ title: 'Team', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+  } })
+  served(on, { board: () => '', roster: () => roster, exists: path => path === '/project/.git' })
+  idleHost(on, agent('alice-1', 'alice'))
+  mock.env(on, { TMPDIR: '/tmp/T' })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'alice-1' })).deny ?? ''
+  expect(['made folder', await bash('mkdir -p "$TMPDIR/h" && cd "$TMPDIR/h" && echo x > a.swift')]).toEqual(['made folder', ''])
+  expect(['held path', await bash('O=/tmp/T/rv; mkdir -p $O; git diff > $O/a.diff')]).toEqual(['held path', ''])
+  const stray = await bash('mkdir -p /tmp/T/p && cd /tmp/T/p && ls\ncat > p.swift')
+  expect(stray).toContain('name the file by its full path')
+  // Asked for, the file would be granted: a claim on a project file nobody means to write.
+  expect(stray).not.toContain('--needs=')
 })
 
 test('A2: a shell cd into the run folder does not move the claim base', async ($, on) => {

@@ -1772,7 +1772,7 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
   expect(await bash('v1', 'pytest -q > coverage/out.txt')).toBeUndefined()
   expect(await bash('v1', 'echo x > src/a.ts')).toContain('read-only')
   // The forms the first version let through.
-  expect(await bash('w1', 'cd /tmp/nope; echo x > src/other.ts')).toContain('--ask --needs=src/other.ts')
+  expect(await bash('w1', 'cd /tmp/nope; echo x > src/other.ts')).toContain('may only edit its claimed paths (src/owned), not "src/other.ts". The command also runs where the `cd` before it failed')
   expect(await bash('w1', 'echo x >& src/other.ts')).toContain('--ask --needs=src/other.ts')
   expect(await bash('w1', `bash -c "echo x > src/other.ts"`)).toContain('--ask --needs=src/other.ts')
   expect(await bash('w1', '{ cd src/owned; echo x > ../other.ts; }')).toContain('cannot name')
