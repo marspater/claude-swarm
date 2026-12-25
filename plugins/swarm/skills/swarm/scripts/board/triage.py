@@ -8,12 +8,13 @@ from .budget import (
     used_by,
 )
 from .candidate import (
-    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
+    LIVE_CHECK, QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import commit_follows
 from .goals import finished_view, goals_view, landed_view, unowned_goals, unsettled
 from .handover import handover_path
+from .lease import led_by_agent
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
     SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
@@ -456,6 +457,31 @@ def next_action_text(report):
     """The `next:` line a read's attention block ends with, and nothing when no item asks anybody to move."""
     action = report["next_action"]
     return "" if action["kind"] == "none" else "next: " + action["text"]
+
+
+def checks_wait(state, posts, d, report=None):
+    """The line that tells the leader of an agent's run that its checks run and when the coordinator is next due, "" at
+    any other time. Seen 2026-12-25: two READYs left for the coordinator's next turn, as they should be, read as a
+    stalled run, and the leader woke it by hand."""
+    if not led_by_agent(state) or state.get("closed") or state.get("paused") or not checks_running(d):
+        return ""
+    check = check_view(d, state)
+    if not check or check["state"] not in LIVE_CHECK:
+        return ""
+    since = check["started"] or check["queued"]
+    clock = " since %s" % time.strftime("%H:%M", time.localtime(since)) if isinstance(since, (int, float)) else ""
+    due = (report or attention(state, posts, d))["coordinator_wake"]
+    if due:
+        # The hooks' ROUTINE_GRACE_MS (register.tsx): the board does not know which posts they call routine.
+        after = "@coordinator is due for #%d: at once, or within ten minutes when that is a routine report." % due["seq"]
+    else:
+        waiting = unread_of(COORDINATOR, state["members"], posts)
+        held = "; until then %s for its next turn, as intended" % (
+            "post #%d waits" % waiting[0] if len(waiting) == 1 else
+            "%d posts from #%d on wait" % (len(waiting), waiting[0])) if waiting else ""
+        after = ("@coordinator is next due when they end in a failure no one worker owns, or at the verifier's verdict"
+                 "%s. The run is not stalled: do not nudge it." % held)
+    return "Checks of candidate %s are %s%s. %s" % (check["candidate"], check["state"], clock, after)
 
 
 def attention_text(report):

@@ -150,7 +150,7 @@ from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
-from .triage import FAILED_IN_A_ROW, LEFTOVER_HOW, REWORK_PAUSE, attention, attention_text
+from .triage import FAILED_IN_A_ROW, LEFTOVER_HOW, REWORK_PAUSE, attention, attention_text, checks_wait
 from .waiters import (
     VERIFY_SCRIPT, check_event, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, stop_checks, stop_gate, stop_gates,
@@ -2803,7 +2803,8 @@ def main(argv):
             if args:
                 change_goals(state, args, len(posts))
                 save(d, state)
-            print(goals_text(attention(state, posts, d)["goals"]))
+            report = attention(state, posts, d)
+            print("\n".join(filter(None, (goals_text(report["goals"]), checks_wait(state, posts, d, report)))))
 
         elif cmd == "attention":
             if args and args != ["--json"]:
@@ -2812,7 +2813,7 @@ def main(argv):
             if "--json" in args:  # the pane's: it also draws the routes
                 print(json.dumps({**report, **journal_view(posts)}))
             else:
-                print(attention_text(report))
+                print("\n".join(filter(None, (attention_text(report), checks_wait(state, posts, d, report)))))
 
         elif cmd == "retry":
             name = known(args[0])
@@ -4625,6 +4626,9 @@ def main(argv):
                 amount = f"{total} of {budget}" if budget else str(total)
                 print(f"Usage: {amount} tokens{envelope_note(state)}")
             print(budget_line(state))
+            waits = checks_wait(state, posts, d)
+            if waits:
+                print(waits)
             for name, m in members.items():
                 mine = [p["seq"] for p in posts if p["agent"] == name]
                 extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped", "refusal"})

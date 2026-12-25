@@ -8144,6 +8144,43 @@ class DetachedChecks(unittest.TestCase):
         run(d, "limit", "detached_checks=off")  # takes effect at the next candidate: this one still holds
         assert board.held_verifiers(d, saved(d)) == {"held"}
 
+    def test_the_leader_is_told_that_checks_run_and_when_the_coordinator_is_next_due(self):
+        """Seen 2026-12-25: a READY left for the coordinator's next turn read as a stalled run, and the leader nudged it."""
+        d, _ = self._fresh("coordinator=agent")
+        enroll(d, "w", "v role=verifier")
+        self._hold(d)
+        put_plan(d, ["shared", "--check=true"])  # so that the READY owes no prepare, which would wake
+        run(d, "ready", "w", "--no-ask", "--uncovered=[]", stdin="done")
+        seq = last_post(d, agent="w")["seq"]
+        said = "The run is not stalled"
+        self._check(d, "green")
+        assert said not in run(d, "status"), "no checks run"
+        self._check(d, "running")
+        for command in ("status", "goals", "attention"):
+            out = run(d, command)
+            assert "Checks of candidate %s are running since " % table(d)["candidate"] in out, (command, out)
+            assert "@coordinator is next due when they end" in out, (command, out)
+            assert "post #%d waits for its next turn, as intended" % seq in out, (command, out)
+            assert said in out, (command, out)
+        assert said not in run(d, "read", "coordinator", "--peek", "--attention"), "the coordinator's own page"
+        self._check(d, "green")
+        assert said not in run(d, "status"), "the checks ended"
+        self._check(d, "running")
+        run(d, "post", "w", "--ask", "@coordinator which port?")
+        asked = last_post(d, agent="w")["seq"]
+        out = run(d, "status")
+        assert "@coordinator is due for #%d:" % asked in out, out
+        assert said not in out, out
+
+    def test_a_run_its_conversation_coordinates_prints_no_word_of_when_it_is_due(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        self._hold(d)
+        self._check(d, "running")
+        assert "Checks of candidate" not in run(d, "status")
+
     def test_red_checks_start_no_verifier_and_green_ones_one_candidate_post(self):
         d, project = self._fresh("detached_checks=off")  # the hold comes from after_checks=1 alone
         enroll(d, "w", "v role=verifier after_checks=1")
