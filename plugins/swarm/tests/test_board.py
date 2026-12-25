@@ -6225,7 +6225,8 @@ class ReviewRounds(unittest.TestCase):
             assert last_judged(state, [{"seq": 1, **failed}, ready, {"seq": 3, "agent": "v", "outcome": "pass", **passed}]) == {}
 
     def test_path_and_missed_are_checked_for_shape(self):
-        for wrong, said in (({"path": "/etc/hosts"}, "path is one file"), ({"path": "../x"}, "path is one file"), ({"path": " "}, "path is one file"),
+        for wrong, said in (({"path": "/etc/hosts"}, "path is one file"), ({"path": "../x"}, "path is one file"),
+                            ({"path": " /etc/hosts"}, "path is one file"), ({"path": " ../x"}, "path is one file"), ({"path": " "}, "path is one file"),
                             ({"path": 3}, "path is one file"), ({"missed": "yes"}, "missed is true or false"),
                             ({"id": "F1", "path": "a.py"}, "only a new finding"), ({"id": "F1", "missed": True}, "only a new finding")):
             with self.assertRaisesRegex(ValueError, said):
