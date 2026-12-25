@@ -1,0 +1,170 @@
+"""Who handles and knows what in a run, from the roster, the posts' fields and the files its members touched: never from a
+post's words."""
+import hashlib
+import json
+import os
+
+from common import path_covers
+
+from .handover import is_spent, record_of, seen_as
+from .journal import COORDINATOR, event, run_file, stamp_of
+from .posts import ledger
+from .roster import claims, handlers, successor
+from .slices import notes_path
+from .text import shown
+
+TOUCHED_FILE = "touched.jsonl"  # one line for each file a member read or changed, appended by the hooks as it happens
+TOUCHED_BYTES = 2_000_000  # shortcut: a full index takes no more lines, so later reads go unnamed; rotate it when a run hits it
+TOUCHES = ("read", "part", "edit")  # a file read whole, read in part or searched, changed
+ROW_PATHS = 6  # the most paths of one kind a row names
+ROW_HEAD = "The team, by what each has. Ask one about its files, by name with @, before you read them yourself (`who` has more):"
+ASKS_IN_A_ROW = 3  # the questions two members may put to each other with no READY and no edit between
+
+
+def add_touch(d: str, fields: dict) -> None:
+    """Append one line of the hooks' to the index: FIELDS are the member, the path from the project folder and how."""
+    name, path, how = (str(fields.get(key, "")) for key in ("member", "path", "how"))
+    file = run_file(d, TOUCHED_FILE)
+    if (how not in TOUCHES or not name or not path or len(path) > 400 or os.path.isabs(path) or ".." in path.split("/")
+            or not os.path.isdir(d) or os.path.islink(file) or (os.path.exists(file) and os.path.getsize(file) > TOUCHED_BYTES)):
+        return
+    with open(file, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": fields["time"], "member": name, "how": how, "path": path}) + "\n")
+
+
+def touched(d: str) -> "dict[str, dict[str, dict[str, str]]]":
+    """{member: {how: {path: when last}}} of the index, a line cut short left out."""
+    found = {}
+    try:
+        with open(run_file(d, TOUCHED_FILE), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            found.setdefault(entry["member"], {}).setdefault(entry["how"], {})[entry["path"]] = entry["time"]
+        except (ValueError, KeyError, TypeError):
+            continue
+    return found
+
+
+def findings_at(state: dict, posts: list) -> "dict[str, list[str]]":
+    """{path: ["F1 (open)", "F2"]} for every finding placed on a file."""
+    standing, placed = ledger(state, posts), {}
+    for post in posts:
+        for one in post.get("raised") or []:
+            if one.get("path") and one.get("id"):
+                placed[one["id"]] = one["path"]
+    found = {}
+    for name, path in placed.items():
+        found.setdefault(path, []).append(name + (" (open)" if standing.get(name, {}).get("open") else ""))
+    return found
+
+
+def some(paths: "list[str]") -> str:
+    return ", ".join(shown(path) for path in paths[:ROW_PATHS]) + (
+        " and %d more" % (len(paths) - ROW_PATHS) if len(paths) > ROW_PATHS else "")
+
+
+def team_rows(d: str, state: dict, posts: list) -> "dict[str, tuple[str, str]]":
+    """{name: (its state, the rest of its row)} for every member that owns, changed or read something. A verifier has
+    none: nobody asks it about work it is to judge."""
+    index, placed, found = touched(d), findings_at(state, posts), {}
+    for name, member in state["members"].items():
+        if name == COORDINATOR or member.get("role") == "verifier":
+            continue
+        mine, own = index.get(name, {}), claims(member)
+        changed = [path for path in mine.get("edit", {}) if path not in own]
+        before = [path for path in member.get("handled", []) if path not in own and path not in changed]
+        read = [path for path in mine.get("read", {}) if path not in changed and path not in before and not any(path_covers(one, path) for one in own)]
+        ids = [one for path, those in placed.items() if any(path_covers(claim, path) for claim in [*own, *before, *changed]) for one in those]
+        said = [part for part in (
+            shown(member["owns"])[:120] if member.get("owns") else "",
+            "paths " + some(own) if own else "",
+            "handled before " + some(before) if before else "",
+            "changed " + some(changed) if changed else "",
+            "read in full " + some(read) if read else "",
+            "findings " + ", ".join(ids[:ROW_PATHS]) if ids else "",
+            "notes: `who @%s`" % name if os.path.isfile(notes_path(d, name)) else "",
+        ) if part]
+        # Retired with nothing written: nobody to ask, and nothing to read.
+        if not said or (is_spent(state, posts, name) and "its record: none" in record_of(d, state, posts, name)):
+            continue
+        if is_spent(state, posts, name):
+            said.append(record_of(d, state, posts, name))
+        found[name] = (seen_as(state, posts, name), "; ".join(said))
+    return found
+
+
+def team_lines(d: str, state: dict, posts: list, readers: "list[str]") -> "tuple[dict[str, str], str]":
+    """(the mark of each row, the rows a brief for READERS says): those none of them was told as they stand, their own left
+    out for a single reader. A row is told again only when it changed, never for a member's state alone. The names stand
+    without `@`: a mention would wake every one of them."""
+    marks, lines = {}, []
+    before = [told if isinstance(told, dict) else {} for told in (state["members"][name].get("owners_told") for name in readers)]
+    for name, (seen, said) in team_rows(d, state, posts).items():
+        if [name] == readers:
+            continue
+        marks[name] = hashlib.sha256(said.encode()).hexdigest()[:8]
+        if any(told.get(name) != marks[name] for told in before):
+            lines.append("- %s (%s): %s" % (name, seen, said))
+    return marks, "\n".join([ROW_HEAD, *lines]) if lines else ""
+
+
+def who_handled(d: str, state: dict, posts: list, path: str) -> str:
+    """The line `who` prints for PATH: each member that handled it, by name, with its state, who else read it in full, and
+    the findings on it."""
+    index, members = touched(d), state["members"]
+    can_ask = [name for name, member in members.items() if name != COORDINATOR and member.get("role") != "verifier"]
+
+    def told(name):
+        return "@%s (%s%s)" % (name, seen_as(state, posts, name), "; " + record_of(d, state, posts, name) if is_spent(state, posts, name) else "")
+
+    held = [name for name, _ in handlers(members, path)]
+    held += [name for name in can_ask if name not in held and any(path_covers(path, one) for one in index.get(name, {}).get("edit", {}))]
+    read = [name for name in can_ask if name not in held and path in index.get(name, {}).get("read", {})]
+    ids = [one for at, those in findings_at(state, posts).items() if path_covers(path, at) for one in those]
+    return "%s: %s%s%s" % (path, ", ".join(map(told, held)) or "no member handled it",
+                           "; read in full by " + ", ".join(map(told, read)) if read else "", "; findings " + ", ".join(ids) if ids else "")
+
+
+def cold_takeover(d: str, state: dict, posts: list, name: str, paths: "list[str]", why: str) -> "tuple[str, str]":
+    """(why @NAME may not be given PATHS, what the coordinator is told when it may). A member on call that handled one and
+    has context to spare knows it already: a new owner reads it all again, unless WHY says what makes that worth it. One
+    that can answer nothing more holds nothing back, and its record is named."""
+    held, gone = {}, {}
+    for path in paths:
+        for other, known in handlers(state["members"], path):
+            if other == name or successor(other, state["members"]) == name:
+                continue
+            if is_spent(state, posts, other):
+                gone.setdefault(other, []).append(path)
+            elif known == "on call":
+                held.setdefault(other, []).append(path)
+    if held and not why:
+        return "; ".join("@%s handled %s and is on call with context to spare: give it the work, post --brief=%s --ask, and it has "
+                         "its paths back" % (other, some(those), other) for other, those in held.items()) + (
+            ". To have @%s read it all again, add takeover='<why>', which the run records" % name), ""
+    said = ["note: @%s takes over %s from @%s, on call: have it ask @%s" % (name, some(those), other, other) for other, those in held.items()]
+    said += ["note: @%s handled %s and can answer nothing more; %s" % (other, some(those), record_of(d, state, posts, other))
+             for other, those in gone.items() if "its record: none" not in record_of(d, state, posts, other)]
+    return "", "\n".join(said)
+
+
+def record_takeover(d: str, state: dict, name: str, paths: "list[str]", why: str) -> None:
+    """Keep in the run's log that the coordinator gave PATHS to @NAME over the members on call that handled them."""
+    over = sorted({other for path in paths for other, known in handlers(state["members"], path) if other != name and known == "on call"})
+    if over and why:
+        event(d, "takeover", member=name, paths=paths, over=over, why=why)
+
+
+def circling(d: str, posts: list, asker: str, asked: str) -> "list[int]":
+    """The questions @ASKER and @ASKED put to each other since either last reported READY or changed a file, when they are
+    at their limit; else []."""
+    pair, index = {asker, asked}, touched(d)
+    since = max((post["seq"] for post in posts if post["agent"] in pair and post.get("kind") == "ready"), default=0)
+    edited = max((stamp_of(when) or 0 for name in pair for when in index.get(name, {}).get("edit", {}).values()), default=0)
+    seqs = [post["seq"] for post in posts if post["seq"] > since and post.get("ask") and post["agent"] in pair
+            and pair - {post["agent"]} <= set(post["to"]) and (stamp_of(post.get("time", "")) or 0) >= edited]
+    return seqs if len(seqs) >= ASKS_IN_A_ROW else []

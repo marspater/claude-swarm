@@ -104,8 +104,8 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
-  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
-  post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], who: [['paths'], []], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
+  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re', 'options']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
+  post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], who: [[], ['paths']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['name', 'text', 'options']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
 }

@@ -376,6 +376,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   // a member with no shell has the engine write a branch's changes to a file it can read
   expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
   expect((await as('inv-1', { action: 'who', paths: ' a.ts,b.ts ' })).deny).toBeUndefined()
+  expect((await as('inv-1', { action: 'who' })).deny).toBeUndefined()
   // and keeps its notes for a successor in a file, the text on stdin
   expect((await as('inv-1', { action: 'note', text: ' seek: player.c:40 ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
@@ -395,6 +396,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
     { args: `${OWNED} diff inv origin/main`, stdin: undefined },
     { args: `${OWNED} who a.ts,b.ts`, stdin: undefined },
+    { args: `${OWNED} who`, stdin: undefined },
     { args: `${OWNED} note inv`, stdin: 'seek: player.c:40' },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts --uncovered=[]`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
@@ -442,7 +444,6 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('inv-1', { action: 'note', text: ' ' })).deny).toContain('nonempty text')
   expect((await as('inv-1', { action: 'post', text: 'hi', ask: false, slice: ['A.md:B1'] })).deny).toContain("coordinator's actions")
   expect((await as('inv-1', { action: 'diff' })).deny).toContain('diff needs base')
-  expect((await as('inv-1', { action: 'who' })).deny).toContain('who needs paths')
   expect((await as('inv-1', { action: 'read', base: 'main' })).deny).toBe('base belongs to the diff action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
   // a writer owes it, a designer included; what it lists is never blank

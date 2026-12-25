@@ -10,7 +10,7 @@ from .candidate import table_of
 from .journal import STAMP, COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
 from .posts import ledger, readiness, rejected, unmet
-from .roster import CONTEXT_STOP, assigned, briefed, cap, claims, handler_state, handlers, kind_of, member_generation, newest_statement, own_report, policy_of, put_on_call, successor, writes
+from .roster import CONTEXT_STOP, assigned, briefed, cap, handler_state, kind_of, member_generation, newest_statement, own_report, policy_of, put_on_call, successor, writes
 from .store import save
 from .waiters import stop_gate
 
@@ -409,46 +409,6 @@ def record_of(d: str, state: dict, posts: list, name: str) -> str:
     found += ["show --post=%d" % report["seq"]] if report else []
     after = successor(name, state["members"])
     return "its record: %s%s" % (" and ".join(found) or "none", "; @%s has its piece" % after if after != name else "")
-
-
-def who_handled(d: str, state: dict, posts: list, path: str) -> str:
-    """The line `who` prints for PATH: each member that handled it, by name, with its state."""
-    found = []
-    for name, _ in handlers(state["members"], path):
-        seen = seen_as(state, posts, name)
-        found.append("@%s (%s%s)" % (name, seen, "; " + record_of(d, state, posts, name) if is_spent(state, posts, name) else ""))
-    return "%s: %s" % (path, ", ".join(found) or "no member handled it")
-
-
-ASK_PATHS = 6  # the most paths the brief names of one member
-
-
-def whom_to_ask(d: str, state: dict, posts: list, reader: str) -> "tuple[list[str], str]":
-    """(what they rest on, the lines) for writer READER's brief: every other member that handled files, which READER reads
-    and does not own. The first part leaves states out, so a brief repeats the lines only when who handled what changed."""
-    known, lines = [], []
-    for name, member in state["members"].items():
-        paths = [*claims(member), *member.get("handled", [])]
-        if name == reader or not paths or not any(name == one for one, _ in handlers({name: member}, paths[0])):
-            continue
-        if member.get("killed") and not member.get("handover") and own_report(name, posts) is None:
-            continue  # retired with nothing written: nobody to ask and nothing to read
-        shown = ", ".join(paths[:ASK_PATHS]) + (" and %d more" % (len(paths) - ASK_PATHS) if len(paths) > ASK_PATHS else "")
-        spent = "; " + record_of(d, state, posts, name) if is_spent(state, posts, name) else ""
-        known.append("%s: %s" % (name, shown))
-        lines.append("- @%s (%s%s): %s" % (name, seen_as(state, posts, name), spent, shown))
-    return known, "\n".join(["Files others handled. Ask that member about one, by name, before you work it out again:", *lines]) if lines else ""
-
-
-def on_call_notice(state: dict, name: str, paths: "list[str]") -> str:
-    """What the coordinator is told when NAME gets PATHS that a member on call handled, or ''."""
-    held = {}
-    for path in paths:
-        for other, known in handlers(state["members"], path):
-            if other != name and known == "on call":
-                held.setdefault(other, []).append(path)
-    return "\n".join("note: @%s handled %s and is on call: give it the work (post --brief=%s --ask) or have @%s ask it"
-                     % (other, ", ".join(found), other, name) for other, found in held.items())
 
 
 def landed_ready(state, posts, name):

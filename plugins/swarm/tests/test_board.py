@@ -38,6 +38,7 @@ from board import candidate, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
+from board.team import ROW_HEAD  # noqa: E402
 from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
@@ -14464,7 +14465,7 @@ class MemberReading(unittest.TestCase):
         self.assertEqual(self._brief(d, "w"), listed + "\n" + LEAN_TESTS)
         self.assertEqual(self._brief(d, "w"), "")
         # One that claims nothing is told who owns what, once, and by a name that wakes nobody.
-        owner = "Other members own (ask the owner about its file, in a post that mentions it): w src"
+        owner = ROW_HEAD + "\n- w (at work): paths src"
         self.assertEqual(self._brief(d, "probe"), owner)
         self.assertEqual(last_post(d)["to"], ["probe"])
         self.assertEqual(self._brief(d, "probe"), "")
@@ -14473,10 +14474,11 @@ class MemberReading(unittest.TestCase):
         run(d, "member", "w", "paths=other.py,new.py,dep")
         self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1\n" + LEAN_TESTS)
         run(d, "member", "probe", "writes=0", "paths=other.py")
-        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1", "it runs no test")
+        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1\n"
+                         + owner.replace("src", "other.py, new.py, dep; handled before src"), "it runs no test, and hears that the owner's files changed")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
-        self.assertEqual(self._brief(d, "probe"), owner.replace("w src", "w-2 other.py, new.py, dep"))
+        self.assertIn("- w-2 (at work): paths other.py, new.py, dep", self._brief(d, "probe"))
         # A question to the owner an older brief named is turned to the one that holds the file now, or to the coordinator.
         count = len(board_posts(d))
         self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
@@ -15045,33 +15047,87 @@ class OnCallTests(unittest.TestCase):
         self._land(d)
         assert saved(d)["members"]["wa"]["on_call"] == "1"
 
-    def test_a_file_of_a_member_on_call_goes_to_another_and_the_coordinator_is_told_who_knows_it(self):
+    def test_a_file_a_member_on_call_knows_goes_to_nobody_else_without_a_reason(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
         run(d, "limit", "max_workers=3")
-        said = run(d, "member", "core", "id=c-1", "paths=wa.py")  # its place in the team is free too
-        assert "@wa handled wa.py and is on call: give it the work (post --brief=wa --ask) or have @core ask it" in said, said
-        said = run(d, "grant", "core", "paths=wb.py")
-        assert "@wb handled wb.py and is on call" in said, said
-        said = run(d, "post", "core", "--ask", "--needs=wc.py", "@coordinator the counter too")  # the engine's own grant
-        assert "note: wc.py: @wc (on call), @core (at work). Ask there" in said, said
+        run(d, "member", "core", "id=c-1", "paths=c.py")  # its place in the team is free
+        # registered, assigned, granted, or handed on with a predecessor's piece: each is refused, and changes nothing
+        for given in (("member", "late", "paths=wa.py"), ("member", "core", "paths=c.py,wa.py"), ("grant", "core", "paths=wa.py"),
+                      ("replace", "core", "core-2", "paths=c.py,wa.py"), ("grant", "core", "paths=wa.py", "takeover= ")):
+            code, _, err = engine.board(d, *given)
+            assert code, given
+            assert "@wa handled wa.py and is on call with context to spare: give it the work, post --brief=wa --ask" in err, err
+        assert saved(d)["members"]["core"]["paths"] == "c.py"
+        assert "late" not in saved(d)["members"]
+        said = run(d, "post", "core", "--ask", "--needs=wc.py", "@coordinator the counter too")  # nor does the engine grant it
+        assert "a member on call knows the file. wc.py: @wc (on call). Ask it" in said, said
+        assert saved(d)["members"]["core"]["paths"] == "c.py"
+        said = run(d, "grant", "core", "paths=wa.py", "takeover=wa is wrong for it")
+        assert "have it ask @wa" in said, said
+        kept = [entry for entry in board.events_of(d) if entry["kind"] == "takeover"]
+        assert [(e["member"], e["paths"], e["over"], e["why"]) for e in kept] == [("core", ["wa.py"], ["wa"], "wa is wrong for it")], kept
         code, _, err = engine.board(d, "post", "coordinator", "--ask", "--brief=wa", "@wa once more")
         assert code, err
         assert "@core holds wa.py now" in err, err
         assert saved(d)["members"]["wa"]["on_call"] == "1"
+        # one past its context stop holds nothing back: its record is named instead
+        state = saved(d)
+        state["members"]["wb"].update(held=900_000, ceiling="1", handover=1)
+        put_saved(d, state)
+        said = run(d, "grant", "core", "paths=wb.py")
+        assert "note: @wb handled wb.py and can answer nothing more; its record: handovers/wb-1.json" in said, said
 
-    def test_who_and_a_writers_brief_name_the_members_that_handled_a_file(self):
+    def test_the_map_names_who_changed_and_read_what_and_a_brief_tells_only_what_is_new(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
-        run(d, "member", "wa", "paths=other.py")  # given other work: what it had handled stays on its record
+        run(d, "member", "wa", "paths=other.py", "owns=the parser")  # given other work: what it had handled stays on its record
         assert "on_call" not in saved(d)["members"]["wa"]
         run(d, "member", "core", "id=c-1", "paths=c.py")
-        assert run(d, "who", "wa.py,wb.py", "nobody.py").splitlines() == [
-            "wa.py: @wa (at work)", "wb.py: @wb (on call)", "nobody.py: no member handled it"]
+        for name, how, path in (("wb", "read", "lib/big.py"), ("wb", "part", "lib/part.py"), ("wa", "edit", "x.py"),
+                                ("wa", "edit", "../out.py"), ("wa", "stat", "y.py")):
+            run(d, "event", "touched", json.dumps({"member": name, "how": how, "path": path}))
+        assert run(d, "who", "wa.py,wb.py", "nobody.py", "x.py", "lib/big.py", "lib/part.py").splitlines() == [
+            "wa.py: @wa (at work)", "wb.py: @wb (on call)", "nobody.py: no member handled it", "x.py: @wa (at work)",
+            "lib/big.py: no member handled it; read in full by @wb (on call)", "lib/part.py: no member handled it"]
+        kept = open(os.path.join(d, "touched.jsonl"), encoding="utf-8").read()
+        assert "out.py" not in kept, kept
+        assert "y.py" not in kept, kept
+        run(d, "note", "wb", "seek is off by one at line 40")
+        said = run(d, "who", "@wb")
+        assert "@wb (on call): paths wb.py; read in full lib/big.py; notes" in said, said
+        assert "seek is off by one at line 40" in said, said
         run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core the reader")
-        brief = board_posts(d)[-1]["text"]
-        assert "- @wb (on call): wb.py" in brief, brief
-        assert "- @wa (at work): other.py, wa.py" in brief, brief
+        first = board_posts(d)[-1]
+        assert "- wb (on call): paths wb.py; read in full lib/big.py; notes" in first["text"], first
+        assert "- wa (at work): the parser; paths other.py; handled before wa.py; changed x.py" in first["text"], first
+        assert first["to"] == ["core"], "a row wakes nobody"
+        run(d, "event", "touched", json.dumps({"member": "wa", "how": "edit", "path": "z.py"}))
         run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core and the writer")
-        assert "@wb" not in board_posts(d)[-1]["text"], "said once while nothing about it changed"
+        again = board_posts(d)[-1]["text"]
+        assert "z.py" in again, again
+        assert "- wb" not in again, "said once while nothing about it changed"
+
+    def test_a_finding_shows_on_the_file_it_is_placed_on_and_with_its_member(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        verdict(d, "v", "fail", candidate=cand, rejects=["wa"], findings=[{"evidence": "wa.py:1 is wrong", "cause": "unit", "path": "wa.py"}])
+        assert run(d, "who", "wa.py").strip().endswith("; findings F1 (open)")
+        assert "findings F1 (open)" in run(d, "who", "@wa")
+        assert "findings" not in run(d, "who", "@wb")
+
+    def test_the_fourth_question_between_two_members_goes_to_the_coordinator(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        ask = lambda who, other: (run(d, "post", who, "--ask", "@%s why?" % other), board_posts(d)[-1])[1]  # noqa: E731
+        assert [ask(*pair)["to"] for pair in (("wa", "wb"), ("wb", "wa"), ("wa", "wb"))] == [["wb"], ["wa"], ["wb"]]
+        fourth = ask("wb", "wa")
+        assert fourth["to"] == ["coordinator"], fourth
+        assert "wb and wa asked each other in #" in fourth["text"], fourth
+        assert ask("wa", "wc")["to"] == ["wc"], "another pair is not counted with it"
+        # a file one of them changed since is progress: they may ask again
+        later = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() + 5))
+        with open(os.path.join(d, "touched.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": later, "member": "wa", "how": "edit", "path": "wa.py"}) + "\n")
+        assert ask("wb", "wa")["to"] == ["wa"]
 
     def test_a_writer_with_no_paths_handled_what_landed(self):
         d = self._landed("solo id=s-1")
@@ -15087,7 +15143,7 @@ class OnCallTests(unittest.TestCase):
 
     def test_a_verdict_that_rejects_a_member_on_call_puts_it_back_to_work(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
-        run(d, "member", "core", "id=c-1", "paths=wc.py")
+        run(d, "member", "core", "id=c-1", "paths=wc.py", "takeover=tested")
         write(os.path.join(self.project, "wc.py"), "two\n")
         run(d, "ready", "core", "--uncovered=[]", stdin="done")
         cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
@@ -15111,7 +15167,7 @@ class OnCallTests(unittest.TestCase):
 
     def test_an_answer_reaches_the_member_that_asked_and_wakes_no_coordinator(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
-        run(d, "member", "core", "id=c-1", "paths=wa.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py", "takeover=tested")
         run(d, "read", "coordinator")
         run(d, "post", "core", "--ask", "@wa why is it one?")
         asked = board_posts(d)[-1]
@@ -15125,7 +15181,7 @@ class OnCallTests(unittest.TestCase):
 
     def test_a_question_to_a_member_whose_context_is_spent_gets_its_record(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
-        run(d, "member", "core", "id=c-1", "paths=wa.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py", "takeover=tested")
         state = saved(d)
         state["members"]["wa"].update(held=900_000, ceiling="1", handover=1)
         put_saved(d, state)

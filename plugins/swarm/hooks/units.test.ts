@@ -7,6 +7,7 @@ import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, 
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
+import { holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -5196,4 +5197,12 @@ test('a kill by name is told from one of the caller\'s own processes', () => {
     ["rtk run -c 'pkill node'", true], ['rtk', false], ['rtk lint', false], ['rtk bypass kill "$!"', false], ['rtk bypass pkill -P $$ node', false],
     ['rtk bypass echo pkill node', false], ['rtk grep -n killall build.sh', false],
   ] as const) expect([command, killsByName(command)]).toEqual([command, expected])
+})
+
+test('a file is held whole once its lines were read without a gap, and is named from the project whoever read it', () => {
+  expect([holdsWhole([[101, 200], [1, 100]], 200), holdsWhole([[1, 90], [101, 200]], 200), holdsWhole([[1, 100]], 200), holdsWhole([], 0)]).toEqual([true, false, false, false])
+  const named = (raw: string, root = '/app'): string | undefined => projectPath(raw, root)
+  expect([named('/app/src/a.ts'), named('src/../b.ts'), named('/app/.claude/worktrees/agent-a1/src/a.ts')]).toEqual(['src/a.ts', 'b.ts', 'src/a.ts'])
+  expect([named('/app/.claude/worktrees/c/x.ts', '/app/.claude/worktrees/c'), named('/app/.claude/worktrees/agent-1/x.ts', '/app/.claude/worktrees/c')]).toEqual(['x.ts', 'x.ts'])
+  expect([named('/other/a.ts'), named('/app/.swarm/run/board.jsonl'), named('/application/a.ts'), named('/app')]).toEqual([undefined, undefined, undefined, undefined])
 })

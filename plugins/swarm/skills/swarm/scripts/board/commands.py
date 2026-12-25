@@ -4,12 +4,12 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
        board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure; checks --owed is the waiter that runs them, which nobody types
-       board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
+       board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own; the kind touched goes to touched.jsonl, the index of files read and changed)
        board.py DIR goals [ID=LABEL ...] [ID.PART=LABEL ...] [done=ID:EVIDENCE] [open=ID:REASON]  register what the user asked for, a label of at most 48 characters each, a goal's own subtasks as its parts, and print where each stands (an empty label drops one). member NAME goals=ID[,ID.PART] ties the members whose work settles it, and the board derives its state; done= records an outward action no member owns, with what shows it; open= says why one is left open (open=ID: takes that back)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
        board.py DIR attention [--json]            what needs someone: a paused run or member, unread posts, unanswered questions, findings to review, rework, disputed findings, heavy spend, loops, unstarted, unreachable, ignoring or blocked members, stale verification, conflicting commits
        board.py DIR retry NAME                    let delivery try an unreachable or unresponsive member again
-       board.py DIR replace OLD NEW [key=value ...]  retire OLD and register NEW with its brief, dependencies and history
+       board.py DIR replace OLD NEW [key=value ...]  retire OLD and register NEW with its brief, dependencies and history; takeover=<why> on member, replace or grant gives a path to one member though another, on call, handled it
        board.py DIR post FROM --ask|--no-ask [--re=N[,N]] [--handback] [--brief=NAME[,NAME] [--slice=DOC:KEY[,KEY] ...]] [TEXT]  TEXT from stdin when omitted; --brief=NAME[,NAME] marks the coordinator's brief for each member named (a group or all for its members; several make a shared brief), the one thing that makes a post a brief; --slice=DOC:KEY[,KEY] writes the sections, table rows and list items of DOC that hold KEY (or its lines L40-95) to a file in DIR/context and names it in the brief; @all, @group, @verifiers and @dependents (of FROM) reach several. --ask when it asks its recipients something, --no-ask when not (one is required); --re names the posts it answers, and only it settles a question; --handback marks the post as FROM's closing report (a paused member's own, or the hooks' for it; no other action takes it)
        board.py DIR read ME                       print posts ME has not read, mark them read: posts that mention ME, and the current READYs ME works from, in full; others as one line
        board.py DIR read ME --all                 the same, every post in full
@@ -19,7 +19,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR read coordinator --peek       print what the read would print and mark nothing, then a last line "peeked through=N new=E remaining=R": the post that read would mark read through, the new posts it showed, those left for the next page
        board.py DIR read coordinator --through=N [--holder=ID]  the read of the posts up to #N alone, never paged (--max-bytes is ignored): a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts); refused when the agent ID that was shown it holds the role no more
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
-       board.py DIR who PATH[,PATH] ...           which members handled each file or folder, by paths, grants and what landed, each at work, at rest, on call, context spent or retired; marks nothing
+       board.py DIR who [PATH|@NAME ...]          the team: each member's piece, state, paths, files changed and read in full, findings, notes; with PATH who handled or read that file, with @NAME its notes too; marks nothing
        board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause", "path", "missed"}], "rulings": {"F1": "resolved"|"open"}, "unread": [WHAT...], "unguarded": [FIX...], "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own), and, from the second verdict on a piece, its file in path, with missed: true when that file did not change since the last one
        board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path>, deleted:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a writer, and of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
@@ -62,14 +62,14 @@ and "re" when it answers posts; a member's closing report "handback": true), and
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
 delivered,clipped,sliced,mapped,owners_told,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "mapped" the paths a brief listed the files of, "owners_told" the line that told it who owns the rest; "ceiling" marks a member whose context
+`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "mapped" the paths a brief listed the files of, "owners_told" a digest of each team row a brief told it; "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired, and "leftover" holds what
 an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
 that found its prompt cache warm from one that found it cold. "room_told" marks an investigator whose `ready` was refused once
 for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
 "handed_over" on a retired member why the engine itself replaced it (`handover_due`). "on_call" marks a writer whose work landed: it answers and writes nothing until briefed again; "handled" are paths it
-handled besides its paths=, and "pointed" the members its last brief named to ask. "last_landed_seq" is the READY of the
+handled besides its paths=. "last_landed_seq" is the READY of the
 member's that the last accepted candidate to hold it held, and "start_on" the candidate a blocked verdict's successor is
 released onto for as long as it stands. "rotating" is the number of the fail or blocked verdict a verifier still on the
 roster is to be succeeded for, there only while the command that posted it runs or was cut short. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run,
@@ -122,7 +122,7 @@ from .commits import (
 from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import (
     HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, is_plain_note, is_spent, land_milestone,
-    on_call_notice, record_of, who_handled, whom_to_ask, write_handover,
+    record_of, write_handover,
 )
 from .history import print_ledger, record_run
 from .journal import (
@@ -153,8 +153,9 @@ from .roster import (
     back_to_work, is_writer, keep_handled, reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
-from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, owners_line, write_slice
+from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, notes_path, write_slice
 from .store import load, save
+from .team import ROW_HEAD, add_touch, circling, cold_takeover, record_takeover, team_lines, team_rows, who_handled
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
@@ -175,7 +176,7 @@ ARG_COUNTS = {
     "agent-run": (2, 3), "started": (3, 4), "start-failed": (2, 2), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
-    "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0), "who": (1, None),
+    "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0), "who": (0, None),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 2),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
     "event": (1, 2), "checks": (0, 1), "goals": (0, None), "note": (1, None), "ledger": (0, 2),
@@ -869,6 +870,10 @@ def main(argv):
             fields = None
         if not isinstance(fields, dict) or len(args[1] if len(args) > 1 else "") > 4000:
             sys.exit("an event's detail is one JSON object of at most 4,000 characters")
+        if args[0] == "touched":  # a file a member read or changed: its own index, which `who` and a brief are made from
+            with contextlib.suppress(OSError):
+                add_touch(d, {**fields, "time": time.strftime(STAMP)})
+            return
         event(d, args[0], **{key: value for key, value in fields.items() if key not in {"time", "kind"}})
         return
     if cmd not in UNLOGGED and cmd != "member" and not (cmd == "checks" and args):  # the checks waiter's: nobody typed it
@@ -1869,7 +1874,8 @@ def main(argv):
                 entry.pop("effort", None)
             # One more generation than the member it succeeds.
             entry["generation"] = member_generation(members[old]) + 1
-            given = assignments(typed, MEMBER_FIELDS - {"killed", "why"})
+            given = assignments(typed, (MEMBER_FIELDS | {"takeover"}) - {"killed", "why"})
+            over = given.pop("takeover", "").strip()
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
                 entry["budget"] = members[old]["budget"]
             entry.update(given)
@@ -1940,6 +1946,14 @@ def main(argv):
                 entry.pop("group", None)
             if "depends" in given:
                 entry["depends"] = ",".join(dependencies(entry))
+            if "paths" in given and writes(entry):
+                new_paths = [path for path in claims(entry) if not any(path_covers(one, path) for one in claims(members[old]))]
+                refusal, notice = cold_takeover(d, state, posts, new, new_paths, over)
+                if refusal:
+                    sys.exit(refusal + NOTHING_CHANGED)
+                record_takeover(d, state, new, new_paths, over)
+                if notice:
+                    print(notice)
             above = None if "model" in given else match_writer(state, entry)
             members[new] = entry
             # Resolved through the chain: a question put to an earlier, already retired member is the successor's too.
@@ -2205,7 +2219,8 @@ def main(argv):
             created = name not in members
             member = members.setdefault(name, {"role": "worker", "last_read_seq": len(posts), "generation": 0})
             previous = member.copy()
-            changes = assignments(args[1:], MEMBER_FIELDS)
+            changes = assignments(args[1:], MEMBER_FIELDS | {"takeover"})
+            over = changes.pop("takeover", "").strip()
             if leads(state, name) or leads(state, changes.get("group", "")):
                 sys.exit("@lead is the user's conversation in this run: no member or group takes that name")
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
@@ -2324,7 +2339,12 @@ def main(argv):
             if member.get("killed") and previous.get("on_call") == "1" and not previous.get("killed"):
                 print("note: @%s was on call at no cost, and nobody can ask it now: `who` on its files gives its record" % name)
             if "paths" in changes and writes(member):
-                if notice := on_call_notice(state, name, [path for path in claims(member) if path not in claims(previous)]):
+                new_paths = [path for path in claims(member) if path not in claims(previous)]
+                refusal, notice = cold_takeover(d, state, posts, name, new_paths, over)
+                if refusal:
+                    sys.exit(refusal + NOTHING_CHANGED)
+                record_takeover(d, state, name, new_paths, over)
+                if notice:
                     print(notice)
             if "budget" in changes:  # only now, when nothing above can refuse the change it reports
                 pause_over_budget(state, [name])
@@ -2918,7 +2938,7 @@ def main(argv):
             if member.get("killed") or not writes(member):
                 sys.exit("@%s is not an active writer" % name)
             replies, rest = replies_in(args[1:], posts)
-            given = assignments(rest, {"paths"})
+            given = assignments(rest, {"paths", "takeover"})
             if not given.get("paths", "").strip():
                 sys.exit("grant takes NAME paths=P[,P]")
             if not claims(member):
@@ -2947,6 +2967,10 @@ def main(argv):
             if clash:
                 sys.exit("@%s and @%s both claim %s. Only one writer may claim a path; give it to one of them"
                          % (name, clash[0], clash[1]))
+            over = given.get("takeover", "").strip()
+            refusal, notice = cold_takeover(d, state, posts, name, added, over)
+            if refusal:
+                sys.exit(refusal + ". Nothing was granted")
             member["paths"] = probe["paths"]
             member["files"] = probe["files"]
             if not member["files"]:
@@ -2957,7 +2981,8 @@ def main(argv):
                          save_roster=True, kind="grant", **({"re": replies} if replies else {}))
             event(d, "grant", member=name, paths=added, by=COORDINATOR, re=replies or None)
             print("granted @%s paths=%s" % (name, ",".join(added)))
-            if notice := on_call_notice(state, name, added):
+            record_takeover(d, state, name, added, over)
+            if notice:
                 print(notice)
 
         elif cmd == "approve":
@@ -3238,6 +3263,16 @@ def main(argv):
                         sys.exit("%s, so this question would reach nobody. Ask %s. %s. Nothing was posted"
                                  % (gone, " or ".join("@" + name for name in heirs) or "@coordinator", records))
                     spent_note = "%s and will not answer. %s" % (gone, records)
+            # Two members that only ask each other get no further by a next question: the coordinator settles it.
+            if cmd == "post" and sender != COORDINATOR and question["ask"]:
+                for name, seqs in [(name, circling(d, posts, sender, name)) for name in recipients if name != COORDINATOR]:
+                    if seqs:
+                        recipients = [one for one in recipients if one != name]
+                        recipients += [COORDINATOR] if COORDINATOR not in recipients else []
+                        text += "\n\nSent to the coordinator to settle: %s and %s asked each other in %s, with no READY or edit between." % (
+                            sender, name, ", ".join("#%d" % seq for seq in seqs))
+                        print("note: this question went to @coordinator, not @%s: you two asked each other %d times with no READY or edit between"
+                              % (name, len(seqs)))
             if cmd == "post" and sender != COORDINATOR:  # an answer reaches the member that asked, named in it or not
                 asked_by = [successor(p["agent"], members) for p in (posts[seq - 1] for seq in replies)
                             if p.get("ask") and sender in (successor(to, members) for to in p["to"])]
@@ -3250,19 +3285,14 @@ def main(argv):
                 if listed:
                     text += "\n" + listed + ("\n" + LEAN_TESTS if writes(members[briefs[0]]) else "")
                     members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
-            if cmd == "post" and len(briefs) == 1 and writes(members[briefs[0]]):
-                known, lines = whom_to_ask(d, state, posts, briefs[0])
-                if lines and members[briefs[0]].get("pointed") != known:
+            told_to = [name for name in briefs if name != COORDINATOR]
+            if cmd == "post" and told_to:
+                marks, lines = team_lines(d, state, posts, told_to)
+                if lines:
                     text += "\n" + lines
-                    members[briefs[0]]["pointed"] = known
-                    listed = listed or lines  # the roster is saved for it
-            if cmd == "post" and len(briefs) == 1 and briefs[0] != COORDINATOR:
-                owners = owners_line(briefs[0], {name: claims(member) for name, member in members.items() if writes(member)})
-                # Once as it stands: a later brief to the same member says it only when the owners changed.
-                if owners and members[briefs[0]].get("owners_told") != owners:
-                    text += "\n" + owners
-                    members[briefs[0]]["owners_told"] = owners
-                    listed = listed or owners  # the roster is saved with the post
+                    listed = listed or lines  # the roster is saved with the post
+                    for name in told_to:
+                        members[name]["owners_told"] = marks
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
                 verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
@@ -3441,12 +3471,12 @@ def main(argv):
                              % (sender, ",".join(grant_added), members[sender]["paths"]),
                              [sender], told=False, kind="grant", re=[post["seq"]])
                 event(d, "grant", member=sender, paths=grant_added, by="engine", re=[post["seq"]])
-                for path in grant_added:
-                    if any(known == "on call" and other != sender for other, known in handlers(members, path)):
-                        print("note: %s. Ask there what you need to know of it" % who_handled(d, state, posts, path))
             elif grant_refused is not None:
                 event(d, "transition", what="grant-refused", member=sender, path=grant_refused[0],
                       why=grant_refused[1], seq=post["seq"])
+                if grant_refused[1] == "on-call":
+                    print("note: not granted by the engine, as a member on call knows the file. %s. Ask it what you need"
+                          % who_handled(d, state, posts, "/".join(part for part in grant_refused[0].split("/") if part not in ("", "."))))
             if owed:
                 event(d, "transition", what="pass-owed", candidate=passed["candidate"], verifier=sender)  # `stats` counts it
             elif passed:
@@ -4270,14 +4300,24 @@ def main(argv):
                 print(peeked_line(reader["last_read_seq"], emitted, remaining))
 
         elif cmd == "who":
+            asked = [part.strip() for part in ",".join(args).split(",")]
+            paths, team = [part for part in asked if not part.startswith("@")], team_rows(d, state, posts)
+            for name in [known(part[1:]) for part in asked if part.startswith("@")]:
+                print("@%s (%s): %s" % (name, *team[name]) if name in team else "@%s has handled no file" % name)
+                if os.path.isfile(notes_path(d, name)):
+                    with open(notes_path(d, name), encoding="utf-8", errors="replace") as f:
+                        kept = f.read()
+                    print("Its notes%s:\n%s" % (", the last %d characters of %s" % (NOTE_LIMIT, notes_path(d, name)) if len(kept) > NOTE_LIMIT
+                                              else "", kept[-NOTE_LIMIT:].strip()))
+            if not args:
+                print("\n".join([ROW_HEAD, *("- %s (%s): %s" % (name, *row) for name, row in team.items())]))
             probe = {"role": "worker", "writes": "0"}  # it claims nothing, so nobody's claim refuses it
             try:
-                validate_member("who", probe, {"paths": ",".join(args)}, members)
+                validate_member("who", probe, {"paths": ",".join(paths)}, members)
             except ValueError as error:
                 sys.exit(str(error))
-            if not claims(probe):
-                sys.exit("who takes the files to ask about: who PATH[,PATH]")
-            print("\n".join(who_handled(d, state, posts, path) for path in claims(probe)))
+            for path in claims(probe):
+                print(who_handled(d, state, posts, path))
 
         elif cmd == "show":
             as_json = "--json" in args

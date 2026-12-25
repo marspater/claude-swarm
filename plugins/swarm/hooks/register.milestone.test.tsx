@@ -1309,6 +1309,8 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
   const grantTool = await toolCall($, { tool: 'mcp__swarm__board', action: 'grant', name: 'wb', paths: 'src/', re: [2] })
   expect(grantTool.deny).toBeUndefined()
   expect(seenCommands.some(c => c.startsWith('grant wb paths=src/ --re=2'))).toBe(true)
+  await toolCall($, { tool: 'mcp__swarm__board', action: 'grant', name: 'wb', paths: 'src/', options: ['takeover=it is wrong'] })
+  expect(seenCommands).toContain('grant wb paths=src/ takeover=it is wrong')
 
   // 4. agent.spawn with resume denies milestone_held member upfront
   const resumeDenied = await $.agent.spawn({
@@ -2082,6 +2084,46 @@ test('member write guard: a member on call edits nothing, not even what it handl
   state.members.q.paths = 'src/q.ts'
   await clock.advance(4000)
   expect(await edit('r1')).toContain('@p handled it: ask there')
+})
+
+test('what members read and change is kept once each, and a member that begins a large file hears which resting teammate holds it', async ($, on) => {
+  const member = (id: string, more: Record<string, unknown> = {}) => ({ role: 'worker', id, last_read_seq: 1, ...more })
+  const state = { title: 'T', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    p: member('p1', { on_call: '1', paths: 'src/p.ts' }), q: member('q1', { paths: 'src/q.ts' }), busy: member('b1', { paths: 'src/b.ts' }), v: { ...member('v1'), role: 'verifier' },
+  } }
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [agent('p1', 'p', 'completed'), agent('q1', 'q'), agent('b1', 'busy'), agent('v1', 'v', 'running', 'verifier')] as never }))
+  on('fs.stat', () => ({ deny: 'unavailable' }))
+  on('tool.call', (_, e) => {
+    const call = e as { tool: string; offset?: number; limit?: number }
+    const startLine = call.offset ?? 1
+    return { result: call.tool === 'Read' ? { type: 'text', file: { startLine, numLines: Math.min(call.limit ?? 1200, 2000 - startLine + 1), totalLines: 2000 } } : {} } as never
+  })
+  mock.clock(on)
+  await drives($)
+  const read = async (agentId: string, offset?: number) => (await toolCall($, { tool: 'Read', agentId, file_path: '/project/src/big.ts', ...offset ? { offset } : {} })).context ?? []
+  const touches = () => seen.commands.filter(command => command.startsWith('event touched ')).map(command => JSON.parse(command.slice('event touched '.length)) as Record<string, string>)
+  // Half of the file makes nobody its reader; the second half does, and nothing is said while nobody at rest holds it.
+  expect(await read('p1')).toEqual([])
+  expect(await read('b1')).toEqual([])
+  expect(await read('b1', 1201)).toEqual([])
+  expect(await read('p1', 1201)).toEqual([])
+  const [line, ...more] = await read('q1')
+  expect(more).toEqual([])
+  expect(line).toContain('@p already read all 2000 lines of src/big.ts')
+  expect(line).not.toContain('@busy')
+  expect(await read('q1', 1201)).toEqual([])
+  expect(await read('v1')).toEqual([])
+  await toolCall($, { tool: 'Edit', agentId: 'q1', file_path: '/project/src/q.ts', old_string: 'a', new_string: 'b' })
+  await toolCall($, { tool: 'Edit', agentId: 'q1', file_path: '/project/src/q.ts', old_string: 'b', new_string: 'c' })
+  expect(touches().filter(one => one.member === 'q')).toEqual([
+    { member: 'q', path: 'src/big.ts', how: 'part' }, { member: 'q', path: 'src/big.ts', how: 'read' }, { member: 'q', path: 'src/q.ts', how: 'edit' }])
+  // Once it has written on the board its next edit counts again: the board tells by it whether two members got further.
+  await toolCall($, { tool: 'mcp__swarm__board', agentId: 'q1', action: 'post', text: '@p why?', ask: true })
+  await toolCall($, { tool: 'Edit', agentId: 'q1', file_path: '/project/src/q.ts', old_string: 'c', new_string: 'd' })
+  expect(touches().filter(one => one.how === 'edit')).toHaveLength(2)
 })
 
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {

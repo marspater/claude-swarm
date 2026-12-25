@@ -15,6 +15,7 @@ import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Moo
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
+import { UNDER_WORKTREE, forgetEdits, holdersToAsk, touch } from './touched'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
@@ -638,6 +639,37 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   return `${lead} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 const INVESTIGATOR = 'investigator'
+const TOUCHING: ReadonlySet<string> = new Set(['Read', 'Grep', 'Edit', 'Write', 'NotebookEdit'])
+/**
+ * Keeps what a member's finished call read or changed on the run's index, and returns the line that names the teammates
+ * at rest which hold the same large file, or nothing. Reading on stays its own choice, so a failure here says nothing.
+ */
+async function touchNotes($: EngineInterface, agentId: string, tool: string, target: string, result: unknown): Promise<string[]> {
+  const roster = ownedRoster
+  const reader = memberOfAgent(agentId)
+  if (!roster || roster.closed || !reader || !TOUCHING.has(tool) || !roster.dir.includes('/.swarm/')) return []
+  try {
+    const root = roster.dir.slice(0, roster.dir.lastIndexOf('/.swarm/'))
+    const touched = await touch($, roster.dir, reader[0], { tool, target, root, result })
+    const holders = touched && reader[1].role !== 'verifier' ? holdersToAsk(reader[0], touched) : []
+    if (!touched || !holders.length) return []
+    const agents = await $.agent.list()
+    const free = holders.filter(name => {
+      const member = roster.members[name]
+      if (!member?.id || member.killed || member.ceiling || member.role === 'verifier') return false
+      const stop = contextStop(member.profile || member.role || 'worker', currentPolicy(roster.dir))
+      const agent = agents.find(one => one.id === member.id || one.teammateId === member.id)
+      return (heldBy.get(member.id) ?? 0) < (stop ?? Infinity) && agent !== undefined && !AGENT_BUSY.has(agent.status)
+    })
+    if (!free.length) return []
+    const noted = (await Promise.all(free.map(async name => await $.fs.exists(`${roster.dir}/notes/${name}.md`) ? name : ''))).filter(Boolean)
+    const named = (names: readonly string[]): string => names.map(name => `@${name}`).join(' and ')
+    return [`Swarm: ${named(free)} already read all ${touched.total} lines of ${touched.path} and can answer: ask by name with the board's post action, ask true, before you read further.` +
+      (noted.length ? ` Notes: the who action, paths "${noted.map(name => `@${name}`).join(',')}".` : '')]
+  } catch {
+    return []
+  }
+}
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {
   const notes: string[] = []
@@ -2293,7 +2325,7 @@ async function invoke($: EngineInterface): Promise<void> {
     if (isInvoked || isStale()) return
     const registered: BoardRegistration = await $.tool.register({
       name: 'board',
-      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, who (paths: which member handled a file), post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
+      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, who (the team; paths: who handled a file, or @name for its notes), post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
         'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
       isDeferred: false,
       inputSchema: {
@@ -2326,7 +2358,7 @@ async function invoke($: EngineInterface): Promise<void> {
           newName: { type: 'string', description: 'replace: successor name.' },
           options: { type: 'array', items: { type: 'string' }, description: 'key=value; pause: options=["a","b"], recommend=a' },
           out: { type: 'string', description: 'export: path (default summary.md).' },
-          paths: { type: 'string', description: 'grant, who: paths' },
+          paths: { type: 'string', description: 'grant, who: paths; who: also @name' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
           dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
         },
@@ -2537,10 +2569,6 @@ function resolveGitRoot($: EngineInterface, realCwd: string): Promise<string | u
 
 /** A member's tool call as the guard reads it: plain values, read off the event once. */
 type MemberCall = { agentId: string; tool: string; target: string; command: string; isBackground: boolean }
-// A folder in or under a worktree, and the main checkout: "/app/.claude/worktrees/c" → "/app", "/app/.claude/worktrees/c/src" → "/app";
-// rejects "/app/src".
-// https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp%2Fsrc
-const UNDER_WORKTREE = /^(.+?)\/\.claude\/worktrees\/[^/]+/
 // A worktree or a path inside it, from the checkout: ".claude/worktrees/agent-a1/src/x.ts" → ("agent-a1", "src/x.ts"),
 // ".claude/worktrees/agent-a1" → ("agent-a1", undefined); rejects ".claude/worktrees" and "src/x.ts".
 // https://regex101.com/?flavor=javascript&regex=%5E%5C.claude%5C%2Fworktrees%5C%2F%28%5B%5E%2F%5D%2B%29%28%3F%3A%5C%2F%28.%2A%29%29%3F%24&flags=gm&testString=.claude%2Fworktrees%2Fagent-a1%2Fsrc%2Fx.ts%0A.claude%2Fworktrees%2Fagent-a1%0A.claude%2Fworktrees%0Asrc%2Fx.ts
@@ -4538,6 +4566,8 @@ const POSTED = /\bposted #(\d+)/
 function wroteBoard(agentId: string | undefined, printed: string): void {
   if (agentId === undefined) return
   const seq = Number(POSTED.exec(printed)?.[1] ?? 0)
+  const author = memberOfAgent(agentId)?.[0]
+  if (author) forgetEdits(author)
   boardWrites.set(agentId, seq ? { seq, isWorkAfter: false } : { seq: 0, isWorkAfter: true })
 }
 /**
@@ -6810,8 +6840,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   const args = action === 'show' ? shown : action === 'status' || action === 'who' ? [action] : [action, name, ...asked]
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
   if (action === 'who') {
-    if (typeof e.paths !== 'string' || !e.paths.trim()) return { deny: 'who needs paths: the files to ask about, comma-separated and named from the project folder.' }
-    args.push(e.paths.trim())
+    if (typeof e.paths === 'string' && e.paths.trim()) args.push(e.paths.trim())
   }
   if (action === 'revise') args.push(text)
   if (action === 'diff') {
@@ -6998,12 +7027,12 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'retry': return [action, name, ...options]
       case 'limit': return [action, ...when(needsRaise, '--raise'), ...options]
       case 'milestone': return isMilestoneNext ? [action, '--next'] : [action, name, ...when(needsRaise, '--raise'), ...options]
-      case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked]
+      case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked, ...options]
       // The charter comes before its reader: a brief for the coordinator is the leader's, whoever holds the role yet.
       case 'post': return [action, isLeader || (e.agentId === undefined && briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`), ...slices]
       case 'read': return [action, 'coordinator', `--max-bytes=${page}`, '--attention', ...options]
       case 'show': return shown
-      case 'who': return [action, e.paths!.trim()]
+      case 'who': return [action, ...when(e.paths?.trim(), e.paths?.trim() ?? '')]
       case 'confirm': return [action, ...when(name, name), String(e.seq), ...options]
       case 'replace': return [action, name, newName, ...options]
       case 'pause': return [action, ...when(name, name), ...when(text, text), ...options.map(option => `--${option}`)]
@@ -7664,7 +7693,8 @@ export const register: Register = on => {
         else boardReadsOnly.delete(memberId)
       }
       if (memberId !== undefined && result.deny === undefined) {
-        const spend = spendNotes(memberId)
+        const used = e as { readonly file_path?: unknown; readonly notebook_path?: unknown; readonly path?: unknown }
+        const spend = [...spendNotes(memberId), ...raw.isError ? [] : await touchNotes($, memberId, e.tool, String(used.file_path ?? used.notebook_path ?? used.path ?? ''), raw.result)]
         if (spend.length > 0) result = { ...result, context: [...(result.context ?? []), ...spend] }
       }
       if (bgWarning && result.deny === undefined && result.isError === undefined) {

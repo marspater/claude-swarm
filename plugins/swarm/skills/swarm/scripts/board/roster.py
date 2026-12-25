@@ -410,6 +410,8 @@ def request_fault(project: str, name: str, raw: str, path: str, members: dict, p
     if any(other not in (name, COORDINATOR) and writes(entry) and (own_claim(entry, path) or any(path_covers(path, c) for c in claims(entry)))
            for other, entry in members.items()):
         return "claimed"
+    if any(other != name and known == "on call" for other, known in handlers(members, path)):
+        return "on-call"  # whoever knows it answers a question about it: only the coordinator gives it to another
     return None if own_claim(members[name], path) is None else "covered"
 
 
