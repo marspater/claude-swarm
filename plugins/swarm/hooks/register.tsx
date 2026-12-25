@@ -386,8 +386,13 @@ let coordinatorTurn: { turn: string; agentId: string | undefined; wake: string; 
 // The spend guards. `heldBy`: the context each member's last step read. `contextTold`: who was told of it, and at
 // which stage. `windingDown`: the run that passed WIND_DOWN of its budget, and `windTold` the members told so.
 const heldBy = new Map<string, number>()
-// The tokens of the reads each member was let make since the step `heldBy` measured: parallel reads arrive one by one.
+// The tokens the calls each member made since the step `heldBy` measured bring in: a read counts as it is let through,
+// since parallel reads arrive one by one, and any other call as it answers.
 const readsBy = new Map<string, number>()
+// What that step wrote itself, thinking included: its member's next step reads it, and `heldBy` does not count it. Seen
+// 2026-12-25: two members let read at 194k and 200k of context held 211k and 209k a step later, 17k and 7k of it their own words.
+const wroteBy = new Map<string, number>()
+const LOOKUPS: ReadonlySet<string> = new Set(['Grep', 'Glob', 'WebFetch', 'WebSearch'])
 // The rate-limit windows logged past RATE_LIMIT_NOTE percent, as `run folder, kind@resetsAt`, and the API failures logged: observed, never acted on.
 const RATE_LIMIT_NOTE = 90
 // The status a task notification carries: matches "<status>completed</status>"; rejects "<status>completed".
@@ -423,6 +428,7 @@ function forgetSpend(): void {
   postTold.clear()
   heldBy.clear()
   readsBy.clear()
+  wroteBy.clear()
   coordinatorHeld = 0
   floor = undefined
   awaitingFloor = false
@@ -579,13 +585,16 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   const { adds, isSized } = await readEstimate($, e)
   // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
-  const held = Math.max(heldBy.get(agentId) ?? 0, Number(found[1].held) || 0)
+  const held = Math.max((heldBy.get(agentId) ?? 0) + (wroteBy.get(agentId) ?? 0), Number(found[1].held) || 0)
   const isVerifier = found[1].role === 'verifier'
   if (held < stop) {
     const reads = readsBy.get(agentId) ?? 0
+    const report = isVerifier ? 'give your verdict, listing in unread what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
+    if (LOOKUPS.has(tool) && held + reads >= stop) {
+      return `This call does not fit, so it was not run: this step's calls already take you to your stop of ${compact(stop)}. End this message, then ${report}.`
+    }
     if (adds && held + reads + adds > stop) {
-      const report = isVerifier ? 'give your verdict, listing in unread what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
-      const holds = `the ${compact(held + reads)} you hold with this step's other reads, past your stop of ${compact(stop)}`
+      const holds = `the ${compact(held + reads)} you hold with this step's other calls, past your stop of ${compact(stop)}`
       if (!isSized) return `The size of this file could not be read, so nothing was read: it could take you from ${holds}. Check the path, or ${report}.`
       return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to ${holds}. Read ${isPdf(String(e.file_path)) ? 'fewer pages with pages' : 'a slice with limit'}, or ${report}.`
     }
@@ -604,7 +613,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
       : 'Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.'}${recHint}`)
   }
   const handoverLead = policy?.handover === 'on'
-    ? 'First, if something you tried failed, record it with the board tool\'s handover action: dead_ends, at most three entries of at most 280 characters each, what you tried and why it failed, so your successor does not repeat it. Leave it out if nothing failed. The board writes the rest of your handover (revision, open findings, remaining scope) itself. '
+    ? 'If something you tried failed, record it with the board tool\'s handover action, in the same message as your report and before it: dead_ends, at most three entries of at most 280 characters each, what you tried and why it failed, so your successor does not repeat it. Leave it out if nothing failed. The board writes the rest of your handover (revision, open findings, remaining scope) itself. '
     : ''
   const lead = `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run.`
   if (isVerifier) {
@@ -1342,6 +1351,8 @@ function recordToolCall(actor: string, tool: string, bytes: number): void {
   }
   const prev = byTool.get(tool)
   byTool.set(tool, [(prev?.[0] ?? 0) + 1, (prev?.[1] ?? 0) + Math.max(0, bytes)])
+  // A Read was counted against its member's stop as it was let through.
+  if (actor !== 'coordinator' && tool !== 'Read') readsBy.set(actor, (readsBy.get(actor) ?? 0) + (readTokens(bytes) ?? 0))
 }
 
 function takeActorTools(actor: string): string {
@@ -2894,7 +2905,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     // init prints the folder's real path when the command named it from the shell's folder, and the members type that.
     const spoof = actsAsAnother(command, memberName, member, [activeDir, await realRun($, activeDir)], isIsolated ? undefined : checkout)
     if (spoof) {
-      return { deny: `The board refused this command: ${spoof}. Nothing in it ran, whatever was chained before the board command included: run that part again on its own. Use the board tool, which acts as you, or the board command under your own name.` }
+      return { deny: `The board refused this command: ${spoof}. Nothing in it ran, whatever was chained before the board command included: run that part again on its own. Use the board tool, which acts as you (several posts: one show each, in one message), or the board command under your own name.` }
     }
     if (isShared && await commitsInSharedCheckout($, command, checkout)) {
       // Named from the list the guard refuses, so the two never differ.
@@ -7729,6 +7740,7 @@ export const register: Register = on => {
           }
         } else {
           heldBy.set(e.agentId, heldAt(spent))
+          wroteBy.set(e.agentId, Math.max(0, spent.output_tokens || 0))
           readsBy.set(e.agentId, Math.max(0, (readsBy.get(e.agentId) ?? 0) - readsBefore))
         }
       }

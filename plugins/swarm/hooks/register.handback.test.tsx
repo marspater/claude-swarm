@@ -394,8 +394,11 @@ async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, strin
     agents: Object.keys(profiles).map(name => ({ id: `${name}-1`, description: `@${name}`, type: `swarm:${profiles[name] ?? 'worker'}`, status: 'running' })),
   })
   let turns = 0
-  return async (name: string, held: number, output = 10) => {
-    usage = { held, output }
+  return async (name: string, held: number, spent = 0) => {
+    // Spent by this conversation: what a member writes counts against its own context stop.
+    usage = { held: 0, output: spent }
+    if (spent) for await (const _ of $.turn.step({ turnId: `lead-${turns++}`, index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
+    usage = { held, output: 10 }
     for await (const _ of $.turn.step({ turnId: `${name}-${turns++}`, index: 0, model: 'm', messageCount: 1, agentId: `${name}-1` })) { /* no chunks */ }
     return (await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: `${name}-1` })).context ?? []
   }
@@ -1035,7 +1038,7 @@ test('CR3-6: /swarm-kill compaction resets sawSwarmCommand so a later memory-sta
   expect((memInit.context ?? []).some(c => c.includes('A run was made'))).toBe(true)
 })
 
-test('spend guards: a read that would take a member past its stop is refused before it runs, with the step\'s other reads counted', async ($, on) => {
+test('spend guards: a read that would take a member past its stop is refused before it runs, with the step\'s other calls and own words counted', async ($, on) => {
   const specialist = { role: 'worker', profile: 'investigator', writes: '0', last_read_seq: 1 }
   const state = {
     title: 'Sweep', policy: EVERY_WAKE,
@@ -1059,13 +1062,16 @@ test('spend guards: a read that would take a member past its stop is refused bef
   })
   on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], realPath: e.path, mtimeMs: 1 } as never } : { deny: 'unavailable' })
   on('process.run', (_, e) => answer(board(e)))
-  idleHost(on, agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder'))
+  const agents = [agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder')]
+  on('agent.list', () => ({ value: agents as never }))
+  on('tool.call', (_, e) => ({ result: String(e.tool) === 'Grep' ? 'x'.repeat(20_000) : {} }))
   let held = 0
   let during: (() => Promise<unknown>) | undefined
+  let wrote = 10
   on('turn.step', async function* (_, e) {
     await during?.()
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      usage: { model: 'm', input_tokens: 0, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: held } }
+      usage: { model: 'm', input_tokens: 0, output_tokens: wrote, cache_creation_input_tokens: 0, cache_read_input_tokens: held } }
   })
   let index = 0
   const step = async (agentId: string, holds: number) => {
@@ -1109,9 +1115,23 @@ test('spend guards: a read that would take a member past its stop is refused bef
 
   // what is refused says the figures and the way out, a verifier's its own
   await step('scout-1', 120_000)
-  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 45k tokens to the 165k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
+  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 45k tokens to the 165k you hold with this step's other calls, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
   await step('ver-1', 290_000)
   expect((await reads('ver-1', ['a.ts']))[0]).toMatch(/past your stop of 300k\. Read a slice with limit, or give your verdict/)
+  // what the step wrote itself is in the next one's context, and at the stop nothing but a report runs
+  wrote = 40_000
+  await step('scout-1', 120_000)
+  expect(await reads('scout-1', ['a.ts'])).toEqual([refused])
+  await step('scout-1', 159_000)
+  expect(await reads('scout-1', ['tiny.png'])).toEqual([refused])
+  wrote = 10
+  // any other call counts as it answers: 20,000 bytes are 10k tokens
+  const grep = async () => (await toolCall($, { tool: 'Grep', pattern: 'x', agentId: 'scout-1' } as never)).deny
+  await step('scout-1', 192_000)
+  expect([await grep(), await grep()]).toEqual([undefined, expect.stringContaining('This call does not fit, so it was not run')])
+  await step('scout-1', 170_000)
+  expect(await grep()).toBeUndefined()
+  expect(await reads('scout-1', ['a.ts', { offset: 601 }])).toEqual([refused])
   // a read the step makes while it still streams is no part of the usage it reports
   during = () => reads('racer-1', ['a.ts'])
   await step('racer-1', 120_000)
