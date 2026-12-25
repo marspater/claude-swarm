@@ -833,6 +833,439 @@ const spawnEfforts = new Map<string, string | undefined>()
 const spawnIsolations = new Map<string, string | undefined>()
 const sharedAgents = new Set<string>()
 const isolatedAgents = new Set<string>()
+/**
+ * Starts or resumes the member E describes with NEXT, for the coordinator's Agent call and for a start of the hooks' own
+ * alike: every refusal the roster, the limits, the budget and a pause ask for, then the address on the board. An agent the
+ * board did not take is stopped, never left at work outside the roster.
+ */
+async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: AgentSpawnInput) => Promise<AgentSpawnResult>): Promise<AgentSpawnResult> {
+  if (holderOf(ownedRoster) !== undefined && !actsAsCoordinator({ agentId: e.parentAgentId })) return { deny: LEADER_DENIAL }
+  if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
+    return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
+  }
+  const epoch = sessionEpoch
+  let requestedUnder = generation
+  const named = parseDescribedName(e.description)
+  type RunState = {
+    title?: string
+    members: Roster
+    closed?: boolean
+    paused?: string
+    paused_by?: string
+    milestones?: Milestone[]
+    milestone_boundary?: MilestoneBoundary | null
+    policy?: Partial<Policy>
+  } & BudgetState
+  const stateOf = async (dir: string) => JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunState
+  // The start's own refusals, read again on the roster once the agent exists: the run paused or its budget spent,
+  // or the member paused, while it started.
+  const isHeld = (state: RunState, member: Roster[string]) => Boolean(state.paused || member.paused || member.milestone_held === '1') ||
+    (budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state))
+  // Stopped, not retired: a pause or a spent budget passes, and the member may start or resume again after it.
+  const stopHeld = async (id: string) => {
+    const wasRetired = cancelledSpawns.has(id)
+    await retireLateSpawn($, id)
+    if (!wasRetired) cancelledSpawns.delete(id)
+  }
+  const recordedAddress = async (dir: string, args: string[], current: () => boolean) => {
+    const result = await boardCommand($, dir, args).catch(() => undefined)
+    if (!current()) return false
+    if (result?.exitCode === 0) return true
+    const saved = await stateOf(dir).catch(() => undefined)
+    const member = memberNamed(saved?.members ?? {}, args[1])
+    return current() && !!saved && !saved.closed && !!member && !member.killed && member.id === args[2] &&
+      (args[4] === undefined || args[4] === `isolated=${member.isolated}`)
+  }
+  const activeRun = await read($, run)
+  const current = activeRun || closedRun
+  const running = e.resume ? findAgent(await $.agent.list(), e.resume.agentId) : undefined
+  const resumedRun = e.resume ? await agentRun($, e.resume.agentId, running) : ''
+  // A member of a run this conversation no longer drives: every tool call it made would be refused as the run's.
+  if (resumedRun && activeRun && resumedRun !== activeRun) {
+    const name = (dir: string) => dir.slice(dir.lastIndexOf('/') + 1)
+    return { deny: `This agent is a member of the Swarm run ${name(resumedRun)}, and this conversation now drives ${name(activeRun)}, so it is not resumed: each of its tool calls would be refused. Start a member registered in ${name(activeRun)} instead.` }
+  }
+  let owned = resumedRun || current
+  let state = owned ? await stateOf(owned).catch(() => undefined) : undefined
+  if (owned && !state) {
+    if (!activeRun && !resumedRun && owned === closedRun) {
+      closedRun = ''
+      owned = ''
+    } else {
+      return { deny: 'Swarm could not read this run’s roster. Check the board before starting or resuming a member.' }
+    }
+  }
+  // No run yet, or the member belongs to another run than the one this conversation last owned:
+  // a newer one, or, where the name is reused, the one its prompt names.
+  const ownName = owned.slice(owned.lastIndexOf('/') + 1)
+  const elsewhere = runsNamed(e.prompt).filter(name => name !== ownName)
+  const isReused = Boolean(state && !state.closed && memberNamed(state.members, named)) && elsewhere.length > 0
+  if (!e.resume && (!state || state.closed || !memberNamed(state.members, named) || isReused)) {
+    let adopted = await adopt($, named, e.prompt)
+    if (adopted === WRONG_RUN) return { deny: `Swarm could not resolve a run for @${named}. Check the board folder, ownership, and roster before starting the member.` }
+    // A reused name moves the conversation only to a run the prompt names. A prompt that names
+    // other runs and not this one is never quietly started under this one's rules.
+    if (isReused && !elsewhere.includes(adopted.slice(adopted.lastIndexOf('/') + 1))) {
+      if (!runsNamed(e.prompt).includes(ownName)) {
+        return { deny: `@${named}'s prompt names the run folder ${elsewhere.join(', ')}, which this conversation cannot drive: it is closed, owned by another conversation, has no member @${named}, or cannot be told apart from another run. So @${named} is not started, and not under this conversation's run ${ownName} either. Put the folder of the run it belongs to in its prompt, or register the member in that run first.` }
+      }
+      adopted = ""
+    }
+    // Seen live: the first start of a run, before the conversation owns it, let an unregistered name through.
+    if (adopted === UNREGISTERED) {
+      if (!state || state.closed) {
+        return { deny: 'Register the member with the board\'s member command first, then start it with a description that begins "@<its name>: ".' }
+      }
+      adopted = ""
+    }
+    if (adopted === AMBIGUOUS) {
+      return { deny: `More than one open Swarm run in this project has a member @${named}, and this conversation owns none of them, so @${named} is not started. Claim your run by running its "read coordinator" command written out in full (python3 <board.py> <run folder> read coordinator), or name the run folder in the member's prompt. Then start the member again.` }
+    }
+    if (adopted && adopted !== owned) {
+      owned = adopted
+      state = await stateOf(owned).catch(() => undefined)
+      if (!state) return { deny: 'Swarm could not read the selected run’s roster.' }
+    }
+  }
+  if (!owned || !state) {
+    // No run could be matched. With a name the board already answered; without one, a member of the
+    // project's open run would start outside its roster and limits.
+    if (!named && !e.resume && await openRunHere($)) {
+      return { deny: 'This project has an open Swarm run. Register the member with the board\'s member command, then start it with a description that begins "@<its name>: ".' }
+    }
+    return { deny: NO_RUN_AGENT }
+  }
+  const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
+  if (!e.resume && requestedUnder !== generation) {
+    // Another first start may have bound the run selected by both requests.
+    const joined = await withOwnership(async () => ({ dir: ownedPath, generation }))
+    if (current === owned || joined.dir !== owned) {
+      return { deny: 'The Swarm run changed before the agent could start.' }
+    }
+    state = await stateOf(owned).catch(() => undefined)
+    if (!state || joined.generation !== generation || epoch !== sessionEpoch || isEnding || killedRun === owned) {
+      return { deny: 'The Swarm run changed before the agent could start.' }
+    }
+    requestedUnder = joined.generation
+  }
+  // A closed run starts nobody: its own members are told so, any other swarm: agent that it drives no run.
+  if (state.closed) {
+    return resumedRun || memberNamed(state.members, named)
+      ? { deny: `Swarm "${state.title ?? ''}" is closed, so ${named ? `@${named}` : 'this member'} is not started. Start a new run with the board's init command and register the member there.` }
+      : { deny: NO_RUN_AGENT }
+  }
+  const budget = budgetOf(state)
+  const total = tokensUsed(state.usage?.tokens)
+  const targetMsHeld = !e.resume && named ? memberNamed(state.members, named) : undefined
+  if (targetMsHeld?.milestone_held === '1') {
+    return { deny: `@${named} belongs to milestone ${targetMsHeld.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
+  }
+  // Two writers on one piece: a build its predecessor left running still writes the work this member takes over.
+  const before = e.resume ? undefined : Object.entries(state.members).find(([, one]) => named && one.killed && one.replaced_by === named)
+  if (before?.[1].id && before[1].isolated !== '0') {
+    const [old, { id }] = before
+    try {
+      const listing = await workingFolders($)
+      if (listing === undefined) notesOwed.push(`lsof is not on this machine, so nothing checked whether @${old} left a build or test running in its worktree (agent-${id}) before @${named} started.`)
+      const left = await leftRunning($, id!, listing ?? '')
+      if (left.length > 0) {
+        const running = left.map(one => `${one.pid} (${one.command})`).join(', ')
+        return { deny: `@${named} is not started over what @${old} left running in its worktree: ${running}. Unless the user wants it to finish, stop it (kill ${left.map(one => one.pid).join(' ')}), then start @${named} again.` }
+      }
+    } catch (error) {
+      return { deny: `@${named} is not started: lsof failed (${clean(error instanceof Error ? error.message : String(error))}), so what @${old} left running in its worktree is unknown. Look for a process whose working folder is under worktrees/agent-${id}, stop it, then start @${named} again.` }
+    }
+  }
+  if (budget > 0 && total >= budget) {
+    return { deny: `This run has spent ${compact(total)} of its ${compact(budget)} token budget, so no member is started. Tell the user: they raise it with +500k & resume in the Swarm pane's Attention tab, or name a new total for you to set with the board's limit --raise budget=<tokens>; then resume the run.` }
+  }
+  if (state.paused) {
+    const pause = pauseOf(pauseCause(state) ?? 'other', state.policy?.milestone_compact, state.milestone_boundary, state.milestones)
+    return { deny: `This run is paused (${state.paused}), so no member is started. ${COORDINATOR_PAUSE_STEPS[pause.key](pause.context)}` }
+  }
+  if (e.resume) {
+    const address = teammateOf($, e.resume.agentId, running)
+    const entryPair = Object.entries(state.members).find(([, member]) => member.id === e.resume?.agentId ||
+      (address !== undefined && member.id === address))
+    const entry = entryPair?.[1]
+    if (entry?.killed || memberNamed(state.members, named)?.killed) return { deny: 'This Swarm member has been retired.' }
+    const resumed = memberNamed(state.members, named)
+    if (resumed && entry && resumed !== entry) return { deny: 'This agent is no longer assigned to that Swarm member.' }
+    if (resumed?.id && !entry) return { deny: 'This agent is no longer assigned to that Swarm member.' }
+    // A member whose first start was never recorded is recorded now, or it could not be woken. Only an
+    // agent of the type the roster gives the member: a resume skips the checks a fresh start goes through.
+    const isUnrecorded = !entry && named !== undefined && resumed !== undefined && !resumed.id &&
+      running?.type === `swarm:${resumed.profile || resumed.role || 'worker'}`
+    // A swarm: agent the roster does not know is no member: it is not resumed into the run, nor outside it.
+    if (!entry && !isUnrecorded) return { deny: 'This agent is no member of this Swarm run, so it is not resumed: a swarm: agent runs only as a member its coordinator registered. Use a general-purpose or Explore agent for other work.' }
+    const memberName = entryPair?.[0] ?? named ?? ''
+    const targetEntry = entry ?? resumed!
+    if (targetEntry.milestone_held === '1') {
+      return { deny: `@${memberName} belongs to milestone ${targetEntry.milestone}, which has not started: it starts with that milestone, after the current one lands.` }
+    }
+    if (entry?.paused || resumed?.paused) {
+      const pausedReason = entry?.paused || resumed?.paused
+      return { deny: `@${memberName} is paused (${pausedReason}). So it is not resumed. ${pauseRemedy(memberName, entry?.paused ? entry : resumed)} and run resume ${memberName}: the board then wakes it itself.` }
+    }
+    const kind = targetEntry.profile || targetEntry.role || 'worker'
+    const rawModel = targetEntry.model === 'inherit' ? e.parentModel : (latestOf(targetEntry.model) ?? targetEntry.model) || DEFAULT_MODEL[kind] || ''
+    const savedModel = agentModels.get(e.resume.agentId)
+    // What the host gives a resume, beside what the roster and this session know: the model steps that follow in the
+    // log say which of them the agent then ran on. Not known on 2026-11-26, and the check below rests on it.
+    logEvent($, owned, 'resume', { member: memberName, roster: targetEntry.model ?? '', parent: e.parentModel, saved: savedModel ?? '' })
+    const modelsToCheck = [rawModel, ...(savedModel ? [savedModel] : [])]
+    for (const candidateModel of modelsToCheck) {
+      const runsOn = familyOf(candidateModel)
+      const limitRaw = state.limits && Object.hasOwn(state.limits, runsOn) ? state.limits[runsOn] : undefined
+      const allowed = limitRaw?.split(',').filter(x => x && x !== 'none')
+      if (allowed && !allowed.includes(kind) && !allowed.includes(memberName)) {
+        return { deny: candidateModel === savedModel && savedModel !== rawModel
+          ? `Agent ${e.resume.agentId} was started on ${runsOn}, which this run allows only for: ${allowed.join(', ') || 'none'}. Start a fresh replacement agent instead of resuming it.`
+          : `This run allows ${runsOn} only for: ${allowed.join(', ') || 'none'}. Change @${memberName}'s model= with the board's member command before resuming it.` }
+      }
+    }
+    // A restored agent keeps its old prompt. Managed hosts can withhold engine HTTP
+    // events from local plugins, so require evidence of the Messages route in this session.
+    if (!memberMessages.has(JSON.stringify([owned, e.resume.agentId])) && (state.limits?.max_effort || state.limits?.advisor === 'off' ||
+        Object.keys(LATEST).some(family => advisorBarred(state.limits, family, kind, memberName)))) {
+      return { deny: 'This host has not exposed a Messages request for this member in this run. The restricted member cannot resume safely.' }
+    }
+    if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned) {
+      return { deny: 'The Swarm run changed before the agent could resume.' }
+    }
+    const again = await next(e)
+    if (again.agentId) {
+      const fresh = await stateOf(owned).catch(() => undefined)
+      const currentEntry = entry
+        ? Object.values(fresh?.members ?? {}).find(member => member.id === entry.id)
+        : memberNamed(fresh?.members ?? {}, named)
+      if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned ||
+        !fresh || fresh.closed || !currentEntry || currentEntry.killed || (isUnrecorded && currentEntry.id)) {
+        await retireLateSpawn($, again.agentId, again.teammateId)
+        return { model: again.model }
+      }
+      if (isHeld(fresh, currentEntry)) {
+        await stopHeld(again.agentId)
+        return { model: again.model }
+      }
+    }
+    if (isUnrecorded && named && again.agentId) {
+      const hasIsolation = spawnIsolations.has(e.tool_use_id)
+      const iso = resumed?.isolated === '1' || isolatedAgents.has(again.agentId) || (e.resume && isolatedAgents.has(e.resume.agentId)) ||
+        (hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree')
+        ? '1'
+        : resumed?.isolated === '0' || sharedAgents.has(again.agentId) || (e.resume && sharedAgents.has(e.resume.agentId)) ||
+          hasIsolation
+          ? '0'
+          : undefined
+      const startedArgs = ['started', named, again.teammateId ?? again.agentId, '']
+      if (iso !== undefined) startedArgs.push(`isolated=${iso}`)
+      if (!(await recordedAddress(owned, startedArgs, () =>
+        epoch === sessionEpoch && requestedUnder === generation && !isEnding && killedRun !== owned))) {
+        await retireLateSpawn($, again.agentId, again.teammateId)
+        return { model: again.model }
+      }
+      if (iso === '1') isolatedAgents.add(again.agentId)
+      else if (iso === '0') sharedAgents.add(again.agentId)
+      rosterMiss = undefined
+    }
+    if (again.agentId) {
+      agentRuns.set(again.agentId, owned)
+      if (again.teammateId) learnTeammate($, again.agentId, again.teammateId)
+    }
+    return again
+  }
+  if (e.isTeammate === true) {
+    return { deny: 'Swarm uses background subagents (native Agent Teams was removed in 0.5.5). Omit name from the Agent call.' }
+  }
+  // The model a member really starts on must be the one the roster and the run's limits allow:
+  // a model= on the roster that the Agent call forgets would otherwise run on the type's default.
+  const member = memberNamed(state.members, named)
+  // Registration is where the limits are checked, so an unregistered member would start outside them.
+  if (!named || !member || member.killed) {
+    return { deny: 'Register the member with the board\'s member command first, then start it with a description that begins "@<its name>: ".' }
+  }
+  // Its every tool call would be refused: the start would buy one turn that ends at once.
+  if (member.paused) {
+    return { deny: `@${named} is paused (${member.paused}). So it is not started. ${pauseRemedy(named, member)} and run resume ${named}, then start it.` }
+  }
+  if (member.milestone_held === '1') {
+    return { deny: `@${named} belongs to milestone ${member.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
+  }
+  // A replacement is not started beside the member it replaces (transitively) or beside a killed member with overlapping paths.
+  const queue = [named]
+  const visited = new Set([named])
+  const predecessors: Array<[string, Roster[string]]> = []
+  while (queue.length > 0) {
+    const target = queue.shift()!
+    for (const [prevName, entry] of Object.entries(state.members)) {
+      if (entry.killed && entry.replaced_by === target && !visited.has(prevName)) {
+        visited.add(prevName)
+        predecessors.push([prevName, entry])
+        queue.push(prevName)
+      }
+    }
+  }
+  for (const [prevName, entry] of predecessors) {
+    if (!entry.id) continue
+    const before = findAgent(liveAgents, entry.id)
+    if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
+      return { deny: `@${prevName}, which @${named} replaces, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
+    }
+  }
+  // The paths= of a member that only reads are no claim: it neither waits for a retired writer nor holds one back.
+  const memberPaths = holdsClaim(member) ? parsePaths(member.paths) : []
+  if (memberPaths.length > 0) {
+    for (const [killedName, entry] of Object.entries(state.members)) {
+      if (!entry.killed || !entry.id || visited.has(killedName) || !(entry.wrote === '1' || holdsClaim({ ...entry, killed: undefined }))) continue
+      if (!pathsOverlap(memberPaths, parsePaths(entry.paths))) continue
+      const before = findAgent(liveAgents, entry.id)
+      if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
+        return { deny: `@${killedName}, which previously owned overlapping paths, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
+      }
+    }
+  }
+  const team = Object.entries(state.members).filter(([name, entry]) => name !== 'coordinator' && !entry.killed)
+  if (team.length > Number(state.limits?.max_members ?? Infinity) ||
+      team.filter(([, entry]) => entry.role !== 'verifier').length > Number(state.limits?.max_workers ?? Infinity)) {
+    return { deny: 'The Swarm roster exceeds this run’s member limit. Check the board plan before launching more agents.' }
+  }
+  const isExactModel = (m: string) => /(?:^|\.)claude-/i.test(m) || (m !== 'inherit' && !Object.hasOwn(LATEST, m.toLowerCase()))
+  let modelToUse: string | undefined
+  let advisorNote = ''
+  {
+    const kind = e.subagentType.slice('swarm:'.length)
+    // The type is what the roster says: the default model, the limits and the board tool all follow it.
+    const registered = member.profile || member.role || 'worker'
+    if (registered !== kind) {
+      return { deny: `The roster has @${named} as ${registered}, but this call would start it as ${kind}. Start it with subagent_type "swarm:${registered}", or change the roster with the board's member command.` }
+    }
+    const memberModel = member.model
+    let actual: string
+    // `inherit` is the coordinator's own model, whichever of its family that is. Agent.model takes family names
+    // only, so the call leaves it out or names that family.
+    if (memberModel === 'inherit' && (e.model === undefined || e.model === 'inherit' ||
+        (!isExactModel(e.model) && familyOf(latestOf(e.model) ?? '') === familyOf(e.parentModel)))) {
+      actual = e.parentModel
+      modelToUse = e.parentModel
+    } else if (memberModel && isExactModel(memberModel) && (e.model === undefined || (!isExactModel(e.model) && familyOf(latestOf(e.model) ?? '') === familyOf(memberModel)))) {
+      actual = memberModel
+      modelToUse = memberModel
+    } else if (memberModel && e.model === undefined) {
+      // Apply the roster's registered model automatically when omitted on the Agent call instead of denying.
+      actual = latestOf(memberModel) ?? memberModel
+      modelToUse = actual
+    } else {
+      actual = e.model === 'inherit' ? e.parentModel : latestOf(e.model) ?? DEFAULT_MODEL[kind] ?? ''
+      modelToUse = e.model === 'inherit' ? e.parentModel : latestOf(e.model) ?? DEFAULT_MODEL[kind]
+    }
+    const runsOn = familyOf(actual)
+    const limitRaw = state.limits && Object.hasOwn(state.limits, runsOn) ? state.limits[runsOn] : undefined
+    const allowed = limitRaw?.split(',').filter(x => x && x !== 'none')
+    if (allowed && !allowed.includes(kind) && !allowed.includes(named)) {
+      return { deny: `This run allows ${runsOn} only for: ${allowed.join(', ') || 'none'}. Register @${named} with another model= and pass that model on the Agent call.` }
+    }
+    const barred = Object.keys(LATEST).filter(family => advisorBarred(state.limits, family, kind, named))
+    if (barred.length) {
+      advisorNote = `\n\nUse your assigned model for the work. Skip the advisor when its model is unknown or belongs to these restricted families: ${barred.join(', ')}.`
+    }
+    // The roster's model, or the type's default when it names none: a model passed only on the
+    // Agent call would otherwise skip the plan the user saw and the board's rules for the type.
+    if (memberModel === 'inherit' && e.model !== undefined && e.model !== 'inherit' && familyOf(e.parentModel) !== runsOn) {
+      return { deny: `The roster has @${named} on the coordinator's model. Omit model on the Agent call or pass the coordinator's own family (model: "${familyOf(e.parentModel)}"), or change the roster with the board's member command.` }
+    }
+    const expected = memberModel === 'inherit' ? e.parentModel : memberModel || familyOf(DEFAULT_MODEL[kind] ?? '')
+    if (expected && (isExactModel(expected) ? expected.toLowerCase() !== actual.toLowerCase() : familyOf(expected) !== runsOn)) {
+      const guidance = memberModel === 'inherit'
+        ? `Omit model on the Agent call or pass the coordinator's own family (model: "${familyOf(e.parentModel)}")`
+        : isExactModel(expected)
+          ? `Omit model or pass model: "${familyOf(expected)}" on the Agent call`
+          : `Pass model: "${expected}" on the Agent call`
+      return { deny: `The roster has @${named} on ${expected}, but this call would start it on ${actual || runsOn}. ${guidance}, or change the roster with the board's member command.` }
+    }
+    const effort = member.effort || sizedEffort(kind, member.size)
+    const ceiling = state.limits?.max_effort
+    const levels = ['low', 'medium', 'high', 'xhigh', 'max']
+    const callEffort = spawnEfforts.get(e.tool_use_id) ?? DEFAULT_EFFORT[kind] ?? ''
+    if (ceiling && [effort, callEffort].some(value => !levels.includes(value) || levels.indexOf(value) > levels.indexOf(ceiling))) {
+      return { deny: `Set @${named}'s roster and launch effort to ${ceiling} or lower before starting it.` }
+    }
+    if (spawnEfforts.has(e.tool_use_id) && (spawnEfforts.get(e.tool_use_id) ?? DEFAULT_EFFORT[kind]) !== effort) {
+      return { deny: `The roster has @${named} on ${effort} effort. Pass effort: "${effort}" on the Agent call, or change the roster first.` }
+    }
+  }
+  const key = `${owned}/${named}`
+  if (pendingStarts.has(key)) return { deny: `@${named} is already starting.` }
+  const pending = Symbol(key)
+  pendingStarts.set(key, pending)
+  try {
+    if (member.id) {
+      const existing = findAgent(liveAgents, member.id)
+      if (!existing || (existing.status !== 'killed' && existing.status !== 'failed')) {
+        return { deny: `@${named} already has an agent. Resume it with SendMessage or replace its assignment.` }
+      }
+    }
+    if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned) {
+      return { deny: 'The Swarm run changed before the agent could start.' }
+    }
+    if (owned !== current && ownedPath !== owned && !(await bind($, owned))) {
+      return { deny: 'Swarm could not claim that run. Check that this conversation owns it.' }
+    }
+    const launchGeneration = generation
+    const startupThrough = parsePosts(await readBoard($, owned).catch(() => '')).at(-1)?.seq
+    // The read can outlast a /swarm:kill, a close or a /clear: the run it was made for is no longer this one's to
+    // start anyone in. Refused here, before the agent exists, not noticed after it was launched.
+    const launchIsCurrent = () => epoch === sessionEpoch && launchGeneration === generation && !isEnding && killedRun !== owned
+    if (!launchIsCurrent()) {
+      return { deny: `The Swarm run changed while @${named} was starting (it was ended, closed or replaced), so the member was not started. Check the board before starting anyone.` }
+    }
+    // The table decides, not the session's alias or the agent file: a family name becomes the newest model
+    // of that family, and a call that names no model gets its type's default.
+    const background = true
+    const started = await next(
+      modelToUse !== e.model || background !== e.background || advisorNote
+        ? { ...e, model: modelToUse, background, prompt: e.prompt + advisorNote }
+        : e,
+    )
+    if (started.agentId) {
+      const fresh = launchIsCurrent() ? await stateOf(owned).catch(() => undefined) : undefined
+      const assignment = memberNamed(fresh?.members ?? {}, named)
+      if (!launchIsCurrent() || !fresh || fresh.closed || !assignment || assignment.killed || assignment.id !== member.id) {
+        await retireLateSpawn($, started.agentId, started.teammateId)
+        return { model: started.model }
+      }
+      if (isHeld(fresh, assignment)) {
+        await stopHeld(started.agentId)
+        return { model: started.model }
+      }
+      const hasIsolation = spawnIsolations.has(e.tool_use_id)
+      const isIsolated = hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree'
+      const address = started.teammateId ?? started.agentId
+      const startedArgs = ['started', named, address, member.id ?? '']
+      if (hasIsolation) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
+      if (!(await recordedAddress(owned, startedArgs, launchIsCurrent))) {
+        await retireLateSpawn($, started.agentId, started.teammateId)
+        return { model: started.model }
+      }
+      strangers.delete(started.agentId)
+      if (started.teammateId) strangers.delete(started.teammateId)
+      agentRuns.set(started.agentId, owned)
+      startsSeen.add(started.agentId)
+      if (started.model) agentModels.set(started.agentId, started.model)
+      rosterMiss = undefined
+      if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
+      if (hasIsolation) {
+        if (isIsolated) isolatedAgents.add(started.agentId)
+        else sharedAgents.add(started.agentId)
+      }
+      if (startupThrough !== undefined) startupReads.set(key, { address, through: startupThrough })
+      $.clock.after(0, () => void refresh($))
+    }
+    return started
+  } finally {
+    if (pendingStarts.get(key) === pending) pendingStarts.delete(key)
+  }
+}
 const actorTools = new Map<string, Map<string, [number, number]>>()
 const stepTools = new Map<string, string>()
 
@@ -7077,436 +7510,10 @@ export const register: Register = on => {
 
   // A refused start is in the run's debug log, as a refused tool call is.
   on('agent.spawn', async ($, e, next) => {
-    const answer = await (async () => {
-      if (e.subagentType === COORDINATOR_TYPE) return coordinatorSpawn($, e, next)
-      if (!SWARM_AGENTS.has(e.subagentType)) return next(e)
-      if (holderOf(ownedRoster) !== undefined && !actsAsCoordinator({ agentId: e.parentAgentId })) return { deny: LEADER_DENIAL }
-      if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
-        return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
-      }
-      const epoch = sessionEpoch
-      let requestedUnder = generation
-      const named = parseDescribedName(e.description)
-      type RunState = {
-        title?: string
-        members: Roster
-        closed?: boolean
-        paused?: string
-        paused_by?: string
-        milestones?: Milestone[]
-        milestone_boundary?: MilestoneBoundary | null
-        policy?: Partial<Policy>
-      } & BudgetState
-      const stateOf = async (dir: string) => JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunState
-      // The start's own refusals, read again on the roster once the agent exists: the run paused or its budget spent,
-      // or the member paused, while it started.
-      const isHeld = (state: RunState, member: Roster[string]) => Boolean(state.paused || member.paused || member.milestone_held === '1') ||
-        (budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state))
-      // Stopped, not retired: a pause or a spent budget passes, and the member may start or resume again after it.
-      const stopHeld = async (id: string) => {
-        const wasRetired = cancelledSpawns.has(id)
-        await retireLateSpawn($, id)
-        if (!wasRetired) cancelledSpawns.delete(id)
-      }
-      const recordedAddress = async (dir: string, args: string[], current: () => boolean) => {
-        const result = await boardCommand($, dir, args).catch(() => undefined)
-        if (!current()) return false
-        if (result?.exitCode === 0) return true
-        const saved = await stateOf(dir).catch(() => undefined)
-        const member = memberNamed(saved?.members ?? {}, args[1])
-        return current() && !!saved && !saved.closed && !!member && !member.killed && member.id === args[2] &&
-          (args[4] === undefined || args[4] === `isolated=${member.isolated}`)
-      }
-      const activeRun = await read($, run)
-      const current = activeRun || closedRun
-      const running = e.resume ? findAgent(await $.agent.list(), e.resume.agentId) : undefined
-      const resumedRun = e.resume ? await agentRun($, e.resume.agentId, running) : ''
-      // A member of a run this conversation no longer drives: every tool call it made would be refused as the run's.
-      if (resumedRun && activeRun && resumedRun !== activeRun) {
-        const name = (dir: string) => dir.slice(dir.lastIndexOf('/') + 1)
-        return { deny: `This agent is a member of the Swarm run ${name(resumedRun)}, and this conversation now drives ${name(activeRun)}, so it is not resumed: each of its tool calls would be refused. Start a member registered in ${name(activeRun)} instead.` }
-      }
-      let owned = resumedRun || current
-      let state = owned ? await stateOf(owned).catch(() => undefined) : undefined
-      if (owned && !state) {
-        if (!activeRun && !resumedRun && owned === closedRun) {
-          closedRun = ''
-          owned = ''
-        } else {
-          return { deny: 'Swarm could not read this run’s roster. Check the board before starting or resuming a member.' }
-        }
-      }
-      // No run yet, or the member belongs to another run than the one this conversation last owned:
-      // a newer one, or, where the name is reused, the one its prompt names.
-      const ownName = owned.slice(owned.lastIndexOf('/') + 1)
-      const elsewhere = runsNamed(e.prompt).filter(name => name !== ownName)
-      const isReused = Boolean(state && !state.closed && memberNamed(state.members, named)) && elsewhere.length > 0
-      if (!e.resume && (!state || state.closed || !memberNamed(state.members, named) || isReused)) {
-        let adopted = await adopt($, named, e.prompt)
-        if (adopted === WRONG_RUN) return { deny: `Swarm could not resolve a run for @${named}. Check the board folder, ownership, and roster before starting the member.` }
-        // A reused name moves the conversation only to a run the prompt names. A prompt that names
-        // other runs and not this one is never quietly started under this one's rules.
-        if (isReused && !elsewhere.includes(adopted.slice(adopted.lastIndexOf('/') + 1))) {
-          if (!runsNamed(e.prompt).includes(ownName)) {
-            return { deny: `@${named}'s prompt names the run folder ${elsewhere.join(', ')}, which this conversation cannot drive: it is closed, owned by another conversation, has no member @${named}, or cannot be told apart from another run. So @${named} is not started, and not under this conversation's run ${ownName} either. Put the folder of the run it belongs to in its prompt, or register the member in that run first.` }
-          }
-          adopted = ""
-        }
-        // Seen live: the first start of a run, before the conversation owns it, let an unregistered name through.
-        if (adopted === UNREGISTERED) {
-          if (!state || state.closed) {
-            return { deny: 'Register the member with the board\'s member command first, then start it with a description that begins "@<its name>: ".' }
-          }
-          adopted = ""
-        }
-        if (adopted === AMBIGUOUS) {
-          return { deny: `More than one open Swarm run in this project has a member @${named}, and this conversation owns none of them, so @${named} is not started. Claim your run by running its "read coordinator" command written out in full (python3 <board.py> <run folder> read coordinator), or name the run folder in the member's prompt. Then start the member again.` }
-        }
-        if (adopted && adopted !== owned) {
-          owned = adopted
-          state = await stateOf(owned).catch(() => undefined)
-          if (!state) return { deny: 'Swarm could not read the selected run’s roster.' }
-        }
-      }
-      if (!owned || !state) {
-        // No run could be matched. With a name the board already answered; without one, a member of the
-        // project's open run would start outside its roster and limits.
-        if (!named && !e.resume && await openRunHere($)) {
-          return { deny: 'This project has an open Swarm run. Register the member with the board\'s member command, then start it with a description that begins "@<its name>: ".' }
-        }
-        return { deny: NO_RUN_AGENT }
-      }
-      const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
-      if (!e.resume && requestedUnder !== generation) {
-        // Another first start may have bound the run selected by both requests.
-        const joined = await withOwnership(async () => ({ dir: ownedPath, generation }))
-        if (current === owned || joined.dir !== owned) {
-          return { deny: 'The Swarm run changed before the agent could start.' }
-        }
-        state = await stateOf(owned).catch(() => undefined)
-        if (!state || joined.generation !== generation || epoch !== sessionEpoch || isEnding || killedRun === owned) {
-          return { deny: 'The Swarm run changed before the agent could start.' }
-        }
-        requestedUnder = joined.generation
-      }
-      // A closed run starts nobody: its own members are told so, any other swarm: agent that it drives no run.
-      if (state.closed) {
-        return resumedRun || memberNamed(state.members, named)
-          ? { deny: `Swarm "${state.title ?? ''}" is closed, so ${named ? `@${named}` : 'this member'} is not started. Start a new run with the board's init command and register the member there.` }
-          : { deny: NO_RUN_AGENT }
-      }
-      const budget = budgetOf(state)
-      const total = tokensUsed(state.usage?.tokens)
-      const targetMsHeld = !e.resume && named ? memberNamed(state.members, named) : undefined
-      if (targetMsHeld?.milestone_held === '1') {
-        return { deny: `@${named} belongs to milestone ${targetMsHeld.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
-      }
-      // Two writers on one piece: a build its predecessor left running still writes the work this member takes over.
-      const before = e.resume ? undefined : Object.entries(state.members).find(([, one]) => named && one.killed && one.replaced_by === named)
-      if (before?.[1].id && before[1].isolated !== '0') {
-        const [old, { id }] = before
-        try {
-          const listing = await workingFolders($)
-          if (listing === undefined) notesOwed.push(`lsof is not on this machine, so nothing checked whether @${old} left a build or test running in its worktree (agent-${id}) before @${named} started.`)
-          const left = await leftRunning($, id!, listing ?? '')
-          if (left.length > 0) {
-            const running = left.map(one => `${one.pid} (${one.command})`).join(', ')
-            return { deny: `@${named} is not started over what @${old} left running in its worktree: ${running}. Unless the user wants it to finish, stop it (kill ${left.map(one => one.pid).join(' ')}), then start @${named} again.` }
-          }
-        } catch (error) {
-          return { deny: `@${named} is not started: lsof failed (${clean(error instanceof Error ? error.message : String(error))}), so what @${old} left running in its worktree is unknown. Look for a process whose working folder is under worktrees/agent-${id}, stop it, then start @${named} again.` }
-        }
-      }
-      if (budget > 0 && total >= budget) {
-        return { deny: `This run has spent ${compact(total)} of its ${compact(budget)} token budget, so no member is started. Tell the user: they raise it with +500k & resume in the Swarm pane's Attention tab, or name a new total for you to set with the board's limit --raise budget=<tokens>; then resume the run.` }
-      }
-      if (state.paused) {
-        const pause = pauseOf(pauseCause(state) ?? 'other', state.policy?.milestone_compact, state.milestone_boundary, state.milestones)
-        return { deny: `This run is paused (${state.paused}), so no member is started. ${COORDINATOR_PAUSE_STEPS[pause.key](pause.context)}` }
-      }
-      if (e.resume) {
-        const address = teammateOf($, e.resume.agentId, running)
-        const entryPair = Object.entries(state.members).find(([, member]) => member.id === e.resume?.agentId ||
-          (address !== undefined && member.id === address))
-        const entry = entryPair?.[1]
-        if (entry?.killed || memberNamed(state.members, named)?.killed) return { deny: 'This Swarm member has been retired.' }
-        const resumed = memberNamed(state.members, named)
-        if (resumed && entry && resumed !== entry) return { deny: 'This agent is no longer assigned to that Swarm member.' }
-        if (resumed?.id && !entry) return { deny: 'This agent is no longer assigned to that Swarm member.' }
-        // A member whose first start was never recorded is recorded now, or it could not be woken. Only an
-        // agent of the type the roster gives the member: a resume skips the checks a fresh start goes through.
-        const isUnrecorded = !entry && named !== undefined && resumed !== undefined && !resumed.id &&
-          running?.type === `swarm:${resumed.profile || resumed.role || 'worker'}`
-        // A swarm: agent the roster does not know is no member: it is not resumed into the run, nor outside it.
-        if (!entry && !isUnrecorded) return { deny: 'This agent is no member of this Swarm run, so it is not resumed: a swarm: agent runs only as a member its coordinator registered. Use a general-purpose or Explore agent for other work.' }
-        const memberName = entryPair?.[0] ?? named ?? ''
-        const targetEntry = entry ?? resumed!
-        if (targetEntry.milestone_held === '1') {
-          return { deny: `@${memberName} belongs to milestone ${targetEntry.milestone}, which has not started: it starts with that milestone, after the current one lands.` }
-        }
-        if (entry?.paused || resumed?.paused) {
-          const pausedReason = entry?.paused || resumed?.paused
-          return { deny: `@${memberName} is paused (${pausedReason}). So it is not resumed. ${pauseRemedy(memberName, entry?.paused ? entry : resumed)} and run resume ${memberName}: the board then wakes it itself.` }
-        }
-        const kind = targetEntry.profile || targetEntry.role || 'worker'
-        const rawModel = targetEntry.model === 'inherit' ? e.parentModel : (latestOf(targetEntry.model) ?? targetEntry.model) || DEFAULT_MODEL[kind] || ''
-        const savedModel = agentModels.get(e.resume.agentId)
-        // What the host gives a resume, beside what the roster and this session know: the model steps that follow in the
-        // log say which of them the agent then ran on. Not known on 2026-11-26, and the check below rests on it.
-        logEvent($, owned, 'resume', { member: memberName, roster: targetEntry.model ?? '', parent: e.parentModel, saved: savedModel ?? '' })
-        const modelsToCheck = [rawModel, ...(savedModel ? [savedModel] : [])]
-        for (const candidateModel of modelsToCheck) {
-          const runsOn = familyOf(candidateModel)
-          const limitRaw = state.limits && Object.hasOwn(state.limits, runsOn) ? state.limits[runsOn] : undefined
-          const allowed = limitRaw?.split(',').filter(x => x && x !== 'none')
-          if (allowed && !allowed.includes(kind) && !allowed.includes(memberName)) {
-            return { deny: candidateModel === savedModel && savedModel !== rawModel
-              ? `Agent ${e.resume.agentId} was started on ${runsOn}, which this run allows only for: ${allowed.join(', ') || 'none'}. Start a fresh replacement agent instead of resuming it.`
-              : `This run allows ${runsOn} only for: ${allowed.join(', ') || 'none'}. Change @${memberName}'s model= with the board's member command before resuming it.` }
-          }
-        }
-        // A restored agent keeps its old prompt. Managed hosts can withhold engine HTTP
-        // events from local plugins, so require evidence of the Messages route in this session.
-        if (!memberMessages.has(JSON.stringify([owned, e.resume.agentId])) && (state.limits?.max_effort || state.limits?.advisor === 'off' ||
-            Object.keys(LATEST).some(family => advisorBarred(state.limits, family, kind, memberName)))) {
-          return { deny: 'This host has not exposed a Messages request for this member in this run. The restricted member cannot resume safely.' }
-        }
-        if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned) {
-          return { deny: 'The Swarm run changed before the agent could resume.' }
-        }
-        const again = await next(e)
-        if (again.agentId) {
-          const fresh = await stateOf(owned).catch(() => undefined)
-          const currentEntry = entry
-            ? Object.values(fresh?.members ?? {}).find(member => member.id === entry.id)
-            : memberNamed(fresh?.members ?? {}, named)
-          if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned ||
-            !fresh || fresh.closed || !currentEntry || currentEntry.killed || (isUnrecorded && currentEntry.id)) {
-            await retireLateSpawn($, again.agentId, again.teammateId)
-            return { model: again.model }
-          }
-          if (isHeld(fresh, currentEntry)) {
-            await stopHeld(again.agentId)
-            return { model: again.model }
-          }
-        }
-        if (isUnrecorded && named && again.agentId) {
-          const hasIsolation = spawnIsolations.has(e.tool_use_id)
-          const iso = resumed?.isolated === '1' || isolatedAgents.has(again.agentId) || (e.resume && isolatedAgents.has(e.resume.agentId)) ||
-            (hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree')
-            ? '1'
-            : resumed?.isolated === '0' || sharedAgents.has(again.agentId) || (e.resume && sharedAgents.has(e.resume.agentId)) ||
-              hasIsolation
-              ? '0'
-              : undefined
-          const startedArgs = ['started', named, again.teammateId ?? again.agentId, '']
-          if (iso !== undefined) startedArgs.push(`isolated=${iso}`)
-          if (!(await recordedAddress(owned, startedArgs, () =>
-            epoch === sessionEpoch && requestedUnder === generation && !isEnding && killedRun !== owned))) {
-            await retireLateSpawn($, again.agentId, again.teammateId)
-            return { model: again.model }
-          }
-          if (iso === '1') isolatedAgents.add(again.agentId)
-          else if (iso === '0') sharedAgents.add(again.agentId)
-          rosterMiss = undefined
-        }
-        if (again.agentId) {
-          agentRuns.set(again.agentId, owned)
-          if (again.teammateId) learnTeammate($, again.agentId, again.teammateId)
-        }
-        return again
-      }
-      if (e.isTeammate === true) {
-        return { deny: 'Swarm uses background subagents (native Agent Teams was removed in 0.5.5). Omit name from the Agent call.' }
-      }
-      // The model a member really starts on must be the one the roster and the run's limits allow:
-      // a model= on the roster that the Agent call forgets would otherwise run on the type's default.
-      const member = memberNamed(state.members, named)
-      // Registration is where the limits are checked, so an unregistered member would start outside them.
-      if (!named || !member || member.killed) {
-        return { deny: 'Register the member with the board\'s member command first, then start it with a description that begins "@<its name>: ".' }
-      }
-      // Its every tool call would be refused: the start would buy one turn that ends at once.
-      if (member.paused) {
-        return { deny: `@${named} is paused (${member.paused}). So it is not started. ${pauseRemedy(named, member)} and run resume ${named}, then start it.` }
-      }
-      if (member.milestone_held === '1') {
-        return { deny: `@${named} belongs to milestone ${member.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
-      }
-      // A replacement is not started beside the member it replaces (transitively) or beside a killed member with overlapping paths.
-      const queue = [named]
-      const visited = new Set([named])
-      const predecessors: Array<[string, Roster[string]]> = []
-      while (queue.length > 0) {
-        const target = queue.shift()!
-        for (const [prevName, entry] of Object.entries(state.members)) {
-          if (entry.killed && entry.replaced_by === target && !visited.has(prevName)) {
-            visited.add(prevName)
-            predecessors.push([prevName, entry])
-            queue.push(prevName)
-          }
-        }
-      }
-      for (const [prevName, entry] of predecessors) {
-        if (!entry.id) continue
-        const before = findAgent(liveAgents, entry.id)
-        if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
-          return { deny: `@${prevName}, which @${named} replaces, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
-        }
-      }
-      // The paths= of a member that only reads are no claim: it neither waits for a retired writer nor holds one back.
-      const memberPaths = holdsClaim(member) ? parsePaths(member.paths) : []
-      if (memberPaths.length > 0) {
-        for (const [killedName, entry] of Object.entries(state.members)) {
-          if (!entry.killed || !entry.id || visited.has(killedName) || !(entry.wrote === '1' || holdsClaim({ ...entry, killed: undefined }))) continue
-          if (!pathsOverlap(memberPaths, parsePaths(entry.paths))) continue
-          const before = findAgent(liveAgents, entry.id)
-          if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
-            return { deny: `@${killedName}, which previously owned overlapping paths, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
-          }
-        }
-      }
-      const team = Object.entries(state.members).filter(([name, entry]) => name !== 'coordinator' && !entry.killed)
-      if (team.length > Number(state.limits?.max_members ?? Infinity) ||
-          team.filter(([, entry]) => entry.role !== 'verifier').length > Number(state.limits?.max_workers ?? Infinity)) {
-        return { deny: 'The Swarm roster exceeds this run’s member limit. Check the board plan before launching more agents.' }
-      }
-      const isExactModel = (m: string) => /(?:^|\.)claude-/i.test(m) || (m !== 'inherit' && !Object.hasOwn(LATEST, m.toLowerCase()))
-      let modelToUse: string | undefined
-      let advisorNote = ''
-      {
-        const kind = e.subagentType.slice('swarm:'.length)
-        // The type is what the roster says: the default model, the limits and the board tool all follow it.
-        const registered = member.profile || member.role || 'worker'
-        if (registered !== kind) {
-          return { deny: `The roster has @${named} as ${registered}, but this call would start it as ${kind}. Start it with subagent_type "swarm:${registered}", or change the roster with the board's member command.` }
-        }
-        const memberModel = member.model
-        let actual: string
-        // `inherit` is the coordinator's own model, whichever of its family that is. Agent.model takes family names
-        // only, so the call leaves it out or names that family.
-        if (memberModel === 'inherit' && (e.model === undefined || e.model === 'inherit' ||
-            (!isExactModel(e.model) && familyOf(latestOf(e.model) ?? '') === familyOf(e.parentModel)))) {
-          actual = e.parentModel
-          modelToUse = e.parentModel
-        } else if (memberModel && isExactModel(memberModel) && (e.model === undefined || (!isExactModel(e.model) && familyOf(latestOf(e.model) ?? '') === familyOf(memberModel)))) {
-          actual = memberModel
-          modelToUse = memberModel
-        } else if (memberModel && e.model === undefined) {
-          // Apply the roster's registered model automatically when omitted on the Agent call instead of denying.
-          actual = latestOf(memberModel) ?? memberModel
-          modelToUse = actual
-        } else {
-          actual = e.model === 'inherit' ? e.parentModel : latestOf(e.model) ?? DEFAULT_MODEL[kind] ?? ''
-          modelToUse = e.model === 'inherit' ? e.parentModel : latestOf(e.model) ?? DEFAULT_MODEL[kind]
-        }
-        const runsOn = familyOf(actual)
-        const limitRaw = state.limits && Object.hasOwn(state.limits, runsOn) ? state.limits[runsOn] : undefined
-        const allowed = limitRaw?.split(',').filter(x => x && x !== 'none')
-        if (allowed && !allowed.includes(kind) && !allowed.includes(named)) {
-          return { deny: `This run allows ${runsOn} only for: ${allowed.join(', ') || 'none'}. Register @${named} with another model= and pass that model on the Agent call.` }
-        }
-        const barred = Object.keys(LATEST).filter(family => advisorBarred(state.limits, family, kind, named))
-        if (barred.length) {
-          advisorNote = `\n\nUse your assigned model for the work. Skip the advisor when its model is unknown or belongs to these restricted families: ${barred.join(', ')}.`
-        }
-        // The roster's model, or the type's default when it names none: a model passed only on the
-        // Agent call would otherwise skip the plan the user saw and the board's rules for the type.
-        if (memberModel === 'inherit' && e.model !== undefined && e.model !== 'inherit' && familyOf(e.parentModel) !== runsOn) {
-          return { deny: `The roster has @${named} on the coordinator's model. Omit model on the Agent call or pass the coordinator's own family (model: "${familyOf(e.parentModel)}"), or change the roster with the board's member command.` }
-        }
-        const expected = memberModel === 'inherit' ? e.parentModel : memberModel || familyOf(DEFAULT_MODEL[kind] ?? '')
-        if (expected && (isExactModel(expected) ? expected.toLowerCase() !== actual.toLowerCase() : familyOf(expected) !== runsOn)) {
-          const guidance = memberModel === 'inherit'
-            ? `Omit model on the Agent call or pass the coordinator's own family (model: "${familyOf(e.parentModel)}")`
-            : isExactModel(expected)
-              ? `Omit model or pass model: "${familyOf(expected)}" on the Agent call`
-              : `Pass model: "${expected}" on the Agent call`
-          return { deny: `The roster has @${named} on ${expected}, but this call would start it on ${actual || runsOn}. ${guidance}, or change the roster with the board's member command.` }
-        }
-        const effort = member.effort || sizedEffort(kind, member.size)
-        const ceiling = state.limits?.max_effort
-        const levels = ['low', 'medium', 'high', 'xhigh', 'max']
-        const callEffort = spawnEfforts.get(e.tool_use_id) ?? DEFAULT_EFFORT[kind] ?? ''
-        if (ceiling && [effort, callEffort].some(value => !levels.includes(value) || levels.indexOf(value) > levels.indexOf(ceiling))) {
-          return { deny: `Set @${named}'s roster and launch effort to ${ceiling} or lower before starting it.` }
-        }
-        if (spawnEfforts.has(e.tool_use_id) && (spawnEfforts.get(e.tool_use_id) ?? DEFAULT_EFFORT[kind]) !== effort) {
-          return { deny: `The roster has @${named} on ${effort} effort. Pass effort: "${effort}" on the Agent call, or change the roster first.` }
-        }
-      }
-      const key = `${owned}/${named}`
-      if (pendingStarts.has(key)) return { deny: `@${named} is already starting.` }
-      const pending = Symbol(key)
-      pendingStarts.set(key, pending)
-      try {
-        if (member.id) {
-          const existing = findAgent(liveAgents, member.id)
-          if (!existing || (existing.status !== 'killed' && existing.status !== 'failed')) {
-            return { deny: `@${named} already has an agent. Resume it with SendMessage or replace its assignment.` }
-          }
-        }
-        if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned) {
-          return { deny: 'The Swarm run changed before the agent could start.' }
-        }
-        if (owned !== current && ownedPath !== owned && !(await bind($, owned))) {
-          return { deny: 'Swarm could not claim that run. Check that this conversation owns it.' }
-        }
-        const launchGeneration = generation
-        const startupThrough = parsePosts(await readBoard($, owned).catch(() => '')).at(-1)?.seq
-        // The read can outlast a /swarm:kill, a close or a /clear: the run it was made for is no longer this one's to
-        // start anyone in. Refused here, before the agent exists, not noticed after it was launched.
-        const launchIsCurrent = () => epoch === sessionEpoch && launchGeneration === generation && !isEnding && killedRun !== owned
-        if (!launchIsCurrent()) {
-          return { deny: `The Swarm run changed while @${named} was starting (it was ended, closed or replaced), so the member was not started. Check the board before starting anyone.` }
-        }
-        // The table decides, not the session's alias or the agent file: a family name becomes the newest model
-        // of that family, and a call that names no model gets its type's default.
-        const background = true
-        const started = await next(
-          modelToUse !== e.model || background !== e.background || advisorNote
-            ? { ...e, model: modelToUse, background, prompt: e.prompt + advisorNote }
-            : e,
-        )
-        if (started.agentId) {
-          const fresh = launchIsCurrent() ? await stateOf(owned).catch(() => undefined) : undefined
-          const assignment = memberNamed(fresh?.members ?? {}, named)
-          if (!launchIsCurrent() || !fresh || fresh.closed || !assignment || assignment.killed || assignment.id !== member.id) {
-            await retireLateSpawn($, started.agentId, started.teammateId)
-            return { model: started.model }
-          }
-          if (isHeld(fresh, assignment)) {
-            await stopHeld(started.agentId)
-            return { model: started.model }
-          }
-          const hasIsolation = spawnIsolations.has(e.tool_use_id)
-          const isIsolated = hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree'
-          const address = started.teammateId ?? started.agentId
-          const startedArgs = ['started', named, address, member.id ?? '']
-          if (hasIsolation) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
-          if (!(await recordedAddress(owned, startedArgs, launchIsCurrent))) {
-            await retireLateSpawn($, started.agentId, started.teammateId)
-            return { model: started.model }
-          }
-          strangers.delete(started.agentId)
-          if (started.teammateId) strangers.delete(started.teammateId)
-          agentRuns.set(started.agentId, owned)
-          startsSeen.add(started.agentId)
-          if (started.model) agentModels.set(started.agentId, started.model)
-          rosterMiss = undefined
-          if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
-          if (hasIsolation) {
-            if (isIsolated) isolatedAgents.add(started.agentId)
-            else sharedAgents.add(started.agentId)
-          }
-          if (startupThrough !== undefined) startupReads.set(key, { address, through: startupThrough })
-          $.clock.after(0, () => void refresh($))
-        }
-        return started
-      } finally {
-        if (pendingStarts.get(key) === pending) pendingStarts.delete(key)
-      }
-    })()
+    let answer: AgentSpawnResult
+    if (e.subagentType === COORDINATOR_TYPE) answer = await coordinatorSpawn($, e, next)
+    else if (SWARM_AGENTS.has(e.subagentType)) answer = await memberSpawn($, e, next)
+    else answer = await next(e)
     logRefusal($, e.parentAgentId, SPAWN_TOOL, answer)
     return answer
   }).catch(($, e, next) => {
