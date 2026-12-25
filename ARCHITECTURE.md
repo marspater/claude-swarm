@@ -94,7 +94,7 @@ flowchart TB
   due -->|"cold: 100,000+ held,<br/>cache expired"| rep
   cmd["replace: the coordinator decides"] --> rep
   rep["replace_member<br/>retire old, register successor, brief it"] --> un["attention: unstarted"]
-  un --> start["coordinator starts the successor"]
+  un --> start["coordinator starts the successor,<br/>or the hooks with auto_spawn=on"]
 ```
 
 `handover_due` returns nothing unless `auto_handover=on` (the default, off with `handover=off`). It also leaves alone:
@@ -156,6 +156,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
+| `auto_spawn` | off | the hooks start a plain worker that can act, instead of waking the coordinator to |
 | `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |
 
 `accept`, `close` and `coordinator` cannot change after `init`. A limit (`budget=`, `max_workers=`) is no policy: `init` refuses one, and `limit` sets it. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
@@ -187,7 +188,7 @@ Check these first when assessing a change.
 |---|---|
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
 | Only `replace_member` changes who holds a piece | `replace_member`, `hand_over` |
-| Neither engine nor hooks start a member; the coordinator does | the one `$.agent.spawn(` call in `hooks/register.tsx` is `succeed`, which starts a coordinator's successor |
+| The coordinator starts the members. The hooks start a coordinator's successor, and under `auto_spawn=on` a plain worker the board leaves to them | the two `$.agent.spawn(` calls in `hooks/register.tsx`, in `succeed` and `launchWorker`; `hooks_start` in `board/roster.py` |
 | Guards refuse when they cannot read a command | `hooks/guard/`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |
 | A member's commit changes only files in its `paths=` | `ready` in `board/commands.py`, `path_covers` in `common.py` |
@@ -196,15 +197,15 @@ Check these first when assessing a change.
 | A module of `board/` imports only from those before it in the order `board/__init__.py` gives | the import lines of each |
 | Only `board.py` runs a board command: the guards know the engine by that name | `test_only_the_entry_point_runs_a_command` |
 
-From `plugins/swarm`, this confirms the symbols above still exist and that the hooks start no agent but a coordinator's successor:
+From `plugins/swarm`, this confirms the symbols above still exist and that the hooks start no agent but those two kinds:
 
 ```sh
 cd plugins/swarm
-for s in replace_member hand_over handover_due at_rest predecessor_work foreign_unpassed withdrawn_in carried \
+for s in replace_member hand_over handover_due at_rest predecessor_work foreign_unpassed withdrawn_in carried hooks_start \
          readiness wakes_coordinator policy_of heavy cold_wake run_plan write_handover; do
   grep -rq --include="*.py" "def $s(" skills/swarm/scripts/board/ || echo "missing: $s"
 done
-[ "$(grep -cF '$.agent.spawn(' hooks/register.tsx)" = 1 ] || echo "a hook starts an agent other than the coordinator's successor"
+[ "$(grep -cF '$.agent.spawn(' hooks/register.tsx)" = 2 ] || echo "a hook starts an agent other than a coordinator's successor or an auto_spawn worker"
 python3 -B tests/check.py --all
 ```
 

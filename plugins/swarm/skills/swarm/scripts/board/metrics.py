@@ -877,6 +877,8 @@ def run_stats(path):
                    "coordinator": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == COORDINATOR)},
         "transitions": dict(Counter(e["what"] for e in log if e["kind"] == "transition" and e.get("what"))),
         "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
+        "auto_spawn": {"started": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is True),
+                       "failed": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is False)},
         "gate_failures": gate_failures(posts),
         "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
                   "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
@@ -1171,6 +1173,9 @@ def stats(root, args):
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
     print("coordinator steps: %d" % result["coordinator_steps"])
+    own = [row["auto_spawn"] for row in rows if "auto_spawn" in row]
+    print("members the hooks started (auto_spawn): %d, handed back to the coordinator: %d"
+          % (sum(one["started"] for one in own), sum(one["failed"] for one in own)))
     turns = result["turns"]
     print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"
           % (turns["turns"], f"{turns['tokens']:,}", turns["decided"], turns["relayed"], turns["noop"]))

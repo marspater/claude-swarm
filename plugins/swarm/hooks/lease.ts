@@ -1,6 +1,6 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
-import type { ParsedBoardCall } from './command'
+import { shellQuote, type ParsedBoardCall } from './command'
 import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
@@ -158,6 +158,11 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
   `Your context is at ${held}, so a fresh coordinator takes your place when this turn ends, whether or not you leave a record. ` +
   'Call the board tool\'s handover with name "coordinator" and dead_ends: at most three entries of what was tried and why it failed. Start nothing new. ' +
   'Then end your turn with what you were about to do next, and each decision the board does not show: those words are kept in the record.'
+
+/** What a worker of the hooks' own is started with: the coordinator's prompt word for word (agents/coordinator.md, step 4). */
+export const workerPrompt = (name: string, title: string, scripts: string, dir: string): string =>
+  `You are @${name} in the swarm "${title}".\nYour brief is on the board. Start with: python3 ${shellQuote(`${scripts}/board.py`)} ${shellQuote(dir)} read ${name}`
+
 /** The first message of a coordinator the hooks start in another's place: the lines the leader's own start gives, the leader's words, and the RECORD's path if one was filed. */
 export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string; readonly limits?: Readonly<Record<string, string>> }, posts: readonly Post[], record: string): string {
   const said = posts.filter(post => post.agent === LEAD)

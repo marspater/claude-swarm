@@ -69,6 +69,8 @@ export type Policy = {
   fresh_verifier?: 'on' | 'off'
   /** A pass that does not say every fix's new test was confirmed to reach its code is refused. */
   require_guarded?: 'on' | 'off'
+  /** The hooks start a plain worker that can act (board.py `hooks_start`) instead of waking the coordinator to. */
+  auto_spawn?: 'on' | 'off'
   /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
   coordinator?: 'session' | 'agent'
 }
@@ -235,7 +237,8 @@ export type Member = {
 
 /** One thing that needs someone, and the board post (0 for none) that shows it. */
 /** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts. */
-export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string }
+/** `start` on an `unstarted` item: the hooks start this member themselves, under `auto_spawn`. */
+export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string; start?: 'hooks' }
 
 export type Swarm = {
   mood?: 'sleep' | 'forage' | 'inspect' | 'build' | 'verify' | 'relay' | 'paused' | 'attention'

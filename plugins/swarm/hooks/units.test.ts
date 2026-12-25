@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf } from './lease'
+import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, workerPrompt } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
@@ -3151,6 +3151,23 @@ const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
   const end = text.indexOf('\n}', at)
   return at < 0 || end < 0 ? [] : [...text.slice(at, end).matchAll(key)].map(match => match[1]!).sort()
 }
+
+test('the hooks start a worker with the prompt the coordinator is told to give one', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  const filled = { '<name>': 'ui', '<title>': 'Demo swarm', '<script>': '/p x/scripts/board.py', '<run>': '/a b/.swarm/demo-20261225-101010' }
+  const expected = Object.entries(filled).reduce((text, [slot, value]) => text.replaceAll(slot, value),
+    'You are @<name> in the swarm "<title>".\nYour brief is on the board. Start with: python3 \'<script>\' \'<run>\' read <name>')
+  expect(workerPrompt('ui', 'Demo swarm', '/p x/scripts', '/a b/.swarm/demo-20261225-101010')).toBe(expected)
+  for (const path of ['agents/coordinator.md', 'skills/swarm/SKILL.md']) {
+    // The block is indented in its list item: the leading blanks of each line go. "     You are" becomes "You are"; "You are" is unchanged.
+    // https://regex101.com/?flavor=javascript&regex=%5E%20%2B&flags=gm&testString=%20%20%20%20%20You%20are%0AYou%20are
+    const text = (await bun.file(`${plugin}/${path}`).text()).replace(/^ +/gm, '')
+    const given = Object.entries(filled).reduce((all, [slot, value]) => all.replaceAll(slot, value), text)
+    expect([path, given.includes(`\`\`\`\n${expected}\n\`\`\``)]).toEqual([path, true])
+  }
+})
 
 test('the policy keys agree in the board, the Policy type, both hook policies and the parity vectors', async () => {
   const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string>; json: () => Promise<unknown> } } }).Bun

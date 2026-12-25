@@ -102,6 +102,7 @@ export const DEFAULT_POLICY: Policy = {
   compact_at: '',
   fresh_verifier: 'off',
   require_guarded: 'off',
+  auto_spawn: 'off',
   coordinator: 'session',
 }
 
@@ -147,6 +148,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
+    auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
@@ -226,7 +228,8 @@ export type WakeOccasion =
     rejects_ready?: boolean;
     policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
-  | { on: 'unstarted'; policy: Policy }
+  /** `start`, under `auto_spawn`: the hooks start the member, or tried once and could not. */
+  | { on: 'unstarted'; start?: 'hooks' | 'failed'; policy: Policy }
   | { on: 'idle' }
   | { on: 'pause' }
   | { on: 'closed'; closed_by: string | null }
@@ -411,6 +414,8 @@ export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, 
 export function wakesCoordinator(occasion: WakeOccasion): string | null {
   if (occasion.on === 'post') return postWake(occasion)
   if (occasion.on === 'turn-end') return turnEndWake(occasion)
+  // Under auto_spawn: a start the hooks make asks nothing of the coordinator, and one they could not make asks once.
+  if (occasion.on === 'unstarted' && occasion.start) return occasion.start === 'failed' ? 'spawn' : null
   // With auto_handover the engine itself registers members nobody else tells the coordinator of.
   if (occasion.on === 'unstarted') return occasion.policy.wake_on_ready === 'off' || occasion.policy.auto_handover === 'on' ? 'spawn' : null
   if (occasion.on === 'idle') return 'idle'
@@ -585,8 +590,8 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
  * entry, and charging it as the advisor's would bill its own tokens twice.
  * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
  * With OWN_SPENT, all the member's own steps spent by model, an entry both share is the advisor's less that.
- * shortcut: the host's total also holds the member's compactions and retries on that model, which count as the advisor's
- * here; split them if a member is ever seen to compact.
+ * OWN_SPENT also holds what the host billed the member between its steps (`noteBetween`), such as auto mode's checks of its
+ * tool calls. shortcut: a retry inside the step that consulted still counts as the advisor's; the host tells none apart.
  */
 export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string, ownSpent?: ReadonlyMap<string, Spent>): Spent & { model: string } {
   const total = { ...none(), model: '' }
@@ -620,6 +625,12 @@ export function addSpent(a: Spent | undefined, b: Partial<Spent>): Spent {
   const sum = none()
   for (const kind of KINDS) sum[kind] = (a?.[kind] ?? 0) + positive(b[kind])
   return sum
+}
+/** What a total grew by since BEFORE, by kind. */
+export function grownSince(now: Partial<Spent>, before: Partial<Spent> | undefined): Spent {
+  const rest = none()
+  for (const kind of KINDS) rest[kind] = Math.max(0, positive(now[kind]) - positive(before?.[kind]))
+  return rest
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {

@@ -169,6 +169,9 @@ POLICY = {
     "fresh_verifier": (("on", "off"), "off"),
     # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
     "require_guarded": (("on", "off"), "off"),
+    # The hooks start a plain worker that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
+    # 124,840 tokens in the run of 2026-12-24. Off until a live run has shown it.
+    "auto_spawn": (("on", "off"), "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),
@@ -695,6 +698,21 @@ def sized_effort(kind, size):
 def effort_of(member):
     effort = member.get("effort")
     return sized_effort(kind_of(member), member.get("size")) if effort in (None, "") else effort
+
+
+def hooks_start(state, name):
+    """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model and effort,
+    since a start of theirs can name no effort, in a run whose workers share the checkout. One already started there
+    says so: until then only the charter, which is prose, knows whether the run's writers are isolated."""
+    members = state["members"]
+    member = members[name]
+    if policy_of(state)["auto_spawn"] != "on" or kind_of(member) != "worker" or member.get("consult") == "1" or member.get("paused"):
+        return False
+    # Against the defaults, not for a field's absence: a successor inherits the model its predecessor was started on.
+    if (model_of(member), effort_of(member)) != DEFAULTS["worker"]:
+        return False
+    return (any(one.get("isolated") == "0" for one in members.values() if kind_of(one) == "worker")
+            and not any(one.get("isolated") == "1" for one in members.values()))
 
 
 def started_as(member):
