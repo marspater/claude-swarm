@@ -9787,7 +9787,7 @@ class M2BoardTests(unittest.TestCase):
         assert pol["accept"] == "user", pol
         assert pol["close"] == "preapproved", pol
         assert pol["wake_on_turn_end"] == "off", pol
-        assert pol["auto_grant"] == "off", pol
+        assert pol["auto_grant"] == "on", pol
         # Bad value refuses with no folder made.
         bad_dir = os.path.join(project, ".swarm", "bad")
         code, _, err = engine.board(bad_dir, "init", "Bad", "accept=nobody")
@@ -9798,12 +9798,12 @@ class M2BoardTests(unittest.TestCase):
         code2, _, err2 = engine.board(d, "limit", "accept=preapproved")
         assert code2 != 0
         assert "do not change with limit" in err2
-        run(d, "limit", "auto_grant=on", "protected=docs/*.md")
-        assert saved(d)["policy"]["auto_grant"] == "on"
+        run(d, "limit", "auto_grant=off", "protected=docs/*.md")
+        assert saved(d)["policy"]["auto_grant"] == "off"
         assert saved(d)["policy"]["protected"] == "docs/*.md"
 
     def test_grant_and_post_needs_auto_grant_off_and_on(self):
-        d, project, _ = self._git_project()
+        d, project, _ = self._git_project("auto_grant=off")
         enroll(d, "w1 paths=src/a.py", "w2 paths=src/b.py")
         # auto_grant=off: --needs on unclaimed file does not widen, wakes coordinator.
         run(d, "post", "w1", "--ask", "--needs=src/c.py", stdin="need c.py")
@@ -9831,14 +9831,14 @@ class M2BoardTests(unittest.TestCase):
         assert board_posts(d)[-1]["kind"] == "grant", board_posts(d)[-2:]
         assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] is None
 
-        # Refused reasons: claimed, protected (package.json & .github/workflows/x.yml), broad (.), not-a-file (src), too-many (>5).
+        # Refused reasons: claimed, protected (package.json & .github/workflows/x.yml), broad (.), not-a-file (src), too-many (>35).
         for bad_needs, expected_why in (
             ("src/b.py", "claimed"),
             ("package.json", "protected"),
             (".github/workflows/x.yml", "protected"),
             (".", "broad"),
             ("src", "not-a-file"),
-            ("src/a.py,src/c.py,src/d.py,src/e.py,src/f.py,README.md", "too-many"),
+            (",".join("src/new%d.py" % n for n in range(36)), "too-many"),
         ):
             before = saved(d)["members"]["w1"]["paths"]
             run(d, "post", "w1", "--ask", "--needs=" + bad_needs, stdin="need " + bad_needs)
@@ -9849,6 +9849,48 @@ class M2BoardTests(unittest.TestCase):
             assert att_now["coordinator_wake"] == {"seq": last_p["seq"], "trigger": "unread"}, (bad_needs, att_now)
             trans = [e for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "grant-refused"][-1]
             assert trans["why"] == expected_why, (bad_needs, trans)
+
+    def _asked(self, d, needs):
+        """(the paths @w1 holds, the reason the engine refused) after @w1 asks for NEEDS."""
+        run(d, "post", "w1", "--ask", "--needs=" + needs, stdin="need them")
+        refused = [e["why"] for e in board_events(d) if e.get("what") == "grant-refused" and e["seq"] == board_posts(d)[-1]["seq"]]
+        return saved(d)["members"]["w1"]["paths"], refused
+
+    def test_auto_grant_gives_files_still_to_be_made_and_names_them_all(self):
+        d, project, _ = self._git_project()
+        enroll(d, "w1 paths=src/a.py")
+        wanted = ["src/c.py", "src/new.py", "lib/deep/new.py", *("src/n%d.py" % n for n in range(32))]
+        held, refused = self._asked(d, ",".join(wanted))
+        assert refused == []
+        assert held == ",".join(["src/a.py", *wanted])
+        # The member reads its claim from this line, so it holds every path however many there are.
+        notice = board_posts(d)[-1]
+        assert notice["kind"] == "grant", notice
+        assert notice["text"] == "@w1 granted paths=%s; your paths= are now %s" % (",".join(wanted), held)
+        assert [e["paths"] for e in board_events(d) if e["kind"] == "grant"] == [wanted]
+
+    def test_auto_grant_takes_no_new_file_through_a_link_or_a_file(self):
+        d, project, _ = self._git_project()
+        enroll(d, "w1 paths=src/a.py", "w2 paths=lib/theirs")
+        outside = engine.folder(self)
+        write(os.path.join(outside, "there.py"), "1\n")
+        for name, target in (("dangling", os.path.join(project, "nowhere")), ("gone", os.path.join(outside, "nowhere")), ("away", outside),
+                             ("inner", os.path.join(project, "src")), ("out.py", os.path.join(outside, "there.py")),
+                             ("alias.py", os.path.join(project, "package.json"))):
+            os.symlink(target, os.path.join(project, name))
+        for needs, why in (("dangling/new.py", "link"), ("dangling", "link"), ("gone/new.py", "outside"), ("away/new.py", "outside"), ("away/there.py", "outside"),
+                           ("inner/new.py", "link"), ("inner/b.py", "link"), ("out.py", "outside"), ("alias.py", "link"),
+                           ("src/b.py/new.py", "not-a-file"), ("src/newdir/", "not-a-file"), ("lib", "claimed"), ("go.sum", "protected")):
+            assert self._asked(d, needs) == ("src/a.py", [why]), needs
+        # The coordinator's own grant may name a protected path, a folder or a link inside the project, and none that leads out of it.
+        for path, said in (("away/new.py", "leads outside the project"), ("out.py", "leads outside"), ("dangling/new.py", "is no regular file or folder"),
+                           ("src/b.py/new.py", "is no regular file or folder")):
+            code, _, err = engine.board(d, "grant", "w1", "paths=" + path)
+            assert code != 0, path
+            assert said in err, (path, err)
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py"
+        run(d, "grant", "w1", "paths=package.json,docs,inner/new.py,src")
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py,package.json,docs,inner/new.py,src"
 
     def test_attention_quiet_key_and_valid_wake_claim(self):
         d, project, _ = self._git_project()
@@ -10310,7 +10352,7 @@ class M2BoardTests(unittest.TestCase):
                 del roster["policy"]
                 put_saved(d, roster)
             run(d, "read", "coordinator")
-            run(d, "post", "w1", "--ask", "--needs=src/c.py", stdin="need c")
+            run(d, "post", "w1", "--ask", "--needs=package.json", stdin="need the manifest")  # protected: never granted by the engine
             wake = json.loads(run(d, "attention", "--json"))["coordinator_wake"]
             assert wake == {"seq": board_posts(d)[-1]["seq"], "trigger": "unread"}, (extra, legacy_roster, wake)
 

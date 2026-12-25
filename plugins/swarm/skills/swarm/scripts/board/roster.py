@@ -150,7 +150,8 @@ POLICY = {
     "wake_on_ready": (("on", "off"), "off"),
     "wake_on_turn_end": (("on", "off"), "off"),
     "wake_on_note": (("on", "off"), "off"),
-    "auto_grant": (("on", "off"), "off"),
+    # On in a new run: each of the three coordinator turns that held a `grant` in a measured run cost 20k to 60k tokens.
+    "auto_grant": (("on", "off"), "on"),
     "protected": (None, ""),
     "accept": (("user", "coordinator", "preapproved"), "coordinator"),
     # A new run is the user's to close: one the coordinator closed after its commit left a follow-up nothing to go on
@@ -309,6 +310,59 @@ def policy_protects(entry, path, low):
     if any(c in entry for c in "*?["):
         return fnmatch.fnmatchcase(low, entry.lower())
     return path_covers(entry, path)
+
+
+AUTO_GRANT_MAX = 35  # the most files one request may name and still be granted with no coordinator
+GRANT_FAULTS = {  # why a path is not granted (`grant_fault`), in the words the manual `grant` refuses it with
+    "outside": "leads outside the project", "not-a-file": "is no regular file or folder, or lies under something that is no folder"}
+
+
+def grant_fault(project: str, path: str, policy: dict, allow_protected: bool = False) -> "str | None":
+    """Why PATH, relative to the folder PROJECT, cannot be granted, or None: "protected", "outside", "link" or "not-a-file".
+    It may be a file still to be made: its nearest ancestor there is, found without following a link, is then judged in its
+    place, so a dangling link or a file used as a folder is no way through. Real paths are compared on both sides.
+    ALLOW_PROTECTED is the coordinator's own `grant`, which may also name a folder or a path reached by a link inside the
+    project: the engine grants neither, since a link gives a protected or claimed file a second name."""
+    if not allow_protected and is_protected(path, policy):
+        return "protected"
+    root = os.path.realpath(project)
+    full = nearest = os.path.join(root, path)
+    while not os.path.lexists(nearest):
+        nearest = os.path.dirname(nearest)
+    real = os.path.realpath(nearest)
+    if os.path.commonpath([root, real]) != root:
+        return "outside"
+    if real != nearest and not allow_protected:
+        return "link"
+    is_there = nearest == full
+    fits = (is_there and os.path.isfile(full)) or ((allow_protected or not is_there) and os.path.isdir(nearest))
+    return None if fits else "not-a-file"
+
+
+def auto_grant(project: str, name: str, needs: "list[str]", members: dict, policy: dict) -> "tuple[list[str], tuple[str, str] | None]":
+    """(the files NAME's request for NEEDS is granted, None), or ([], (the path refused, why)): all of them or none."""
+    own, files = claims(members[name]), []
+    if len(needs) > AUTO_GRANT_MAX:
+        return [], (needs[0], "too-many")
+    if not own:
+        return [], (needs[0], "not-writer")
+    for raw in needs:
+        path = "/".join(part for part in raw.split("/") if part not in ("", "."))
+        if raw.startswith("/") or ".." in raw.split("/") or not path:
+            return [], (raw, "broad")
+        if any(c in raw for c in "*?["):
+            return [], (raw, "pattern")
+        # A name with a slash after it asks for a folder, which nothing on disk shows while it is still to be made.
+        fault = "not-a-file" if raw.endswith("/") else grant_fault(project, path, policy)
+        if fault:
+            return [], (raw, fault)
+        if any(other not in (name, COORDINATOR) and writes(entry) and any(path_covers(c, path) or path_covers(path, c) for c in claims(entry))
+               for other, entry in members.items()):
+            return [], (raw, "claimed")
+        if any(path_covers(c, path) for c in own):
+            return [], (raw, "covered")
+        files.append(path)
+    return list(dict.fromkeys(files)), None
 
 
 def detached(state):

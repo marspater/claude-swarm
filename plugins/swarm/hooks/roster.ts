@@ -91,7 +91,7 @@ export const DEFAULT_POLICY: Policy = {
   wake_on_ready: 'off',
   wake_on_turn_end: 'off',
   wake_on_note: 'off',
-  auto_grant: 'off',
+  auto_grant: 'on',
   protected: '',
   accept: 'coordinator',
   close: 'user',

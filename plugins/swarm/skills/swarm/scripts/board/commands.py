@@ -133,11 +133,11 @@ from .posts import (
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
-    ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, INHERITED, INIT_ONLY_POLICY,
+    ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, INHERITED, INIT_ONLY_POLICY,
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
-    added_limit_errors, assignment_scope, assignments, briefed, cap, claimed_twice, claims, clean_protected,
-    context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors,
-    has_pending_milestones, held_refusal, hold_milestones, is_protected, keeps_accepted_milestone, kind_of,
+    added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
+    context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, grant_fault,
+    has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
@@ -2832,6 +2832,10 @@ def main(argv):
             added = [p for p in requested if not any(path_covers(c, p) for c in existing)]
             if not added:
                 sys.exit("@%s's paths= already cover %s: nothing to grant" % (name, ", ".join(requested)))
+            for path in added:
+                fault = grant_fault(os.path.dirname(os.path.dirname(os.path.abspath(d))), path, {}, allow_protected=True)
+                if fault:
+                    sys.exit("%s cannot be granted: it %s. Nothing was granted" % (path, GRANT_FAULTS[fault]))
             probe["paths"] = ",".join(dict.fromkeys([*existing, *added]))
             clash = claimed_twice(name, probe, members)
             if clash:
@@ -3196,51 +3200,10 @@ def main(argv):
                     recipients.append(COORDINATOR)
                 pol = policy_of(state)
                 if pol["auto_grant"] == "on":
-                    project_dir = os.path.dirname(os.path.dirname(os.path.abspath(d)))
-                    own_claims = claims(members[sender])
-                    if len(needs) > 5:
-                        grant_refused = (needs[0], "too-many")
-                    elif not own_claims:
-                        grant_refused = (needs[0], "not-writer")
-                    else:
-                        cleaned_needs = []
-                        for raw_p in needs:
-                            if raw_p.startswith("/") or ".." in raw_p.split("/"):
-                                grant_refused = (raw_p, "broad")
-                                break
-                            segs = [s for s in raw_p.split("/") if s not in ("", ".")]
-                            if not segs:
-                                grant_refused = (raw_p, "broad")
-                                break
-                            if any(c in raw_p for c in "*?["):
-                                grant_refused = (raw_p, "pattern")
-                                break
-                            cleaned_p = "/".join(segs)
-                            if is_protected(cleaned_p, pol):
-                                grant_refused = (raw_p, "protected")
-                                break
-                            full_p = os.path.join(project_dir, cleaned_p)
-                            if os.path.islink(full_p) and not os.path.isfile(full_p):
-                                grant_refused = (raw_p, "not-a-file")
-                                break
-                            if not os.path.isfile(full_p):
-                                grant_refused = (raw_p, "not-a-file")
-                                break
-                            other_claim = any(
-                                n not in (sender, COORDINATOR) and writes(e)
-                                and any(path_covers(c, cleaned_p) or path_covers(cleaned_p, c) for c in claims(e))
-                                for n, e in members.items())
-                            if other_claim:
-                                grant_refused = (raw_p, "claimed")
-                                break
-                            if any(path_covers(c, cleaned_p) for c in own_claims):
-                                grant_refused = (raw_p, "covered")
-                                break
-                            cleaned_needs.append(cleaned_p)
-                        if grant_refused is None:
-                            grant_added = list(dict.fromkeys(cleaned_needs))
-                            members[sender]["paths"] = ",".join(dict.fromkeys([*own_claims, *grant_added]))
-                            question["granted"] = True
+                    grant_added, grant_refused = auto_grant(os.path.dirname(os.path.dirname(os.path.abspath(d))), sender, needs, members, pol)
+                    if grant_added:
+                        members[sender]["paths"] = ",".join(dict.fromkeys([*claims(members[sender]), *grant_added]))
+                        question["granted"] = True
             # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
             # a paused or closed run asks for no successor. The spawn is the coordinator's, once the next candidate
             # is actionable (Mode B): nothing is started, and no candidate is prepared while its workers rework.
