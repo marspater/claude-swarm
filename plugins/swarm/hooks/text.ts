@@ -576,6 +576,78 @@ const AGENT_PAUSE_LINES = {
 export const pauseLine = (key: PauseLineKey, context: PauseContext, isAgentCoordinated = false): string =>
   (isAgentCoordinated ? AGENT_PAUSE_LINES : PAUSE_LINES)[key](context)
 
+/**
+ * The checks of the team's work while they wait or run, for a person: what is being done, which step of how many, and
+ * for how long. The command a step runs is never in a line, where it would be cut: the header's Details show it whole.
+ */
+export const CHECK_LINES = Object.freeze({
+  queued: (age: string): string => `waiting to check the work, ${age}`,
+  running: (age: string): string => `checking the work, ${age}`,
+  step: (index: number, count: number, age: string): string => `checking the work: step ${index} of ${count}, ${age}`,
+  /** The step in full, for a place with room for all of it. */
+  detail: (index: number, count: number, command: string): string => `step ${index} of ${count}: ${command}`,
+  gate: "checking a member's commit",
+} as const)
+
+const JOINT = ' · '
+/**
+ * PARTS as one line of at most LIMIT characters: a part that does not fit is left out whole, the last first, and none
+ * is cut. The first part always stays.
+ */
+export function fitParts(parts: readonly string[], limit: number): string {
+  const said = parts.filter(Boolean)
+  const fits = said.findLastIndex((_, index) => said.slice(0, index + 1).join(JOINT).length <= limit)
+  return said.slice(0, Math.max(1, fits + 1)).join(JOINT)
+}
+
+/** The one voice every toast speaks in: who says it, then what is so. */
+const told = (said: string): string => `Swarm: ${said}`
+// Every toast Swarm shows, but the notice of a wait, which `status.ts` builds from the wait. A figure, a path or a reason
+// comes in as the words the site already has.
+export const TOASTS = Object.freeze({
+  said: told,
+  // Who has the run again, and why (a `ReturnReason`): shown once, and a planned handover shows none.
+  returned: Object.freeze({
+    unreachable: told('the coordinator could not be reached, so this conversation has the run again.'),
+    replaced: told('the coordinator was replaced and no new one has started, so this conversation has the run again.'),
+    unknown: told('the coordinator no longer has the run, and no reason was recorded. This conversation has it again.'),
+  }),
+  leaderUntold: told('could not tell you what the run waits on. See the Attention tab.'),
+  coordinatorUntold: told('could not notify the coordinator. Check the board for pending work.'),
+  requestUnsent: told('could not send that request to the coordinator.'),
+  noConversation: (name: string, why: string): string => told(`could not show @${name}'s conversation: ${why}. Showing its posts instead.`),
+  checksRunning: (lastTook: string): string => told(`the candidate's checks are running. The run goes on by itself when they end.${lastTook && ` The last run took ${lastTook}.`}`),
+  pausedUntold: (what: string): string => told(`paused ${what}. The coordinator could not be told.`),
+  budgetUntold: (title: string, budget: string): string => told(`paused "${title}": its token budget of ${budget} is spent, and the coordinator could not be told. Raise it with +500k & resume in the Swarm pane's Attention tab.`),
+  boundaryStuck: ({ accepted, next }: Readonly<{ accepted: string; next: string }>, record: string): string =>
+    told(`milestone ${accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${next} has not started. The handover record is at ${record}.`),
+  nextMilestoneFailed: (why: string): string => told(`milestone --next failed (${why}).`),
+  compacting: (held: string): string => told(`compacting the coordinator's conversation (about ${held} tokens). The board holds the briefs, so every later wake reads less.`),
+  compactionSkipped: (why: string): string => told(`the compaction was skipped (${why}). Run /compact between turns to shrink this conversation.`),
+  compactionFailed: (why: string, isStopped: boolean): string =>
+    told(`the coordinator's conversation could not be compacted (${why}). ${isStopped ? 'Swarm does not ask again in this session' : 'Swarm asks once more after a pause'}: run /compact between turns, and every later wake reads less.`),
+  endCompactionFailed: told('the conversation could not be compacted after the run ended. Run /compact between turns to shrink it.'),
+  stepFailed: (failed: string, why: string): string => told(`${failed}. ${why || 'Ask the coordinator why.'}`),
+  stillOver: (budget: string, used: string, over: string): string => told(`the budget is now ${budget}, but the run has used ${used}: still over by ${over}, so it stays paused.`),
+  nothingResumed: (whose: string, why: string): string => told(`${whose} was raised, but nothing resumed: ${why}`),
+  runUnread: told('could not read this run again.'),
+  runsUnread: told('could not read this project\'s runs.'),
+  runUnlisted: told('could not find this run among the project\'s runs.'),
+  noEarlierRun: told('no earlier run in this project.'),
+  noLaterRun: told('no later run in this project.'),
+  diffFailed: (revision: string, why: string): string => told(`could not show ${revision}: ${why || 'git failed'}`),
+  exported: (path: string): string => told(`wrote ${path}`),
+  exportFailed: (why: string): string => told(why || 'the board\'s export command failed'),
+  approveUsage: told('type /swarm-approve accept or /swarm-approve close.'),
+  noActiveRun: told('no active run in this conversation.'),
+  noCandidate: told('no candidate is shown ready to accept in this conversation\'s run: nothing was approved.'),
+  approvalUnknown: (what: string): string => told(`/swarm-approve ${what} could not be run, so whether it went through is not known. The pane shows where the run stands.`),
+  taskSaved: (size: string, path: string): string => told(`the task holds ${size} characters, so the coordinator got its start and its end and reads the rest from ${path}. Held in the conversation, every step of the run would re-read it.`),
+  postUnread: (seq: number): string => told(`could not load post #${seq}.`),
+  olderPostsUnread: told('could not load earlier board posts.'),
+  postFailed: (why: string): string => told(why || 'the board\'s post command failed'),
+})
+
 // The pane's word for a status the roster keeps in its own: a retired member, and one there when the run closed.
 const STATUS_LABELS = { killed: 'retired', closed: 'run closed' } as const satisfies Partial<Record<MemberStatus, string>>
 export const statusLabel = (status: string): string =>

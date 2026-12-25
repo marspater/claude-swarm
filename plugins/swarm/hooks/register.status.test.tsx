@@ -3,6 +3,7 @@ import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Dra
 import { GOAL_VIEWS } from './goals'
 import { RESTART_AT } from './lease'
 import { toggleSwitch } from './palette'
+import { checkDetail } from './status'
 import { compact } from './text'
 
 const LANDED_AT = 1_798_113_286
@@ -61,6 +62,64 @@ const opened = async ($: Engine, run: ReturnType<typeof ledRun>): Promise<void> 
   await run.clock.advance(POLL_MS)
 }
 const landing = (over: Record<string, unknown> = {}) => ({ candidate: 'b2f6e0ad987541bd', commit: COMMIT, at: LANDED_AT, final: true, ...over })
+
+// Seen 2026-12-25: with the pane open the pinned line went into Crab Buddy's row, which then dropped its own ground
+// and left the crab on the app's gray card.
+test('the app pins no line while the pane shows it, and pins it again when the pane goes', async ($, on) => {
+  const run = ledRun(on)
+  let isPaneShown = false
+  on('ui.panes', () => ({ value: isPaneShown ? [{ id: 'swarm', title: 'Swarm Board', isShown: true, isPlaced: true, isFocused: false }] : [] }))
+  await opened($, run)
+  const line = run.told.status.at(-1)
+  expect(line).toContain('1 member working')
+  const band = { component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop', props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} } } as const
+  const drawn = async (): Promise<void> => {
+    await (await $.ui.mount(band)).unmount()
+    await run.clock.advance(1)
+  }
+  await drawn()
+  expect(run.told.status.at(-1)).toBe(line)
+
+  isPaneShown = true
+  await drawn()
+  expect(run.told.status.at(-1)).toBeUndefined()
+  // A line that changes behind the open pane stays unpinned.
+  await run.next(() => { run.state.usage.tokens.w = 1_900_000 })
+  expect(run.told.status.at(-1)).toBeUndefined()
+
+  isPaneShown = false
+  await drawn()
+  expect(run.told.status.at(-1)).toContain('3.1M of 5.0M tokens')
+})
+
+// Seen on 0.10.0: after a switch of chats the pane was gone for a while. The run's log says when it came back; its
+// closing is logged the same way with who closed it, which the test kit does not raise through the plugin's hook.
+test('the run logs the pane opening', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  await $.command.run({ command: 'swarm-board', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
+  expect(run.seen.commands.filter(command => command.includes('event pane')).at(-1)).toContain('"opened":true')
+})
+
+// Seen 2026-12-25: 42 lines "A hook blocked a background message" in one run, one for every closing report stopped
+// at `prompt.submit`. What the sender alone settles is taken where the message arrives, which shows the person nothing.
+test("the coordinator's own closing words are taken as they arrive, and a member's go on", async ($, on) => {
+  const run = ledRun(on)
+  on('session.receive', (_, e) => ({ text: e.text }))
+  await opened($, run)
+  const ends = (): string[] => run.seen.commands.filter(command => command.includes('turn-end'))
+  const words = (from: string, said: string): string => `<agent-message from="${from}">\n[Subagent hand-back] ${said}\n</agent-message>`
+  // Cast: the kit raises the event as the host does; its result is the hook's own answer.
+  const arrive = (text: string, agentId?: string) => $.session.receive({ origin: { kind: 'peer' }, text, ...(agentId && { agentId }) } as never) as Promise<{ consumed?: string; text?: string }>
+  const taken = await arrive(words('co-1', 'The run rests until a member reports.'))
+  expect(taken.consumed).toContain("the coordinator's turn ended")
+  expect(ends().at(-1)).toContain('"via":"receive"')
+  expect(ends().at(-1)).toContain('The run rests until a member reports.')
+  // A member's words are judged where they enter, as before; so is anything delivered to an agent.
+  expect((await arrive(words('w-1', 'READY: the dates parse.'))).consumed).toBeUndefined()
+  expect((await arrive(words('co-1', 'Told to a member.'), 'w-1')).consumed).toBeUndefined()
+  expect(ends().length).toBe(1)
+})
 
 // The analysed run of 2026-12-24: a shared candidate landed by `commit`, so no post on the board carries an approval,
 // the coordinator's agent ended, and nobody told the user.
@@ -128,12 +187,17 @@ test('the pinned line follows the run through its checks and goes with it', asyn
   const check = (state: string, more: Record<string, unknown> = {}) => ({ candidate: 'c1', token: 't1', state, queued: now, started: null, finished: null, reason: null, class: null, tries: 1, ...more })
   run.rest()
   await run.next(() => { run.report.check = check('queued') })
-  expect(line()).toContain('checks queued <1m')
-  await run.next(() => { run.report.check = check('running', { started: now, step: { index: 2, count: 5, command: 'swift test', started: now } }) })
-  expect(line()).toContain('checks running <1m (2 of 5: swift test)')
+  expect(line()).toContain('waiting to check the work, <1m')
+  // Seen in a run on 0.10.0: the line held the step's shell command, cut mid-word. It names the step, never the command.
+  const command = "cd app && IINA_APP='/private/tmp/claude-501/build/IINA.app' scripts/verify.sh --app --sanitize=thread"
+  await run.next(() => { run.report.check = check('running', { started: now, step: { index: 2, count: 5, command, started: now } }) })
+  expect(line()).toContain('checking the work: step 2 of 5, <1m · ')
+  expect(line()).not.toContain('cd app')
+  expect(checkDetail({ isClosed: false, check: check('running', { started: now, step: { index: 2, count: 5, command, started: now } }) as never })).toBe(`step 2 of 5: ${command}`)
+  expect(checkDetail({ isClosed: false, check: check('queued') as never })).toBe('')
   // Its age alone moves the line, with nothing on the board changed.
   await run.clock.advance(61_000)
-  expect(line()).toContain('checks running 1m (2 of 5')
+  expect(line()).toContain('checking the work: step 2 of 5, 1m · ')
   await run.next(() => { run.report.check = check('code-failure') })
   expect(line()).toContain('checks failed')
   await run.next(() => { run.report.check = check('green'); run.report.ready_to_accept = 'c1' })
@@ -227,6 +291,21 @@ test('a run with nothing to land ends as finished, though the board holds it pau
   await pane.unmount()
 })
 
+test('the banner of a spent budget holds the button that lifts it, and that of an approval owed holds none', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1'; run.report.policy = { ...run.state.policy, accept: 'user' } })
+  expect(await textAt(pane, 'needs-you')).toContain('/swarm-approve accept')
+  // An approval is typed on purpose: no press stands for one.
+  expect((await pane.find({ key: 'needs-you' }))?.children?.some(child => JSON.stringify(child).includes('"Button"'))).toBe(false)
+  await run.next(() => { run.report.ready_to_accept = null; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget', limits: { budget: '2900000' } }) })
+  expect((await pane.find({ key: 'needs-you-resume' }))?.text).toBe('+500k & resume')
+  await pane.press({ key: 'needs-you-resume' })
+  expect(run.seen.commands.filter(command => /^(limit|resume)\b/.test(command))).toEqual(['limit --raise budget=+500000', 'resume --budget'])
+  await pane.unmount()
+})
+
 test('a goal is a card whose subtasks and uncovered parts open on a press', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
@@ -290,6 +369,39 @@ test('what is shown is a switch whose words and size stay as they are, and nothi
   await pane.unmount()
 })
 
+test('a run that waits says so in the same words on the reply card, the minimised pane and the band', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const replyCard = async (): Promise<{ readonly border: unknown; readonly caption: string }> => {
+    const reply = await $.ui.mount({ component: 'AssistantMessage', plugin: 'swarm', surface: 'desktop', props: { text: 'Swarm deployed.', isFirstOfReply: true } })
+    const card = await reply.find({ key: 'swarm-reply-card' })
+    const caption = await reply.find({ type: 'Text', text: /members? · \d+ posts?/ })
+    await reply.unmount()
+    return { border: card?.props.borderColor, caption: caption?.text ?? '' }
+  }
+  expect(await replyCard()).toEqual({ border: 'success', caption: '1 member · 2 posts · 1 working' })
+  await run.next(() => { run.report.items = [{ kind: 'question', member: 'wiring', seq: 2, text: 'which format?' }] })
+  expect(await replyCard()).toEqual({ border: 'warning', caption: '1 member · 2 posts · 1 working · 1 needs attention' })
+
+  // Paused, with a question for the person: the pause comes first everywhere.
+  await run.next(() => {
+    run.state.paused = 'paused by user'
+    run.state.paused_by = 'user'
+    run.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead which format?', ask: true })
+  })
+  expect(await replyCard()).toEqual({ border: 'warning', caption: 'paused · 1 member · 3 posts · 1 needs attention' })
+  const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
+  expect(await widget.find({ type: 'Text', text: 'Paused' })).toBeDefined()
+  expect(await widget.find({ type: 'Text', text: 'Needs you' })).toBeUndefined()
+  await widget.unmount()
+  const band = await $.ui.mount({
+    component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} },
+  })
+  expect((await band.find({ key: 'swarm-board-shortcut' }))?.props.label).toBe('Swarm Board · paused · 1 needs attention')
+  await band.unmount()
+})
+
 test('the pane says first what waits for the person, on every size of it', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
@@ -305,7 +417,7 @@ test('the pane says first what waits for the person, on every size of it', async
   await pane.press({ key: 'tab-goals' })
   // Minimised, the pane still says so; the band drops its line where only the button has room.
   const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
-  expect(await widget.find({ type: 'Text', text: 'Needs you' })).toBeDefined()
+  expect(await widget.find({ type: 'Text', text: 'Landed, needs you' })).toBeDefined()
   await widget.unmount()
   const bandLines = await Promise.all([60, 34].map(async bodyColumns => {
     const band = await $.ui.mount({

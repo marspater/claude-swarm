@@ -4,7 +4,7 @@ import type { EngineInterface } from 'claude-code'
 import { RUN, TRAILING_SLASHES, runsNamed } from './command'
 import { normalizePath, resolveRealPath } from './guard'
 import { budgetOf, envelopeOf, tokensUsed, type Report } from './roster'
-import { clean, clipPlain, compact, head } from './text'
+import { TOASTS, clean, clipPlain, compact, head } from './text'
 import { BOARD_READS, COMMIT_ID, PAGE, type BoardInput } from './board-tool'
 
 // How long a board command may run before the host ends it and the call rejects; every other one has the host's own 30 s.
@@ -230,10 +230,9 @@ export async function stillPaused($: EngineInterface, dir: string, raise: readon
   const budget = limits ? budgetOf({ limits }) : 0
   const used = tokensUsed(isObject(usage?.tokens) ? usage.tokens : undefined)
   if (raise[0] === 'limit' && budget && used >= budget) {
-    return `Swarm: the budget is now ${compact(budget)}, but the run has used ${compact(used)}: still over by ${compact(used - budget)}, so it stays paused.`
+    return TOASTS.stillOver(compact(budget), compact(used), compact(used - budget))
   }
-  const who = raise[0] === 'member' ? `@${raise[1]}'s budget` : 'The budget'
-  return `Swarm: ${who} was raised, but nothing resumed: ${said}`
+  return TOASTS.nothingResumed(raise[0] === 'member' ? `@${raise[1]}'s budget` : 'the budget', said)
 }
 
 /**

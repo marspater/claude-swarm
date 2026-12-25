@@ -726,7 +726,7 @@ test('a READY with a commit opens its diff, the run exports to Markdown, and the
   expect(await ui.find({ type: 'Markdown', text: /diff --git/ })).toBeUndefined()
 
   await ui.press({ key: 'run-export' })
-  expect(seen.toasts.at(-1)).toBe(`Swarm wrote ${OWNED}/summary.md`)
+  expect(seen.toasts.at(-1)).toBe(`Swarm: wrote ${OWNED}/summary.md`)
 
   await ui.input({ key: 'board-compose', text: 'Please also cover leap years @alice' })
   // the person asks nothing of the team by posting: no toggle, `--no-ask`

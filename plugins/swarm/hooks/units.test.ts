@@ -12,17 +12,17 @@ import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSha
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
-import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { shortcutBadge } from './view'
+import { STATUS_LOOP_MS, elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
+import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem, toggleSwitch } from './palette'
+import { runStanding, shortcutBadge } from './view'
 import { decisionOf, isHeldMember, CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
 import { FINDING_FIELDS, TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
-import { countRender, forgetRenders, invalidateRender } from './render-log'
+import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
+import { TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
@@ -1631,18 +1631,11 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
   expect(swarmEmblem('working', 200)).toContain('emb-ring')
   expect(swarmEmblem('working', 200)).toContain('prefers-reduced-motion:reduce')
   expect(swarmEmblem('closed')).not.toContain('emb-ring')
-  expect(swarmEmblem('paused')).toContain('<rect ')
 
   // Progress bar clamps ratios safely, uses explicit viewBox, and animates shimmer only when requested and wide enough
   expect(progressBar(0, 'accent', true)).not.toContain('shimmer')
-  // The breathing glow lies on the used part alone: clipped to the fill, absent from an empty bar and unless asked for.
-  const breathing = progressBar(0.4, 'accent', false, 0, 200, true)
-  expect(breathing).toContain('<g clip-path="url(#bf)"><rect class="breath" x="0" y="0" width="80" height="6"')
-  expect(breathing).toContain('@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}')
-  expect(breathing).toContain('@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}')
-  expect(breathing).not.toContain('shimmer')
-  expect(progressBar(0, 'accent', false, 0, 200, true)).not.toContain('breath')
-  expect(progressBar(0.4, 'accent', true, 0, 200)).not.toContain('breath')
+  // One loop a bar: the shimmer of a run that spends, and nothing under it.
+  expect(progressBar(0.4, 'accent', true, 0, 200, true).match(/ infinite/g)).toHaveLength(1)
   expect(progressBar(-5, 'accent')).toContain('viewBox="0 0 200 6" width="200" height="6"')
   expect(progressBar(NaN, 'warning')).not.toContain('NaN')
   expect(progressBar(0.65, 'success', true, 120)).toContain('class="shimmer"')
@@ -1753,7 +1746,7 @@ test('member bees keep their wings, antennae, and striped body across statuses a
     expect(resting).not.toContain('retired-hex')
     expect(resting).toContain('@media(prefers-reduced-motion:reduce)')
     expect(resting).toContain('svg[data-mode=dark]')
-    expect(resting).toContain('@keyframes ')
+    expect([status, resting.includes('@keyframes ')]).toEqual([status, !FINISHED.includes(status)])
   }
   // one family with the hive bees: the same wing and honey in both themes
   for (const shared of ['--wing-back:#4b8f91', '--wing-back:#99c8c8', '--honey:#e8a848']) expect(active).toContain(shared)
@@ -1918,13 +1911,25 @@ test('motion helpers guard zero/NaN/negative inputs and produce deterministic se
   expect(seededPhase('worker-a', 'fl', 2800)).not.toBe(seededPhase('worker-a', 'hv', 2800))
 })
 
+// The statuses a member ends in: drawn at rest, whatever the clock says.
+const FINISHED: readonly string[] = ['closed', 'killed']
+test('a finished member rests: its dot and its bee are one still drawing at any time, and every other status moves', () => {
+  for (const status of [...Object.keys(STATUS_LOOP_MS), ...FINISHED]) {
+    for (const draw of [(at: number): string => statusDot(status, at, 'w1'), (at: number): string => memberBee('#628fd2', status, at, 'w1')]) {
+      expect([status, draw(0).includes('infinite'), draw(0) === draw(1234)]).toEqual([status, !FINISHED.includes(status), FINISHED.includes(status)])
+    }
+  }
+  // Nor is a finished bee picked from several: the seed chose a motion, and there is none.
+  for (const status of FINISHED) expect(new Set(Array.from({ length: 20 }, (_, i) => memberBee('#628fd2', status, 0, `w${i}`))).size).toBe(1)
+})
+
 test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, and an explicit progressBar viewBox', () => {
   const allStatuses = ['coordinating', 'working', 'waiting', 'paused', 'not started', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
   const dots = new Map<string, string>()
   for (const status of allStatuses) {
     const svg = statusDot(status, 350, 'worker-1')
     expect(svg).toContain('viewBox="0 0 12 12"')
-    expect(svg).toContain('prefers-reduced-motion:reduce')
+    expect([status, svg.includes('prefers-reduced-motion:reduce')]).toEqual([status, !FINISHED.includes(status)])
     expect(svg).toContain('svg[data-mode=dark]')
     expect(svg).not.toMatch(/NaN|Infinity|--\d/)
     dots.set(status, svg)
@@ -1981,10 +1986,10 @@ test('hiveArt paused/attention/unknown and deterministic memberBee animation var
   expect(attentionArt).not.toBe(sleepArt)
   expect(hiveArt('unknown-mood' as never, 300)).toBe(sleepArt)
 
-  // Every status exhibits deterministic multi-variant animation variety across distinct seeds
+  // Every status that moves exhibits deterministic multi-variant animation variety across distinct seeds
   const expectedVariants: Record<string, number> = {
     working: 4, coordinating: 3, waiting: 4, 'not started': 3, paused: 3,
-    closed: 3, killed: 3, stopped: 3, failed: 3, unreachable: 3,
+    stopped: 3, failed: 3, unreachable: 3,
   }
   const seeds = Array.from({ length: 40 }, (_, i) => `member-seed-${i}`)
   for (const [status, count] of Object.entries(expectedVariants)) {
@@ -2678,6 +2683,79 @@ test('palette icons, emblem, divider and progress bar stay optically aligned and
   expect(bar).toContain('height="1"')
 })
 
+// The contrast of two colours, each its red, green and blue from 0 to 1 (WCAG 2).
+type Rgb = readonly [number, number, number]
+const rgbOf = (hex: string): Rgb => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255) as unknown as Rgb
+const luminanceOf = (colour: Rgb): number => {
+  const [r, g, b] = colour.map(one => one <= 0.04045 ? one / 12.92 : ((one + 0.055) / 1.055) ** 2.4) as unknown as Rgb
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+const contrastOf = (one: Rgb, other: Rgb): number => {
+  const [dark = 0, light = 0] = [luminanceOf(one), luminanceOf(other)].sort((a, b) => a - b)
+  return (light + 0.05) / (dark + 0.05)
+}
+// The desktop app's own grounds, the ones a mark stands out from least: the lightest dark one and the darkest light one.
+const WORST_DARK = rgbOf('#1f1f1f')
+const WORST_LIGHT = rgbOf('#f9f9f9')
+
+test('a switch that is off and a line of the graph\'s history are 3:1 on the page, in sRGB and in P3', () => {
+  const off = toggleSwitch(false)
+  const [, track = '', knob = ''] = /svg\[data-mode=dark\]\{--track:(#\w{6});--knob:(#\w{6})\}/.exec(off) ?? []
+  expect(contrastOf(rgbOf(track), WORST_DARK)).toBeGreaterThanOrEqual(3)
+  expect(contrastOf(rgbOf(knob), rgbOf(track))).toBeGreaterThanOrEqual(3)
+  // A grey has one figure in both spaces.
+  const [, trackP3 = '', knobP3 = ''] = /svg\[data-mode=dark\]\{--track:color\(display-p3 (\S+) [^)]*\);--knob:color\(display-p3 (\S+) /.exec(off) ?? []
+  for (const [p3, hex] of [[trackP3, track], [knobP3, knob]] as const) expect(Math.abs(Number(p3) - rgbOf(hex)[0])).toBeLessThan(0.001)
+
+  const graph = drawGraph({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members: [] }, 0, new Set(), false, true, false, 0, false, Infinity).svg!
+  const alpha = Number(/\.history-edge\{opacity:([\d.]+)/.exec(graph)?.[1])
+  const edge = rgbOf(/svg\{--edge:(#\w{6})/.exec(graph)?.[1] ?? '')
+  const shown = edge.map((one, at) => one * alpha + WORST_LIGHT[at]! * (1 - alpha)) as unknown as Rgb
+  expect(contrastOf(shown, WORST_LIGHT)).toBeGreaterThanOrEqual(3)
+  // The key's sample lines are the drawing's own.
+  expect(graph.match(new RegExp(`<g opacity="${String(alpha).slice(1)}"><path class="edge`, 'g'))).toHaveLength(2)
+})
+
+test('the sleeping hive keeps its sleep marks under reduced motion, at rest at their peak', () => {
+  const [, reduced = ''] = /@media\(prefers-reduced-motion:reduce\)\{(.*?\})\}/.exec(hiveArt('sleep', 0)) ?? []
+  expect(reduced).toContain('.sleep-mark,.bee{animation:none!important}')
+  expect(reduced).toContain('.sleep-mark{opacity:var(--peak)}')
+})
+
+test('the emblem\'s marks are 1.5 px wide at 16 px, and working and coordinating differ by shape', () => {
+  // The drawing is 20 units across, so 16 px gives a unit .8 of one.
+  const px = (units: number): number => units * 16 / 20
+  const bars = [...swarmEmblem('paused').matchAll(/M([\d.]+) 5\.8h([\d.]+)v[\d.]+h-\2z/g)].map(match => [Number(match[1]), Number(match[2])] as const)
+  expect(bars).toHaveLength(2)
+  for (const [, width] of bars) expect(px(width)).toBeGreaterThanOrEqual(1.5)
+  expect(px(bars[1]![0] - bars[0]![0] - bars[0]![1])).toBeGreaterThanOrEqual(1)
+  const [, left, right, foot] = /M([\d.]+) 4\.9H([\d.]+)L[\d.]+ 7\.1H([\d.]+)Z/.exec(swarmEmblem('attention'))?.map(Number) ?? []
+  // The mark narrows to its foot: its mean width is what is read.
+  expect(px((right! - left! + 2 * (10 - foot!)) / 2)).toBeGreaterThanOrEqual(1.45)
+  // Both are cut out of a filled cell, so no outline is drawn over them.
+  for (const state of ['paused', 'attention'] as const) expect(swarmEmblem(state)).not.toContain('<path class="c-hi"')
+  const markOf = (state: 'working' | 'coordinating'): string => /<(?:circle|path) class="dot"[^>]*>/.exec(swarmEmblem(state))?.[0] ?? ''
+  expect(markOf('working')).toStartWith('<circle')
+  expect(markOf('coordinating')).toStartWith('<path')
+})
+
+test('the working dot stands as tall as the outlined ones beside it, and its ring stays inside the box', () => {
+  const tallOf = (path: string): number => {
+    const ys = [...path.matchAll(/[ V]([\d.]+)(?=[LVZ])/g)].map(match => Number(match[1]))
+    return Math.max(...ys) - Math.min(...ys)
+  }
+  const working = statusDot('working')
+  const core = tallOf(/class="core-dot" d="([^"]+)"/.exec(working)?.[1] ?? '')
+  const [, outline = '', stroke] = /<path d="([^"]+)" fill="none" stroke="[^"]+" stroke-width="([\d.]+)"/.exec(statusDot('waiting')) ?? []
+  // A filled cell reads larger than an outline of its size: within a tenth of it, and never over it, even at its widest.
+  const sibling = tallOf(outline) + Number(stroke)
+  expect(core / sibling).toBeGreaterThanOrEqual(0.9)
+  expect(core * 1.06).toBeLessThanOrEqual(sibling)
+  const [, ring = '', ringStroke] = /class="pulse" d="([^"]+)"[^>]* stroke-width="([\d.]+)"/.exec(working) ?? []
+  const peak = Number(/100%\{transform:scale\(([\d.]+)\)/.exec(working)?.[1])
+  expect(tallOf(ring) * peak + Number(ringStroke)).toBeLessThanOrEqual(12)
+})
+
 test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill and unobstructed props across every mood', () => {
   const activeMoods = ['attention', 'inspect', 'build', 'verify', 'relay', 'forage'] as const
   const allMoods = ['sleep', 'paused', ...activeMoods] as const
@@ -2702,6 +2780,13 @@ test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill 
 
   const relaySvg = hiveArt('relay', 100)
   expect(relaySvg).toContain('<g transform="translate(9 1)"><g class="prop">')
+})
+
+test('a waiting bee ends its bob on the frame it starts on', () => {
+  const bobbing = ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map(seed => memberBee('#9a5b7a', 'waiting', 0, seed)).filter(svg => svg.includes('w-bob'))
+  expect(bobbing.length).toBeGreaterThan(0)
+  // An eased loop with no last frame runs on to the element's own place and jumps back a pixel at every wrap.
+  for (const svg of bobbing) expect(svg).toContain('@keyframes w-bob{0%,100%{transform:translateY(1px)}')
 })
 
 test('memberBee sprites stay on a crisp pixel grid with clean badge clearance and seamless stepped loops', () => {
@@ -3046,13 +3131,38 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r status')).toBe(false)
 })
 
+test('every toast speaks in one voice, and a milestone that could not start is told in one sentence', () => {
+  const fixed = Object.values(TOASTS).flatMap(entry => typeof entry === 'string' ? [entry] : [])
+  const said = [...fixed, ...Object.values(TOASTS.returned), TOASTS.said('x'), TOASTS.noConversation('w', 'it ended'), TOASTS.pausedUntold('a member'), TOASTS.diffFailed('abc', ''),
+    TOASTS.exported('/r/summary.md'), TOASTS.exportFailed(''), TOASTS.postUnread(3), TOASTS.postFailed('')]
+  expect(said.filter(text => !text.startsWith('Swarm: ') || text.includes('unable to'))).toEqual([])
+  expect(TOASTS.coordinatorUntold).toBe('Swarm: could not notify the coordinator. Check the board for pending work.')
+  expect(TOASTS.checksRunning('')).toBe('Swarm: the candidate\'s checks are running. The run goes on by itself when they end.')
+  expect(TOASTS.checksRunning('3m')).toBe(`${TOASTS.checksRunning('')} The last run took 3m.`)
+  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Swarm: milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
+})
+
+test('the minimised pane and the band take where a run stands from one order, and only the words for whose it is differ', () => {
+  // Cast: a standing reads only these fields of a run's snapshot.
+  const of = (fields: object): Swarm => ({ dir: '/p/.swarm/r', isClosed: false, isPaused: false, members: [], attention: [], posts: [], ...fields }) as unknown as Swarm
+  const asks = { lead: { state: { kind: 'held' } }, posts: [{ seq: 4, agent: 'coordinator', to: ['lead'], ask: true }] }
+  // A pause outranks the question, on both.
+  expect(runStanding(of({ ...asks, isPaused: true }))).toEqual({ text: 'paused', color: 'warning' })
+  expect(shortcutBadge(of({ ...asks, isPaused: true, attention: [{}] })).text).toBe('paused · 1 needs attention')
+  expect([runStanding(of(asks))?.text, runStanding(of(asks), false)?.text]).toEqual(['needs you', 'waits for the user'])
+  // Running checks are said in the caller's own words, with their age; an open gate has none.
+  expect(runStanding(of({ check: { candidate: 'c1', token: 't1', state: 'running' } }), true, 'checks running 42s')?.text).toBe('checks running 42s')
+  expect(runStanding(of({ gates: [{ member: 'w', seq: 1 }] }), true, 'checks green')?.text).toBe("checking a member's commit")
+  expect(runStanding(of({}))).toBeUndefined()
+})
+
 // A run whose members all stopped while its candidate's checks run is working: with no word for it the shortcut went
 // blank and the emblem idle, and the run read as finished (seen 2026-12-23).
 for (const [name, fields, text, emblem] of [
   ['a member works', { members: [{ status: 'working' }] }, '1 working', 'working'],
-  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checks running', 'working'],
-  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checks running', 'working'],
-  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, 'checks running', 'working'],
+  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checking the work', 'working'],
+  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checking the work', 'working'],
+  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, "checking a member's commit", 'working'],
   ['checks green, nobody works', { check: { candidate: 'c1', token: 't1', state: 'green' } }, '', 'idle'],
   ['checks running on a paused run', { isPaused: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, 'paused', 'paused'],
   ['landed, and its close is the user\'s', { landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, isResting: true }, 'landed, needs you', 'idle'],
@@ -3084,10 +3194,10 @@ test('a candidate\'s check is kept in its own shape, and its words for the pane 
   expect(isChecking({ isClosed: false, check: checkOf({ ...raw, state: 'green' }) })).toBe(false)
   expect(isChecking({ isClosed: false, check: null })).toBe(false)
   // aged from the start, else from the queueing; a terminal state shows no age
-  expect(checkLabel(running, 202_000)).toBe('checks running 42s')
-  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checks running 3m')
-  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checks running 1h 2m')
-  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('checks queued 10s')
+  expect(checkLabel(running, 202_000)).toBe('checking the work, 42s')
+  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checking the work, 3m')
+  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checking the work, 1h 2m')
+  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('waiting to check the work, 10s')
   expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'code-failure' }) }, 900_000)).toBe('checks failed')
   expect(checkLabel({ isClosed: false, check: null }, 900_000)).toBe('')
 })
@@ -3963,8 +4073,8 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
   expect(read('(cd sub && make) > /tmp/log; rm /project/src/o.ts')).toEqual({ targets: ['/tmp/log', '/project/src/o.ts'], unreadable: false })
 })
 
-test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
-  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
+test('unified visual polish: member bees at their art\'s own size, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
+  expect(memberBee('#628fd2', 'working')).toContain(`viewBox="0 0 ${MEMBER_BEE_PX.width} ${MEMBER_BEE_PX.height}"`)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
   expect(detailIconOf('Last report: READY (#13)', 'closed', false)).toBe('ready')
@@ -3975,10 +4085,10 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
 
   // Calm and active bees glide with cubic-bezier easing while keeping stepped pixel wing flaps.
   const workingBee = memberBee('#628fd2', 'working', 200, 'worker-a')
-  const closedBee = memberBee('#c26952', 'closed', 200, 'coordinator', false, true)
+  const pausedBee = memberBee('#c26952', 'paused', 200, 'coordinator', false, true)
   expect(workingBee).toContain('cubic-bezier(.4,0,.6,1)')
   expect(workingBee).toContain('steps(1,end)')
-  expect(closedBee).toContain('cubic-bezier(.4,0,.6,1)')
+  expect(pausedBee).toContain('cubic-bezier(.4,0,.6,1)')
 
   // Sleeping hive breathes smoothly and active hive keeps crisp integer orbits.
   const sleepHive = hiveArt('sleep', 250)
@@ -4671,6 +4781,30 @@ test('a settle fallback is owed for a frame and its statuses, and a pair armed f
   expect(owesSettleArm(undefined, key)).toBe(true)
   expect(owesSettleArm(key, key)).toBe(false)
   expect(owesSettleArm(key, settlePairKey('post 6/loop', held))).toBe(true)
+})
+
+test('a line too long for its room loses whole parts, the last first, and no part is cut', () => {
+  const parts = ['checking the work: step 4 of 4, 8m', '1 of 7 goals done', '10.6M of 20.0M tokens', '2h 59m']
+  expect(fitParts(parts, 200)).toBe(parts.join(' · '))
+  expect(fitParts(parts, 80)).toBe(parts.slice(0, 3).join(' · '))
+  expect(fitParts(parts, 60)).toBe(parts.slice(0, 2).join(' · '))
+  // The first part is what the line is for: it stays, whole, whatever the room.
+  expect(fitParts(parts, 5)).toBe(parts[0])
+  expect(fitParts(['', 'a', ''], 5)).toBe('a')
+})
+
+test("a render line carries the longest wait of a pressed tab for its first draw", () => {
+  forgetRenders()
+  const at = 5000
+  expect(countRender(at)).toBeUndefined()
+  notePressToDraw(140.4)
+  notePressToDraw(60)
+  notePressToDraw(NaN)
+  expect(countRender(at + 1000)?.pressMs).toBe(140)
+  // A second with no tab pressed says nothing of it.
+  countRender(at + 1001)
+  expect(countRender(at + 2001)).toEqual({ renders: 2, causes: { other: 2 } })
+  forgetRenders()
 })
 
 test('a draw a site asked for carries its name, and the name costs no draw of its own', async () => {

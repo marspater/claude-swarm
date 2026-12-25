@@ -3,7 +3,7 @@
 import type { Finish, GoalState, Goals, Landing, Policy, Post, ReturnReason, Swarm } from '../types'
 import { COORDINATOR, LEAD, isTeamWorking, openAsks } from './lease'
 import { acceptPolicy, ageOf, isChecking, isGating, tokensUsed } from './roster'
-import { clip, compact, counted } from './text'
+import { CHECK_LINES, TOASTS, clip, compact, counted, fitParts } from './text'
 
 export type RunTone = 'calm' | 'good' | 'waiting' | 'bad'
 /** What only the person can move on. `question` goes to the leader first, so it is shown and never notified of. */
@@ -26,7 +26,6 @@ export const PAUSE_KEY = 'pause:'
 const MS_PER_SECOND = 1000
 const SECONDS_PER_MINUTE = 60
 const COMMIT_SHOWN = 7
-const COMMAND_SHOWN = 40
 const REASON_SHOWN = 80
 const COVERAGE_SHOWN = 160
 // How many goals a notice names of those left over: the Goals tab has them all.
@@ -69,12 +68,6 @@ export function elapsedText(shown: Pick<Swarm, 'startedAt' | 'landed' | 'finishe
   return minutesOf(Math.max(0, (endedAt || now) - shown.startedAt) / MS_PER_SECOND)
 }
 
-/** The toast each return to the leader shows, once; a planned handover shows none. */
-const RETURN_TOASTS = {
-  unreachable: 'Swarm: the coordinator could not be reached, so this conversation has the run again.',
-  replaced: 'Swarm: the coordinator was replaced and no new one has started, so this conversation has the run again.',
-  unknown: 'Swarm: the coordinator no longer has the run, and no reason was recorded. This conversation has it again.',
-} as const satisfies Record<ReturnReason, string>
 const RETURNED_WHAT = {
   unreachable: 'the coordinator could not be reached',
   replaced: 'the coordinator was replaced and no new one has started',
@@ -146,8 +139,15 @@ export function checkText(shown: Pick<Swarm, 'check' | 'isClosed'>, now: number,
   const { check } = shown
   if (!check || !isChecking(shown)) return ''
   const { step } = check
-  const place = check.state === 'running' && step ? ` (${step.index} of ${step.count}: ${clip(step.command, COMMAND_SHOWN)})` : ''
-  return `checks ${check.state} ${age(Math.max(0, now / MS_PER_SECOND - (check.started ?? check.queued)))}${place}`
+  const took = age(Math.max(0, now / MS_PER_SECOND - (check.started ?? check.queued)))
+  if (check.state === 'queued') return CHECK_LINES.queued(took)
+  return step ? CHECK_LINES.step(step.index, step.count, took) : CHECK_LINES.running(took)
+}
+
+/** The step the checks run now, with its whole command: for the header's Details, which have the room. */
+export function checkDetail(shown: Pick<Swarm, 'check' | 'isClosed'>): string {
+  const step = isChecking(shown) && shown.check?.state === 'running' ? shown.check.step : undefined
+  return step ? CHECK_LINES.detail(step.index, step.count, step.command) : ''
 }
 
 /** WAIT in a few words: a pause somebody made is told by the reason they gave. */
@@ -179,7 +179,7 @@ export function runPhase(shown: Swarm, now: number, isDriven = true, age: typeof
     [isVerifying && isGreen, () => 'checks passed, verifying', 'good', 'checks'],
     [isVerifying, () => 'verifying', 'good'],
     [working.length, () => `${counted(working.length, 'member')} working${readyText(shown)}`, 'good', 'members'],
-    [isGating(shown), () => 'checking a member\'s commit', 'good'],
+    [isGating(shown), () => CHECK_LINES.gate, 'good'],
     [shown.readyToAccept || shown.isCommitOwed, () => 'verified, landing', 'good'],
     [shown.check && FAILED_CHECKS.has(shown.check.state), () => 'checks failed', 'bad', 'checks'],
     [isGreen && !isJudged(shown), () => 'checks passed, waiting for the verdict', 'good', 'checks'],
@@ -208,7 +208,7 @@ export const runLine = (shown: Swarm, now: number, isDriven = true, age: typeof 
 export const runFigures = (shown: Swarm, now: number): string =>
   [goalText(shown.goals), budgetText(shown), elapsedText(shown, now)].filter(Boolean).join(' · ')
 
-const capitalised = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`
+export const capitalised = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 /** The header's own lines. LINE is the run's in as few words as hold it; NEXT is the step an ended run waits for, with NOTE for what its end leaves out. */
 export interface HeadLines { readonly line: string; readonly tone: RunTone; readonly next: string; readonly note: string }
 
@@ -249,22 +249,23 @@ export function headLines(shown: Swarm, now: number, isDriven = true): HeadLines
 
 /**
  * What the band says beside its button: the run's one line, less what the button's badge says itself (that something
- * waits, and how many members work). The app may draw no status line, so a phase left out here is seen nowhere.
+ * waits, and how many members work). The app may draw no status line, so a phase left out here is seen nowhere. With
+ * ROOM for fewer characters than the line has, its figures are left out whole, the run's age first: the pane has them.
  */
-export function bandLine(shown: Swarm, now: number): string {
+export function bandLine(shown: Swarm, now: number, room = Number.POSITIVE_INFINITY): string {
   if (!shown.dir || shown.isClosed) return ''
   const [first] = userWaits(shown)
   const phase = runPhase(shown, now)
   const doing = phase.on === 'members' ? readyCount(shown) : phase.text
-  return [first ? inShort(first) : doing, runFigures(shown, now)].filter(Boolean).join(' · ')
+  return fitParts([first ? inShort(first) : doing, goalText(shown.goals), budgetText(shown), elapsedText(shown, now)], room)
 }
 
 /** The notice of WAIT, for a toast and the system's own; none for a question, which wakes the leader. */
 export function noticeOf(wait: UserWait, shown: Swarm): string | undefined {
   if (wait.kind === 'question') return undefined
   const standing = shown.lead?.state
-  if (wait.kind === 'returned' && standing?.kind === 'returned') return RETURN_TOASTS[standing.why]
+  if (wait.kind === 'returned' && standing?.kind === 'returned') return TOASTS.returned[standing.why]
   // The step before the detail: a terminal's toast is cut after a few lines.
   const said = [wait.what, `Next: ${wait.step}`, wait.detail].filter(Boolean).join('. ')
-  return `Swarm: ${said}.`
+  return TOASTS.said(`${said}.`)
 }

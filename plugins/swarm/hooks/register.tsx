@@ -9,7 +9,7 @@ import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterA
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -17,12 +17,12 @@ import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, L
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
+import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
-import { PAUSE_KEY, bandLine, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
-import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
+import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
+import { countRender, forgetRenders, invalidateRender, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
@@ -1843,7 +1843,7 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
     keys.forEach(key => leadTold.delete(key))
     wakeNext = wakeSource = ''
     leadHold = at + DROP_RETRY_MS
-    $.ui.toast('Swarm could not tell you what the run waits on. See the Attention tab.')
+    $.ui.toast(TOASTS.leaderUntold)
   }
   // Never awaited by the poll: a prompt is answered when its turn is.
   const say = async (): Promise<void> => {
@@ -3262,7 +3262,7 @@ async function viewAgent($: EngineInterface, member: Member | undefined): Promis
   if (await isStale()) return true
   if (agentId === undefined || !Array.isArray(messages)) {
     const why = Array.isArray(messages) ? '' : (messages as { deny: string }).deny.replace(/\.$/, '')
-    $.ui.toast(`@${member.name}: ${why}. Showing its posts instead.`)
+    $.ui.toast(TOASTS.noConversation(member.name, why))
     return false
   }
   await stop($)
@@ -3716,7 +3716,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const key = JSON.stringify([dir, rosterText, agentStates, verification, liveClaims])
     let full = snapshot
     // While detached checks work, every poll asks again though no file changed: `attention` restarts a dead waiter or
-    // says none runs them, and the pane redraws, so its `checks running <age>` keeps time. Also re-ask when
+    // says none runs them, and the pane redraws, so its `checking the work, <age>` keeps time. Also re-ask when
     // `.verification.lock` or `.dispatch-waiter` may have been acquired or released without any file edit.
     const mayChangeLocks = owned && !state.closed && !state.paused && lastReport?.dir === dir &&
       ((lastReport.report.quiet === null && !lastReport.report.ready_to_accept && liveClaims.length === 0) || idleSeen !== undefined)
@@ -3869,8 +3869,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const checking = owned && check && isChecking(full) ? `${dir}\n${check.token}` : ''
     if (checking && checking !== checksToasted) {
       checksToasted = checking
-      const before = checksTook?.dir === dir ? ` The last run took ${minutesOf(checksTook.seconds)}.` : ''
-      $.ui.toast(`Swarm: the candidate's checks are running. The run goes on by itself when they end.${before}`)
+      $.ui.toast(TOASTS.checksRunning(checksTook?.dir === dir ? minutesOf(checksTook.seconds) : ''))
     }
     // Between two coordinators: the last one handed over and its successor is on its way, so nobody else is woken. A paused
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
@@ -3982,7 +3981,7 @@ async function refresh($: EngineInterface): Promise<void> {
         const what = pauseOwed ? `"${full.title}": ${reason}` : 'a member on its own token budget'
         const text = `Swarm: ${pauseOwed ? 'Run paused' : 'Member paused'}\n${[
           ...(pauseOwed ? [pauseNotice(full.title.replace(/\s+/g, ' '), pauseOwed)] : []), ...memberPausesOwed.map(owed => memberPauseNotice(owed.name)), ...limitNews()].join('\n\n')}`
-        const unheard = () => $.ui.toast(`Swarm paused ${what}. The coordinator could not be told.`)
+        const unheard = () => $.ui.toast(TOASTS.pausedUntold(what))
         // Logged once the prompt is taken: one dropped or refused woke nobody.
         const wake = { member: 'coordinator', trigger: 'pause', source: [...(pauseOwed ? ['run'] : []), ...memberPausesOwed.map(owed => `@${owed.name}`)].join(',') }
         pauseOwed = ''
@@ -4011,7 +4010,7 @@ async function refresh($: EngineInterface): Promise<void> {
           if (epoch !== generation || isEnding) return
           if (recText === undefined) {
             boundaryFailed = boundary.record
-            $.ui.toast(`Swarm: milestone ${boundary.accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${boundary.next} has not started. The handover record is at ${recAbs}.`)
+            $.ui.toast(TOASTS.boundaryStuck(boundary, recAbs))
           } else {
             owedCompaction = {
               epoch: sessionEpoch,
@@ -4248,14 +4247,14 @@ async function refresh($: EngineInterface): Promise<void> {
             untell()
             noticeRetry = now + DROP_RETRY_MS
             noticeDroppedThrough = Math.max(noticeDroppedThrough, answerThrough)
-            $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
+            $.ui.toast(TOASTS.coordinatorUntold)
           }
         }).catch(() => {
           if (epoch !== generation) return
           untell()
           if (++noticeFailures >= WAKE_ATTEMPTS) {
             noticeFailures = 0
-            $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
+            $.ui.toast(TOASTS.coordinatorUntold)
             return
           }
           noticeRetry = now + noticeFailures * 5000
@@ -4285,6 +4284,8 @@ async function refresh($: EngineInterface): Promise<void> {
 
 // Under this many columns the band has room for its button alone.
 const BAND_LINE_COLUMNS = 50
+// What the band's button and its badge take of the band, in columns: the line beside them has the rest.
+const BAND_BUTTON_COLUMNS = 28
 // How long a notice that needs the person stays up: a toast's own four seconds pass unseen beside other work.
 const WAIT_TOAST_MS = 20_000
 
@@ -4314,7 +4315,20 @@ async function tellStanding($: EngineInterface): Promise<void> {
 function pinStatus($: EngineInterface, line: string): void {
   if (line === statusShown) return
   statusShown = line
-  $.ui.status(line || undefined)
+  if (!isStatusHeld) $.ui.status(line || undefined)
+}
+
+// In the app the pane's header says the line while the pane is in view. Pinned as well, Crab Buddy takes the line into
+// its own row and counts it as company: it then lays no ground, and stood on the app's gray card (seen 2026-12-25).
+// So the pin is held back for as long as the pane shows the line, and pinned again when the pane goes.
+let isStatusHeld = false
+// The tab a press asked for and when, until that tab is drawn.
+let tabPress: { readonly name: Tab; readonly at: Promise<number> } | undefined
+function holdStatus($: EngineInterface, isHeld: boolean): void {
+  if (isHeld === isStatusHeld) return
+  isStatusHeld = isHeld
+  // A draw may not change what is shown: the pin is changed a moment later, from the clock.
+  $.clock.after(0, () => $.ui.status(isStatusHeld ? undefined : statusShown || undefined))
 }
 
 function tellWaits($: EngineInterface, shown: Swarm): void {
@@ -5104,7 +5118,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // conversation that is about to be thrown away.
   decided({ stage: Stage.owed, held, least, floor, ...(pendingWhy ? { why: pendingWhy } : {}) })
   owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '') }
-  $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
+  $.ui.toast(TOASTS.compacting(compact(held)))
   return true
 }
 
@@ -5356,7 +5370,7 @@ async function startNextMilestone($: EngineInterface, owed: OwedCompaction, runD
 function nextMilestoneFailed($: EngineInterface, milestoneRecord: string, why: string): void {
   boundaryFailed = milestoneRecord
   boundaryNextFailed = { record: milestoneRecord, why }
-  $.ui.toast(`Swarm: milestone --next failed (${why}).`)
+  $.ui.toast(TOASTS.nextMilestoneFailed(why))
   void refresh($)
 }
 /** What a milestone boundary's compaction came to: the next milestone starts, or the run waits at the boundary. */
@@ -5369,7 +5383,7 @@ function milestoneCompacted($: EngineInterface, owed: OwedCompaction, milestone:
   }
   if (skip !== undefined && owed.run) {
     boundaryFailed = milestone.record
-    $.ui.toast(`Swarm: milestone ${milestone.accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${milestone.next} has not started. The handover record is at ${owed.run}/${milestone.record}.`)
+    $.ui.toast(TOASTS.boundaryStuck(milestone, `${owed.run}/${milestone.record}`))
   }
 }
 /** A compaction that stood (SKIP undefined) or that a hook vetoed, which is final. */
@@ -5393,7 +5407,7 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   const tagged = owed.milestone ? { milestone: owed.milestone.next } : {}
   logCompaction($, owed.run, skip === undefined ? { stage: Stage.done, route, ...tagged } : { stage: Stage.skipped, route, why: skip, ...tagged })
   if (owed.milestone) return milestoneCompacted($, owed, owed.milestone, skip)
-  if (skip !== undefined) $.ui.toast(`Swarm: the compaction was skipped (${skip}). Run /compact between turns to shrink this conversation.`)
+  if (skip !== undefined) $.ui.toast(TOASTS.compactionSkipped(skip))
 }
 /**
  * Runs the /compact command and waits for its outcome. Its own `session.compact` event, heard by this plugin's hook,
@@ -5461,16 +5475,15 @@ function failedByCommand($: EngineInterface, owed: OwedCompaction, outcome: { re
     if (stopped) {
       boundaryFailed = owed.milestone.record
       logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure, stopped, milestone: owed.milestone.next })
-      $.ui.toast(`Swarm: milestone ${owed.milestone.accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${owed.milestone.next} has not started. The handover record is at ${owed.run}/${owed.milestone.record}.`)
+      $.ui.toast(TOASTS.boundaryStuck(owed.milestone, `${owed.run}/${owed.milestone.record}`))
       return
     }
     boundaryAsked = ''
   }
   // A kill's is never told as a run's, whose advice is for a run that goes on.
-  if (owed.instructions === undefined) return $.ui.toast('Swarm: the conversation could not be compacted after the run ended. Run /compact between turns to shrink it.')
+  if (owed.instructions === undefined) return $.ui.toast(TOASTS.endCompactionFailed)
   logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure, stopped, ...(owed.milestone && { milestone: owed.milestone.next }) })
-  const next = stopped ? 'Swarm does not ask again in this session' : 'Swarm asks once more after a pause'
-  $.ui.toast(`Swarm: the coordinator's conversation could not be compacted (${clipPlain(why, TOLD_CHARS)}). ${next}: run /compact between turns, and every later wake reads less.`)
+  $.ui.toast(TOASTS.compactionFailed(clipPlain(why, TOLD_CHARS), stopped))
 }
 
 /** What a kill leaves behind belongs to its conversation: a new one, after /clear or a resume, starts without it. */
@@ -5833,7 +5846,7 @@ async function account(
   appliedRev = ++rosterRev
   halted = { dir, why: `paused (${reason})` }
   // The board reports the crossing once. A prompt that does not land would leave the run paused with nobody told.
-  const unheard = () => $.ui.toast(`Swarm paused "${entry.title}": its token budget of ${compact(entry.budget)} is spent, and the coordinator could not be told. Raise it with +500k & resume in the Swarm pane's Attention tab.`)
+  const unheard = () => $.ui.toast(TOASTS.budgetUntold(entry.title, compact(entry.budget)))
   if (isTold) return accepted
   noticeHold = readAt + NOTICE_HOLD_MS
   wakeNext = 'pause'
@@ -6371,7 +6384,7 @@ async function control($: EngineInterface, dir: string, ...steps: string[][]): P
         const failed = wordFor(CONTROL_FAILED, args[0]) ?? `the board's ${args[0]} command failed`
         $.ui.toast(index
           ? await stillPaused($, dir, steps[0]!, why || (wordFor(RAISE_LEFT_PAUSED, raise) ?? 'ask the coordinator why.'))
-          : `Swarm: ${failed}. ${why || 'Ask the coordinator why.'}`)
+          : TOASTS.stepFailed(failed, why))
         break
       }
     }
@@ -6430,7 +6443,7 @@ async function reloadBrowsed($: EngineInterface): Promise<void> {
     if (gen !== browseGen || browsed?.dir !== dir) return
     browsed = next
   } catch {
-    if (gen === browseGen) $.ui.toast('Swarm could not read this run again.')
+    if (gen === browseGen) $.ui.toast(TOASTS.runUnread)
   } finally {
     if (retryingRun === gen) retryingRun = 0
     invalidateRender($, 'browse')
@@ -6476,7 +6489,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
     const runFrom = (index: number, by: 1 | -1) => runFromAt($, root, names, live.dir, index, by)
     // A run the list does not hold has no neighbours in it: from nowhere, the newest run is no older one.
     if (step !== 0 && at < 0 && shownDir !== '') {
-      $.ui.toast('Swarm could not find this run among the project\'s runs.')
+      $.ui.toast(TOASTS.runUnlisted)
       return
     }
     if (step !== 0) {
@@ -6484,7 +6497,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
       if (gen !== browseGen) return
       if (!found) {
         runEdge = { ...(runEdge.dir === shownDir ? runEdge : {}), dir: shownDir, [step > 0 ? 'older' : 'newer']: false }
-        $.ui.toast(step > 0 ? 'No earlier run in this project.' : 'No later run in this project.')
+        $.ui.toast(step > 0 ? TOASTS.noEarlierRun : TOASTS.noLaterRun)
         invalidateRender($, 'browse')
         return
       }
@@ -6508,7 +6521,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
     browsed = undefined
     await resetView($)
   } catch {
-    if (gen === browseGen) $.ui.toast('Swarm could not read this project\'s runs.')
+    if (gen === browseGen) $.ui.toast(TOASTS.runsUnread)
   }
 }
 
@@ -6899,7 +6912,7 @@ async function showDiff($: EngineInterface, dir: string, seq: number, revision: 
     // git may take seconds: a diff for a run no longer shown would open under another run's post of the same number.
     if (sEpoch !== sessionEpoch || (await shownSwarm($)).dir !== dir || asked !== diffAsked) return
     if (shown.exitCode !== 0) {
-      $.ui.toast(`Swarm could not show ${revision.slice(0, 12)}: ${clean(shown.stderr).trim().split('\n')[0] || 'git failed'}`)
+      $.ui.toast(TOASTS.diffFailed(revision.slice(0, 12), clean(shown.stderr).trim().split('\n')[0] ?? ''))
       return
     }
     const text = clipPlain(clean(shown.stdout).trimEnd(), DIFF_CLIP)
@@ -6925,7 +6938,7 @@ async function exportRun($: EngineInterface, dir: string): Promise<void> {
   try {
     const written = await boardCommand($, dir, ['export']).catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
     const path = clean(written.stdout).trim().split('\n').at(-1) ?? ''
-    if (exportingRun === asked) $.ui.toast(written.exitCode === 0 && path ? `Swarm wrote ${path}` : `Swarm: ${clean(written.stderr).trim() || 'the board\'s export command failed'}`)
+    if (exportingRun === asked) $.ui.toast(written.exitCode === 0 && path ? TOASTS.exported(path) : TOASTS.exportFailed(clean(written.stderr).trim()))
   } finally {
     if (exportingRun === asked) exportingRun = 0
     invalidateRender($, 'export')
@@ -6954,17 +6967,42 @@ function watchBand($: EngineInterface): void {
 
 
 
+/**
+ * What the closing words of a retired agent, or of the coordinator's own agent, are told at the door, or undefined
+ * for words that go on. Read off the sender and the roster alone: it is asked where a message arrives
+ * (`session.receive`), which takes it with nothing shown to the person, and again where it would enter as a prompt
+ * (`prompt.submit`), whose drop the app announces as a hook blocking a message (42 such lines in one run, 2026-12-25).
+ */
+async function turnedAway($: EngineInterface, e: Delivery, from: string, via?: 'receive'): Promise<string | undefined> {
+  if (cancelledSpawns.has(from)) return KILL_DROP
+  if (killedIds.has(from)) {
+    // A teammate's address can come back in a later run: a live member of the run driven now by that id is heard.
+    // Not the killed run itself, whose retirements stand until another run is owned.
+    const now = ownedRoster
+    const isLive = !killConfirmed.has(from) && now !== undefined && !now.closed && now.dir === await read($, run).catch(() => '') &&
+      Object.values(now.members).some(member => member.id === from && member.killed !== '1')
+    if (!isLive) return KILL_DROP
+  }
+  // Another agent coordinates: how its own turn ended, or a former one's, is no turn of the leader's. Its words are
+  // kept in the run's log, where its successor's handoff record reads them.
+  const roleRun = ownedRoster
+  if (!roleRun || !(actsAsCoordinator({ agentId: from }) || lostRole(roleRun, [from, teammates.get(from)]))) return undefined
+  const origin = e.origin.kind
+  const said = origin === 'peer' ? unframed(HANDBACK.exec(e.text)?.[2] ?? '').trim() : ''
+  logEvent($, roleRun.dir, 'turn-end', { member: COORDINATOR, origin, outcome: 'dropped: the coordinator\'s own turn', dropped: true, ...(via && { via }), ...(said && { kept: head(clean(said), ROLE_WORDS) }) })
+  return 'Swarm: the coordinator\'s turn ended. What needs you comes as a notice of its own.'
+}
+
 export const register: Register = on => {
-  // Keep the SVG source stable while it is on screen. Only a different drawing or a remount needs a fresh offset.
-  // Non-interactive <img> animations (hiveArt, liveIndicator) pass continuous=true so Desktop's full-sibling redraws
-  // resume mid-cycle at `now - clock.start` instead of restarting from 0ms.
+  // Keep the SVG source stable while it is on screen: the app keeps an image whose source did not change, and loads a
+  // new one for every source that did. Only a different drawing or a remount needs a fresh offset.
   const clocks = new Map<string, { scene: string; view: string; start: number; offset: number; visible: boolean }>()
-  function phase(slot: string, scene: string, view: string, now: number, restart = false, continuous = false): number {
+  function phase(slot: string, scene: string, view: string, now: number, restart = false): number {
     let clock = clocks.get(slot)
     if (!clock || clock.scene !== scene || restart) {
       clock = { scene, view, start: now, offset: 0, visible: true }
       clocks.set(slot, clock)
-    } else if (continuous || clock.view !== view || !clock.visible) {
+    } else if (clock.view !== view || !clock.visible) {
       clock.view = view
       clock.offset = Math.max(0, now - clock.start)
       clock.visible = true
@@ -7043,6 +7081,7 @@ export const register: Register = on => {
     pluginBoardScript = normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`)
     forgetKills()
     talk = browsed = undefined
+    isStatusHeld = false
     pinStatus($, '')
     statusSeen = undefined
     waitsRun = ''
@@ -8173,24 +8212,24 @@ export const register: Register = on => {
   on('command.run', { command: 'swarm-approve' }, async ($, e) => {
     const arg = (e.args ?? '').trim().toLowerCase()
     if (arg !== 'accept' && arg !== 'close') {
-      $.ui.toast('Usage: /swarm-approve accept|close')
+      $.ui.toast(TOASTS.approveUsage)
       return {}
     }
     const owned = await read($, run)
     if (!owned) {
-      $.ui.toast('No active Swarm run in this conversation.')
+      $.ui.toast(TOASTS.noActiveRun)
       return {}
     }
     // The candidate the pane shows: the board refuses the approval once another has taken its place.
     const shownCandidate = arg === 'accept' && snapshot?.dir === owned ? snapshot.readyToAccept : null
     if (arg === 'accept' && !shownCandidate) {
-      $.ui.toast('No candidate is shown ready to accept in this conversation\'s run: nothing was approved.')
+      $.ui.toast(TOASTS.noCandidate)
       return {}
     }
     const res = await boardCommand($, owned, ['approve', arg, ...(shownCandidate ? [shownCandidate] : [])]).catch(() => undefined)
     // A command that could not be run at all says nothing of the approval: the pane's next read shows where it stands.
     if (!res) {
-      $.ui.toast(`Swarm: /swarm-approve ${arg} could not be run, so whether it went through is not known. The pane shows where the run stands.`)
+      $.ui.toast(TOASTS.approvalUnknown(arg))
       void refresh($)
       return {}
     }
@@ -8199,7 +8238,7 @@ export const register: Register = on => {
     const said = clean(res.exitCode === 0 ? res.stdout : res.stderr).trim().split('\n').filter(Boolean).join(' · ')
     const outcome = res.exitCode === 0 ? APPROVED[arg] : APPROVAL_FAILED[arg]
     const told = said ? `${outcome.lead}${said}` : outcome.silent
-    $.ui.toast(`Swarm: ${told}`)
+    $.ui.toast(TOASTS.said(told))
     void refresh($)
     return {}
   })
@@ -8254,6 +8293,13 @@ export const register: Register = on => {
     const consumed = await keepFromBusy($, e).catch(() => undefined)
     return consumed === undefined ? reviewed : { consumed }
   })
+  // Taken as it arrives, a message is neither queued nor shown: only what `turnedAway` settles off the sender alone.
+  // Anything else, a failure here included, goes on to `prompt.submit`, which judges it as before.
+  on('session.receive', async ($, e, next) => {
+    const from = e.agentId === undefined && e.origin.kind === 'peer' ? senderOf(e) : undefined
+    const away = from === undefined ? undefined : await turnedAway($, e, from, 'receive').catch(() => undefined)
+    return away === undefined ? next(e) : { consumed: away }
+  })
   on('prompt.submit', async ($, e, next) => {
     // Seen live: a member's turn ended on a routine READY while three others worked, and its hand-back and its task
     // notification each started a coordinator turn the board's own notice would start again.
@@ -8270,23 +8316,8 @@ export const register: Register = on => {
     const held = from !== undefined && !isCoordinatorBusy && (origin === 'peer' || origin === 'task-notification') ? holdNotices($) : undefined
     // One that is dropped starts no turn: the notices the board owes come as if it had not arrived.
     const dropped = <T,>(drop: T): T => { void held?.then(release => release()); return drop }
-    if (from !== undefined && cancelledSpawns.has(from)) return dropped({ drop: KILL_DROP })
-    if (from !== undefined && killedIds.has(from)) {
-      // A teammate's address can come back in a later run: a live member of the run driven now by that id is heard.
-      // Not the killed run itself, whose retirements stand until another run is owned.
-      const now = ownedRoster
-      const isLive = !killConfirmed.has(from) && now !== undefined && !now.closed && now.dir === await read($, run).catch(() => '') &&
-        Object.values(now.members).some(member => member.id === from && member.killed !== '1')
-      if (!isLive) return dropped({ drop: KILL_DROP })
-    }
-    // Another agent coordinates: how its own turn ended, or a former one's, is no turn of the leader's. Its words are
-    // kept in the run's log, where its successor's handoff record reads them.
-    const roleRun = ownedRoster
-    if (from !== undefined && roleRun && (actsAsCoordinator({ agentId: from }) || lostRole(roleRun, [from, teammates.get(from)]))) {
-      const said = origin === 'peer' ? unframed(HANDBACK.exec(e.text)?.[2] ?? '').trim() : ''
-      logEvent($, roleRun.dir, 'turn-end', { member: COORDINATOR, origin, outcome: 'dropped: the coordinator\'s own turn', dropped: true, ...(said && { kept: head(clean(said), ROLE_WORDS) }) })
-      return dropped({ drop: 'Swarm: the coordinator\'s turn ended. What needs you comes as a notice of its own.' })
-    }
+    const away = from === undefined ? undefined : await turnedAway($, e, from)
+    if (away !== undefined) return dropped({ drop: away })
     // A member's end that would start the coordinator's turn starts the agent's, by the next poll, and never the leader's.
     const handOn = (text: string): { drop: string } | undefined => {
       if (holderOf(ownedRoster) === undefined) return undefined
@@ -8432,7 +8463,7 @@ export const register: Register = on => {
       // Neither end starts or stops between the two halves of a character.
       const tail = e.args.length - TASK_TAIL
       args = `${head(e.args, TASK_HEAD)}\n\n[Swarm: the task is ${size} characters long, and its middle is left out here. All of it is in ${path}. What you keep in this conversation is re-read at every step of the run: search that file with Grep and read the parts the task needs, all of it only when it is a specification to follow as a whole, and give a member the path and the lines to look at instead of pasting from it. The task ends:]\n\n${e.args.slice(/[\udc00-\udfff]/.test(e.args[tail] ?? '') ? tail + 1 : tail)}`
-      $.ui.toast(`Swarm: the task holds ${size} characters, so the coordinator got its start and its end and reads the rest from ${path}. Held in the conversation, every step of the run would re-read it.`)
+      $.ui.toast(TOASTS.taskSaved(size, path))
     } catch {
       // The file could not be written: the task goes on whole.
     }
@@ -8446,6 +8477,9 @@ export const register: Register = on => {
     runEdge = { dir: '' }
     edgesAsked = ''
     const result = await next(e)
+    // When the pane came and went, and by whom: a pane that vanishes on a switch of chats is read against these lines.
+    const placed = result.value
+    if (placed) logEvent($, ownedRoster?.dir, 'pane', { opened: placed.isPlaced, ...(!placed.isPlaced && { reason: placed.reason }) })
     invalidateRender($, 'open')
     return result
   })
@@ -8453,6 +8487,7 @@ export const register: Register = on => {
     isPaneOpen = isWatched = false
     for (const clock of clocks.values()) clock.visible = false
     clearHeldStatuses()
+    logEvent($, ownedRoster?.dir, 'pane', { closed: e.origin })
     const result = await next(e)
     talk = undefined  // nothing reads a conversation behind a closed pane
     await stop($)
@@ -8466,14 +8501,16 @@ export const register: Register = on => {
     // The terminal shows the shortcut for the run this conversation drives; Desktop from /swarm:swarm on.
     if (!(await read($, run)) && (e.surface !== 'desktop' || !isInvoked)) return next(e)
     if (e.surface === 'desktop' && (await $.ui.panes().catch(() => [])).some(p => p.id === PANE && p.isShown && p.isPlaced)) {
+      holdStatus($, true)
       watchBand($)
       return next(e)
     }
+    holdStatus($, false)
     const shown = await read($, swarm)
     const now = await $.clock.now().catch(() => 0)
     const offset = e.surface !== 'terminal' ? phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), now) : 0
     // The terminal has the pinned status line for this; the app may draw none. A narrow band leaves it to the button's badge.
-    const line = e.props.bodyColumns >= BAND_LINE_COLUMNS && shown.dir && shown.dir === await read($, run) ? bandLine(shown, now) : ''
+    const line = e.props.bodyColumns >= BAND_LINE_COLUMNS && shown.dir && shown.dir === await read($, run) ? bandLine(shown, now, e.props.bodyColumns - BAND_BUTTON_COLUMNS) : ''
     return shortcut($, e, isFrosted, false, shown, offset, false, line)
   })
 
@@ -8523,14 +8560,7 @@ export const register: Register = on => {
     const reply = await next(e)
     const shown = await read($, swarm)
     const state = emblemStateOf(shown)
-    const working = shown.members.filter(m => m.status === 'working').length
-    const borderColor = shown.dir === '' || shown.isClosed ? 'subtle'
-      : shown.isPaused || shown.attention.length > 0 ? 'warning'
-        : working > 0 ? 'success' : 'claude'
-    const subtitle = shown.dir === '' ? 'Multi-agent board & graph'
-      : shown.isClosed ? 'Closed run · board & graph'
-        : shown.isPaused ? 'Paused run · board & graph'
-          : 'Live multi-agent board & graph'
+    const { borderColor, caption } = runCard($, e, shown.dir === '' ? undefined : shown, 'Multi-agent board & graph')
     const emblemOffset = phase(`${e.surface}:reply:${shown.dir}`, shown.dir, state, await $.clock.now().catch(() => 0))
     return (
       <Box flexDirection="column" rowGap="sm">
@@ -8544,15 +8574,14 @@ export const register: Register = on => {
           borderStyle="round"
           borderColor={borderColor}
           borderDimColor
-          hover={{ borderDimColor: false }}
           paddingX="sm"
           paddingY="xs"
         >
           <Box flexDirection="row" alignItems="center" columnGap="sm" flexShrink={1} minWidth={0}>
             {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
             <Box flexDirection="column" flexShrink={1} minWidth={0}>
-              <Text weight="semibold" color={shown.isClosed ? undefined : 'claude'} wrap="truncate-end">Swarm Board</Text>
-              <Text size="caption" dimColor wrap="truncate-end">{subtitle}</Text>
+              <Text weight="semibold" color={shown.isClosed ? undefined : nameInk(e.surface, 'claude')} wrap="truncate-end">Swarm Board</Text>
+              {caption}
             </Box>
           </Box>
           {/* One row: the caption gives way, the button keeps its width and never wraps under it. */}
@@ -8580,7 +8609,7 @@ export const register: Register = on => {
           {Emblem && imageSlot($, e, { source: swarmEmblem('coordinating'), alt: 'Swarm', width: 16, height: 16 })}
           <Box flexShrink={1} minWidth={0}>
             <Text dimColor wrap="truncate-end">
-              <Text weight="semibold" color="claude">Swarm</Text>
+              <Text weight="semibold" color={nameInk(e.surface, 'claude')}>Swarm</Text>
               {` · ${heading}`}
               {!e.props.isExpanded && body.length > 0 && ` (${counted(body.length, 'more line')})`}
             </Text>
@@ -8600,12 +8629,8 @@ export const register: Register = on => {
     const shown = await read($, swarm)
     const isShown = shown.dir !== '' && openerOf(shown.dir) === e.props.id
 
-    const activeMembers = shown.members.filter(m => m.role !== 'coordinator' && m.status !== 'killed').length
-    const working = shown.members.filter(m => m.status === 'working').length
     const state = isShown ? emblemStateOf(shown) : 'idle'
-    const borderColor = !isShown || shown.isClosed ? 'subtle'
-      : shown.isPaused || shown.attention.length > 0 ? 'warning'
-        : working > 0 ? 'success' : 'claude'
+    const { borderColor, caption } = runCard($, e, isShown ? shown : undefined, 'Open Swarm Board')
     const emblemOffset = Emblem ? phase(`${e.surface}:placed:${e.props.id}`, isShown ? shown.dir : e.props.id, state, await $.clock.now().catch(() => 0)) : 0
 
     return (
@@ -8618,7 +8643,6 @@ export const register: Register = on => {
         borderStyle="round"
         borderColor={borderColor}
         borderDimColor
-        hover={{ borderDimColor: false }}
         paddingX="sm"
         paddingY="xs"
       >
@@ -8626,24 +8650,10 @@ export const register: Register = on => {
           {Emblem && imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
           <Box flexDirection="column" flexShrink={1} minWidth={0}>
             <Text wrap="truncate-end">
-              <Text weight="semibold" color={isShown && !shown.isClosed ? 'claude' : undefined}>Swarm Board</Text>
+              <Text weight="semibold" color={isShown && !shown.isClosed ? nameInk(e.surface, 'claude') : undefined}>Swarm Board</Text>
               {isShown && <Text weight="medium">{` · ${shown.title}`}</Text>}
             </Text>
-            {isShown ? (
-              <Text size="caption" dimColor tabular wrap="truncate-end">
-                {shown.isClosed ? 'closed' : shown.isPaused ? <Text color="warning" weight="medium">paused</Text> : null}
-                {shown.isClosed ? '' : `${shown.isPaused ? ' · ' : ''}${counted(activeMembers, 'member')}`}
-                {` · ${counted(shown.total ?? shown.posts.length, 'post')}`}
-                {!shown.isClosed && !shown.isPaused && working > 0 && (
-                  <Text color="success" weight="medium">{` · ${working} working`}</Text>
-                )}
-                {!shown.isClosed && shown.attention.length > 0 && (
-                  <Text color="warning" weight="medium">{` · ${attentionCount(shown.attention.length)}`}</Text>
-                )}
-              </Text>
-            ) : (
-              <Text size="caption" dimColor wrap="truncate-end">Open Swarm Board</Text>
-            )}
+            {caption}
           </Box>
         </Box>
         {/* One row: the caption gives way, the button keeps its width and never wraps under it. */}
@@ -8692,26 +8702,17 @@ export const register: Register = on => {
       // Minimised: nothing of the pane is in view, so no live animation is started for it.
       isPaneOpen = false
       for (const part of ['hive', 'budget', 'members', 'live', 'timeline', 'route']) hideMotion(slot(part))
-      const active = shown.members.filter(member => member.status === 'working').length
-      const coordinating = shown.members.filter(member => member.status === 'coordinating').length
       const state = emblemStateOf(shown)
-      // The first that holds; one without a colour is said dimly.
-      const standings: readonly { readonly holds: boolean; readonly text: string; readonly color?: 'warning' | 'success' | 'claude' }[] = [
-        { holds: shown.dir === '', text: 'No swarm' },
-        { holds: Boolean(shown.isClosed), text: 'Closed' },
-        { holds: userWaits(shown).some(wait => wait.kind !== 'pause'), text: isDriven ? 'Needs you' : 'Waits for the user', color: 'warning' },
-        { holds: Boolean(shown.isPaused), text: 'Paused', color: 'warning' },
-        { holds: active > 0, text: `${active} working`, color: 'success' },
-        { holds: coordinating > 0, text: `${coordinating} coordinating`, color: 'claude' },
-      ]
-      const standing = standings.find(one => one.holds)
+      // Closed or none, nothing is under way: said dimly. An open run stands as the band's badge says it.
+      const settled = [shown.dir === '' && 'No swarm', shown.isClosed && 'Closed'].find(Boolean)
+      const standing = settled ? undefined : runStanding(shown, isDriven, checks || undefined)
       return (
         <Box flexDirection="row" columnGap="xs" alignItems="center">
           {HeaderArt && imageSlot($, e, { source: swarmEmblem(state, phase(slot('widget'), shown.dir, state, now)), alt: 'Swarm', width: 16, height: 16 })}
           <Text weight="semibold">Swarm Board</Text>
-          {standing && !standing.color && <Text dimColor>{standing.text}</Text>}
-          {standing?.color && <Text color={standing.color} weight="medium" tabular>{standing.text}</Text>}
-          {shown.dir !== '' && checks && <Text dimColor tabular>{checks}</Text>}
+          {settled && <Text dimColor>{settled}</Text>}
+          {standing && <Text color={standing.color} weight="medium" tabular>{capitalised(standing.text)}</Text>}
+          {shown.dir !== '' && checks && checks !== standing?.text && <Text dimColor tabular>{checks}</Text>}
           {shown.dir !== '' && !shown.isClosed && shown.attention.length > 0 && (
             <Text color="warning" weight="semibold" tabular>{attentionCount(shown.attention.length)}</Text>
           )}
@@ -8723,16 +8724,19 @@ export const register: Register = on => {
     // The run row's ends are read as the pane opens, so they are drawn as no control from the first look on.
     if (runEdge.dir !== shown.dir || runEdge.older === undefined || runEdge.newer === undefined) void learnEdges($, shown.dir)
     const current = await read($, tab)
+    if (tabPress?.name === current) {
+      // The first draw of the tab that was pressed: how long the press waited for it goes on the next render line.
+      notePressToDraw(now - await tabPress.at)
+      tabPress = undefined
+    }
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
-    // Desktop recreates non-interactive <Svg> <img> siblings on every Pane render: continuous=true advances
-    // hiveOffset to live wall-clock `now - clock.start` so recreated hive artwork resumes mid-animation.
     // The hive art is 44x22: a very narrow pane draws it at 1x, any other at 2x, never at a blurring fractional scale.
     const isCompactHive = columns < 36
     const hiveWidth = isCompactHive ? 44 : 88
     const hiveHeight = isCompactHive ? 22 : 44
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now, false, true)
+    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
@@ -8862,7 +8866,7 @@ export const register: Register = on => {
         // Asked before the tab changed, a lookup that failed says nothing on the tab shown now.
         if (navigation !== boardNavigation) return
         if (!older) {
-          $.ui.toast(`Post #${seq} could not be loaded.`)
+          $.ui.toast(TOASTS.postUnread(seq))
           return
         }
         if ((await shownSwarm($)).dir !== shown.dir) return
@@ -8978,7 +8982,7 @@ export const register: Register = on => {
                 const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
                 if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
                 const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout) : []
-                if (!posts.length) { $.ui.toast('Could not load earlier board posts.'); return }
+                if (!posts.length) { $.ui.toast(TOASTS.olderPostsUnread); return }
                 await update($, history, current => navigation === boardNavigation ? { dir: shown.dir, posts } : current)
                 await update($, expanded, current => navigation === boardNavigation ? 0 : current)
               } finally {
@@ -9059,7 +9063,7 @@ export const register: Register = on => {
               const posted = await boardCommand($, shown.dir, ['post', 'coordinator', '--no-ask'], `(from the user, in the pane)\n${text}`)
                 .catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
               if (posted.exitCode !== 0) {
-                $.ui.toast(`Swarm: ${clean(posted.stderr).trim() || 'the board\'s post command failed'}`)
+                $.ui.toast(TOASTS.postFailed(clean(posted.stderr).trim()))
                 return
               }
               const seq = /^posted #(\d+)/m.exec(posted.stdout)?.[1]
@@ -9189,7 +9193,6 @@ export const register: Register = on => {
                   borderStyle="round"
                   borderColor={kind?.color ?? 'subtle'}
                   borderDimColor
-                  hover={{ borderDimColor: false }}
                   paddingX="sm"
                   paddingY="xs"
                   minWidth={0}
@@ -9208,7 +9211,7 @@ export const register: Register = on => {
                         label={`@${post.agent}`}
                         onPress={async () => { if (!(await viewAgent($, memberOf(post.agent)))) await feedOf(post.agent) }}
                       >
-                        <Text weight="semibold" color={hueOf(post.agent)}>@{post.agent}</Text>
+                        <Text weight="semibold" color={nameInk(e.surface, hueOf(post.agent))}>@{post.agent}</Text>
                       </Button>
                       {post.to.length > 0 && (
                         <Text size="caption" dimColor>{`→ ${(isOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}`}</Text>
@@ -9298,7 +9301,7 @@ export const register: Register = on => {
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]
-      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'), ATTENTION_WAKE)
+      const ask = (text: string) => submitHeld($, text, () => $.ui.toast(TOASTS.requestUnsent), ATTENTION_WAKE)
       const seenKeys = new Map<string, number>()
       // The live run's report is read again on the next poll; a browsed run's only on Retry.
       const isAttentionIssue = Boolean(shown.attentionUnavailable || browsed?.boardUnavailable)
@@ -9343,7 +9346,6 @@ export const register: Register = on => {
               borderStyle="round"
               borderColor={itemTone ?? 'subtle'}
               borderDimColor
-              hover={{ borderDimColor: false }}
               paddingX="sm"
               paddingY="xs"
               minWidth={0}
@@ -9458,7 +9460,7 @@ export const register: Register = on => {
         </Box>
       ) : (
         <Box key={`talk-${index}`} flexDirection="column" gap="xs" minWidth={0}>
-          <Text size="caption" weight="semibold" color={hueOf(open.name)}>@{open.name}</Text>
+          <Text size="caption" weight="semibold" color={nameInk(e.surface, hueOf(open.name))}>@{open.name}</Text>
           <Box flexShrink={1} minWidth={0}>
             <Markdown text={formatMarkdown(row.text)} />
           </Box>
@@ -9477,7 +9479,6 @@ export const register: Register = on => {
             borderStyle="round"
             borderColor={hueOf(open.name)}
             borderDimColor
-            hover={{ borderDimColor: false }}
             paddingX="sm"
             paddingY="xs"
           >
@@ -9492,7 +9493,7 @@ export const register: Register = on => {
               )}
               <Box flexShrink={1} minWidth={0}>
                 <Text wrap="truncate-end">
-                  <Text weight="semibold" color={hueOf(open.name)}>@{open.name}</Text>
+                  <Text weight="semibold" color={nameInk(e.surface, hueOf(open.name))}>@{open.name}</Text>
                   <Text dimColor>{`  conversation${member ? ` · ${talkStatus}` : ''}`}</Text>
                 </Text>
               </Box>
@@ -9613,7 +9614,7 @@ export const register: Register = on => {
         const detailIcon = own?.icon ?? (isStateLine ? statusIcon(effectiveStatus) : detailIconOf(detail, member.status, isBroken))
         const identity = (
           <Text wrap="truncate-end">
-            <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
+            <Text weight="semibold" color={nameInk(e.surface, hue)} strikethrough={member.status === 'killed'}>@{member.name}</Text>
             {!stackIdentity && meta && <Text size="caption" dimColor>{`  ${meta}`}</Text>}
           </Text>
         )
@@ -9673,7 +9674,6 @@ export const register: Register = on => {
             borderStyle="round"
             borderColor={HeaderArt ? accent : hue}
             borderDimColor
-            hover={{ borderDimColor: false }}
             paddingX="sm"
             paddingY="xs"
             minWidth={0}
@@ -9707,9 +9707,11 @@ export const register: Register = on => {
                   </Text>
                 ))}
                 {handoverFile && (
+                  // The link keeps its width and its one line; the path beside it gives way and is cut at its end.
+                  // Left to share the row, the path squeezed the link's two words onto two lines (seen 2026-12-25).
                   <Box key="handover" flexDirection="row" columnGap="xs" alignItems="center" minWidth={0}>
-                    <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
-                    <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
+                    <Box flexShrink={0}><Link href={`file://${encodeURI(handoverFile)}`} label={`handover\u00a0${member.handover}`} /></Box>
+                    <Box flexShrink={1} minWidth={0}><Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text></Box>
                   </Box>
                 )}
                 {Array.from({ length: padCount }, (_, idx) => (
@@ -9934,7 +9936,7 @@ export const register: Register = on => {
       const timelineRatio = (index + 1) / shown.posts.length
       const timelineBarWidth = Math.max(120, Math.min(2400, Math.round((columns - 3) * 8.5)))
       const timelineOffset = phase(slot('timeline'), shown.dir, `${progressUnits(timelineRatio)}/${playing}/${isLiveVisible}/${timelineBarWidth}`, now)
-      const liveOffset = isLiveVisible ? phase(slot('live'), shown.dir, 'live', now, false, true) : 0
+      const liveOffset = isLiveVisible ? phase(slot('live'), shown.dir, 'live', now) : 0
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
           {GraphControls($, e, {
@@ -10027,14 +10029,15 @@ export const register: Register = on => {
     // A paused run's step in the Run row: what the board's `resume` would take, else the step disabled (its reason is
     // in the header line).
     const runResumes = {
-      resume: () => pillButton($, e, { key: 'run-pause', label: 'Resume run', variant: 'primary', onPress: () => control($, shown.dir, ['resume']) }),
-      raise: () => pillButton($, e, {
-        key: 'run-budget', label: '+500k & resume', variant: 'primary',
+      resume: (key = 'run-pause') => pillButton($, e, { key, label: 'Resume run', variant: 'primary', onPress: () => control($, shown.dir, ['resume']) }),
+      raise: (key = 'run-budget') => pillButton($, e, {
+        key, label: '+500k & resume', variant: 'primary',
         onPress: () => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
       }),
       none: () => disabledControl($, e, 'run-pause', 'Resume run'),
     } as const
-    const runResume = runResumes[PAUSED_ACTIONS[shown.pauseCause ?? 'other']]()
+    const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? 'other']
+    const runResume = runResumes[pausedAction]()
 
     const budgetRatio = shown.budget > 0 ? total / shown.budget : 0
     const budgetPercent = Math.round(budgetRatio * 100)
@@ -10045,7 +10048,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" minWidth={0}>
-        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, onOpenPost: openPost })}
+        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, pauseStep: pausedAction !== 'none' && runResumes[pausedAction]('needs-you-resume'), onOpenPost: openPost })}
         {RunHeader($, e, {
           shown, now, columns, isDriven, checks, budgetTone,
           // The host clamps no lines, so a title longer than two lines of its column is cut at a word.
@@ -10061,7 +10064,7 @@ export const register: Register = on => {
           ),
           hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
           budgetBar: shown.budget > 0 && wideBar($, e, {
-            source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth, total > 0 && !shown.isClosed),
+            source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth),
             alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,
           }),
           // The only word on why the Run row's resume is disabled, where the banner opens on something else.
@@ -10121,25 +10124,34 @@ export const register: Register = on => {
             const onTabPress = async () => {
               closeTalk($)
               if (name !== current) {
-                await stop($)
-                await stopLive($)
-                // A post opened from another tab belongs to that visit: it is not kept selected behind the next tab.
-                if ((await read($, inspected)) !== null) await update($, inspected, () => null)
-                if ((await read($, expanded)) !== 0) await update($, expanded, () => 0)
-                // A diff or an older page still loading from this visit is dropped too: it would open on a tab the
-                // user left. A page that loaded before stays.
+                noteRenderCause('press')
+                tabPress = { name, at: $.clock.now().catch(() => 0) }
+                // A diff or an older page still loading from this visit is dropped: it would open on a tab the user
+                // left. A page that loaded before stays.
                 diffAsked++
                 loadingDiffSeq = 0
                 boardNavigation++
-                if ((await read($, diff)).seq !== 0) await update($, diff, () => NO_DIFF)
-                await update($, tab, () => name)
+                // The tab first, and what the visit leaves behind beside it, not before it: asked one after another,
+                // the tab waited for up to a dozen answers from the app, each one a draw of the tab being left.
+                await Promise.all([
+                  update($, tab, () => name),
+                  stop($),
+                  stopLive($),
+                  // A post opened from another tab belongs to that visit: it is not kept selected behind the next tab.
+                  (async () => { if ((await read($, inspected)) !== null) await update($, inspected, () => null) })(),
+                  (async () => { if ((await read($, expanded)) !== 0) await update($, expanded, () => 0) })(),
+                  (async () => { if ((await read($, diff)).seq !== 0) await update($, diff, () => NO_DIFF) })(),
+                ])
               }
               void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined)
             }
-            return hasAlert && name !== current ? (
-              <Button key={`tab-${name}`} hotkey={String(tabIdx + 1)} variant="secondary" label={tabLabel} onPress={onTabPress}>
+            // One shape whether or not the tab is the open one, so opening it moves no tab. The open tab's pill is
+            // inverted: there the count keeps the pill's own ink, which a status colour would not be read on.
+            const countInk = hasUrgent ? 'error' : 'warning'
+            return hasAlert ? (
+              <Button key={`tab-${name}`} hotkey={String(tabIdx + 1)} variant={name === current ? 'primary' : 'secondary'} label={tabLabel} onPress={onTabPress}>
                 Attention
-                <Text size="caption" weight="semibold" color={hasUrgent ? 'error' : 'warning'} tabular>{` ${shown.attention.length}`}</Text>
+                <Text size="caption" weight="semibold" color={name === current ? undefined : countInk} tabular>{` ${shown.attention.length}`}</Text>
               </Button>
             ) : (
               <Button

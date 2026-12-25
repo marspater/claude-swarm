@@ -3,9 +3,10 @@ import type { EngineInterface } from 'claude-code'
 
 import type { CoordinatorStanding, MemberStatus } from '../types'
 import { MEMBER_BEE_PX, memberBee, terminalStatusGlyph } from './hive'
-import { memberAccents, progressBar, semanticIcon, statusDot, statusInk, successionMark, type HolderSpot, type SemanticIconKind } from './palette'
+import { easeInOutAt } from './motion'
+import { GROW_MS, SUCCESSION_MS, memberAccents, progressBar, semanticIcon, statusDot, statusInk, successionMark, type HolderSpot, type SemanticIconKind } from './palette'
 import { compact } from './text'
-import { imageSlot, slotFloors, type AnyRenderEvent, type HUES } from './view'
+import { imageSlot, nameInk, slotFloors, type AnyRenderEvent, type HUES } from './view'
 
 export type CoordinatorMode = 'session' | 'agent'
 export type { ReturnReason } from '../types'
@@ -21,13 +22,22 @@ export type LeadWait = keyof typeof WAIT_WORDS
  */
 export interface ContextRoom { readonly held?: number; readonly restartAt: number; readonly isLanding?: boolean }
 
-/** A value the pane saw change: what it was, and when. With no SINCE it is as it was first seen, and nothing moves. */
-export interface Seen<TValue> { readonly value: TValue; readonly from?: TValue; readonly since?: number }
+/** The change before the last one: what it started from, and how long it had run when the last one cut in. */
+export interface CutMove<TValue> { readonly from: TValue; readonly at: number }
+/**
+ * A value the pane saw change: what it was, and when. With no SINCE it is as it was first seen, and nothing moves. CUT
+ * is the change this one followed: a move still on its way then is carried on from where it stood, not from its end.
+ */
+export interface Seen<TValue> { readonly value: TValue; readonly from?: TValue; readonly since?: number; readonly cut?: CutMove<TValue> }
 
 /** VALUE as seen at NOW. A first sight is still: a change the pane did not see happen is never replayed. */
 export function seenChange<TValue>(was: Seen<TValue> | undefined, value: TValue, now: number): Seen<TValue> {
   if (!was) return { value }
-  return was.value === value ? was : { value, from: was.value, since: now }
+  if (was.value === value) return was
+  // shortcut: a third change inside one move is carried on as if the second had started at its own FROM; upgrade if
+  // changes ever arrive faster than a move lasts.
+  const cut = was.since === undefined || was.from === undefined ? undefined : { from: was.from, at: Math.max(0, now - was.since) }
+  return { value, from: was.value, since: now, cut }
 }
 
 const sinceOf = (seen: Seen<unknown> | undefined, now: number): number | undefined =>
@@ -271,7 +281,7 @@ function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts
   const caption = isRich ? 'caption' : undefined
   const identity = (
     <Text wrap="truncate-end">
-      <Text weight="semibold" color={hue}>{parts.title}</Text>
+      <Text weight="semibold" color={nameInk(e.surface, hue)}>{parts.title}</Text>
       {!isStacked && <Text size="caption" dimColor>{`  ${parts.meta}`}</Text>}
     </Text>
   )
@@ -304,7 +314,6 @@ function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts
       borderStyle="round"
       borderColor={isRich ? accent : hue}
       borderDimColor
-      hover={{ borderDimColor: false }}
       paddingX="sm"
       paddingY="xs"
       minWidth={0}
@@ -358,6 +367,15 @@ export function LeaderCard($: EngineInterface, e: AnyRenderEvent, props: LeaderC
   })
 }
 
+const filled = (room: ContextRoom, held: number | undefined): number => Math.max(0, Math.min(1, meterRatio({ ...room, held })))
+/** The share of the bar that stood filled when HELD changed: where the move before had got to, or its end once it was over. */
+function shownRatio(room: ContextRoom, held: number | undefined, cut: CutMove<number | undefined> | undefined): number {
+  const end = filled(room, held)
+  if (!cut || cut.at >= GROW_MS) return end
+  const start = filled(room, cut.from)
+  return start + (end - start) * easeInOutAt(cut.at / GROW_MS)
+}
+
 /** The coordinator's context against the figure it restarts at: a bar and its words, or the words alone in a terminal. */
 export function ContextMeter($: EngineInterface, e: AnyRenderEvent, props: Pick<CoordinatorCardProps, 'room' | 'columns' | 'now' | 'held'>): Drawing {
   const { Box, Text } = $.ui.resolve(e)
@@ -368,7 +386,7 @@ export function ContextMeter($: EngineInterface, e: AnyRenderEvent, props: Pick<
   const percent = `${Math.round(ratio * PERCENT)}%`
   const width = meterWidth(columns)
   // A context first known, or known no more, has no ratio to grow from: the bar is drawn where it stands.
-  const growth = held?.from === undefined ? undefined : { from: meterRatio({ ...room, held: held.from }), elapsed: sinceOf(held, now) }
+  const growth = held?.from === undefined ? undefined : { from: shownRatio(room, held.from, held.cut), elapsed: sinceOf(held, now) }
   return (
     <Box key="context-meter" flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
       {room.held !== undefined && imageSlot($, e, {
@@ -384,6 +402,16 @@ export function ContextMeter($: EngineInterface, e: AnyRenderEvent, props: Pick<
 
 // The halves of a succession, by the state each is drawn in: once the new coordinator takes a step the plain dot is back.
 const SUCCESSION_HALF = { changing: 'leaving', succeeding: 'arriving' } as const
+/**
+ * How far into its half the mark is. A half that cut the other one short starts where that one stood: the two are one
+ * move run backwards, on an easing that reads the same from both ends, so the time left of the one is the time into the other.
+ */
+function markElapsed(kind: Seen<CoordinatorState['kind']> | undefined, now: number): number | undefined {
+  const elapsed = sinceOf(kind, now)
+  const cut = kind?.cut
+  const isTurned = cut !== undefined && cut.at < SUCCESSION_MS && kind?.from !== undefined && kind.from in SUCCESSION_HALF && kind.from !== kind.value
+  return elapsed === undefined || !isTurned ? elapsed : elapsed + SUCCESSION_MS - cut.at
+}
 // A coordinator that is not there holds no context: these cards have no meter.
 const WITHOUT_CONTEXT: ReadonlySet<CoordinatorState['kind']> = new Set(['unstarted', 'changing', 'returned'])
 
@@ -398,7 +426,7 @@ export function CoordinatorCard($: EngineInterface, e: AnyRenderEvent, props: Co
     role: COORDINATOR_ROLE,
     row: coordinatorRow(phase, props.stage),
     hue: props.hue, hasRun: PHASE_VIEWS[phase].holder === 'coordinator',
-    mark: isSucceeded ? successionMark(SUCCESSION_HALF[kind], sinceOf(props.kind, props.now)) : undefined,
+    mark: isSucceeded ? successionMark(SUCCESSION_HALF[kind], markElapsed(props.kind, props.now)) : undefined,
     meter: props.stage === 'closed' || WITHOUT_CONTEXT.has(kind) ? undefined : ContextMeter($, e, props),
     actions: props.actions,
   })

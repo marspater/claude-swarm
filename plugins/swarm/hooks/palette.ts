@@ -1,4 +1,4 @@
-import { easeInOut, easeOut, loopDelay, seededPhase } from './motion'
+import { STATUS_LOOP_MS, easeInOut, easeOut, loopDelay, seededPhase } from './motion'
 import type { Swarm } from '../types'
 
 // The card border and its SVG use the same accent in both themes. The host's theme tokens are resolved outside the SVG.
@@ -34,6 +34,13 @@ export const beehivePalette = {
     lightP3: 'color(display-p3 .5696 .3976 .1553)',
     dark: '#f0b74f',
     darkP3: 'color(display-p3 .9068 .7265 .3816)',
+  },
+  honeyBurnt: {
+    // A bar's warning fill: between the honey and the failed red in hue, 3.9:1 on waxTrack light and 5.2:1 dark.
+    light: '#b84a12',
+    lightP3: 'color(display-p3 .67 .3173 .1458)',
+    dark: '#fa8f45',
+    darkP3: 'color(display-p3 .9237 .5814 .3325)',
   },
   honeySpark: {
     light: '#f5cc66',
@@ -235,14 +242,18 @@ export function sectionHex(tone: StatusToken): string {
 
 // 12x12 regular pointy-top hexagonal cell geometry centered at (6, 6).
 const DOT_HEX_FILL = 'M6 2L9.46 4V8L6 10L2.54 8V4Z'
+// A filled cell reads larger than an outline: 9.5 tall here sits level with the outlined cells' 10.5.
+const DOT_HEX_CORE = 'M6 1.25L10.11 3.63V8.38L6 10.75L1.89 8.38V3.63Z'
 const DOT_HEX_OUTER = 'M6 1.5L9.9 3.75V8.25L6 10.5L2.1 8.25V3.75Z'
 
 /** 12x12 hexagonal cell status dot with distinct per-status glyphs, zero-clipping pulse rings, and reduced-motion opt-out. */
 export function statusDot(status: string, elapsed = 0, seed = ''): string {
   const key = statusKey(status)
   const color = `var(--status-${key})`
-  const phaseOf = (duration: number) => (seed ? seededPhase(seed, 'status-dot', duration) : 0)
-  const delayOf = (duration: number) => loopDelay(elapsed, duration, phaseOf(duration))
+  const loop = (state: keyof typeof STATUS_LOOP_MS, easing: string): string => {
+    const duration = STATUS_LOOP_MS[state]
+    return `${duration}ms ${easing} ${loopDelay(elapsed, duration, seed ? seededPhase(seed, 'status-dot', duration) : 0)} infinite`
+  }
 
   let extraCss = ''
   let animCss = ''
@@ -253,20 +264,20 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
     extraCss = '.pulse{opacity:0}'
     animTarget = '.pulse,.core-dot'
     animCss =
-      `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse 2.6s ${easeOut} ${delayOf(2600)} infinite}` +
-      `.core-dot{transform-box:fill-box;transform-origin:center;animation:sw-core 2.6s ${easeInOut} ${delayOf(2600)} infinite}` +
+      `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse ${loop('working', easeOut)}}` +
+      `.core-dot{transform-box:fill-box;transform-origin:center;animation:sw-core ${loop('working', easeInOut)}}` +
       '@keyframes sw-pulse{0%{transform:scale(.96);opacity:0}18%{opacity:.52}82%,100%{transform:scale(1.34);opacity:0}}' +
       '@keyframes sw-core{0%,100%{transform:scale(1)}45%{transform:scale(1.06)}}'
     glyph =
       `<path class="pulse" d="${DOT_HEX_FILL}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
-      `<path class="core-dot" d="${DOT_HEX_FILL}" fill="${color}"/>` +
+      `<path class="core-dot" d="${DOT_HEX_CORE}" fill="${color}"/>` +
       '<circle cx="5.1" cy="4.8" r=".7" fill="#fff" opacity=".44"/>'
   } else if (status === 'coordinating') {
     extraCss = '.aura{opacity:0}'
     animTarget = '.aura,.coord-core'
     animCss =
-      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura 3.2s ${easeOut} ${delayOf(3200)} infinite}` +
-      `.coord-core{transform-box:fill-box;transform-origin:center;animation:sw-ccore 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura ${loop('coordinating', easeOut)}}` +
+      `.coord-core{transform-box:fill-box;transform-origin:center;animation:sw-ccore ${loop('coordinating', easeInOut)}}` +
       '@keyframes sw-aura{0%{transform:scale(.95);opacity:0}20%{opacity:.52}82%,100%{transform:scale(1.18);opacity:0}}' +
       '@keyframes sw-ccore{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}'
     glyph =
@@ -277,7 +288,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'waiting') {
     animTarget = '.breathe'
     animCss =
-      `.breathe{transform-box:fill-box;transform-origin:center;animation:sw-wait 3.6s ${easeInOut} ${delayOf(3600)} infinite}` +
+      `.breathe{transform-box:fill-box;transform-origin:center;animation:sw-wait ${loop('waiting', easeInOut)}}` +
       '@keyframes sw-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.76);opacity:.52}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
@@ -285,7 +296,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'paused') {
     animTarget = '.pause-bar'
     animCss =
-      `.pause-bar{animation:sw-pause 4.2s ${easeInOut} ${delayOf(4200)} infinite}` +
+      `.pause-bar{animation:sw-pause ${loop('paused', easeInOut)}}` +
       '@keyframes sw-pause{0%,100%{opacity:1}50%{opacity:.55}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round"/>` +
@@ -294,30 +305,22 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'not started') {
     animTarget = '.queued'
     animCss =
-      `.queued{animation:sw-queue 4.4s ${easeInOut} ${delayOf(4400)} infinite}` +
+      `.queued{animation:sw-queue ${loop('not started', easeInOut)}}` +
       '@keyframes sw-queue{0%,100%{opacity:.85}50%{opacity:.5}}'
     glyph = `<path class="queued" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"/>`
   } else if (status === 'closed') {
     extraCss = themeVars([['cap', beehivePalette.honeyCore]])
-    animTarget = '.cap'
-    animCss =
-      `.cap{animation:sw-cap 5.4s ${easeInOut} ${delayOf(5400)} infinite}` +
-      '@keyframes sw-cap{0%,100%{fill-opacity:.14}50%{fill-opacity:.24}}'
     glyph =
-      `<path class="cap" d="${DOT_HEX_OUTER}" fill="var(--cap)" fill-opacity=".14" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
+      `<path d="${DOT_HEX_OUTER}" fill="var(--cap)" fill-opacity=".14" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
       `<circle cx="6" cy="6" r="1.3" fill="${color}"/>`
   } else if (status === 'killed') {
-    animTarget = '.retired'
-    animCss =
-      `.retired{animation:sw-retire 4.8s ${easeInOut} ${delayOf(4800)} infinite}` +
-      '@keyframes sw-retire{0%,100%{opacity:1}50%{opacity:.68}}'
     glyph =
-      `<path class="retired" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.45" stroke-linejoin="round"/>` +
+      `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.45" stroke-linejoin="round"/>` +
       `<path d="M3.6 8.4L8.4 3.6" fill="none" stroke="${color}" stroke-width="1.45" stroke-linecap="round"/>`
   } else if (status === 'stopped') {
     animTarget = '.halt'
     animCss =
-      `.halt{animation:sw-halt 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      `.halt{animation:sw-halt ${loop('stopped', easeInOut)}}` +
       '@keyframes sw-halt{0%,100%{opacity:1}50%{opacity:.52}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round"/>` +
@@ -325,7 +328,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'failed') {
     animTarget = '.alert'
     animCss =
-      `.alert{animation:sw-alert 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      `.alert{animation:sw-alert ${loop('failed', easeInOut)}}` +
       '@keyframes sw-alert{0%,100%{opacity:.08}50%{opacity:.2}}'
     glyph =
       `<path class="alert" d="${DOT_HEX_OUTER}" fill="${color}" opacity=".14"/>` +
@@ -333,7 +336,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'unreachable') {
     animTarget = '.sig'
     animCss =
-      `.sig{animation:sw-sig 2.8s ${easeInOut} ${delayOf(2800)} infinite}` +
+      `.sig{animation:sw-sig ${loop('unreachable', easeInOut)}}` +
       '@keyframes sw-sig{0%,100%{opacity:1}50%{opacity:.28}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.35" stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"/>` +
@@ -412,6 +415,8 @@ export function swarmEmblem(state: EmblemState, elapsed = 0): string {
   const hexTop = 'M10 4.4L12.8 6V9.2L10 10.8L7.2 9.2V6Z'
   const hexLeft = 'M7.2 9.2L10 10.8V14L7.2 15.6L4.4 14V10.8Z'
   const hexRight = 'M12.8 9.2L15.6 10.8V14L12.8 15.6L10 14V10.8Z'
+  // The top cell filled out to its outline's edge, for a mark cut out of it: two 1.5 px bars at 16 px do not fit inside the outline.
+  const solidTop = 'M10 3.65L13.42 5.63V9.58L10 11.55L6.58 9.58V5.63Z'
   // Outer breathing ring (R=7.8, max scale 1.12 => peak radius 8.74 + 0.55 stroke = 9.29 < 10.0, zero edge clipping).
   const hexPulse = 'M10 2.2L16.75 6.1V13.9L10 17.8L3.25 13.9V6.1Z'
 
@@ -432,20 +437,21 @@ export function swarmEmblem(state: EmblemState, elapsed = 0): string {
         '@media(prefers-reduced-motion:reduce){.ring,.c-hi{animation:none}.ring{opacity:0}}'
       : '')
 
+  const top = `<path class="c-hi" d="${hexTop}"/>`
   const ring = `<path class="ring" d="${hexPulse}" vector-effect="non-scaling-stroke"/>`
   const badgeByState: Record<EmblemState, string> = {
-    attention: `${ring}<rect class="dot" x="9.4" y="5.5" width="1.2" height="2.2" rx=".55"/><circle class="dot" cx="10" cy="8.95" r=".65"/>`,
-    working: `${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
-    coordinating: `${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
-    paused: '<rect x="8.3" y="6.2" width="1.15" height="2.8" rx=".45" class="dot"/><rect x="10.55" y="6.2" width="1.15" height="2.8" rx=".45" class="dot"/>',
-    closed: '<path d="M10 6.2L11.2 6.9V8.3L10 9L8.8 8.3V6.9Z" fill="none" stroke="var(--cell-stroke)" stroke-width="1" stroke-linejoin="round"/>',
-    idle: '',
+    attention: `${ring}<path class="dot" fill-rule="evenodd" d="${solidTop}M8.9 4.9H11.1L10.75 7.1H9.25ZM9.1 8.4a.9 .9 0 1 0 1.8 0a.9 .9 0 1 0-1.8 0z"/>`,
+    working: `${top}${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
+    coordinating: `${top}${ring}<path class="dot" d="M10 5.9L11.7 7.6L10 9.3L8.3 7.6Z"/>`,
+    paused: `<path class="dot" fill-rule="evenodd" d="${solidTop}M7.45 5.8h1.9v2.5h-1.9zM10.65 5.8h1.9v2.5h-1.9z"/>`,
+    closed: `${top}<path d="M10 6.2L11.2 6.9V8.3L10 9L8.8 8.3V6.9Z" fill="none" stroke="var(--cell-stroke)" stroke-width="1" stroke-linejoin="round"/>`,
+    idle: top,
   }
   const badge = badgeByState[state]
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><style>${style}</style>` +
-    `<path class="c" d="${hexLeft}"/><path class="c" d="${hexRight}"/><path class="c-hi" d="${hexTop}"/>${badge}</svg>`
+    `<path class="c" d="${hexLeft}"/><path class="c" d="${hexRight}"/>${badge}</svg>`
   )
 }
 
@@ -456,8 +462,6 @@ export const progressUnits = (ratio: number): number =>
 
 const MAX_NOTCHES = 200
 const MAX_BAR_WIDTH = 100_000
-// One breath of a bar's used part, in and out.
-const BREATH_MS = 4200
 /** How long a bar takes to go from the ratio it showed to the one it shows. */
 export const GROW_MS = 700
 /** The ratio a bar showed before, and how long ago it changed. */
@@ -477,8 +481,8 @@ function playOnce(target: string, name: string, ms: number, elapsed: number | un
 }
 /**
  * Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion
- * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades. GROWTH takes
- * the used part from the ratio it had to RATIO once, then rests.
+ * opt-out shimmer. GROWTH slides
+ * the used part, comb and all, from the ratio it had to RATIO once, then rests: nothing in it is stretched.
  */
 export function progressBar(
   ratio: number,
@@ -486,25 +490,31 @@ export function progressBar(
   animate = false,
   elapsed = 0,
   width = 200,
-  breathe = false,
+  // shortcut: an inert place that keeps GROWTH the seventh argument, drop it with `lead.tsx`'s `false` when this signature next changes
+  _breathe = false,
   growth?: BarGrowth,
 ): string {
   // Bounded, so `clamped * w * 10` stays finite and the drawing a size a surface can hold.
   const w = Number.isFinite(width) && width > 0 ? Math.min(MAX_BAR_WIDTH, Math.max(24, Math.round(width))) : 200
   const clamped = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0
   const fillW = Math.round(clamped * w * 10) / 10
-  const glowing = animate && fillW > 12
-  const breathing = breathe && fillW > 0
-  const shineW = Math.round(Math.max(18, Math.min(54, fillW * 0.45)))
   const grownFrom = growth ? Math.max(0, Math.min(1, growth.from)) : clamped
-  const growCss = fillW > 0 && grownFrom !== clamped
-    ? playOnce('.grow', 'sw-grow', GROW_MS, growth?.elapsed, `transform:scaleX(${(grownFrom / clamped).toFixed(3)})`)
+  const fromW = Math.round(grownFrom * w * 10) / 10
+  // A bar emptied has no used part to slide: for the length of the move the one it had is drawn, and slides out.
+  const isEmptying = !fillW && fromW > 0
+  const drawW = isEmptying ? fromW : fillW
+  const growCss = fromW !== fillW
+    ? playOnce('.grow', 'sw-grow', GROW_MS, growth?.elapsed, `transform:translateX(${Math.round((fromW - drawW) * 10) / 10}px)`)
     : ''
-
+  // A used part that slides back is longer on the left than the track for as long as it moves.
+  const lead = growCss && fromW > drawW ? Math.round((fromW - drawW) * 10) / 10 : 0
+  const shownW = growCss ? drawW : fillW
+  const glowing = animate && fillW > 12
+  const shineW = Math.round(Math.max(18, Math.min(54, fillW * 0.45)))
   const fillToken: Record<BarTone, PaletteToken> = {
     accent: beehivePalette.honeyDeep,
     success: statusTokens.working,
-    warning: statusTokens.waiting,
+    warning: beehivePalette.honeyBurnt,
     error: statusTokens.failed,
   }
 
@@ -519,17 +529,14 @@ export function progressBar(
         `@keyframes sw-shim{0%{transform:translateX(-${shineW}px);opacity:0}18%{opacity:.62}54%{opacity:.46}70%,100%{transform:translateX(${fillW}px);opacity:0}}` +
         '@media(prefers-reduced-motion:reduce){.shimmer{animation:none;opacity:0}}'
       : '') +
-    (breathing
-      ? `.breath{opacity:0;animation:sw-breath ${BREATH_MS}ms ${easeInOut} ${loopDelay(elapsed, BREATH_MS)} infinite}` +
-        '@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}' +
-        '@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}'
-      : '') +
+    // The emptied part rests out of the track, so with no motion wanted the bar is simply empty.
+    (growCss && isEmptying ? `.grow{transform:translateX(-${drawW}px)}` : '') +
     growCss
 
   const defs =
     `<defs><clipPath id="bt"><rect x="0" y="0" width="${w}" height="6" rx="3"/></clipPath>` +
-    (fillW > 0
-      ? `<clipPath id="bf"><rect x="0" y="0" width="${fillW}" height="6" rx="3"/></clipPath>`
+    (shownW > 0
+      ? `<clipPath id="bf"><rect x="${-lead}" y="0" width="${shownW + lead}" height="6" rx="3"/></clipPath>`
       : '') +
     (glowing
       ? '<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#fff" stop-opacity="0"/><stop offset="28%" stop-color="#fff" stop-opacity=".22"/><stop offset="52%" stop-color="#fff" stop-opacity=".62"/><stop offset="76%" stop-color="#fff" stop-opacity=".2"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/></linearGradient>'
@@ -537,26 +544,25 @@ export function progressBar(
     '</defs>'
 
   let notches = ''
-  if (fillW >= 8) {
+  if (shownW >= 8) {
     const segs: string[] = []
-    // Every 10 units, spread wider past MAX_NOTCHES: an exported helper may be handed any width.
-    const step = Math.max(10, Math.ceil(fillW / MAX_NOTCHES))
-    for (let x = 8; x < fillW; x += step) segs.push(`M${x} 0L${x - 3} 6`)
+    // Every 10 units, spread wider past MAX_NOTCHES: an exported helper may be handed any width. A part that slides
+    // back carries its comb on to the left by whole steps, so the comb stands where the settled drawing has it.
+    const step = Math.max(10, Math.ceil(shownW / MAX_NOTCHES))
+    for (let x = 8 - Math.ceil(lead / step) * step; x < shownW; x += step) segs.push(`M${x} 0L${x - 3} 6`)
     if (segs.length > 0) {
       notches = `<path d="${segs.join('')}" fill="none" stroke="#fff" stroke-width="1.15" opacity=".2"/>`
     }
   }
 
-  const sheen = fillW > 2 ? `<rect x="0" y="1" width="${fillW}" height="1" fill="#fff" opacity=".18"/>` : ''
+  const sheen = shownW > 2 ? `<rect x="${-lead}" y="1" width="${shownW + lead}" height="1" fill="#fff" opacity=".18"/>` : ''
   const shimmer = glowing
     ? `<rect class="shimmer" x="0" y="0" width="${shineW}" height="6" fill="url(#sg)"/>`
     : ''
 
-  // Under the notches and the sheen, so the comb stays crisp while the honey beneath it glows.
-  const breath = breathing ? `<rect class="breath" x="0" y="0" width="${fillW}" height="6" fill="#fff"/>` : ''
-  const fillOverlay = `${breath}${sheen}${notches}${shimmer}`
+  const fillOverlay = `${sheen}${notches}${shimmer}`
   const clippedOverlay = fillOverlay ? `<g clip-path="url(#bf)">${fillOverlay}</g>` : ''
-  const fill = fillW > 0 ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
+  const fill = shownW > 0 ? `<rect x="${-lead}" y="0" width="${shownW + lead}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
   const fillGroup = growCss ? `<g class="grow">${fill}</g>` : fill
 
   return (
@@ -566,11 +572,11 @@ export function progressBar(
   )
 }
 
-// The switch's own tones: honey when it is on, and grey, never white, when it is off.
+// The switch's own tones: honey when it is on, and grey, never white, when it is off. Each track is 3:1 on the page, the off knob 3:1 on its track.
 const switchTokens = {
   on: { light: '#996314', lightP3: 'color(display-p3 .5695 .3976 .1553)', dark: '#b98527', darkP3: 'color(display-p3 .6948 .5300 .2314)' },
-  off: { light: '#8f8b86', lightP3: 'color(display-p3 .5580 .5456 .5276)', dark: '#4a4a4a', darkP3: 'color(display-p3 .2902 .2902 .2902)' },
-  knobOff: { light: '#ffffff', lightP3: 'color(display-p3 1 1 1)', dark: '#bdbdbd', darkP3: 'color(display-p3 .7412 .7412 .7412)' },
+  off: { light: '#8f8b86', lightP3: 'color(display-p3 .5580 .5456 .5276)', dark: '#6e6e6e', darkP3: 'color(display-p3 .4314 .4314 .4314)' },
+  knobOff: { light: '#ffffff', lightP3: 'color(display-p3 1 1 1)', dark: '#cccccc', darkP3: 'color(display-p3 .8 .8 .8)' },
 } as const satisfies Record<string, PaletteToken>
 export const SWITCH_PX = { width: 24, height: 14 } as const
 

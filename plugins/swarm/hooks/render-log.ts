@@ -13,6 +13,8 @@ export type RenderTally = {
   readonly causes: Partial<Record<RenderCause, number>>
   /** The site that asked for the last draw counted, when one asked under a name. */
   readonly why?: InvalidateSite
+  /** The longest a tab's press waited for the tab's first draw, in ms, when a tab was pressed. */
+  readonly pressMs?: number
 }
 // The host surface an invalidate needs: `$.ui.invalidate` and nothing else.
 type Rerenderable = { readonly ui: { invalidate(event: 'ui.render'): void } }
@@ -20,8 +22,13 @@ type Rerenderable = { readonly ui: { invalidate(event: 'ui.render'): void } }
 const SECOND_MS = 1000
 let cause: RenderCause = 'other'
 let why: InvalidateSite | undefined
-let bucket: { renders: number; causes: Partial<Record<RenderCause, number>>; why?: InvalidateSite; since: number } =
+let bucket: { renders: number; causes: Partial<Record<RenderCause, number>>; why?: InvalidateSite; pressMs?: number; since: number } =
   { renders: 0, causes: {}, since: 0 }
+
+/** A pressed tab drawn MS after its press: the next render line carries the longest such wait of its second. */
+export function notePressToDraw(ms: number): void {
+  if (Number.isFinite(ms)) bucket.pressMs = Math.max(bucket.pressMs ?? 0, Math.max(0, Math.round(ms)))
+}
 
 /** The cause of the draws that follow: a poll that found something, a press, a clock tick. */
 export function noteRenderCause(next: RenderCause): void {
@@ -45,7 +52,7 @@ export function countRender(now: number): RenderTally | undefined {
   }
   if (bucket.since === 0) bucket.since = now
   if (now - bucket.since < SECOND_MS) return undefined
-  const done: RenderTally = { renders: bucket.renders, causes: bucket.causes, ...(bucket.why ? { why: bucket.why } : {}) }
+  const done: RenderTally = { renders: bucket.renders, causes: bucket.causes, ...(bucket.why ? { why: bucket.why } : {}), ...(bucket.pressMs === undefined ? {} : { pressMs: bucket.pressMs }) }
   bucket = { renders: 0, causes: {}, since: now }
   return done
 }

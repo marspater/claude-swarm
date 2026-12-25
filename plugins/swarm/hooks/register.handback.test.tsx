@@ -1595,14 +1595,19 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
   await ui.redraw(PANE.props)
   expect(await ui.find({ type: 'Text', text: /Post 1 of 2/ })).toBeDefined()
 
-  // Bug 10: liveIndicator advances continuously on wall-clock redraws, and paused/closed runs keep 2.6s loop on latest post
+  // The live mark and the hive keep their source across a redraw: the app keeps an image whose source is unchanged
+  // and loads a new one for any other, so a source that moved with the clock was a new image at every draw.
+  // Paused and closed runs keep the 2.6s loop on the latest post.
   await ui.press({ key: 'replay-live' })
-  const liveSvg1 = String((await ui.findAll({ type: 'Svg' })).find(s => s.props.alt === 'Live activity')?.props.source)
+  const sourceOf = async (alt: RegExp): Promise<string> => String((await ui.findAll({ type: 'Svg' })).find(s => alt.test(String(s.props.alt)))?.props.source)
+  const liveSvg1 = await sourceOf(/^Live activity$/)
+  const hiveSvg1 = await sourceOf(/^Swarm hive/)
   expect(liveSvg1).toContain('animation:breath 2.4s')
+  expect(hiveSvg1).toContain('<svg')
   await clock.advance(350)
   await ui.redraw(PANE.props)
-  const liveSvg2 = String((await ui.findAll({ type: 'Svg' })).find(s => s.props.alt === 'Live activity')?.props.source)
-  expect(liveSvg2).not.toBe(liveSvg1)
+  expect(await sourceOf(/^Live activity$/)).toBe(liveSvg1)
+  expect(await sourceOf(/^Swarm hive/)).toBe(hiveSvg1)
 
   rosterState = { ...rosterState, paused: 'holding' }
   await clock.advance(2000)
@@ -2455,7 +2460,7 @@ test('the Members tab renders a coordinator and 12 visible working members withi
   expect(bees.map(bee => bee.props.alt).sort()).toEqual(['Bee for coordinator', ...workers.map(name => `Bee for ${name}`)].sort())
   let totalBytes = 0
   for (const bee of bees) {
-    expect(bee.props).toMatchObject({ width: 51, height: 34 })
+    expect(bee.props).toMatchObject({ width: 48, height: 32 })
     expect(typeof bee.props.source).toBe('string')
     const source = bee.props.source as string
     totalBytes += new TextEncoder().encode(source).length
@@ -3578,6 +3583,7 @@ test('a notice the host drops is asked for again once the pause is over, with no
   await clock.advance(2000)
   await clock.advance(12_000)
   expect(['dropped', notices().length]).toEqual(['dropped', 1])
+  expect(seen.toasts).toContain('Swarm: could not notify the coordinator. Check the board for pending work.')
   // Nothing new is posted: only the mark the drop restores can carry the same posts again, and not at once.
   for (let i = 0; i < 5; i++) await clock.advance(5000)
   expect(['paused', notices().length]).toEqual(['paused', 1])

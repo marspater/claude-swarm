@@ -209,7 +209,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         expect(art?.props).toMatchObject({ flexShrink: 0 })
         if (surface === 'desktop') expect(art?.props).toMatchObject({ paddingRight: 'xs' })
         expect(art?.children?.[0]?.type).toBe('Svg')
-        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 51, height: 34 })
+        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 48, height: 32 })
         const beeSource = art?.children?.[0]?.props.source
         expect(typeof beeSource).toBe('string')
         expect(beeSource as string).toContain(`class="bee-body" fill="${card.props.borderColor}"`)
@@ -227,7 +227,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         await ui.redraw({ ...PANE.props, bodyColumns })
         const bees = (await ui.findAll({ type: 'Svg' })).filter(svg => String(svg.props.alt).startsWith('Bee for '))
         expect(bees).toHaveLength(cards.length)
-        expect(bees.every(bee => bee.props.width === 51 && bee.props.height === 34)).toBe(true)
+        expect(bees.every(bee => bee.props.width === 48 && bee.props.height === 32)).toBe(true)
         expect((await parserBee())?.props.source).toBe(wideBee?.props.source)
         expect(await ui.find({ key: 'feed-parser' })).toBeDefined()
       }
@@ -625,6 +625,29 @@ test('the Swarm board and kill commands register as immediate, and the board com
   expect(actions).toEqual(['open:swarm', 'open:swarm'])
   expect(result.text).toBeUndefined()
   expect(result.context).toBeUndefined()
+})
+
+// Seen in a run on 0.10.0: a pressed tab took long to show. The press asked the app up to a dozen things one after
+// another, each a draw of the tab being left, and changed the tab last.
+test('a pressed tab is changed first, and what the visit left behind is cleared beside it', async ($, on) => {
+  demoPane(on, () => BOARD, () => ROSTER)
+  on('agent.list', () => ({ value: [] as never }))
+  const sets: string[] = []
+  on('state.set', (_, e, next) => { sets.push(String(e.key)); return next(e) })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-graph' })
+  await ui.press({ key: 'replay-first' })
+  await ui.press({ key: 'replay-play' })
+  sets.length = 0
+  await ui.press({ key: 'tab-members' })
+  // The replay left playing is stopped by the same press, after the tab is asked for.
+  expect(sets[0]).toBe('tab')
+  expect(sets).toContain('isPlaying')
+  expect(await ui.find({ key: 'tab-members' })).toMatchObject({ props: { variant: 'primary' } })
+  await ui.unmount()
 })
 
 // A session started in a subfolder finds the project's `.swarm` under its root, as the restore after /clear does.
@@ -1140,6 +1163,22 @@ test('attention items open their post, members say what they wait for, and a spe
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // the tab carries the count, and each item names what happened
+  // The tab is one shape closed and open, so opening it moves no tab: the same words at the same size and weight.
+  // The count's status ink is dropped on the open tab's inverted pill, where it would not be read.
+  const tabShape = async (): Promise<unknown> => {
+    const button = await ui.find({ key: 'tab-attention' })
+    const [word, count] = (button?.children ?? []) as { text?: string; props?: { size?: string; weight?: string; color?: string } }[]
+    return { variant: button?.props.variant, word, text: count?.text, size: count?.props?.size, weight: count?.props?.weight, isInked: count?.props?.color !== undefined }
+  }
+  const closedTab = await tabShape()
+  expect(closedTab).toMatchObject({ variant: 'secondary', word: 'Attention', size: 'caption', weight: 'semibold', isInked: true })
+  await ui.press({ key: 'tab-attention' })
+  expect(await tabShape()).toEqual({ ...(closedTab as object), variant: 'primary', isInked: false })
+  // A name is in the default ink in the app, where four of the eight hues are one blue: the hexagon carries the hue.
+  await ui.press({ key: 'tab-members' })
+  const names = await ui.findAll({ type: 'Text', text: /^@[a-z0-9-]+$/ })
+  expect(names.length).toBeGreaterThan(1)
+  expect(names.filter(name => name.props.color !== undefined)).toEqual([])
   await ui.press({ key: 'tab-attention' })
   expect(await ui.find({ type: 'Text', text: /UNANSWERED/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /could not be woken/ })).toBeDefined()
@@ -1459,7 +1498,7 @@ test('starting a registered member binds the run, however the board commands wer
   })
   expect(await reply.find({ type: 'Text', text: /Parser is checking date\.ts/ })).toBeDefined()
   expect(await reply.find({ type: 'Text', text: /Current run title/ })).toBeUndefined()
-  expect(await reply.find({ type: 'Text', text: 'Live multi-agent board & graph' })).toBeDefined()
+  expect(await reply.find({ type: 'Text', text: /^\d+ members · 0 posts$/ })).toBeDefined()
   expect(await oneRow(reply, 'swarm-reply-card', 'swarm-board-from-reply')).toEqual([undefined, undefined, 'Box', 0, true])
   await reply.press({ key: 'swarm-board-from-reply' })
   expect(opened).toEqual(['swarm', 'swarm', 'swarm', 'swarm'])
@@ -2012,7 +2051,7 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   await ui.press({ key: 'talk-back' })
   said = { deny: 'agent a1 has ended and the session saved no transcript for it.' }
   await ui.press({ key: 'view-parser' })
-  expect(seen.toasts).toEqual(['@parser: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
+  expect(seen.toasts).toEqual(['Swarm: could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
   expect(await ui.find({ type: 'Markdown', text: /date\.ts is ready/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /^Clear filter \(3 of 3\)$/ })).toBeDefined()
   await ui.unmount()
@@ -2834,7 +2873,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   refusal = 'the run is paused for another reason (user), which a budget raise does not lift'
   await clock.advance(2000)
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: The budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
+  expect(seen.toasts.at(-1)).toBe('Swarm: the budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
   expect(state.paused).toBe('token budget of 501000 spent')
   refusal = ''
   await ui.press({ key: 'attention-retry-ignored-parser-2' })
@@ -2911,7 +2950,7 @@ test('an Attention request that is not taken names no turn, and takes no other w
   const { seen, held, clock, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
   seen.isDropped = true
   await ask()
-  expect(seen.toasts).toEqual(['Swarm could not send that request to the coordinator.'])
+  expect(seen.toasts).toEqual(['Swarm: could not send that request to the coordinator.'])
   expect(await wakeOf('t1')).toEqual(['t1', 'user', ''])
   // a second press that fails leaves the first one's turn its name
   seen.isDropped = false
