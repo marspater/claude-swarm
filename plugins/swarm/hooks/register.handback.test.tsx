@@ -1041,7 +1041,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
     title: 'Sweep', policy: EVERY_WAKE,
     members: {
       coordinator: { role: 'coordinator', last_read_seq: 1 },
-      scout: { ...specialist, id: 'scout-1' },
+      scout: { ...specialist, id: 'scout-1', sliced: ['/project/audit.md'] },
       racer: { ...specialist, id: 'racer-1' },
       ver: { role: 'verifier', id: 'ver-1', last_read_seq: 1 },
       builder: { role: 'worker', id: 'builder-1', paths: 'src', isolated: '0', last_read_seq: 1 },
@@ -1049,7 +1049,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
   }
   // 125,000 bytes are 62.5k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
   const sizes: Record<string, number | undefined> = {
-    '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/long.log': 90_000_000,
+    '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/audit.md': 125_000, '/project/long.log': 90_000_000,
     '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
   }
   const { answer, board } = owning(on, {
@@ -1057,7 +1057,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
     roster: () => JSON.stringify(state),
     read: path => path === '/project/long.log' ? `${'x'.repeat(39)}\n`.repeat(4 * 1024 * 1024 / 40) : path === '/project/a.ts' ? `${'x'.repeat(124)}\n`.repeat(1000) : undefined,
   })
-  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], mtimeMs: 1 } as never } : { deny: 'unavailable' })
+  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], realPath: e.path, mtimeMs: 1 } as never } : { deny: 'unavailable' })
   on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder'))
   let held = 0
@@ -1084,6 +1084,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
 
   const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
     { name: 'the third of a batch crosses the stop: each counts as the 45k one Read returns at most', holds: 100_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
+    { name: 'a read refused for the slice of it in the brief takes no room from the next', holds: 120_000, calls: [['audit.md'], ['a.ts']], expected: [expect.stringContaining('your brief names the file'), undefined] },
     { name: 'the next step\'s usage takes the place of the sum', holds: 100_000, calls: [['a.ts'], ['b.ts']], expected: [undefined, undefined] },
     { name: 'a huge file whole counts as the page the host returns of it', holds: 30_000, calls: [['long.log']], expected: [undefined] },
     { name: 'a huge file whole near the stop', holds: 180_000, calls: [['long.log']], expected: [refused] },

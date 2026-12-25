@@ -13671,6 +13671,15 @@ class MemberReading(unittest.TestCase):
         self.assertIn(path, last_post(d, to=["probe-2"])["text"])
         self.assertEqual(saved(d)["members"]["probe-2"]["sliced"], [document])
 
+    def test_a_key_after_a_blank_line_in_a_list_item_takes_the_whole_item(self):
+        text = "- Task\n\n  B7: keep the data\n\n  B8: test it\n- Next\n\nIntro\n\n    B9 stands alone"
+        lines = text.split("\n")
+        for key, expected in (("B7", lines[:5]), ("B8", lines[:5]), ("B9", lines[9:])):
+            with self.subTest(key=key):
+                self.assertEqual([lines[at] for at in extract(text, [key])], expected)
+        nested = "- One\n  - Two\n\n    B7 here\n  - Three"
+        self.assertEqual(extract(nested, ["B7"]), [1, 2, 3])
+
     def _brief(self, d, name):
         run(d, "post", "coordinator", "--no-ask", "--brief=" + name, stdin="@%s BRIEF part %d" % (name, len(board_posts(d))))
         return last_post(d)["text"].partition("\n")[2]

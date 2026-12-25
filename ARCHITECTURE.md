@@ -153,7 +153,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `close` | user | who closes the run |
 | `handover` | on | write a handover record on replacement |
 | `auto_handover` | on | the engine replaces members by itself |
-| `context_cap` | unset | a context limit for non-verifiers in place of a writer's default, or `off` for none, on the user's word |
+| `context_cap` | unset | a writer's context limit in place of the default, or `off` for none; it can only lower a read-only member's, and `off` leaves that one its 200k. On the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |

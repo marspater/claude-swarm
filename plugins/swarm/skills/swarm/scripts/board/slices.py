@@ -42,6 +42,24 @@ def headings(lines: "list[str]") -> "dict[int, int]":
     return found
 
 
+def indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def item_over(lines: "list[str]", heads: "dict[int, int]", start: int) -> int:
+    """The line that opens the list item the paragraph at START continues after a blank line, or START: the nearest line
+    above that is indented less, when it is an item."""
+    margin = indent(lines[start])
+    for at in range(start - 1, -1, -1):
+        if not margin or at in heads:
+            break
+        if lines[at].strip() and indent(lines[at]) < margin:
+            if ITEM.match(lines[at]):
+                return at
+            margin = indent(lines[at])
+    return start
+
+
 def block(lines: "list[str]", heads: "dict[int, int]", at: int) -> "tuple[int, int]":
     """[start, end) of what line AT belongs to: a heading's whole section, a table row, a list item with what is indented
     under it, or a paragraph."""
@@ -52,13 +70,15 @@ def block(lines: "list[str]", heads: "dict[int, int]", at: int) -> "tuple[int, i
     start = at
     while start and lines[start - 1].strip() and start - 1 not in heads and not ITEM.match(lines[start]):
         start -= 1
+    if not ITEM.match(lines[start]):
+        start = item_over(lines, heads, start)
     item = ITEM.match(lines[start])
     end = at + 1
     while end < len(lines) and end not in heads:
         line = lines[end]
         if item:  # its own indented lines, and a blank one only between them
-            deeper = len(line) - len(line.lstrip()) > len(item[1])
-            follows = end + 1 < len(lines) and len(lines[end + 1]) - len(lines[end + 1].lstrip()) > len(item[1])
+            deeper = indent(line) > len(item[1])
+            follows = end + 1 < len(lines) and indent(lines[end + 1]) > len(item[1])
             if not (deeper if line.strip() else follows):
                 break
         elif not line.strip() or ITEM.match(line):

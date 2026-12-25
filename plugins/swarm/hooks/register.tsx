@@ -7101,14 +7101,15 @@ export const register: Register = on => {
       const stopped = await refusal($, memberId, reporting)
       if (stopped) return { deny: stopped }
       const bashCommand = e.tool === 'Bash' ? String(e.command ?? '') : undefined
+      // Before the ceiling, which counts a read it lets through against the step's others: one refused here brings nothing.
+      const whole = memberId !== undefined && e.tool === 'Read' && ownedRoster ? wholeOutputRead(e, ownedRoster.dir) ?? await slicedRead($, e, memberOfAgent(memberId)?.[1].sliced) : undefined
+      if (whole) return { deny: whole }
       // The fallback lets a Read through, so an error here refuses it; any other tool's is the fallback's to answer.
       const ceiling = memberId === undefined ? undefined : await contextCeiling($, memberId, e, bashCommand).catch((error: unknown) => {
         if (e.tool !== 'Read') throw error
         return READ_UNCHECKED
       })
       if (ceiling) return { deny: ceiling }
-      const whole = memberId !== undefined && e.tool === 'Read' && ownedRoster ? wholeOutputRead(e, ownedRoster.dir) ?? await slicedRead($, e, memberOfAgent(memberId)?.[1].sliced) : undefined
-      if (whole) return { deny: whole }
       const lookup = actsAsCoordinator(e)
         ? await coordinatorRead($, e.tool, String((e as { file_path?: unknown; path?: unknown }).file_path ?? (e as { path?: unknown }).path ?? ''))
         : {}

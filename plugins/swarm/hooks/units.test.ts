@@ -3751,6 +3751,18 @@ test('bashWriteTargets: a literal name that may not hold, or not here, stays unr
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
 })
 
+test('bashWriteTargets: a value the line may split on its own IFS is spelled only in double quotes', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    'O=/tmp/T; IFS=/; rm $O', 'IFS=/; O=/tmp/T; rm -rf $O/src', 'IFS=/\nO=/tmp/T; rm ${O}', 'O=/tmp/T; read IFS < f; rm $O', 'O=/tmp/T; export IFS=/; rm $O',
+    'O=/tmp/T; eval "IFS=/"; rm $O', 'O=/tmp/T; IFS=, read IFS; rm $O', 'O=/tmp/T; IFS=/ eval "x"; rm $O', 'f=$TMPDIR/src; IFS=/; rm $f', 'IFS=/; rm $TMPDIR/src',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+  for (const [command, target] of [
+    ['O=/tmp/T; IFS=/; rm "$O/a"', '/tmp/T/a'], ['O=/tmp/T; while IFS= read -r l; do echo "$l"; done > $O/a', '/tmp/T/a'], ['IFS=/; rm "$TMPDIR/a"', '/tmp/T/a'],
+    ["O=/tmp/T; IFS=$'\\t' read -r a b < f; echo x > $O/a", '/tmp/T/a'],
+  ] as const) expect([command, read(command).targets, read(command).unreadable]).toEqual([command, [target], false])
+})
+
 test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {
   const run = '/Users/x/project/.swarm/r'
   const script = '/p/skills/swarm/scripts/board.py'
