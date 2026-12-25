@@ -1472,7 +1472,7 @@ for (const isClosed of [false, true]) test(`forensic: once this conversation dri
   const runOf: Record<string, string> = { 'alice-1': OWNED, 'zed-1': OWNED, 'quiet-1': OWNED, 'alice-b': NEXT }
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? runOf[e.argv[5] ?? ''] ?? '' : board(e)))
   on('agent.list', () => ({ value: [
-    ...['alice-1', 'zed-1', 'quiet-1', 'alice-b', 'helper-1'].map(id => ({ id, description: `@${id.split('-')[0]}`, type: 'swarm:worker', status: 'running' })),
+    ...['alice-1', 'zed-1', 'quiet-1', 'alice-b', 'helper-1'].map(id => ({ id, description: `@${id.split('-')[0]}`, type: id === 'helper-1' ? 'general-purpose' : 'swarm:worker', status: 'running' })),
   ] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -1989,6 +1989,7 @@ test('a board command is held to a time by what it does, and one that outlives i
   const limits = new Map<string, number | undefined>()
   // How long the board takes over each action: the host ends a command that is still running at its limit.
   const takes: Record<string, number> = { 'agent-run': 6000 }
+  let lookup: { exitCode: number; stdout: string } | undefined
   const HOST_MS = 30_000
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'Guard swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } } }) })
@@ -1997,9 +1998,11 @@ test('a board command is held to a time by what it does, and one that outlives i
     if (!e.argv[1]?.endsWith('/board.py')) return answer('')
     limits.set(action, e.init?.timeoutMs)
     if ((takes[action] ?? 0) > (e.init?.timeoutMs ?? HOST_MS)) throw new Error(`timed out: ${action}`)
+    if (action === 'agent-run' && lookup) return { value: { ...lookup, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     return answer(action === 'attention' ? JSON.stringify({ items: [], members: {} }) : action === 'agent-run' ? OWNED : board(e))
   })
-  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' },
+    { id: 'helper-1', description: 'a helper', type: 'general-purpose', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
   await drives($)
@@ -2012,6 +2015,16 @@ test('a board command is held to a time by what it does, and one that outlives i
   expect(await report()).toContain('The board tool failed')
   // The guard asks which run an agent belongs to: no answer in time is no leave to run the command.
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
+  // Nor is an answer that names no run, whether the lookup failed or knows none. An agent of no Swarm type is a stranger to it.
+  takes['agent-run'] = 0
+  for (const exitCode of [1, 0]) {
+    lookup = { exitCode, stdout: '' }
+    for (const call of [{ tool: 'Bash', command: 'touch src/alice/a.ts' }, { tool: 'Edit', file_path: '/project/src/alice/a.ts', old_string: 'a', new_string: 'b' }]) {
+      expect([exitCode, call.tool, (await asked($, { ...call, agentId: 'ghost-1' })).deny]).toEqual([exitCode, call.tool, expect.stringContaining("could not read the run's roster")])
+      expect([exitCode, call.tool, (await asked($, { ...call, agentId: 'helper-1' })).deny]).toEqual([exitCode, call.tool, undefined])
+    }
+  }
+  lookup = undefined
   // `attention` reads every source file while a pass stands, so it keeps the host's own limit, as the writes do.
   expect(limits.get('agent-run')).toBe(5000)
   expect(limits.get('ready')).toBe(60_000)

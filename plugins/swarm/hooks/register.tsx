@@ -7305,6 +7305,9 @@ export const register: Register = on => {
               // A roster read just now may have retired it.
               const stoppedNow = stoppedMember(memberId, reporting)
               if (stoppedNow) return { deny: stoppedNow }
+              // Nor is a Swarm agent the lookup names no run for a stranger: a failed lookup, and one that two open runs
+              // answer to, read the same.
+              if (!guarded && !placed && await looksLikeMember($, memberId)) return { deny: ROSTER_UNREAD }
               // The owned roster naming this agent settles its run: a lookup that fails, by throwing or by an
               // error exit, must not let a known member past the guard.
               const memberDir = guarded ? activeDir : agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed)
