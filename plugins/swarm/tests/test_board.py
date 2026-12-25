@@ -14769,6 +14769,19 @@ class RunLedger(unittest.TestCase):
         self.assertTrue(saved(d)["closed"])
         self.assertIn("the run is closed, but ledger.jsonl holds no line for it", err)
 
+    def test_a_run_closed_again_keeps_its_one_line_and_gets_one_it_never_had(self):
+        d = self._open("r", "close=coordinator")
+        os.mkdir(self.path)
+        run(d, "close")
+        os.rmdir(self.path)
+        run(d, "close")  # the first could not write it
+        self.assertEqual([line["run"] for line in self._lines()], [os.path.basename(d)])
+        with open(self.path, "rb") as f:
+            first = f.read()
+        run(d, "close")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), first)
+
     def test_a_ledger_that_is_a_link_is_not_followed(self):
         d = self._open("r", "close=coordinator")
         target = os.path.join(self.project, "notes.txt")
