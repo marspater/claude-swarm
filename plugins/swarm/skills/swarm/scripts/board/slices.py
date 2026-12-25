@@ -175,9 +175,17 @@ MAP_BYTES = 1_000_000  # a longer file is data or generated, and is not read to 
 MAP_GIT_S = 5          # the board's lock is held meanwhile
 
 
+def inside(project: str, name: str) -> "str | None":
+    """The real path of NAME, taken from PROJECT, or None where `..` or a link leads it out of the project."""
+    root, path = os.path.realpath(project), os.path.realpath(os.path.join(project, name))
+    return path if os.path.commonpath([root, path]) == root else None
+
+
 def files_under(project: str, claim: str) -> "list[str]":
     """The files the claimed path CLAIM covers, as paths from PROJECT: a folder's as git lists them from inside it, so a
-    repository nested in the project lists its own. None for a folder outside any repository."""
+    repository nested in the project lists its own. None for a folder outside any repository, or outside the project."""
+    if inside(project, claim) is None:
+        return []
     if not os.path.isdir(os.path.join(project, claim)):
         return [claim]
     listed = git(os.path.join(project, claim), "ls-files", "-z", "--cached", "--others", "--exclude-standard",
@@ -208,7 +216,8 @@ def file_map(project: str, claimed: "list[str]") -> str:
         return ""
     counts = {}
     for name in sorted((name for name in sizes if sizes[name] <= MAP_BYTES), key=lambda name: (-sizes[name], name)):
-        count = line_count(os.path.join(project, name))
+        path = inside(project, name)
+        count = line_count(path) if path else None
         if count is not None:
             counts[name] = count
         if len(counts) == MAP_FILES:
