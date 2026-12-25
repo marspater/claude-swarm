@@ -212,10 +212,10 @@ export function contextStop(kind: string, policy?: Partial<Policy>): number | un
 }
 /** How long a prompt cache stays warm unread, in seconds (board/budget.py CACHE_TTL_SECONDS). */
 const CACHE_TTL_SECONDS = 300
-/** Whether MEMBER's last charged step is further back than its cache lasts at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake. */
-export function coldWake(member: { readonly last_step_at?: unknown }, now: number): boolean {
+/** Whether MEMBER's last charged step is further back than its cache lasts (TTL) at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake, which knows the short cache alone. */
+export function coldWake(member: { readonly last_step_at?: unknown }, now: number, ttl = CACHE_TTL_SECONDS): boolean {
   const last = member.last_step_at
-  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > CACHE_TTL_SECONDS
+  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > ttl
 }
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 

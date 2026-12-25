@@ -210,6 +210,9 @@ for s in replace_member hand_over handover_due at_rest predecessor_work foreign_
   grep -rq --include="*.py" "def $s(" skills/swarm/scripts/board/ || echo "missing: $s"
 done
 [ "$(grep -cF '$.agent.spawn(' hooks/register.tsx)" = 2 ] || echo "a hook starts an agent other than a coordinator's successor or an auto_spawn worker"
+for s in succeed launchWorker; do
+  [ "$(sed -n "/^async function $s(/,/^}/p" hooks/register.tsx | grep -cF '$.agent.spawn(')" = 1 ] || echo "not one start in: $s"
+done
 python3 -B tests/check.py --all
 ```
 

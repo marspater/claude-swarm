@@ -57,6 +57,17 @@ test('auto_spawn on: the hooks start the worker once, record it, and wake nobody
   expect(led.stopped).toEqual([])
 })
 
+test('auto_spawn on: a worker given another effort since the board\'s report is left to the coordinator', async ($, on) => {
+  let led!: Led
+  const asked = starts(on, () => led)
+  led = await owedRun($, on, { auto_spawn: 'on' })
+  led.state.members.ui!.effort = 'high'
+  await poll(led)
+  expect(asked).toEqual([])
+  expect(outcomes(led)).toEqual([{ member: 'ui', started: false, why: expect.stringContaining('on high effort') }])
+  expect(spawnWakes(led)).toBe(1)
+})
+
 // The same expectation for both, so a run with the key off does what one made before the key did. The item says `hooks`
 // all the same: the policy alone must hold the start back.
 for (const [name, policy] of [['off', { auto_spawn: 'off' }], ['not in the roster', {}]] as const) {

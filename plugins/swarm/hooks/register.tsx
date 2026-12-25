@@ -5,7 +5,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
@@ -1317,6 +1317,8 @@ async function startWorker($: EngineInterface, dir: string, title: string, name:
   const id = `auto:${key}`
   // As the coordinator's own call with no `isolation`: the board records the shared checkout.
   spawnIsolations.set(id, undefined)
+  // Nor can it name an effort, so one the roster was given since the board's report refuses the start.
+  spawnEfforts.set(id, undefined)
   let answer: AgentSpawnResult
   try {
     const parentAgentId = holderOf(ownedRoster)
@@ -1329,6 +1331,7 @@ async function startWorker($: EngineInterface, dir: string, title: string, name:
     answer = { deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }
   } finally {
     spawnIsolations.delete(id)
+    spawnEfforts.delete(id)
   }
   if (epoch !== generation || isEnding) return
   // No agent and no reason: `memberSpawn` stopped one the run changed under, or the board did not record.
@@ -5460,15 +5463,8 @@ const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
 /** Whether each member's requests go without an advisor, as its first one settled it or a later one dropped it. */
 const advisorSpared = new Map<string, boolean>()
-const ADVISOR_SPARED = 'advisor-spared'
-const SPARED_KEPT = 200
-/** Keeps what `advisorSpared` settled for the agent KEY names past a reload of these hooks, which empties the map: a
- *  conversation under way must not get another set of tools because its member's size was changed meanwhile. */
-function keepSpared($: EngineInterface, key: string, isSpared: boolean): void {
-  void $.store.get(ADVISOR_SPARED).then(existing => $.store.set(ADVISOR_SPARED, Object.fromEntries(Object.entries({
-    ...(existing && typeof existing === 'object' ? existing as Record<string, boolean> : {}), [key]: isSpared,
-  }).slice(-SPARED_KEPT)))).catch(() => undefined)
-}
+// The host takes `$.store` only as the calls themselves, never as a value.
+const sparedStore = ($: EngineInterface): Parameters<typeof keepSpared>[0] => ({ get: key => $.store.get(key), set: (key, value) => $.store.set(key, value) })
 /** The members with an answered call whose tokens the board has not taken yet: the next charge is that call's, and counts. */
 const advisorAnswered = new Set<string>()
 /** The members told once to call the advisor alone, `owed` until a tool result carries it. */
@@ -7602,7 +7598,7 @@ export const register: Register = on => {
     })
     if (id !== undefined && rules && advisorSpared.get(id) !== rules.isSpared) {
       advisorSpared.set(id, rules.isSpared)
-      keepSpared($, sparedKey, rules.isSpared)
+      void keepSpared(sparedStore($), sparedKey, rules.isSpared)
     }
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
@@ -7615,7 +7611,7 @@ export const register: Register = on => {
       }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, () => {
         if (!id) return
         advisorSpared.set(id, true)
-        keepSpared($, sparedKey, true)
+        void keepSpared(sparedStore($), sparedKey, true)
       }))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 

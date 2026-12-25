@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { ADVISOR_HELD, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { ADVISOR_HELD, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { COORDINATOR_TYPE } from './lease'
 import { LATEST } from './models'
 
@@ -177,8 +177,27 @@ test('a large cold conversation loses an advisor nothing in it holds on to, and 
   expect(carried(offering([{ role: 'assistant', content: [{ type: 'thinking' }] }]), asked({ isSpared: true })).advisor).toBeUndefined()
   for (const [why, rules] of [
     ['at the size', asked({ member: COLD, held: ADVISOR_HELD })], ['warm', asked({ member: { ...COLD, last_step_at: 9_900 }, held: 200_000 })],
-    ['cached for an hour', asked({ member: COLD, held: 200_000, hasLongCache: true })], ['never stepped', asked({ held: 200_000 })],
+    ['cached for an hour', asked({ member: { ...COLD, last_step_at: 10_000 - 3600 }, held: 200_000, hasLongCache: true })], ['never stepped', asked({ held: 200_000 })],
   ] as const) expect([why, carried(offering(), rules).advisor?.max_uses]).toEqual([why, 1])
+  // the hour is over too
+  const past = asked({ member: { ...COLD, last_step_at: 10_000 - 3601 }, held: 200_000, hasLongCache: true })
+  expect(carried(offering(), past)).toMatchObject({ isDropped: true, advisor: undefined })
+})
+
+test('two members settled at once are both kept, and a store that fails holds up no later one', async () => {
+  let saved: unknown
+  let isFailing = false
+  const store = {
+    get: async () => { await Promise.resolve(); if (isFailing) throw new Error('no store'); return saved },
+    set: async (_: string, value: unknown) => { await Promise.resolve(); saved = value },
+  }
+  await Promise.all([keepSpared(store, 'run\na', true), keepSpared(store, 'run\nb', false)])
+  expect(saved).toEqual({ 'run\na': true, 'run\nb': false })
+  isFailing = true
+  await keepSpared(store, 'run\nc', true)
+  isFailing = false
+  await keepSpared(store, 'run\nd', true)
+  expect(saved).toEqual({ 'run\na': true, 'run\nb': false, 'run\nd': true })
 })
 
 test('an advisor the conversation still refers to is never dropped from it', () => {
