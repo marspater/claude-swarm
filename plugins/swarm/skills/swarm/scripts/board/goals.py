@@ -218,7 +218,7 @@ class Board:
         policy = policy_of(state)
         if policy["each_verifier"] == "on":  # then nobody's pass speaks for another
             own = verify.own_passes(self.members, posts, candidate, policy)
-            self.passed_goals = {(name, goal) for name, goal in self.passed_goals if name in own}
+            self.passed_goals = {(name, goal) for name, goals in own.items() for goal in goals} if is_given else set()
             holds = holds and not verify.owed_passes(self.members, posts, candidate, policy)
         self.is_accepted = bool(candidate.get("accepted"))
         # What an accepted candidate held that was replaced before its commit was made: in the project only with this one.

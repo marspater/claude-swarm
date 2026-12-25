@@ -4,7 +4,7 @@
 
 `VERIFY prepare shared --check 'npm test'` (or `isolated`) with every build, test and warning check the run needs, each as a flag: a check left as prose to the verifier after `test` misses the recorded pass. Across components add one command that exercises the combined workflow. A designer-only run takes `--no-checks`.
 
-- `--check=<class>:<command>`, class `compile`, `unit`, `integration` or `hygiene` (bare `--check` is `integration`). The class changes nothing about how it runs: it is the cause a failure is routed with. Checks run in order, and a rerun of a failure no change explains runs only the ones that failed.
+- `--check=<class>:<command>`, class `compile`, `unit`, `integration` or `hygiene` (bare `--check` is `integration`). The class changes nothing about how it runs: it is the cause a failure is routed with. Checks run in order, and a rerun of a failure no change explains runs only the ones that failed, and before them each that wrote in `$SWARM_VERIFY_OUTPUT_DIR`.
 - `--quick-check '<cmd>'`: a check that takes seconds (formatter, linter, type check), class `compile`. It runs first in every candidate, and `--when-ready` runs it once now, on the starting commit.
 - `--when-ready`: nothing is prepared now. The `READY` that completes the team prepares the candidate and posts its test command to the verifier in your name, again after each rework. Answer only what is yours when it cannot be prepared (an `--allow`, a changed plan); a refusal wakes the workers it names. An attention `dispatch` item means another action held the checkout: `BOARD dispatch`.
 - `--members <a,b>`: a partial candidate, tested and `VERIFIED` like any other, never the run's pass: `accept` refuses it, and it replaces a passed one.
