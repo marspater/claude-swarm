@@ -123,7 +123,7 @@ function goalCard($: EngineInterface, e: AnyRenderEvent, goal: Goal, props: Goal
     </Box>
   )
   return (
-    <Box key={`goal-${goal.id}`} flexDirection="column" gap="xs" borderStyle="round" borderColor="subtle" borderDimColor hover={{ borderDimColor: false }} paddingX="sm" paddingY="xs" minWidth={0}>
+    <Box key={`goal-${goal.id}`} flexDirection="column" gap="xs" borderStyle="round" borderColor="subtle" borderDimColor hover={hasMore ? { borderDimColor: false } : undefined} paddingX="sm" paddingY="xs" minWidth={0}>
       {hasMore
         ? <Button key={`goal-open-${goal.id}`} plain label={`${goal.label}: ${view.word}, ${isOpen ? 'open' : 'closed'}`} onPress={() => props.onToggle(goal.id)}>{face}</Button>
         : face}

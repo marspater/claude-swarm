@@ -304,7 +304,6 @@ function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts
       borderStyle="round"
       borderColor={isRich ? accent : hue}
       borderDimColor
-      hover={{ borderDimColor: false }}
       paddingX="sm"
       paddingY="xs"
       minWidth={0}

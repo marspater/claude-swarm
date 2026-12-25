@@ -13,7 +13,7 @@ import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem, toggleSwitch } from './palette'
 import { shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
@@ -1623,18 +1623,11 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
   expect(swarmEmblem('working', 200)).toContain('emb-ring')
   expect(swarmEmblem('working', 200)).toContain('prefers-reduced-motion:reduce')
   expect(swarmEmblem('closed')).not.toContain('emb-ring')
-  expect(swarmEmblem('paused')).toContain('<rect ')
 
   // Progress bar clamps ratios safely, uses explicit viewBox, and animates shimmer only when requested and wide enough
   expect(progressBar(0, 'accent', true)).not.toContain('shimmer')
-  // The breathing glow lies on the used part alone: clipped to the fill, absent from an empty bar and unless asked for.
-  const breathing = progressBar(0.4, 'accent', false, 0, 200, true)
-  expect(breathing).toContain('<g clip-path="url(#bf)"><rect class="breath" x="0" y="0" width="80" height="6"')
-  expect(breathing).toContain('@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}')
-  expect(breathing).toContain('@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}')
-  expect(breathing).not.toContain('shimmer')
-  expect(progressBar(0, 'accent', false, 0, 200, true)).not.toContain('breath')
-  expect(progressBar(0.4, 'accent', true, 0, 200)).not.toContain('breath')
+  // One loop a bar: the shimmer of a run that spends, and nothing under it.
+  expect(progressBar(0.4, 'accent', true, 0, 200, true).match(/ infinite/g)).toHaveLength(1)
   expect(progressBar(-5, 'accent')).toContain('viewBox="0 0 200 6" width="200" height="6"')
   expect(progressBar(NaN, 'warning')).not.toContain('NaN')
   expect(progressBar(0.65, 'success', true, 120)).toContain('class="shimmer"')
@@ -2668,6 +2661,79 @@ test('palette icons, emblem, divider and progress bar stay optically aligned and
   const bar = progressBar(0.5, 'accent', true, 0, 120)
   expect(bar).toContain('y="1"')
   expect(bar).toContain('height="1"')
+})
+
+// The contrast of two colours, each its red, green and blue from 0 to 1 (WCAG 2).
+type Rgb = readonly [number, number, number]
+const rgbOf = (hex: string): Rgb => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255) as unknown as Rgb
+const luminanceOf = (colour: Rgb): number => {
+  const [r, g, b] = colour.map(one => one <= 0.04045 ? one / 12.92 : ((one + 0.055) / 1.055) ** 2.4) as unknown as Rgb
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+const contrastOf = (one: Rgb, other: Rgb): number => {
+  const [dark = 0, light = 0] = [luminanceOf(one), luminanceOf(other)].sort((a, b) => a - b)
+  return (light + 0.05) / (dark + 0.05)
+}
+// The desktop app's own grounds, the ones a mark stands out from least: the lightest dark one and the darkest light one.
+const WORST_DARK = rgbOf('#1f1f1f')
+const WORST_LIGHT = rgbOf('#f9f9f9')
+
+test('a switch that is off and a line of the graph\'s history are 3:1 on the page, in sRGB and in P3', () => {
+  const off = toggleSwitch(false)
+  const [, track = '', knob = ''] = /svg\[data-mode=dark\]\{--track:(#\w{6});--knob:(#\w{6})\}/.exec(off) ?? []
+  expect(contrastOf(rgbOf(track), WORST_DARK)).toBeGreaterThanOrEqual(3)
+  expect(contrastOf(rgbOf(knob), rgbOf(track))).toBeGreaterThanOrEqual(3)
+  // A grey has one figure in both spaces.
+  const [, trackP3 = '', knobP3 = ''] = /svg\[data-mode=dark\]\{--track:color\(display-p3 (\S+) [^)]*\);--knob:color\(display-p3 (\S+) /.exec(off) ?? []
+  for (const [p3, hex] of [[trackP3, track], [knobP3, knob]] as const) expect(Math.abs(Number(p3) - rgbOf(hex)[0])).toBeLessThan(0.001)
+
+  const graph = drawGraph({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members: [] }, 0, new Set(), false, true, false, 0, false, Infinity).svg!
+  const alpha = Number(/\.history-edge\{opacity:([\d.]+)/.exec(graph)?.[1])
+  const edge = rgbOf(/svg\{--edge:(#\w{6})/.exec(graph)?.[1] ?? '')
+  const shown = edge.map((one, at) => one * alpha + WORST_LIGHT[at]! * (1 - alpha)) as unknown as Rgb
+  expect(contrastOf(shown, WORST_LIGHT)).toBeGreaterThanOrEqual(3)
+  // The key's sample lines are the drawing's own.
+  expect(graph.match(new RegExp(`<g opacity="${String(alpha).slice(1)}"><path class="edge`, 'g'))).toHaveLength(2)
+})
+
+test('the sleeping hive keeps its sleep marks under reduced motion, at rest at their peak', () => {
+  const [, reduced = ''] = /@media\(prefers-reduced-motion:reduce\)\{(.*?\})\}/.exec(hiveArt('sleep', 0)) ?? []
+  expect(reduced).toContain('.sleep-mark,.bee{animation:none!important}')
+  expect(reduced).toContain('.sleep-mark{opacity:var(--peak)}')
+})
+
+test('the emblem\'s marks are 1.5 px wide at 16 px, and working and coordinating differ by shape', () => {
+  // The drawing is 20 units across, so 16 px gives a unit .8 of one.
+  const px = (units: number): number => units * 16 / 20
+  const bars = [...swarmEmblem('paused').matchAll(/M([\d.]+) 5\.8h([\d.]+)v[\d.]+h-\2z/g)].map(match => [Number(match[1]), Number(match[2])] as const)
+  expect(bars).toHaveLength(2)
+  for (const [, width] of bars) expect(px(width)).toBeGreaterThanOrEqual(1.5)
+  expect(px(bars[1]![0] - bars[0]![0] - bars[0]![1])).toBeGreaterThanOrEqual(1)
+  const [, left, right, foot] = /M([\d.]+) 4\.9H([\d.]+)L[\d.]+ 7\.1H([\d.]+)Z/.exec(swarmEmblem('attention'))?.map(Number) ?? []
+  // The mark narrows to its foot: its mean width is what is read.
+  expect(px((right! - left! + 2 * (10 - foot!)) / 2)).toBeGreaterThanOrEqual(1.45)
+  // Both are cut out of a filled cell, so no outline is drawn over them.
+  for (const state of ['paused', 'attention'] as const) expect(swarmEmblem(state)).not.toContain('<path class="c-hi"')
+  const markOf = (state: 'working' | 'coordinating'): string => /<(?:circle|path) class="dot"[^>]*>/.exec(swarmEmblem(state))?.[0] ?? ''
+  expect(markOf('working')).toStartWith('<circle')
+  expect(markOf('coordinating')).toStartWith('<path')
+})
+
+test('the working dot stands as tall as the outlined ones beside it, and its ring stays inside the box', () => {
+  const tallOf = (path: string): number => {
+    const ys = [...path.matchAll(/[ V]([\d.]+)(?=[LVZ])/g)].map(match => Number(match[1]))
+    return Math.max(...ys) - Math.min(...ys)
+  }
+  const working = statusDot('working')
+  const core = tallOf(/class="core-dot" d="([^"]+)"/.exec(working)?.[1] ?? '')
+  const [, outline = '', stroke] = /<path d="([^"]+)" fill="none" stroke="[^"]+" stroke-width="([\d.]+)"/.exec(statusDot('waiting')) ?? []
+  // A filled cell reads larger than an outline of its size: within a tenth of it, and never over it, even at its widest.
+  const sibling = tallOf(outline) + Number(stroke)
+  expect(core / sibling).toBeGreaterThanOrEqual(0.9)
+  expect(core * 1.06).toBeLessThanOrEqual(sibling)
+  const [, ring = '', ringStroke] = /class="pulse" d="([^"]+)"[^>]* stroke-width="([\d.]+)"/.exec(working) ?? []
+  const peak = Number(/100%\{transform:scale\(([\d.]+)\)/.exec(working)?.[1])
+  expect(tallOf(ring) * peak + Number(ringStroke)).toBeLessThanOrEqual(12)
 })
 
 test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill and unobstructed props across every mood', () => {
@@ -3925,8 +3991,8 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
   expect(read('(cd sub && make) > /tmp/log; rm /project/src/o.ts')).toEqual({ targets: ['/tmp/log', '/project/src/o.ts'], unreadable: false })
 })
 
-test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
-  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
+test('unified visual polish: member bees at their art\'s own size, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
+  expect(memberBee('#628fd2', 'working')).toContain(`viewBox="0 0 ${MEMBER_BEE_PX.width} ${MEMBER_BEE_PX.height}"`)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
   expect(detailIconOf('Last report: READY (#13)', 'closed', false)).toBe('ready')

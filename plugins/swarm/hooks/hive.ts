@@ -189,7 +189,7 @@ function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: s
       `.right{animation-delay:${loopDelay(elapsed, 3200, 1100 + moodPhase)}}` +
       '@keyframes doze{0%,88%,100%{opacity:0;transform:translate(0,1px)}18%{opacity:var(--peak);transform:translate(0,0)}48%{opacity:var(--peak);transform:translate(1px,-1px)}72%{opacity:.42;transform:translate(1px,-2px)}}' +
       '@keyframes rest{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}' +
-      '@media(prefers-reduced-motion:reduce){.sleep-mark,.bee{animation:none!important}.sleep-mark{opacity:0}}',
+      '@media(prefers-reduced-motion:reduce){.sleep-mark,.bee{animation:none!important}.sleep-mark{opacity:var(--peak)}}',
     // Symmetric Zzz above the sleeping bees, clear of the skep (14..30) even at peak drift.
     art:
       '<g transform="translate(6 8)"><path class="sleep-mark sleep-mark-small sleep-mark-left" d="M0 0h3v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h3v1H0z"/></g>' +
@@ -198,8 +198,8 @@ function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: s
   }
 }
 
-// Rendered member-card bee dimensions (+3px W, +2px H over 48x32): exact 3:2 ratio with zero text overlap.
-export const MEMBER_BEE_PX = { width: 51, height: 34 } as const
+// A member bee at its art's own 48x32: any other size puts the art's edges between pixels and blurs them.
+export const MEMBER_BEE_PX = { width: 48, height: 32 } as const
 
 type BeeStatus = keyof typeof BEE_VARIANTS
 type WingPose = 'spread' | 'folded' | 'drooped'

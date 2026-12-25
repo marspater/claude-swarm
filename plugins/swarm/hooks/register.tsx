@@ -8455,7 +8455,6 @@ export const register: Register = on => {
           borderStyle="round"
           borderColor={borderColor}
           borderDimColor
-          hover={{ borderDimColor: false }}
           paddingX="sm"
           paddingY="xs"
         >
@@ -8529,7 +8528,6 @@ export const register: Register = on => {
         borderStyle="round"
         borderColor={borderColor}
         borderDimColor
-        hover={{ borderDimColor: false }}
         paddingX="sm"
         paddingY="xs"
       >
@@ -9100,7 +9098,6 @@ export const register: Register = on => {
                   borderStyle="round"
                   borderColor={kind?.color ?? 'subtle'}
                   borderDimColor
-                  hover={{ borderDimColor: false }}
                   paddingX="sm"
                   paddingY="xs"
                   minWidth={0}
@@ -9254,7 +9251,6 @@ export const register: Register = on => {
               borderStyle="round"
               borderColor={itemTone ?? 'subtle'}
               borderDimColor
-              hover={{ borderDimColor: false }}
               paddingX="sm"
               paddingY="xs"
               minWidth={0}
@@ -9383,7 +9379,6 @@ export const register: Register = on => {
             borderStyle="round"
             borderColor={hueOf(open.name)}
             borderDimColor
-            hover={{ borderDimColor: false }}
             paddingX="sm"
             paddingY="xs"
           >
@@ -9579,7 +9574,6 @@ export const register: Register = on => {
             borderStyle="round"
             borderColor={HeaderArt ? accent : hue}
             borderDimColor
-            hover={{ borderDimColor: false }}
             paddingX="sm"
             paddingY="xs"
             minWidth={0}
@@ -9933,14 +9927,15 @@ export const register: Register = on => {
     // A paused run's step in the Run row: what the board's `resume` would take, else the step disabled (its reason is
     // in the header line).
     const runResumes = {
-      resume: () => pillButton($, e, { key: 'run-pause', label: 'Resume run', variant: 'primary', onPress: () => control($, shown.dir, ['resume']) }),
-      raise: () => pillButton($, e, {
-        key: 'run-budget', label: '+500k & resume', variant: 'primary',
+      resume: (key = 'run-pause') => pillButton($, e, { key, label: 'Resume run', variant: 'primary', onPress: () => control($, shown.dir, ['resume']) }),
+      raise: (key = 'run-budget') => pillButton($, e, {
+        key, label: '+500k & resume', variant: 'primary',
         onPress: () => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
       }),
       none: () => disabledControl($, e, 'run-pause', 'Resume run'),
     } as const
-    const runResume = runResumes[PAUSED_ACTIONS[shown.pauseCause ?? 'other']]()
+    const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? 'other']
+    const runResume = runResumes[pausedAction]()
 
     const budgetRatio = shown.budget > 0 ? total / shown.budget : 0
     const budgetPercent = Math.round(budgetRatio * 100)
@@ -9951,7 +9946,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" minWidth={0}>
-        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, onOpenPost: openPost })}
+        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, pauseStep: pausedAction !== 'none' && runResumes[pausedAction]('needs-you-resume'), onOpenPost: openPost })}
         {RunHeader($, e, {
           shown, now, columns, isDriven, checks, budgetTone,
           // The host clamps no lines, so a title longer than two lines of its column is cut at a word.
@@ -9967,7 +9962,7 @@ export const register: Register = on => {
           ),
           hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
           budgetBar: shown.budget > 0 && wideBar($, e, {
-            source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth, total > 0 && !shown.isClosed),
+            source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth),
             alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,
           }),
           // The only word on why the Run row's resume is disabled, where the banner opens on something else.

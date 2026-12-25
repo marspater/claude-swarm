@@ -5,6 +5,7 @@ import {
   seenChange, type ContextRoom, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
 } from './lead'
 import type { Swarm } from '../types'
+import { GoalsView } from './goals'
 import { RunHeader, type HeaderLead } from './header'
 import { GROW_MS, SUCCESSION_MS, progressBar, successionMark } from './palette'
 import { BOARD, PANE, ROSTER, demoPane } from './register.fixtures'
@@ -285,6 +286,17 @@ test("both cards share the member card's frame, bee and columns, and their icons
     expect(rows.map(row => allOf(row).find(inner => inner.type === 'Svg')?.props?.width)).toEqual([12, 12])
   }
   await ui.unmount()
+})
+
+// The kit keeps an element's `hover` beside its props, and shows none of a mounted pane's: only a card drawn here tells.
+test('a card brightens under the pointer only where a press opens it', () => {
+  const goal = { state: 'todo', owners: [], seq: 0, why: '' } as const
+  const goals = { registered: true, left: {}, items: [
+    { ...goal, id: 'parser', label: 'Dates parse', parts: [{ ...goal, id: 'parser.iso', label: 'ISO dates' }] },
+    { ...goal, id: 'push', label: 'Pushed to the PR', parts: [] }] }
+  const view = GoalsView($, DESKTOP, { goals, isUnavailable: false, columns: 60, onOpenPost: async () => undefined, isOpen: () => false, onToggle: () => undefined })
+  const lit = allOf([leaderCard(), coordinatorCard(), view]).filter(one => 'hover' in one && one.hover)
+  expect(lit.map(one => one.props?.key)).toEqual(['goal-parser'])
 })
 
 test('no card shows an internal word or a missing value, at any width or stage, and a terminal is given no image', () => {
