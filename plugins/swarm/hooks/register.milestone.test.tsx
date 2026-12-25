@@ -2003,6 +2003,8 @@ test('member Bash write guard: a $TMPDIR target is resolved, so a link under it 
   expect(await bash('echo x > "$TMPDIR/link/.swarm/r/members.json"')).toContain('.swarm/')
   expect(await bash('f="$TMPDIR/link/.swarm/r/members.json"; echo x > "$f"')).toContain('.swarm/')
   expect(await bash('echo x > "$TMPDIR/out.log" && cp a ${TMPDIR}/b')).toBeUndefined()
+  expect(await bash('d=$(mktemp -d) && cd "$d" && echo x > out.log')).toBeUndefined()
+  expect(await bash('d=$(mktemp -d /tmp/T/link/.swarm/x.XXXXXX) && echo x > "$d/a"')).toContain('.swarm/')
 })
 
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {

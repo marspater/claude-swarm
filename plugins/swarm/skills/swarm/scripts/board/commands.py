@@ -1241,6 +1241,7 @@ def main(argv):
             plan = planned(d)
             if not plan:
                 return None
+            import verify  # late: verify.py imports this module
             try:
                 with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     standing_table = json.load(f)
@@ -1250,7 +1251,6 @@ def main(argv):
                 # The accepted record stays on the table after its commit, so it holds the plan back only while it still
                 # describes the reports and the files: a later READY or edit is new work. Seen in a test: after the
                 # commit, no candidate of the run's was ever prepared again.
-                import verify  # late: verify.py imports this module
                 held_in = standing_table.get("inputs") if isinstance(standing_table.get("inputs"), dict) else {}
                 # `stands` reads the accepted candidate's own workers alone: a worker registered since, or a
                 # report or withdrawal posted since, is new work it does not see.
@@ -1280,6 +1280,25 @@ def main(argv):
                 print("the planned candidate waits for the gate of " + ", ".join("@" + name for name in waiting_gates))
                 return None
             plan_args = [arg for arg in plan if not arg.startswith(GATE_FLAG)]
+
+            def is_held(why):
+                """Whether WHY is an unready team, which is no failure: the coordinator's own `dispatch` is told."""
+                if not any(said in why for said in ("waiting for READY from", "worker readiness changed", "there are no active workers")):
+                    return False
+                if author == COORDINATOR and cmd == "dispatch" and not waiter:
+                    print("planned: the step that completes the team prepares this candidate and posts its test command "
+                          "to the verifier. Nothing is prepared yet (%s)" % why.replace("verification: ", ""))
+                return True
+
+            # Asked of the board in memory first, by prepare's own rules: a held candidate starts no process.
+            try:
+                verify.inputs_in(state, posts, plan_args[0])
+                verify.refuse_unsettled(state, posts)
+            except Exception as error:  # what is no unready team is prepare's to report, as before this check
+                if is_held(str(error)):
+                    if superseded_checks(d, table_of(d)):
+                        stop_checks(d, "superseded")
+                    return None
             fcntl.flock(lock, fcntl.LOCK_UN)
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
@@ -1383,10 +1402,7 @@ def main(argv):
                     made["candidate"], " and its test command posted to the verifier" if verifiers
                     else ". No verifier is registered: its test command is\n%s <verifier>" % command))
                 return "done"
-            if "waiting for READY from" in why or "worker readiness changed" in why or "there are no active workers" in why:
-                if author == COORDINATOR and cmd == "dispatch" and not waiter:
-                    print("planned: the step that completes the team prepares this candidate and posts its test command "
-                          "to the verifier. Nothing is prepared yet (%s)" % why.replace("verification: ", ""))
+            if is_held(why):
                 return None
             failure["why"] = why
             if author == COORDINATOR:

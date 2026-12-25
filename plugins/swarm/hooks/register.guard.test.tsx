@@ -3573,6 +3573,7 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
   const both = await bash("S=/tmp/x; cat a > $S/body.md; python3 -c 'print(1)'")
   expect([both.includes('cannot name'), both.includes('inline program'), both.includes('cat > "$TMPDIR/notes.md"')]).toEqual([true, true, true])
   expect(['held temporary path', await bash('f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"')]).toEqual(['held temporary path', ''])
+  expect(['mktemp folder', await bash('d=$(mktemp -d) && git diff > "$d/a.diff"')]).toEqual(['mktemp folder', ''])
   expect(['moved TMPDIR', await bash('read TMPDIR <<< /project/src; echo x > $TMPDIR/a')]).toEqual(['moved TMPDIR', expect.stringContaining('cannot name')])
   // The board's and the verifier's own commands, read-only ones, and writes outside the checkout or into a cache pass.
   for (const command of [`python3 /p/board.py "${OWNED}" post coordinator 'note' --no-ask`, `python3 /p/verify.py "${OWNED}" /project commit c1`,

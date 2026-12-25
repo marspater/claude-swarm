@@ -12326,6 +12326,32 @@ class TaskGoals(unittest.TestCase):
         run(d, "goals", "parser=")
         assert [goal["id"] for goal in saved(d)["goals"]] == ["push"], "a goal takes its parts with it"
 
+    def test_a_held_candidate_starts_no_process(self):
+        """The planned prepare started verify.py at each READY only to be told that the team is not ready."""
+        d = self._run()
+        enroll(d, "wa paths=a.py", "wb paths=b.py", "v role=verifier")
+        verified(d, self.project, "prepare", "shared", "--check", "true", "--when-ready")
+        started = []
+        real = subprocess.run
+
+        def spied(command, *args, **options):
+            if "prepare" in command:
+                started.append(command)
+            return real(command, *args, **options)
+
+        def ready(name, uncovered=()):
+            with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+                run(d, "ready", name, "--uncovered=" + json.dumps(list(uncovered)), stdin="done")
+        ready("wa", ["the call in b.py"])
+        assert not started, "@wb has not reported: %s" % started
+        ready("wb")
+        assert not started, "nobody holds what @wa left: %s" % started
+        with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+            said = run(d, "dispatch")
+        assert not started and "Nothing is prepared yet (waiting for READY from the member that takes what @wa" in said, said
+        ready("wa")
+        assert len(started) == 1, started  # the control: the step that completes the team prepares, once
+
     def test_what_a_reader_leaves_out_is_noted_and_what_a_writer_leaves_is_undone(self):
         """No command settles the list of a member's own READY. A finished audit read as 0 of 3 goals (seen 2026-12-24)."""
         d = self._run("close=user")

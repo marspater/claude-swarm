@@ -4,7 +4,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
@@ -2309,7 +2309,7 @@ async function looksLikeMember($: EngineInterface, agentId: string): Promise<boo
  */
 async function coordinatorBash($: EngineInterface, command: string, checkout: string, isInit = false): Promise<string | undefined> {
   let tmpDir: string | undefined = ''
-  if (command.includes(TMPDIR_NAME)) {
+  if (usesTmpDir(command)) {
     try {
       tmpDir = await $.env.get('TMPDIR')
     } catch {
@@ -2328,7 +2328,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   // Every reason at once: seen live, a command refused for its variable path would have been refused again for its
   // inline program once retyped, and each refusal is a whole step at the run's largest context.
   const reasons = [
-    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
+    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it or, before `&&`, to `$(mktemp -d)`), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
     // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
     ...when(runsCommit(command), 'the coordinator does not commit while a run is open: a shared candidate lands through `verify.py commit`.'),
     ...when(runsInlineProgram(command), 'the coordinator does not run an interpreter\'s inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command.'),
@@ -2399,7 +2399,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       const shellCwd = isIsolated ? await isolatedShellCwd($, cwd, member.id ?? call.agentId) : cwd
       // `$TMPDIR` is resolved like any path: a link under it may lead into the checkout. Bash children inherit this TMPDIR.
       let tmpDir: string | undefined = ''
-      if (command.includes(TMPDIR_NAME)) {
+      if (usesTmpDir(command)) {
         try {
           tmpDir = await $.env.get('TMPDIR')
         } catch {

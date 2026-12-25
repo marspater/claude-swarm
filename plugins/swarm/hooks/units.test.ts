@@ -2375,6 +2375,24 @@ test('a board command run through a wrapper that changes folder names no run by 
   expect(actsAsAnother('env A=1 python3 /p/board.py .swarm/demo-20261116-101010 read alice', 'alice', alice, run, '/project')).toBeUndefined()
 })
 
+test('a cd to the folder the shell is in leaves a relative run folder readable, and any other cd does not', () => {
+  const root = '/my projects/app'
+  const run = `${root}/.swarm/demo-20261116-101010`
+  const alice = { role: 'worker', id: 'alice-1' } as never
+  const relative = 'python3 /p/board.py .swarm/demo-20261116-101010 read alice'
+  for (const command of [`cd "${root}"; ${relative}`, `cd '${root}' && ${relative}`, `cd "${root}"\n${relative} && ${relative}`]) {
+    expect([command, actsAsAnother(command, 'alice', alice, run, root)]).toEqual([command, undefined])
+  }
+  for (const command of [
+    `cd "${root}/sub"; ${relative}`, `cd /other; cd "${root}"; ${relative}`, `cd "${root}"; cd sub; ${relative}`, `cd "$ROOT"; ${relative}`, `cd -P "${root}"; ${relative}`,
+    `cd "$TMPDIR${root}"; ${relative}`, `cd() { builtin pushd /other; }; cd "${root}"; ${relative}`, `alias cd='x'; cd "${root}"; ${relative}`, `PWD=/other; cd "${root}"; ${relative}`,
+  ]) expect([command, actsAsAnother(command, 'alice', alice, run, root)]).toEqual([command, expect.stringContaining('own run')])
+  // An isolated member's shell is in its own worktree, which nobody names here.
+  expect(actsAsAnother(`cd "${root}"; ${relative}`, 'alice', alice, run)).toContain('own run')
+  // Another run stays another run.
+  expect(actsAsAnother(`cd "${root}"; python3 /p/board.py .swarm/other-20261116-101010 read alice`, 'alice', alice, run, root)).toContain('own run')
+})
+
 test('a folder change the guard cannot read off the command word still unsettles a relative run folder', () => {
   const run = '/project/.swarm/demo-20261116-101010'
   const alice = { role: 'worker', id: 'alice-1' } as never
@@ -3559,6 +3577,28 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
     const { targets, unreadable } = read(command)
     expect([command, unreadable || (targets.length > 0 && targets.every(target => target.startsWith('/project/')))]).toEqual([command, true])
   }
+})
+
+test('bashWriteTargets: the folder `mktemp -d` makes is a temporary one, down the && chain that opens with it', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, target] of [
+    ['d=$(mktemp -d) && echo x > "$d/a"', '/tmp/T/mktemp-d/a'],
+    ['d="$(mktemp -d)" && cd "$d" && echo x > a', '/tmp/T/mktemp-d/a'],
+    ['d=$(mktemp -d "$TMPDIR/x.XXXXXX") && cat b | tee ${d}/a', '/tmp/T/x.XXXXXX/a'],
+    ['d=$(mktemp -d /tmp/x.XXXXXX) && echo x > "$d"/a; echo done', '/tmp/x.XXXXXX/a'],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
+  for (const command of [
+    // Where it failed the name is empty: `cd ""` stays in the checkout, and "$d/a" is a path from the root.
+    'd=$(mktemp -d); echo x > "$d/a"', 'd=$(mktemp -d)\necho x > "$d/a"', 'd=$(mktemp -d); cd "$d" && echo x > a',
+    'd=$(mktemp -d) && true; echo x > "$d/a"', 'd=$(mktemp -d) && false || echo x > "$d/a"', 'd=$(mktemp -d) || echo x > "$d/a"',
+    // A folder this cannot place, or that is not a new one.
+    'd=$(mktemp -d x.XXXXXX) && echo x > "$d/a"', 'd=$(mktemp -d -p /project) && echo x > "$d/a"', 'd=$(mktemp -d --tmpdir=/project) && echo x > "$d/a"',
+    'd=$(mktemp -d /project/x.XXXXXX) && echo x > "$d/a"', 'd=$(mktemp -d "$X/x.XXXXXX") && echo x > "$d/a"', 'd=$(mktemp -du) && echo x > "$d/a"',
+    'd=$(mktemp -d && cd /) && echo x > "$d/a"', 'TMPDIR=/project d=$(mktemp -d) && echo x > "$d/a"', 'mktemp() { echo /project; }; d=$(mktemp -d) && echo x > "$d/a"',
+    // Its depth is unknown, so what `..` reaches from it is too.
+    'd=$(mktemp -d) && echo x > "$d/../../project/a"', 'd=$(mktemp -d) && cd "$d" && echo x > ../a', 'd=$(mktemp -d /tmp/../project/x.XXXXXX) && echo x > "$d/a"',
+    'd=$(mktemp -d) && d=/project && echo x > "$d/a"', 'd=$(mktemp -d) && read d < f && echo x > "$d/a"',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
 })
 
 test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {

@@ -1340,6 +1340,10 @@ const UNREADABLE_PART = /[$`*?[\]~]/
 // A command that rebinds the shell's own folder before `$PWD` is read: an assignment to it anywhere, or a builtin that
 // sets or unsets it. Over-read on a quoted or inert word, which is the safe way to be wrong.
 const PWD_REBINDS = /(?:^|[\s;&|(])PWD=|(?:^|[\s;&|(])(?:export|unset|readonly|declare|typeset|local)\s+(?:-\S+\s+)*PWD\b/
+// A line that may give a command such as `cd` another meaning: an alias or a function. Over-read on a quoted word.
+// Matches "alias cd=x", "function cd {", "cd() {"; rejects "cd /p" and "echo $(ls)".
+// https://regex101.com/?flavor=javascript&regex=%5Cbalias%5Cb%7C%5Cbfunction%5Cb%7C%5C%28%5Cs%2A%5C%29&flags=gm&testString=alias%20cd%3Dx%0Afunction%20cd%20%7B%0Acd%28%29%20%7B%0Acd%20%2Fp%0Aecho%20%24%28ls%29
+const MAY_REDEFINE = /\balias\b|\bfunction\b|\(\s*\)/
 /** The first part of DIR that cannot be read, or undefined when every part of it is literal. `$PWD` is the session's
  * own folder while TRUSTED, which the caller alone knows, and a refusal names the part that stopped it rather than the
  * whole folder typed from it. */
@@ -1423,8 +1427,13 @@ function unreadableTyped(typed: string): string | undefined {
   const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them`
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return unread('board')
+  // `cd` to the folder the shell is already in moves nothing, whether it works or not: seen four times in one run,
+  // `cd "<project root>"; python3 …/board.py .swarm/<run> status`. TEMP_DIR as the temporary folder keeps `$TMPDIR/x` unequal.
+  const staysPut = (stmt: Statement): boolean => Boolean(cwd) && !MAY_REDEFINE.test(command) && plainCd(stmt, TEMP_DIR) === cwd
   // A `$PWD` is only the session's own folder while nothing on the line rebinds it.
-  const hasChdir = PWD_REBINDS.test(command) || statements.some(({ text, words }) => {
+  const hasChdir = PWD_REBINDS.test(command) || statements.some(({ words, ...stmt }) => {
+    if (staysPut(stmt)) return false
+    const { text } = stmt
     // Every command the word may stand for, and a word whose variable or substitution cannot be filled in may be `cd`.
     const named = expand(words[executableIndex(words)] ?? '')
     if (named.some(name => /[$`]/.test(name) || ['cd', 'pushd', 'popd'].includes(name.replace(/^.*\//, '')))) return true
@@ -2175,7 +2184,9 @@ const GIT_WORKTREE_SETTING = /^core\.worktree=/i
 const CONFIG_ENV = '--config-env'
 // The length of the `$TMPDIR` or `${TMPDIR}` that opens WORD at AT; 0 for any other `$` form.
 const tmpDirLength = (word: string, at: number): number => TMPDIR_HEAD.exec(word.slice(at))?.[0].length ?? 0
-export const TMPDIR_NAME = 'TMPDIR'
+const TMPDIR_NAME = 'TMPDIR'
+/** Whether COMMAND may write under `$TMPDIR`, so its reader needs the value: by that name, or in a folder `mktemp` makes. */
+export const usesTmpDir = (command: string): boolean => command.includes(TMPDIR_NAME) || command.includes('mktemp')
 // The most folders a leading `cd` sequence is followed into; past it the folder is unknown (each `cd x;` doubles them).
 const MAX_FOLDERS = 8
 
@@ -2734,6 +2745,17 @@ function changesDir(stmt: Statement): boolean {
 // Rejects `f=/p/x`, `f="$TMPDIR/$X"` and `f="$TMPDIR/a b"`.
 // https://regex101.com/?flavor=javascript&regex=%5E%28%5BA-Za-z_%5D%5Cw%2A%29%3D%28%22%3F%29%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%29%28%28%3F%3A%5C%2F%5B%5Cw.-%5D%2B%29%2A%5C%2F%3F%29%5C2%24&flags=gm&testString=f%3D%22%24TMPDIR%2Fpr.md%22%0Ad%3D%24%7BTMPDIR%7D%0Af%3D%2Fp%2Fx%0Af%3D%22%24TMPDIR%2F%24X%22%0Af%3D%22%24TMPDIR%2Fa%20b%22
 const TMP_ASSIGNMENT = /^([A-Za-z_]\w*)=("?)(?:\$TMPDIR|\$\{TMPDIR\})((?:\/[\w.-]+)*\/?)\2$/
+// A name given the new folder `mktemp -d` makes, as a whole statement, with the template when it is one under `$TMPDIR` or
+// `/tmp`: `d=$(mktemp -d)` → d; `d="$(mktemp -d "$TMPDIR/x.XXXXXX")"` → d, "$TMPDIR/x.XXXXXX". Rejects `d=$(mktemp)`,
+// `d=$(mktemp -d x.XXXXXX)`, which lands in the working folder, and `d=$(mktemp -d -p /p)`.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%5BA-Za-z_%5D%5Cw%2A%29%3D%28%22%3F%29%5C%24%5C%28mktemp%20-d%28%3F%3A%20%28%22%3F%29%28%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%7C%5C%2Ftmp%29%28%3F%3A%5C%2F%5B%5Cw.-%5D%2B%29%2B%29%5C3%29%3F%5C%29%5C2%24&flags=gm&testString=d%3D%24%28mktemp%20-d%29%0Ad%3D%22%24%28mktemp%20-d%20%22%24TMPDIR%2Fx.XXXXXX%22%29%22%0Ad%3D%24%28mktemp%29%0Ad%3D%24%28mktemp%20-d%20x.XXXXXX%29%0Ad%3D%24%28mktemp%20-d%20-p%20%2Fp%29
+const MKTEMP_ASSIGNMENT = /^([A-Za-z_]\w*)=("?)\$\(mktemp -d(?: ("?)((?:\$TMPDIR|\$\{TMPDIR\}|\/tmp)(?:\/[\w.-]+)+)\3)?\)\2$/
+// Stands for the folder a bare `mktemp -d` makes, whose name nobody knows before it runs. GNU makes it under `$TMPDIR`; macOS
+// under the user's own temporary folder, so `..` from it leads somewhere this cannot say.
+const MKTEMP_FOLDER = '${TMPDIR}/mktemp-d'
+const PARENT = '..'
+// What stands between two statements when the second runs only where the first worked, or beside it.
+const ONLY_AFTER: ReadonlySet<Statement['next']> = new Set(['&&', '|'])
 // A name no shell keeps for itself: lowercase, or one capital. Matches "f", "body_2", "S"; rejects "SECONDS", "_" and "PWD".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5Ba-z%5D%5Ba-z0-9_%5D%2A%7C%5BA-Z%5D%29%24&flags=gm&testString=f%0Abody_2%0AS%0ASECONDS%0A_%0APWD
 const PLAIN_NAME = /^(?:[a-z][a-z0-9_]*|[A-Z])$/
@@ -2781,26 +2803,33 @@ function mayRebind(stmt: Statement, name: string): boolean {
  * A script the line hands on (`$(…)`, `bash -c`) keeps its own text, so a `$f` in it is still refused.
  * Only on the line that sets it: where the name is read-only the assignment fails, and bash, which gives up the rest
  * of that line, runs the next one with the old value.
+ * The folder `mktemp -d` makes is read the same way (`d=$(mktemp -d) && x > "$d/a"`), but only down the `&&` chain it
+ * opens: where it failed the name is empty, and `cd "$d"` or `rm -rf "$d"/a` would mean another folder.
  */
 function withHeldTmpPaths(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean): readonly Statement[] {
   const held = new Map<string, string>()
+  let isMade = false
   let lead = 0
   for (; lead < top.length; lead++) {
     const stmt = top[lead]!
-    const found = TMP_ASSIGNMENT.exec(stmt.text.trim())
+    const made = MKTEMP_ASSIGNMENT.exec(stmt.text.trim())
+    const found = made ?? TMP_ASSIGNMENT.exec(stmt.text.trim())
     // In a pipeline or the background the assignment happens in a subshell; after `||` nothing is sure to run.
-    if (!found || stmt.inner?.length || stmt.unread || !FOLLOWS_ON.has(stmt.next)) break
-    const [, name = '', , path = ''] = found
+    if (!found || (!made && stmt.inner?.length) || stmt.unread || !FOLLOWS_ON.has(stmt.next)) break
+    isMade ||= Boolean(made)
+    if (isMade && stmt.next !== '&&') return top
+    const [, name = '', , path = '', template = MKTEMP_FOLDER] = found
     if (!PLAIN_NAME.test(name) || ZSH_NAMES.has(name)) break
     if (held.size >= HELD_NAMES) return top
-    held.set(name, `\${TMPDIR}${path}`)
+    held.set(name, made ? template : `\${TMPDIR}${path}`)
     if (stmt.endsLine) return top
   }
   const rest = top.slice(lead)
   if (!held.size || isUnread) return top
   const others = [...rest, ...nested]
+  if (isMade && [...top, ...nested].some(stmt => shellWords(stmt.text).join(' ').includes(PARENT))) return top
   for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
-  const last = rest.findIndex(stmt => stmt.endsLine)
+  const last = rest.findIndex(stmt => stmt.endsLine || (isMade && !ONLY_AFTER.has(stmt.next)))
   const spelled = rest.map((stmt, at) => last < 0 || at <= last ? { ...stmt, text: spellHeld(stmt.text, held) } : stmt)
   return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
 }
@@ -2891,7 +2920,7 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   // `$TMPDIR` is the hooks' own only while the line leaves it alone: `read TMPDIR <<< /project/src; x > $TMPDIR/a` writes
   // in the checkout. Asked only when a target may have come from it.
   const tmpRoot = tmpDir.replace(TRAILING_SLASHES, '')
-  const movesTmpDir = command.includes(TMPDIR_NAME) && targets.some(target => target.startsWith(tmpRoot)) &&
+  const movesTmpDir = usesTmpDir(command) && targets.some(target => target.startsWith(tmpRoot)) &&
     [...top, ...nested].some(stmt => mayRebind(stmt, TMPDIR_NAME))
   // What an unnamed command does not explain: a write this cannot name for any other reason, which no init excuses.
   const hidesWrites = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || movesTmpDir || found.some(f => f.unreadable && !f.unnamed) ||

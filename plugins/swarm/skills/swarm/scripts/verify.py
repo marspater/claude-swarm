@@ -604,6 +604,11 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     state, posts = load(run)
     if state.get("closed") and not allow_closed:
         raise ValueError(RUN_CLOSED)
+    return inputs_in(state, posts, mode, subset, among)
+
+
+def inputs_in(state, posts, mode, subset=None, among=None):
+    """`inputs` for a board already read: the board asks it before it starts a planned prepare."""
     members = state["members"]
     ready = readiness(members, posts)
     # A consultant advises the coordinator: it contributes nothing to the candidate. A worker registered after the
@@ -1936,11 +1941,10 @@ def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, 
         os.symlink(str(project / name), str(target))
 
 
-def refuse_unsettled(run):
+def refuse_unsettled(state, posts):
     """Raises while a writer's READY leaves a part uncovered that nobody holds, or that is with a member not reported
     since (`unsettled`): worded as an unready team, which the board reads as nothing to prepare yet. Only for a new
     candidate: one prepared before the part was named keeps its pass."""
-    state, posts = load(run)
     held = unsettled(state["members"], posts, readiness(state["members"], posts))
     if held:
         raise ValueError("waiting for READY from %s" % "; ".join(
@@ -1961,7 +1965,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
     with board_lock(run):
         recorded = inputs(run, mode, subset)
         if subset is None:
-            refuse_unsettled(run)
+            refuse_unsettled(*load(run))
         if checks is None:
             check_no_checks(run, recorded)
     # After the team's readiness: the board reads a refusal for an unready team as "nothing to prepare yet".
