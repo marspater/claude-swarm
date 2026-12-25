@@ -25,6 +25,7 @@ import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, r
 import { countRender, forgetRenders, invalidateRender, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
+import { callText, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, noteHookPost, partsOf, reportedPointer } from './handback'
 
@@ -2149,6 +2150,8 @@ function resetMonitoring(): void {
   roleNotes = []
   commandOwners.clear()
   settledCommands.clear()
+  memberRepeats.clear()
+  turnEnds.clear()
   leadTold.clear()
   leadPause = ''
   leadHold = 0
@@ -5678,6 +5681,74 @@ function logRefusal($: EngineInterface, agentId: string | undefined, tool: strin
   }
 }
 
+/** A member kept from going round in a circle, in the run's log: `stats` counts these by `guard` and `stage`. */
+const LOOP_GUARD = 'loop-guard'
+/** What each member repeats in the turn it is in, by agent id. */
+const memberRepeats = new Map<string, Repeats>()
+/** The members whose turn ends at their next step, by agent id, and the closing words it ends on. */
+const turnEnds = new Map<string, string>()
+/** AGENT's repeats while it is a member of the open run driven here, else undefined: no other agent is counted. */
+function repeatsOf(agentId: string | undefined): Repeats | undefined {
+  if (agentId === undefined || ownedRoster?.closed !== false || actsAsCoordinator({ agentId }) || !memberOfAgent(agentId)) return undefined
+  const repeats = memberRepeats.get(agentId) ?? new Repeats()
+  memberRepeats.set(agentId, repeats)
+  return repeats
+}
+// Enough of a call's digest to tell two calls of one run apart in its log.
+const CALL_ID_CHARS = 12
+const SAME_RESULT_DENIAL = 'Nothing ran: this same call ran three times with the same result, and you changed nothing in between. Change something first, or post a question on the board that says what you expected instead. If you wait for a command of yours, end your turn: its end wakes you.'
+/** Why a member's call is not run again, or undefined. One that cannot be compared is refused: the board tool stays open. */
+async function repeatedCall($: EngineInterface, e: { readonly agentId?: string; readonly tool: string }): Promise<string | undefined> {
+  try {
+    const repeats = repeatsOf(e.agentId)
+    if (!repeats || e.agentId === undefined) return undefined
+    const call = await digest(callText(e))
+    if (!repeats.isSpent(call)) return undefined
+    logEvent($, ownedRoster?.dir, LOOP_GUARD, { guard: 'same-result', member: memberOfAgent(e.agentId)?.[0], tool: e.tool, call: call.slice(0, CALL_ID_CHARS), times: SAME_RESULTS })
+    return SAME_RESULT_DENIAL
+  } catch (error) {
+    return `Swarm could not check whether this call repeats an earlier one (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator with the board tool.`
+  }
+}
+/** Counts a member's call that ran. Never throws: the call has run, and its result is the member's whatever this does. */
+async function countRan(e: { readonly agentId?: string; readonly tool: string }, raw: ToolCallResult): Promise<void> {
+  try {
+    const repeats = repeatsOf(e.agentId)
+    if (!repeats || raw.deny !== undefined) return
+    const isError = raw.isError === true
+    const [call, result] = await Promise.all([digest(callText(e)), digest(JSON.stringify([isError, raw.text ?? raw.result]))])
+    repeats.ran(call, { tool: e.tool, result, isError, isReadOnly: raw.isReadOnly === true })
+  } catch {
+    // Not counted, so the next one like it is let through once more.
+  }
+}
+/**
+ * ANSWER to a call as the member reads it, logged when it is a refusal. One refused again says so, and the third ends
+ * the member's turn at its next step (`turn.step`). Counted once the checks have refused it, never in their place: a
+ * call that a grant or a resume let through since runs. The final report is not counted: REPORT_REFUSED asks for it again.
+ */
+async function refusedAgain<R extends ToolCallResult>($: EngineInterface, e: { readonly agentId?: string; readonly tool: string }, answer: R): Promise<R | { deny: string }> {
+  logRefusal($, e.agentId, e.tool, answer)
+  try {
+    const repeats = repeatsOf(e.agentId)
+    if (!repeats || e.agentId === undefined || e.tool === 'SubagentHandback') return answer
+    const call = await digest(callText(e))
+    if (answer.deny === undefined) {
+      repeats.allowed(call)
+      return answer
+    }
+    const times = repeats.refused(call)
+    if (times < 2) return answer
+    if (times < SAME_REFUSALS) return { deny: `${answer.deny}\n\nThis same call was refused before. Change what the reason names: sent once more as it is, it ends your turn.` }
+    turnEnds.set(e.agentId, `Swarm ended this turn: the same ${e.tool} call was refused ${times} times. The reason: ${clipPlain(answer.deny.split('\n')[0] ?? '', WHY_CHARS)} The piece is not finished.`)
+    logEvent($, ownedRoster?.dir, LOOP_GUARD, { guard: 'same-refusal', member: memberOfAgent(e.agentId)?.[0], tool: e.tool, call: call.slice(0, CALL_ID_CHARS), times })
+    return { deny: `${answer.deny}\n\nThis same call was refused ${times} times, so your turn ends here. When you are woken, change what the reason names, or post on the board what you need and why. Do not send this call again as it is.` }
+  } catch {
+    // Refused all the same, only uncounted.
+    return answer
+  }
+}
+
 // The agents that consulted the session's advisor, what the board has taken of its tokens, and the queue that charges them.
 const memberMessages = new Set<string>()
 const advisorFamilies = new Map<string, Set<string>>()
@@ -6147,8 +6218,7 @@ async function toolCallFallback<E extends { readonly agentId?: string; readonly 
   }
   // The check failed, so whether the call read the board alone is unknown: any call but the final report is work.
   if (e.agentId !== undefined && (e.tool as string) !== 'SubagentHandback') boardReadsOnly.delete(e.agentId)
-  logRefusal($, e.agentId, e.tool, answer)
-  return answer
+  return refusedAgain($, e, answer)
 }
 /** True when a command, outside its quotes, opens a file to write: any `>` but a descriptor copy such as `2>&1`, or `<>`. */
 const writesFile = (command: string) =>
@@ -7334,13 +7404,11 @@ export const register: Register = on => {
       }
     })()
     if (answer.deny === undefined) recordToolCall(actor, BOARD_TOOL, toolResultBytes(answer))
-    logRefusal($, e.agentId, BOARD_TOOL, answer)
-    return answer
+    return refusedAgain($, e, answer)
   }).catch(($, e) => {
     // The hook is the whole tool: one that ran out of time is refused in words, never left unanswered.
     const answer = { deny: 'The board tool ran out of time. End your turn and report this sentence to the coordinator.' }
-    logRefusal($, e.agentId, BOARD_TOOL, answer)
-    return answer
+    return refusedAgain($, e, answer)
   })
 
   const pendingIncrements = new Map<string, PendingIncrement>()
@@ -7417,6 +7485,9 @@ export const register: Register = on => {
         return { deny: 'Nothing ran: this ends every process of that name, a teammate\'s and the user\'s own among them. End a process you started by its PID (`kill PID`; take it from `$!` when you start it), or your own children with `pkill -P $$ NAME`.' }
       }
       const calls = e.tool === 'Bash' ? boardCalls(command) : []
+      // Never the board's own: what a read of it answers is the others' to change, and it is the member's way to report.
+      const repeated = memberId === undefined || calls.length ? undefined : await repeatedCall($, e)
+      if (repeated) return { deny: repeated }
       // Refused to every agent, member or not: the board's checks waiter alone runs it, and it calls no tool. Only in
       // a conversation that has, had or may yet be given back a run: one with none has no checks to run by hand, and
       // the refusal there met every command that named verify.py beside a glob or a variable (seen 2026-12-07, in a
@@ -7612,6 +7683,7 @@ export const register: Register = on => {
         }
       })
       let result = raw
+      if (memberId !== undefined && !calls.length) await countRan(e, raw)
       if (actsAsCoordinator(e) && raw.deny === undefined && !raw.isError) {
         try {
           // Board and verify commands alike, in substitutions too, and none the shell skipped after `&&` or `||` (ranStatements).
@@ -7728,8 +7800,7 @@ export const register: Register = on => {
       (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
-    logRefusal($, e.agentId, e.tool, answer)
-    return answer
+    return refusedAgain($, e, answer)
   }).catch(($, e, next) => toolCallFallback($, e, next, pendingIncrements))
 
   on('session.send', async ($, e, next) => {
@@ -7969,6 +8040,8 @@ export const register: Register = on => {
       boardReadsOnly.set(e.agentId, false)
       memberTurns.set(e.agentId, (memberTurns.get(e.agentId) ?? 0) + 1)
       turnsOver.delete(e.agentId)
+      memberRepeats.delete(e.agentId)
+      turnEnds.delete(e.agentId)
     }
     const agentWake = e.agentId !== undefined && wokenAgents.has(e.agentId) ? 'wake' : 'start'
     turnWakes.set(e.turnId, e.agentId === undefined ? wakeNext || 'user' : taken?.trigger ?? agentWake)
@@ -7983,6 +8056,16 @@ export const register: Register = on => {
   // until it ends. The response passes through untouched and never waits for the board; the turn's end does.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) refusedReports.delete(e.agentId)
+    if (e.agentId !== undefined) memberRepeats.get(e.agentId)?.stepped()
+    // A member's turn that a guard ends (`refusedAgain`): answered here, with no request sent and no tool asked for,
+    // which is the end of a turn. Once: a host that then asks for the final report gets the model's own answer.
+    const closing = e.agentId === undefined ? undefined : turnEnds.get(e.agentId)
+    if (e.agentId !== undefined && closing !== undefined) {
+      turnEnds.delete(e.agentId)
+      yield { kind: 'text', index: 0, text: closing }
+      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+      return { turnId: e.turnId, index: e.index, answer: closing, toolUses: [], stopReason: 'end_turn', usage: null }
+    }
     const sEpoch = sessionEpoch
     const rGen = generation
     let owner = turnRuns.get(e.turnId)

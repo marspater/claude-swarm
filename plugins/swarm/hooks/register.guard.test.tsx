@@ -4920,3 +4920,50 @@ test('a kill retires the agent that coordinates with its members: its hand-back 
   await killCommand($)
   for (const id of ['a1', 'c1']) expect([id, (await handedBack($, id)).drop]).toEqual([id, expect.stringContaining('/swarm-kill')])
 })
+
+/** One model step of a member's agent, and what it said. `sent`: the steps whose request went out. */
+const stepper = (on: Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]) => {
+  const sent: number[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.index)
+    yield { kind: 'text' as const, index: 0, text: 'from the model' }
+    return { turnId: e.turnId, index: e.index, answer: 'from the model', toolUses: [], stopReason: 'tool_use' as const, usage: null }
+  })
+  const step = async ($: Engine, index: number): Promise<string> => {
+    let said = ''
+    for await (const chunk of $.turn.step({ turnId: 'a1-loop', index, model: 'm', messageCount: 1, agentId: 'a1' })) if (chunk.kind === 'text') said += chunk.text
+    return said
+  }
+  return { sent, step }
+}
+const loopGuards = (commands: readonly string[]): Record<string, unknown>[] =>
+  commands.filter(command => command.startsWith('event loop-guard ')).map(command => JSON.parse(command.slice('event loop-guard '.length)) as Record<string, unknown>)
+
+test('a member\'s fourth identical command with the same result is refused until it changes something', async ($, on) => {
+  const led = await ledRun($, on, undefined, {}, () => ({ stdout: '2 failed' }))
+  const check = (label: string) => toolCall($, { tool: 'Bash', command: 'swift test', description: label, agentId: 'a1' })
+  for (const label of ['one', 'two', 'three']) expect([label, (await check(label)).deny]).toEqual([label, undefined])
+  expect((await check('four')).deny).toContain('ran three times with the same result')
+  expect(led.ran).toHaveLength(3)
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'same-result', member: 'parser', tool: 'Bash', times: 3 })])
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/parser.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })).deny).toBeUndefined()
+  expect((await check('after an edit')).deny).toBeUndefined()
+})
+
+test('a member that sends a refused call a third time unchanged has its turn ended with no request sent', async ($, on) => {
+  const { sent, step } = stepper(on)
+  const led = await ledRun($, on)
+  const refused = async () => (await toolCall($, { tool: 'Bash', command: 'pkill node', agentId: 'a1' })).deny ?? ''
+  await step($, 0)
+  const first = await refused()
+  expect(await refused()).toBe(first)  // in the same response: the member has not read the first yet
+  await step($, 1)
+  const second = await refused()
+  expect([second.startsWith(first), second.includes('it ends your turn')]).toEqual([true, true])
+  await step($, 2)
+  expect(await refused()).toContain('your turn ends here')
+  expect(await step($, 3)).toContain('Swarm ended this turn: the same Bash call was refused 3 times.')
+  expect(sent).toEqual([0, 1, 2])
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'same-refusal', member: 'parser', times: 3 })])
+  expect(await step($, 4)).toBe('from the model')  // a host that asks for the final report gets one
+})
