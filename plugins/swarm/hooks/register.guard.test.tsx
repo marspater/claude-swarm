@@ -1962,7 +1962,10 @@ test('a board command is held to a time by what it does, and one that outlives i
   // The guard asks which run an agent belongs to: no answer in time is no leave to run the command.
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
   // `attention` reads every source file while a pass stands, so it keeps the host's own limit, as the writes do.
-  expect([limits.get('agent-run'), limits.get('ready'), limits.get('attention'), limits.get('bind')]).toEqual([5000, 60_000, undefined, undefined])
+  expect(limits.get('agent-run')).toBe(5000)
+  expect(limits.get('ready')).toBe(60_000)
+  expect(limits.get('attention')).toBeUndefined()
+  expect(limits.get('bind')).toBeUndefined()
 })
 
 test('guard: a resume forgets no run driven before, a teammate is known by its address, and the coordinator is never a member', async ($, on) => {
@@ -4513,7 +4516,9 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(led.seen.commands.find(command => command.startsWith('event turn-end'))).toContain('"kept":"The lexer is next."')
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
-  expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'sonnet'])  // the family: the host refuses a full id on a plugin's own spawn
+  expect(started[0]!.subagent_type).toBe('swarm:coordinator')
+  expect(started[0]!.description).toBe('@coordinator: runs the board')
+  expect(started[0]!.model).toBe('sonnet')  // the family: the host refuses a full id on a plugin's own spawn
   for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
   }
@@ -4616,11 +4621,14 @@ test('a coordinator past its restart size is not replaced in a run at rest', asy
   led.report.resting = true
   await restRole($, led)
   for (let i = 0; i < 10; i++) await led.clock.advance(2000)
-  expect([rolesOf(led), led.sends, started]).toEqual([[], [], []])
+  expect(rolesOf(led)).toEqual([])
+  expect(led.sends).toEqual([])
+  expect(started).toEqual([])
   led.report.resting = false
   led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
   for (let i = 0; i < 3; i++) await led.clock.advance(2000)
-  expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
+  expect(rolesOf(led)).toEqual(['handing c1'])
+  expect(led.sends.filter(send => send.to === 'c1').length).toBe(1)
 })
 
 const LAST_LANDING = { candidate: 'c-1', commit: 'abc', at: 1, final: true }
@@ -4634,7 +4642,8 @@ for (const [name, report] of [['landed', { landed: LAST_LANDING }], ['finished',
     led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead The parser landed.', ask: false })
     await restRole($, led)
     for (let i = 0; i < 10; i++) await led.clock.advance(2000)
-    expect([rolesOf(led), started]).toEqual([[], []])
+    expect(rolesOf(led)).toEqual([])
+    expect(started).toEqual([])
     // A long active run is still handed over: more work was asked for.
     Object.assign(led.report, { landed: { ...LAST_LANDING, final: false }, finished: null, ended: null })
     led.list.push({ agent: 'coordinator', to: ['lexer'], text: '@lexer One more table.', ask: false })

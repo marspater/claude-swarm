@@ -362,29 +362,36 @@ def file_claims(member: dict) -> "list[str]":
 
 def auto_grant(project: str, name: str, needs: "list[str]", members: dict, policy: dict) -> "tuple[list[str], tuple[str, str] | None]":
     """(the files NAME's request for NEEDS is granted, None), or ([], (the path refused, why)): all of them or none."""
-    own, files = claims(members[name]), []
-    single = file_claims(members[name])  # each covers itself alone: a file under one made a folder is asked for like any other
     if len(needs) > AUTO_GRANT_MAX:
         return [], (needs[0], "too-many")
-    if not own:
+    if not claims(members[name]):
         return [], (needs[0], "not-writer")
+    files = []
     for raw in needs:
         path = "/".join(part for part in raw.split("/") if part not in ("", "."))
-        if raw.startswith("/") or ".." in raw.split("/") or not path:
-            return [], (raw, "broad")
-        if any(c in raw for c in "*?["):
-            return [], (raw, "pattern")
-        # A name with a slash after it asks for a folder, which nothing on disk shows while it is still to be made.
-        fault = "not-a-file" if raw.endswith("/") else grant_fault(project, path, policy)
+        fault = request_fault(project, name, raw, path, members, policy)
         if fault:
             return [], (raw, fault)
-        if any(other not in (name, COORDINATOR) and writes(entry) and any(path_covers(c, path) or path_covers(path, c) for c in claims(entry))
-               for other, entry in members.items()):
-            return [], (raw, "claimed")
-        if any(path_covers(c, path) and (c not in single or c == path) for c in own):
-            return [], (raw, "covered")
         files.append(path)
     return list(dict.fromkeys(files)), None
+
+
+def request_fault(project: str, name: str, raw: str, path: str, members: dict, policy: dict) -> "str | None":
+    """Why the engine does not grant NAME the one path it asked for as RAW (PATH, cleaned), or None."""
+    if raw.startswith("/") or ".." in raw.split("/") or not path:
+        return "broad"
+    if any(c in raw for c in "*?["):
+        return "pattern"
+    # A name with a slash after it asks for a folder, which nothing on disk shows while it is still to be made.
+    fault = "not-a-file" if raw.endswith("/") else grant_fault(project, path, policy)
+    if fault:
+        return fault
+    if any(other not in (name, COORDINATOR) and writes(entry) and any(path_covers(c, path) or path_covers(path, c) for c in claims(entry))
+           for other, entry in members.items()):
+        return "claimed"
+    # A claim granted as one file covers itself alone: a file under one made a folder is asked for like any other.
+    single = file_claims(members[name])
+    return "covered" if any(path_covers(c, path) and (c not in single or c == path) for c in claims(members[name])) else None
 
 
 def detached(state):

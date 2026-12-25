@@ -7310,26 +7310,36 @@ class HeldRepositories(Folders):
             (proj / name / "file.txt").write_text("v2")
         cand = passed(post, gate, "true")
         accepted = run(*gate, "accept", cand)
-        assert accepted.count("Commit with:") == 2 and "--in=app" in accepted and "--in=deps" in accepted, accepted
+        assert accepted.count("Commit with:") == 2, accepted
+        assert "--in=app" in accepted, accepted
+        assert "--in=deps" in accepted, accepted
         assert "notes.md" in accepted, accepted  # claimed, and in no repository: nothing commits it
         owed = self._attention(post)
-        assert owed["commit_owed"] == cand and owed["landed"] is None, owed
+        assert owed["commit_owed"] == cand, owed
+        assert owed["landed"] is None, owed
         assert [goal["state"] for goal in owed["goals"]["items"]] == ["verified"], owed["goals"]
         unnamed = attempt(*gate, "commit", cand, "-m", "land")
-        assert unnamed.returncode != 0 and "--in=<folder>" in unnamed.stderr, unnamed
+        assert unnamed.returncode != 0, unnamed
+        assert "--in=<folder>" in unnamed.stderr, unnamed
         first = run(*gate, "commit", cand, "--in=app", "-m", "land app")
-        assert "COMMITTED" in first and "--in=deps" in first and "--in=app" not in first, first
-        assert (gits["app"]("show", "HEAD:file.txt"), gits["app"]("log", "-1", "--format=%s")) == ("v2", "land app")
+        assert "COMMITTED" in first, first
+        assert "--in=deps" in first, first
+        assert "--in=app" not in first, first
+        assert gits["app"]("show", "HEAD:file.txt") == "v2"
+        assert gits["app"]("log", "-1", "--format=%s") == "land app"
         between = self._attention(post)  # the first commit moved a HEAD, and voided nothing
-        assert between["commit_owed"] == cand and between["landed"] is None, between
+        assert between["commit_owed"] == cand, between
+        assert between["landed"] is None, between
         assert [goal["state"] for goal in between["goals"]["items"]] == ["verified"], between["goals"]
         assert not [item for item in between["items"] if item["kind"] == "stale"], between["items"]
         assert "Already committed in app" in run(*gate, "commit", cand, "--in=app", "-m", "again")
         last = run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
-        assert "COMMITTED" in last and "Commit with:" not in last, last
+        assert "COMMITTED" in last, last
+        assert "Commit with:" not in last, last
         assert gits["deps"]("log", "-1", "--format=%s") == "land deps"
         landed = self._attention(post)
-        assert landed["commit_owed"] is None and landed["landed"]["candidate"] == cand, landed
+        assert landed["commit_owed"] is None, landed
+        assert landed["landed"]["candidate"] == cand, landed
         assert [goal["state"] for goal in landed["goals"]["items"]] == ["landed"], landed["goals"]
         assert not [item for item in landed["items"] if item["kind"] == "stale"], landed["items"]
 
@@ -7347,6 +7357,51 @@ class HeldRepositories(Folders):
         accepted = run(*gate, "accept", cand)  # the mark is no source: the same candidate, no new fingerprint
         assert accepted.count("Commit with:") == 2 and "--in=deps" in accepted, accepted
 
+    def test_a_bit_the_run_changed_where_git_sees_none_is_refused_before_the_candidate_is_called_landed(self):
+        """Seen in review 2026-12-25: with core.filemode false a script made executable is no change to Git status, so
+        its repository was left out of the landing."""
+        proj, gits, post, gate = self._held("Bits")
+        gits["deps"]("config", "core.filemode", "false")
+        (proj / "app" / "file.txt").write_text("v2")
+        (proj / "deps" / "file.txt").chmod(0o755)
+        cand = passed(post, gate, "true")
+        refused = attempt(*gate, "accept", cand)
+        assert refused.returncode != 0, refused
+        assert "deps holds a change no commit would take: the executable bit of file.txt" in refused.stderr, refused
+        gits["deps"]("add", "--chmod=+x", "--", "file.txt")
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 2, accepted
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert gits["deps"]("ls-tree", "HEAD", "file.txt").startswith("100755 ")
+
+    def test_a_commit_the_run_could_not_record_is_recovered_and_not_made_twice(self):
+        """Seen in review 2026-12-25: the commit was published and its recovery record dropped before `landed_in` named
+        it, so a stop in between left a commit Swarm did not know, and the next repository's refused as source drift."""
+        proj, gits, post, gate = self._held("Recovered")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        real, calls = verify.save_candidate, []
+
+        def full_disk(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError("no space left")
+            return real(*args)
+        with mock.patch.object(verify, "save_candidate", full_disk):
+            code, out, err = engine.verify(*map(str, gate[2:]), "commit", cand, "--in=app", "-m", "land app")
+        assert code != 0, (out, err)
+        assert "landed in app, but the run could not record it" in out + err and "recover-index" in out + err, (out, err)
+        assert gits["app"]("log", "-1", "--format=%s") == "land app"
+        again = attempt(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert again.returncode != 0, again
+        assert "recover-index" in again.stderr, again
+        assert "RECOVERED INDEX" in run(*gate, "recover-index", cand)
+        assert "Already committed in app" in run(*gate, "commit", cand, "--in=app", "-m", "again")
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert self._attention(post)["landed"]["candidate"] == cand
+
     def test_work_outside_every_repository_is_named_when_no_repository_changed(self):
         """Seen in review 2026-12-25: with no commit to print, `accept` said nothing of a claimed file no commit takes."""
         proj, gits, post, gate = self._held("Outside")
@@ -7363,12 +7418,16 @@ class HeldRepositories(Folders):
         (proj / "app" / "file.txt").write_text("v2")
         cand = passed(post, gate, "mkdir -p app/build && date > app/build/out.o")  # the check writes where Git ignores
         accepted = run(*gate, "accept", cand)
-        assert accepted.count("Commit with:") == 1 and "--in=app" in accepted and "--in=deps" not in accepted, accepted
+        assert accepted.count("Commit with:") == 1, accepted
+        assert "--in=app" in accepted, accepted
+        assert "--in=deps" not in accepted, accepted
         assert "COMMITTED" in run(*gate, "commit", cand, "--in=app", "-m", "land")
         assert gits["app"]("ls-files") == ".gitignore\nfile.txt"
         entries = {}
         verify.source_digest(proj, entries=entries)
-        assert "app/file.txt" in entries and "notes.md" in entries and not [name for name in entries if "build" in name], entries
+        assert "app/file.txt" in entries, entries
+        assert "notes.md" in entries, entries
+        assert not [name for name in entries if "build" in name], entries
 
 
 if __name__ == "__main__":

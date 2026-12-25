@@ -4923,9 +4923,17 @@ const memberMessages = new Set<string>()
 const advisorFamilies = new Map<string, Set<string>>()
 const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
-/** Whether each member's requests go without an advisor, as its first one settled it or a later one dropped it.
- *  shortcut: a reload of these hooks forgets it; keep it on the roster if members come to be reloaded mid-run often. */
+/** Whether each member's requests go without an advisor, as its first one settled it or a later one dropped it. */
 const advisorSpared = new Map<string, boolean>()
+const ADVISOR_SPARED = 'advisor-spared'
+const SPARED_KEPT = 200
+/** Keeps what `advisorSpared` settled for the agent KEY names past a reload of these hooks, which empties the map: a
+ *  conversation under way must not get another set of tools because its member's size was changed meanwhile. */
+function keepSpared($: EngineInterface, key: string, isSpared: boolean): void {
+  void $.store.get(ADVISOR_SPARED).then(existing => $.store.set(ADVISOR_SPARED, Object.fromEntries(Object.entries({
+    ...(existing && typeof existing === 'object' ? existing as Record<string, boolean> : {}), [key]: isSpared,
+  }).slice(-SPARED_KEPT)))).catch(() => undefined)
+}
 /** The members with an answered call whose tokens the board has not taken yet: the next charge is that call's, and counts. */
 const advisorAnswered = new Set<string>()
 /** The members told once to call the advisor alone, `owed` until a tool result carries it. */
@@ -7007,11 +7015,21 @@ export const register: Register = on => {
     if (requestedModel && barred.includes(pinSonnet ? 'sonnet' : familyOf(requestedModel))) {
       return { deny: 'This member request would use a model family barred by the run.' }
     }
+    const sparedKey = `${dir}\n${id}`
+    let wasSpared = id === undefined ? undefined : advisorSpared.get(id)
+    if (id !== undefined && wasSpared === undefined) {
+      const kept: unknown = await $.store.get(ADVISOR_SPARED).catch(() => undefined)
+      const before = kept && typeof kept === 'object' ? (kept as Record<string, unknown>)[sparedKey] : undefined
+      if (typeof before === 'boolean') wasSpared = before
+    }
     const rules = id === undefined ? undefined : memberRules({
       name, type, member: caller, limits: state.limits, held: Math.max(heldBy.get(id) ?? 0, Number(caller?.held) || 0),
-      now: at / MS_PER_SECOND, isSpared: advisorSpared.get(id), hasLongCache: cacheLifetimes.get(`${dir}\n${name}`) === '1h',
+      now: at / MS_PER_SECOND, isSpared: wasSpared, hasLongCache: cacheLifetimes.get(`${dir}\n${name}`) === '1h',
     })
-    if (id !== undefined && rules) advisorSpared.set(id, rules.isSpared)
+    if (id !== undefined && rules && advisorSpared.get(id) !== rules.isSpared) {
+      advisorSpared.set(id, rules.isSpared)
+      keepSpared($, sparedKey, rules.isSpared)
+    }
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
       carriedAdvisor(requestAdvisor(id, turnAdvisor), state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
@@ -7020,7 +7038,11 @@ export const register: Register = on => {
         const families = advisorFamilies.get(id) ?? new Set<string>()
         families.add(familyOf(model))
         advisorFamilies.set(id, families)
-      }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, () => { if (id) advisorSpared.set(id, true) }))
+      }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, () => {
+        if (!id) return
+        advisorSpared.set(id, true)
+        keepSpared($, sparedKey, true)
+      }))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 
   // A refused start is in the run's debug log, as a refused tool call is.

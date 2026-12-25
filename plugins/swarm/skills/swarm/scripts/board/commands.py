@@ -675,6 +675,15 @@ def init(d, title, policy=None, envelope=0):
             drift = "unknown"  # no baseline: the commit then holds every differing bit to the checks
         if drift is not None:
             state["mode_drift"] = drift
+        else:  # no repository itself: the same of each one it holds, which `accept` holds the run's own bits against
+            state["mode_drift_in"] = {}
+            for folder in verify.held_repositories(os.path.dirname(parent)):
+                try:
+                    held_drift = verify.mode_drift(verify.Path(os.path.dirname(parent), folder))
+                except (OSError, ValueError):
+                    held_drift = "unknown"
+                if held_drift is not None:
+                    state["mode_drift_in"][folder] = held_drift
         # The commit the run starts from: `ready` holds no member to a file committed before it.
         head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
         if head:

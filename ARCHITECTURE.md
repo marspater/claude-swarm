@@ -213,7 +213,6 @@ python3 -B tests/check.py --all
 - **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session.
 - **Thin measurements.** The handover figures come from one run with 15 cold steps. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
 - **Large files.** `board/commands.py` is about 4,500 lines, some 3,800 of them `main`, and `hooks/register.tsx` about 9,900. `replace_member` is a closure inside `main`, so it can only be tested through commands.
-- **Advisor rules forget on a reload.** Which members go without an advisor is kept in the hooks' memory. After a reload it is worked out again from the roster, and a member that began under other rules has its tools changed midway: its cache is rewritten, and the API may refuse the request over its thinking.
 - **Two languages.** Wake, policy and context rules exist in both Python and TypeScript. Only a parity vector shows when they drift.
 - **Verifier past its stop.** One that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held.
 - **A 2-second gap.** Hooks learn of a retirement at the next poll, so a retired member can finish a call it already began.

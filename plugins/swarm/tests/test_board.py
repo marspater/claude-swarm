@@ -4974,7 +4974,8 @@ class BoardRegressions(unittest.TestCase):
         for words, command in ((["budget=10000000"], "limit --raise budget=10000000"),
                                (["advisor=off", "close=coordinator"], "limit advisor=off")):
             code, _, err = engine.board(os.path.join(self.swarm, "env"), "init", "Regression", *words)
-            assert code == 1 and command in err, (words, err)
+            assert code == 1, (words, err)
+            assert command in err, (words, err)
         assert sorted(os.listdir(self.swarm)) == before
 
     def test_a_spent_budget_rises_once_to_the_envelope_and_the_run_pauses_there(self):
@@ -11328,7 +11329,8 @@ class M3BoardTests(unittest.TestCase):
         enroll(d, "w id=w1")
         run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,205000")
         code, _, err = engine.board(d, "ready", "w", stdin="half of it")
-        assert code and "--uncovered" in err, err
+        assert code, err
+        assert "--uncovered" in err, err
         run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="half of it")
         assert saved(d)["members"]["w"]["replaced_by"] == "w-2", saved(d)["members"]
 
@@ -12467,7 +12469,8 @@ class TaskGoals(unittest.TestCase):
         assert not started, "nobody holds what @wa left: %s" % started
         with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
             said = run(d, "dispatch")
-        assert not started and "Nothing is prepared yet (waiting for READY from the member that takes what @wa" in said, said
+        assert not started, started
+        assert "Nothing is prepared yet (waiting for READY from the member that takes what @wa" in said, said
         ready("wa")
         assert len(started) == 1, started  # the control: the step that completes the team prepares, once
 
@@ -12544,8 +12547,13 @@ class TaskGoals(unittest.TestCase):
             code, _, err = engine.verify(d, self.project, "prepare", "shared", "--check", "true")
             assert code, err
             return err
-        assert len(asked()) == 1 and "confirm wa %d assign=" % seq in asked()[0] and "1. the call in b.py; 2. the old data" in asked()[0], asked()
-        assert "waiting for READY from" in refused() and "confirm wa %d assign=" % seq in refused(), refused()
+        open_items = asked()
+        assert len(open_items) == 1, open_items
+        assert "confirm wa %d assign=" % seq in open_items[0], open_items
+        assert "1. the call in b.py; 2. the old data" in open_items[0], open_items
+        why = refused()
+        assert "waiting for READY from" in why, why
+        assert "confirm wa %d assign=" % seq in why, why
         run(d, "confirm", "wa", str(seq), "assign=1:wb", "accept=2:no such data exists")
         assert not asked(), asked()  # decided: the part is @wb's now, which has not reported since
         assert "has not reported since it was briefed" in refused(), refused()
@@ -12559,7 +12567,8 @@ class TaskGoals(unittest.TestCase):
         # What a writer left and the coordinator went ahead without is still undone: the goal says so.
         assert (goal["state"], goal["why"]) == ("open", "not covered: the old data"), goal
         code, _, err = engine.board(d, "confirm", "wb", "99", "assign=1:wa")
-        assert code and "it left nothing" in err, err
+        assert code, err
+        assert "it left nothing" in err, err
 
     def test_a_goal_nobody_owns_is_asked_for_once_the_work_is_accepted(self):
         """Seen 2026-12-24: a verifier may hold no goal, so "tests pass" had no owner, no command recorded it, and the
@@ -12575,10 +12584,15 @@ class TaskGoals(unittest.TestCase):
         cand = self._pass(d)
         assert not asked(), "nothing shows it before the work is accepted"
         verified(d, self.project, "accept", cand)
-        assert len(asked()) == 2 and "goals done=check:" in asked()[0] and "goals open=later.a:" in asked()[1], asked()
+        unrecorded = asked()
+        assert len(unrecorded) == 2, unrecorded
+        assert "goals done=check:" in unrecorded[0], unrecorded
+        assert "goals open=later.a:" in unrecorded[1], unrecorded
         run(d, "goals", "done=check:candidate %s passed its checks" % cand, "open=later.a:needs the user's Mac")
         assert not asked(), asked()
-        assert self._goals(d)["check"][0] == "done" and self._goals(d)["later"][0] == "open", self._goals(d)
+        settled = self._goals(d)
+        assert settled["check"][0] == "done", settled
+        assert settled["later"][0] == "open", settled
 
     def test_a_run_with_nothing_to_land_is_finished_once_its_goals_are_settled(self):
         """An audit lands nothing, so its coordinator paused it to wait for the user, and it read as paused for good."""

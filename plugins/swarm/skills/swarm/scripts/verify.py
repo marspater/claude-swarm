@@ -4722,13 +4722,31 @@ def hidden_edits(root):
     return sorted(os.fsdecode(line[3:]) for line in seen if line[3:] in marked)
 
 
-def changed_repositories(project):
+def run_flips(run, project, folder):
+    """The tracked files of the held repository FOLDER whose executable bit differs from Git's otherwise than `init`
+    recorded (`mode_drift_in`), where core.filemode is false and Git status shows no such change: {path: the mode Git
+    records}. None of a run begun before that record was kept, or on a volume that keeps no bit."""
+    now = mode_drift(project / folder)
+    recorded = load_state(run).get("mode_drift_in")
+    if not now or not isinstance(recorded, dict):
+        return {}
+    before = recorded.get(folder, {})
+    flips = {path: mode for path, mode in now.items() if not isinstance(before, dict) or before.get(path) != mode}
+    return flips if flips and keeps_modes(project / folder) else {}
+
+
+def changed_repositories(run, project):
     """The repositories PROJECT holds (`held_repositories`) with a change to commit, by folder. Raises for one with an
     edit Git status does not show: by status alone it would be left out, and the candidate called landed without it."""
-    # shortcut: an executable bit alone, changed where core.filemode is false, is still passed over: no record of a held
-    # repository's bits is made at `init` to tell the run's from a stray one. Record `mode_drift` a repository then.
     held = held_repositories(project)
     for folder in held:
+        flips = run_flips(run, project, folder)
+        if flips:
+            raise ValueError("%s holds a change no commit would take: the executable bit of %s differs from the one Git "
+                             "records, and core.filemode is false there, so Git status passes over it. Stage the mode "
+                             "with %s (no file changes), then accept again" % (shown(folder), ", ".join(map(shown, sorted(flips)[:5])), "; ".join(
+                                 shlex.join(["git", "-C", str(project / folder), "add", "--chmod=" + ("-x" if mode == "100755" else "+x"),
+                                             "--", ":(top,literal)" + path]) for path, mode in sorted(flips.items())[:5])))
         hidden = hidden_edits(project / folder)
         if hidden:
             raise ValueError("%s holds an edit no commit would take: %s is marked assume-unchanged or skip-worktree in its "
@@ -4855,7 +4873,9 @@ def publish_index(root, live, original, private, parent, ref, revision, owner, r
                 raise ValueError(f"commit {revision} landed on {ref}, but the Git index could not be updated: {error}") from error
             raise
         published = True
-        if recovery is not None:
+        # A held repository's commit is not the candidate's landing until `landed_in` names it: its record stays for
+        # the caller to drop after that, so a stop in between leaves `recover-index` something to note it from.
+        if recovery is not None and within is None:
             recovery.unlink(missing_ok=True)
     finally:
         if not published:
@@ -4963,12 +4983,13 @@ def recover_index(run, project, identifier):
             # Publication may already have installed the index before the process stopped.
             if git(root, "diff", "--cached", "--quiet", revision, optional=True) is None:
                 raise ValueError("the index changed since publication; inspect the staged changes before changing it")
-            recovery.unlink()
         else:
             git(root, "-c", "core.splitIndex=false", "read-tree", revision, index=private)
-            publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery)
-        # The commit that stopped before this landed the candidate: noted as it would have.
+            publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery, within)
+        # The commit that stopped before this landed the candidate: noted as it would have. The record goes last: a
+        # held repository's commit that could not be noted is still recoverable.
         landed = note_landing(run, candidate, revision, within, record["parent"])
+        recovery.unlink(missing_ok=True)
     print(f"RECOVERED INDEX {revision}")
     if landed:
         close_landed(run)
@@ -4990,12 +5011,10 @@ def note_landing(run, candidate, revision, within=None, base=""):
     has landed once each one it changed has its commit. Whether it has."""
     if within is not None:
         candidate["landed_in"] = {**(candidate.get("landed_in") or {}), within: {"commit": revision, "base": base}}
+        # Raises when it cannot be written: unrecorded, the commit would read as a change after the acceptance and
+        # refuse the next repository's. The caller keeps the recovery record, and `recover-index` notes it again.
+        save_candidate(run, candidate)
         if any(folder not in candidate["landed_in"] for folder in candidate.get("lands_in") or ()):
-            try:
-                save_candidate(run, candidate)
-            except (OSError, ValueError) as error:
-                # Unrecorded, the commit reads as a change after the acceptance: the next dispatch prepares anew.
-                print(f"note: the commit landed, but could not be noted on the candidate ({error})", file=sys.stderr)
             return False
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
     # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
@@ -5184,7 +5203,15 @@ def commit(run, project, identifier, message, within=None):
                 command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
                                       "recover-index", identifier])
                 raise ValueError(f"{error}\nRecover the index with: {command}") from error
-            landed = note_landing(run, candidate, revision, within, parent)
+            try:
+                landed = note_landing(run, candidate, revision, within, parent)
+            except (OSError, ValueError) as error:  # only a held repository's commit raises here
+                command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
+                                      "recover-index", identifier])
+                raise ValueError(f"commit {revision} landed in {shown(within)}, but the run could not record it ({error}). "
+                                 f"Record it with: {command}") from error
+            if within is not None:
+                recovery.unlink(missing_ok=True)
         print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)
         try:
             commit_hook(root, "post-commit")
@@ -5293,7 +5320,7 @@ def _accept_locked(run, project, identifier):
         # Built before the candidate is saved as accepted: a retry after that takes the "already accepted" path.
         landing_guards(found)
         guidance = landing(run, project, identifier)
-    elif (changed := changed_repositories(project)):
+    elif (changed := changed_repositories(run, project)):
         # No repository itself, and it holds some with the candidate's work in them: one commit each (`commit --in`).
         for folder in changed:
             home = repository(project / folder)
