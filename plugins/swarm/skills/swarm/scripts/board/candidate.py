@@ -6,7 +6,7 @@ import re
 import sys
 import time
 
-from common import atomic_write, git
+from common import atomic_write
 
 from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
