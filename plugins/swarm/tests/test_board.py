@@ -12653,6 +12653,36 @@ class TaskGoals(unittest.TestCase):
         verified(d, self.project, "prepare", "shared", "--check", "true")
         assert self._goals(d)["safe"] == ("todo", 0), "the next candidate is still to pass"
 
+    def test_a_pass_settles_no_goal_its_verifier_was_given_after_it(self):
+        """Seen in review 2026-12-25: a successor with another goal had it landed by a pass given before it began."""
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe", "fast=It is fast", "docs=The docs are right")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = self._pass(d)
+        run(d, "replace", "sec", "sec-2", "goals=fast")
+        run(d, "member", "v", "goals=tests,docs")
+        now = self._goals(d)
+        assert now["fast"] == ("todo", 0)
+        assert now["docs"] == ("work", 0)
+        assert now["tests"][0] == "verified", "the goal it had when it passed is settled all the same"
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        now = self._goals(d)
+        assert now["fast"] == ("todo", 0)
+        assert now["docs"] == ("work", 0)
+        assert now["tests"][0] == "landed"
+
+    def test_a_second_verifier_given_a_goal_after_the_pass_is_told_of_when_it_is_retired(self):
+        d = self._run("close=user")
+        run(d, "goals", "safe=Input is safe", "fast=It is fast")
+        enroll(d, "wa paths=a.py", "v role=verifier id=v-1", "sec role=verifier goals=safe id=s-1")
+        run(d, "ready", "wa", stdin="done a")
+        self._pass(d)
+        run(d, "member", "sec", "goals=safe,fast")
+        assert "never passed a candidate" in run(d, "member", "sec", "killed=1", "why=done")
+
     def test_a_second_verifier_retired_while_the_pass_stands_leaves_its_goal_settled(self):
         d = self._run("close=user")
         run(d, "goals", "tests=Tests pass", "safe=Input is safe")
@@ -12679,7 +12709,7 @@ class TaskGoals(unittest.TestCase):
         cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
         put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
-        assert table(d)["verifiers"] == ["sec", "v"], table(d)
+        assert table(d)["verifiers"] == {"sec": "safe", "v": ""}, table(d)
         assert self._goals(d)["safe"][0] == "verified"
 
     def _two_verifiers(self, *policy, run_checks: bool = True):
@@ -12754,6 +12784,21 @@ class TaskGoals(unittest.TestCase):
         assert self._to_accept(d) == cand
         assert self._goals(d)["safe"][0] == "open", "another's pass settles no goal here"
         assert self._goals(d)["tests"][0] == "verified"
+
+    def test_a_successor_with_a_goal_of_its_own_owes_its_own_pass(self):
+        d, cand = self._two_verifiers()
+        run(d, "goals", "fast=It is fast")
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "pass", candidate=cand)
+        run(d, "replace", "sec", "sec-2")
+        assert self._to_accept(d) == cand, "the same goals: its predecessor's pass is its own"
+        run(d, "replace", "sec-2", "sec-3", "goals=fast", "id=s-3")
+        assert self._to_accept(d) is None
+        verdict(d, "sec-3", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+        verified(d, self.project, "accept", cand)
+        enroll(d, "late role=verifier id=l-1")
+        assert self._goals(d)["tests"][1], "one enrolled after the acceptance owes this candidate nothing"
 
     def test_each_verifier_holds_green_detached_checks_and_a_preapproved_landing(self):
         d, cand = self._two_verifiers("accept=preapproved", run_checks=False)

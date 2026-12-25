@@ -206,14 +206,19 @@ class Board:
         # The board takes one pass a candidate, and any verifier's rejection withdraws it: while it stands it is the word
         # of every verifier at work when it was given (`verifiers`; one recorded before that field, the passer's).
         passer = "" if candidate.get("partial") else str(candidate.get("verified_by") or "").lstrip("@")
+        # Each settles the goals it had then: one given since, to it or to its successor, was not reviewed. A record that
+        # names the verifiers alone, or no goals for the passer, goes by what the roster says each has.
         among = candidate.get("verifiers")
+        named = among if isinstance(among, dict) else dict.fromkeys(among if isinstance(among, list) else ())
         is_given = (self.members.get(passer) or {}).get("role") == "verifier"
-        self.passers = {successor(str(name), self.members)
-                        for name in (passer, *(among if isinstance(among, list) else ()))} if is_given else set()
+        self.passed_goals: set[tuple[str, str]] = {
+            (successor(str(name), self.members), goal) for name, goals in {passer: None, **named}.items()
+            for goal in tied((self.members.get(name) or {}) if goals is None else {"goals": goals})} if is_given else set()
         import verify  # late: verify.py imports this package
         policy = policy_of(state)
         if policy["each_verifier"] == "on":  # then nobody's pass speaks for another
-            self.passers &= verify.own_passes(self.members, posts, candidate, policy)
+            own = verify.own_passes(self.members, posts, candidate, policy)
+            self.passed_goals = {(name, goal) for name, goal in self.passed_goals if name in own}
             holds = holds and not verify.owed_passes(self.members, posts, candidate, policy)
         self.is_accepted = bool(candidate.get("accepted"))
         # What an accepted candidate held that was replaced before its commit was made: in the project only with this one.
@@ -238,10 +243,10 @@ class Board:
         report, own = self.reports(name)
         return left_out(self.members[name], own, self.members, self.posts)[0] if report and own else []
 
-    def piece(self, name: str) -> Standing:
-        """(step or "open", the post that shows it, why it is left open) for owner NAME."""
+    def piece(self, name: str, goal_id: str = "") -> Standing:
+        """(step or "open", the post that shows it, why it is left open) for owner NAME of GOAL_ID."""
         member = self.members[name]
-        if member.get("role") == "verifier" and name in self.passers:
+        if member.get("role") == "verifier" and (name, goal_id) in self.passed_goals:
             # A verifier's piece is the candidate's pass, its own or the one it let stand. A new candidate, or a
             # verdict against this one, takes it back to work.
             if self.is_accepted and not self.is_owed:
@@ -276,7 +281,7 @@ class Board:
         """The members whose pieces say how far GOAL_ID is. One retired with nobody in its place counts beside the others
         while its piece is open: what it never reported is still undone, until `member NAME goals=` lets it go."""
         held = owners_of(goal_id, self.members)
-        return [name for name in held if not self.members[name].get("killed") or self.piece(name)[0] == "open"] or held
+        return [name for name in held if not self.members[name].get("killed") or self.piece(name, goal_id)[0] == "open"] or held
 
     def standing(self, pieces: list[Standing], record: Any) -> Standing:
         """How far a goal is: the least of its PIECES, or what a command recorded of one that has none."""
@@ -300,18 +305,18 @@ class Board:
             step, why = "open", CLOSED_WHY
         return {"id": goal_id, "label": label, "state": step, "owners": owners, "seq": seq, "why": why}
 
-    def scope(self, name: str) -> dict[str, Any]:
-        """Worker NAME's own piece, under what it owns."""
-        return self.view(name, str(self.members[name].get("owns") or "@" + name), [name], self.piece(name))
+    def scope(self, name: str, goal_id: str = "") -> dict[str, Any]:
+        """NAME's own piece of GOAL_ID, under what it owns."""
+        return self.view(name, str(self.members[name].get("owns") or "@" + name), [name], self.piece(name, goal_id))
 
     def goal(self, goal: dict[str, Any], parts: list[dict[str, Any]]) -> dict[str, Any]:
         """GOAL with its `parts`: the PARTS registered for it, then each member tied to the goal itself."""
         held = [(part, self.owners(part["id"])) for part in parts]
-        steps = [self.standing([self.piece(name) for name in owners], part.get("record")) for part, owners in held]
+        steps = [self.standing([self.piece(name, part["id"]) for name in owners], part.get("record")) for part, owners in held]
         direct = self.owners(goal["id"])
         owners = list(dict.fromkeys([*(name for _, some in held for name in some), *direct]))
-        return {**self.view(goal["id"], goal["label"], owners, self.standing([*steps, *map(self.piece, direct)], goal.get("record"))),
-                "parts": [*(self.view(part["id"], part["label"], some, step) for (part, some), step in zip(held, steps)), *map(self.scope, direct)]}
+        return {**self.view(goal["id"], goal["label"], owners, self.standing([*steps, *(self.piece(name, goal["id"]) for name in direct)], goal.get("record"))),
+                "parts": [*(self.view(part["id"], part["label"], some, step) for (part, some), step in zip(held, steps)), *(self.scope(name, goal["id"]) for name in direct)]}
 
 
 def goals_view(state: dict[str, Any], posts: list[dict[str, Any]], ready: dict[str, Any], candidate: Any, holds: bool,

@@ -27,6 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
+from board.goals import tied
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
@@ -1537,11 +1538,11 @@ def is_active_verifier(run, verifier):
 
 def pass_record(state, verifier):
     """What a candidate records of the pass VERIFIER gives it on roster STATE: itself, that it was active then, which keeps
-    the pass once it leaves (`pass_holds`), and every verifier at work then, whose goals the one pass settles: one with no
-    agent yet has looked at nothing."""
-    return {"verified_by": verifier, "verifier_active": True, "verifiers": sorted(
-        name for name, member in state["members"].items()
-        if member.get("role") == "verifier" and member.get("id") and not member.get("killed"))}
+    the pass once it leaves (`pass_holds`), and every verifier at work then with the goals it had, which the one pass settles: one
+    with no agent yet has looked at nothing, and a goal given later was not reviewed."""
+    return {"verified_by": verifier, "verifier_active": True, "verifiers": {
+        name: member.get("goals") or "" for name, member in sorted(state["members"].items())
+        if member.get("role") == "verifier" and member.get("id") and not member.get("killed")}}
 
 
 def pass_holds(candidate):
@@ -1611,17 +1612,24 @@ def is_guarded(post, policy):
 
 
 def own_passes(members, posts, candidate, policy):
-    """Who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now."""
-    cutoff = verdict_cutoff(posts, candidate)
-    return {successor(post["agent"], members) for post in posts if post["seq"] > cutoff
-            and files_pass(post, post["agent"], candidate) and is_guarded(post, policy)}
+    """Who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now: a successor given
+    a goal the giver did not have has a review of its own to make."""
+    cutoff, own = verdict_cutoff(posts, candidate), set()
+    for post in posts:
+        giver = post["agent"]
+        if post["seq"] > cutoff and files_pass(post, giver, candidate) and is_guarded(post, policy):
+            holder = successor(giver, members)
+            goals = [set(tied(members.get(name) or {})) for name in (holder, giver)]
+            if holder == giver or goals[0] <= goals[1]:
+                own.add(holder)
+    return own
 
 
 def owed_passes(members, posts, candidate, policy):
     """The verifiers whose own pass of CANDIDATE is still missing under each_verifier=on, sorted: each at work now, and
     whoever took the place of one that was when the first pass was given. Nobody with the key off, nor for a partial
-    candidate. One retired with nobody in its place owes nothing, or the run could never go on."""
-    if policy.get("each_verifier") != "on" or candidate.get("partial"):
+    or an accepted candidate. One retired with nobody in its place owes nothing, or the run could never go on."""
+    if policy.get("each_verifier") != "on" or candidate.get("partial") or candidate.get("accepted"):
         return []
     owing = {name for name, member in members.items() if member.get("id")}
     owing |= {successor(name, members) for name in candidate.get("verifiers") or ()}

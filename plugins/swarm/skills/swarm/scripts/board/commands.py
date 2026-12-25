@@ -2299,7 +2299,9 @@ def main(argv):
                 stop_gate(d, state, name, "killed", persist=False)
                 table = table_of(d) or {}
                 # another verifier's pass settles its goals too (`verify.pass_record`)
-                settled = (table.get("verified_by") and not table.get("partial") and name in (table.get("verifiers") or ())
+                given = table.get("verifiers") or {}
+                settled = (table.get("verified_by") and not table.get("partial") and name in given
+                           and (not isinstance(given, dict) or set(tied(member)) <= set(tied({"goals": given[name]})))
                            and policy_of(state)["each_verifier"] != "on")
                 if (tied(member) and not settled and latest_reports(posts).get(name, {}).get("kind") != "ready"
                         and not any(post["agent"] == name and post.get("outcome") == "pass" for post in posts)):
