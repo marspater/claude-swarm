@@ -17,7 +17,7 @@ A `FINDING` post needs `confirm` before its dependents run. Findings nobody wait
 - A writer's own `READY` that names something in `uncovered` is settled by the same command, on its `READY`'s number: attention lists it as `uncovered`, and no candidate is prepared until each part is given to a member (who then reports after your brief) or accepted. A part of a writer's that you accept is work undone: the candidate goes ahead without it and its goal stays open, so accept only what the user agreed to leave. The writer finishing it and reporting again with `uncovered: []` settles it too.
 - If essential evidence is missing, ask for it on the board and keep the assignment pending.
 - Do not re-read the repository to check a citation: what you read is read again at every wake, and the hooks refuse a third repository lookup in one turn. If a citation is not enough to judge, ask its author, or have an explorer fetch the lines.
-- An Opus investigator that cannot settle the question, whose finding fails your review twice or that says the reasoning is beyond it, escalates with `BOARD replace <old> <new> model=fable effort=medium` and `model: "fable"`, `effort: "medium"` on the successor's Agent call. The board refuses an investigator on Fable any other way.
+- An Opus investigator that cannot settle the question, whose finding fails your review twice or that says the reasoning is beyond it, escalates with `BOARD replace <old> <new> model=fable effort=medium`; its start takes both from the roster. The board refuses an investigator on Fable any other way.
 - `confirm` with a member that has a shell hands the finding on to it: that is no claim that you verified it.
 
 ## Ceilings

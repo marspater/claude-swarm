@@ -879,6 +879,7 @@ def run_stats(path):
         "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
         "auto_spawn": {"started": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is True),
                        "failed": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is False)},
+        "verifier_matches": sum(1 for e in log if e["kind"] == "verifier-tier"),
         "gate_failures": gate_failures(posts),
         "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
                   "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
@@ -1179,6 +1180,7 @@ def stats(root, args):
     gates = [row["gates"] for row in rows if "gates" in row]
     print("gates run (gate_slots): %d, %.1f s waiting for a slot or the checkout, %.1f s running"
           % tuple(sum(one[key] for one in gates) for key in ("count", "waited", "seconds")))
+    print("verifiers registered on their writer's model family (verifier_tier): %d" % sum(row.get("verifier_matches", 0) for row in rows))
     turns = result["turns"]
     print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"
           % (turns["turns"], f"{turns['tokens']:,}", turns["decided"], turns["relayed"], turns["noop"]))

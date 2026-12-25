@@ -40,7 +40,9 @@ The board is the only place the team talks. Every member can read it, so write f
 
 Your final reply in each turn is one line, handed back with your last board call, for example `posted #14, waiting on @verifier`. The detail belongs on the board, not in the reply. When your turn ends right after a board report, with no other tool after it, your final reply is kept in a file beside that post and never reaches the board or the coordinator's turn: anything the board must know goes in the report, or in a new post.
 
-Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run the quick checks after an edit in one Bash call. If you have the `advisor` tool, call it alone in its response.
+Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run the quick checks after an edit in one Bash call.
+
+**Send `advisor` alone**: beside another tool call it never runs.
 
 Do not delete or weaken tests or assertions to make a check pass. Do not report something as done or passing unless you ran it and saw it.
 

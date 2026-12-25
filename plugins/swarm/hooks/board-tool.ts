@@ -106,7 +106,7 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
   post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
-  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
+  replace: [['name', 'newName'], ['options']], pause: [[], ['name', 'text', 'options']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
 }
 

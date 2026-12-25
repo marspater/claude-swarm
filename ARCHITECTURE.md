@@ -100,7 +100,7 @@ flowchart TB
 `handover_due` returns nothing unless `auto_handover=on` (the default, off with `handover=off`). It also leaves alone:
 
 - read-only members and consultants;
-- a paused run or member, one held for a milestone or for checks, one that used its budget;
+- a paused run or member, one held by name, for a milestone or for checks, one that used its budget;
 - a member that has not reported since it was last given something (`at_rest`), so a long build does not read as idle;
 - a piece that already changed hands twice (`HANDOVER_GENERATIONS`);
 - on a cold wake, a writer whose finished READY still counts, because a candidate may hold it.
@@ -133,7 +133,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 
 | Wakes it | Stays on the board |
 |---|---|
-| a question to it, a finding | a routine READY, REVISE or note |
+| a question to it, a finding (after two minutes at most, while others work and none depends on it) | a routine READY, REVISE or note |
 | a READY that leaves work uncovered with no successor able to take it | the same READY when a successor carries it |
 | a verdict, except the two on the right | a fail whose defects all belong to the workers it rejects, with a milestone started; a full isolated pass under `accept=preapproved` |
 | a registered member waiting to be started | a clean turn end |
@@ -158,6 +158,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
 | `auto_spawn` | off | the hooks start a plain worker that can act, instead of waking the coordinator to |
+| `verifier_tier` | warn | a verifier on a lower model family than a writer it reviews is named in attention; `match` also registers its next slot on that family |
 | `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |
 
 `accept`, `close` and `coordinator` cannot change after `init`. A limit (`budget=`, `max_workers=`) is no policy: `init` refuses one, and `limit` sets it. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
@@ -212,6 +213,9 @@ for s in replace_member hand_over handover_due at_rest predecessor_work foreign_
   grep -rq --include="*.py" "def $s(" skills/swarm/scripts/board/ || echo "missing: $s"
 done
 [ "$(grep -cF '$.agent.spawn(' hooks/register.tsx)" = 2 ] || echo "a hook starts an agent other than a coordinator's successor or an auto_spawn worker"
+for s in succeed launchWorker; do
+  [ "$(sed -n "/^async function $s(/,/^}/p" hooks/register.tsx | grep -cF '$.agent.spawn(')" = 1 ] || echo "not one start in: $s"
+done
 python3 -B tests/check.py --all
 ```
 

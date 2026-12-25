@@ -64,7 +64,7 @@ One append-only board holds everything the team says, and members never message 
 | `BOARD read <name> [--attention]` | Prints the posts that member has not read and marks them read: those that mention it in full, the rest one line each. `--all` shows everything in full, `--headers` one line each, `--max-bytes=<n>` pages a backlog. `--attention` (yours only) then prints the `attention` items once the read has caught up |
 | `BOARD show [<name> \| --post=<n>]` | Prints every post, those from or to one member, or one post by its number, and marks nothing |
 | `BOARD status` | Members, unread counts, and who mentioned whom |
-| `BOARD pause [REASON]` / `BOARD resume [NAME]` | Pause automation while waiting for a decision, then resume. `resume NAME` lifts the pause of one member whose own budget was spent: raise its `budget=` first. `resume --budget` lifts only a pause the budget set |
+| `BOARD pause [REASON]` / `BOARD resume [NAME]` | Pause for a decision, then resume. `pause NAME REASON` holds one member. `resume NAME` lifts that, or a spent budget's pause: raise its `budget=` first. `resume --budget` lifts only a pause the budget set |
 | `BOARD ready`, `BOARD revise`, `BOARD sync` | Members' commands, never yours, run from the member's own shell and checkout: report ready, withdraw that report, merge the `READY` commits of its dependencies (`messaging.md`, `team-management.md`) |
 | `BOARD confirm [NAME] SEQ` | Confirm an investigator's exact finding after reviewing its evidence, then release dependents (`investigations.md`) |
 
@@ -94,7 +94,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
 4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
-   - `model` and `effort`: leave both out unless the roster differs from the type's default; a member registered `size=s` or `size=l` takes `effort` as `plan` shows it.
+   - `model` and `effort`: leave both out: the hooks take them from the roster.
    - `isolation: "worktree"` on every writer or on none, as the charter says.
    - `prompt`, in full:
 

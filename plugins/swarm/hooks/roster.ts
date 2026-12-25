@@ -2,7 +2,7 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, Decision, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
@@ -105,6 +105,7 @@ export const DEFAULT_POLICY: Policy = {
   auto_spawn: 'off',
   rework_cap: '4',
   each_verifier: 'off',
+  verifier_tier: 'warn',
   coordinator: 'session',
 }
 
@@ -161,6 +162,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
     rework_cap: REWORK_CAPS.find(cap => cap === raw?.rework_cap) ?? DEFAULT_POLICY.rework_cap,
     each_verifier: onOff(raw?.each_verifier, DEFAULT_POLICY.each_verifier ?? 'off'),
+    verifier_tier: raw?.verifier_tier === 'match' ? 'match' : 'warn',
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
@@ -223,10 +225,10 @@ export function contextStop(kind: string, policy?: Partial<Policy>): number | un
 }
 /** How long a prompt cache stays warm unread, in seconds (board/budget.py CACHE_TTL_SECONDS). */
 const CACHE_TTL_SECONDS = 300
-/** Whether MEMBER's last charged step is further back than its cache lasts at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake. */
-export function coldWake(member: { readonly last_step_at?: unknown }, now: number): boolean {
+/** Whether MEMBER's last charged step is further back than its cache lasts (TTL) at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake, which knows the short cache alone. */
+export function coldWake(member: { readonly last_step_at?: unknown }, now: number, ttl = CACHE_TTL_SECONDS): boolean {
   const last = member.last_step_at
-  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > CACHE_TTL_SECONDS
+  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > ttl
 }
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
@@ -889,8 +891,10 @@ export type Roster = Record<
     /** Its own token budget, and why it was paused once that was spent: its tool calls are refused until `resume NAME`. */
     budget?: string
     paused?: string
-    /** `advisor` when its pause is the run's limit on advisor calls, absent when it is its token budget. */
+    /** `advisor` when its pause is the run's limit on advisor calls, `pause` when `pause NAME` holds it, absent when it is its token budget. */
     paused_by?: string
+    /** The answers `pause` offers the user: read it through `decisionOf`. */
+    decision?: unknown
     /** The most advisor calls its requests allow in one turn, fixed when it started (`limit advisor_calls=`). */
     advisor_calls?: number
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
@@ -1002,15 +1006,28 @@ export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string 
 // no READY, and its card had no status where every other had one.
 /** Opens a member's detail when it is its last report: the pane colours such a detail by its verdict. */
 export const LAST_REPORT = 'Last report:'
+/** Whether MEMBER is held by the board's `pause NAME`, as the board's `is_held` (parity `holds`). */
+export const isHeldMember = (member: { readonly paused?: unknown; readonly paused_by?: unknown } | undefined): boolean =>
+  Boolean(member?.paused) && member?.paused_by === 'pause'
+/** The answers `pause` recorded on PAUSED, the run or a held member: none for a pause of any other cause. */
+export function decisionOf(paused: { readonly paused?: unknown; readonly paused_by?: unknown; readonly decision?: unknown } | undefined): Decision {
+  const { decision } = paused ?? {}
+  if (!isHeldMember(paused) || !isRecord(decision)) return {}
+  const { options, recommend } = decision
+  return {
+    ...(Array.isArray(options) && { options: options.filter((one): one is string => typeof one === 'string') }),
+    ...(typeof recommend === 'string' && { recommend }),
+  }
+}
 /** What a member the advisor limit paused says: no raised budget lifts that pause. */
-const ADVISOR_SPENT = 'its advisor calls are spent'
+const PAUSED_DETAILS: ReadonlyMap<unknown, string> = new Map([['advisor', 'its advisor calls are spent'], ['pause', 'held for a decision']])
 const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
 
 // What a member that is not working is waiting for, in words.
 export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false, pausedBy: unknown = undefined): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
   // Said while it still works too: its next tool call is refused.
-  if (isMemberPaused) return pausedBy === 'advisor' ? ADVISOR_SPENT : 'its token budget is spent'
+  if (isMemberPaused) return PAUSED_DETAILS.get(pausedBy) ?? 'its token budget is spent'
   if (status === 'working') return ''
   if (status === 'unreachable') return 'cannot be woken'
   if (status === 'stopped') return 'its agent was stopped'

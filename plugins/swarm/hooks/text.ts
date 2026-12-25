@@ -510,6 +510,7 @@ const ATTENTION_VIEWS = {
   dispute: { label: 'DISPUTE', say: who => `${who} disputes a finding the verifier keeps open. The coordinator settles it.` },
   spend: { label: 'HIGH SPEND', say: who => `${who} has used a large share of the run's tokens.` },
   heavy: { label: 'CONTEXT CEILING', say: who => `${who} reached its context ceiling and is woken no more. More work on its piece goes to a successor.` },
+  tier: { label: 'WEAKER REVIEWER', say: who => `${who} reviews work written on a stronger model than its own.` },
   member_paused: { label: 'MEMBER PAUSED', say: who => `${who} spent its own token budget and is paused. Press +250k & resume, or type a new budget for it in the chat.` },
   loop: { label: 'NO PROGRESS', say: who => `${who} has worked a long time without posting or reading the board.` },
   question: { label: 'UNANSWERED', say: who => `${who} has not answered a question put to it.` },
@@ -548,6 +549,7 @@ export function attentionSentence(item: Readonly<AttentionItem>, pause?: string)
   const view = attentionView(item.kind)
   if (!view) return item.text
   if (item.paused_by === 'advisor') return `@${item.member} passed the run's limit on advisor calls and is paused. Name a higher limit in the chat, or ask to lift it.`
+  if (item.kind === 'member_paused' && item.paused_by === 'pause') return `@${item.member} is held until a decision is made. The rest of the run goes on.`
   const said = view.say(`@${item.member}`, item.seq)
   return item.kind === 'paused' && pause ? `${said} ${pause}` : said
 }

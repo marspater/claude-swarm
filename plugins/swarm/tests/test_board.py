@@ -5263,12 +5263,15 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
         for case in vectors["goals_calls"]:  # `goals` that only lists them is a read, by the name the hooks log it under
             assert (case["expect"] in metrics.TURN_READS) == case["read"], case
+        for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone
+            assert board.is_held(case["entry"]) == case["held"], case
+            assert board.decision_of(case["entry"]) == case["decision"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
@@ -5900,6 +5903,101 @@ class BoardRegressions(unittest.TestCase):
         out = run(d, "limit", "--raise", "budget=9000000")
         assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
         assert "lifted the token budget pause of @w" in out, out
+
+    def test_a_hold_stops_one_member_and_its_resume_wakes_it(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x")
+        out = run(d, "pause", "@w", "which", "API?", '--options=["keep v1", "move to v2"]', "--recommend=move to v2")
+        assert "@w is held" in out, out
+        w = saved(d)["members"]["w"]
+        assert w["paused"] == "which API?", w
+        assert w["paused_by"] == "pause", w
+        assert w["decision"] == {"options": ["keep v1", "move to v2"], "recommend": "move to v2"}, w
+        assert "paused" not in saved(d)
+        run(d, "post", "coordinator", "@w @x news")
+        assert woken(d) == ["@x"]
+        [item] = self.items(d, "member_paused")
+        assert item["text"] == "@w is held: which API?. Once what it waits for is settled, resume w", item
+        assert item["options"] == ["keep v1", "move to v2"], item
+        assert item["recommend"] == "move to v2", item
+        run(d, "pause", "w", "which API, again?")  # held again: the new decision replaces the old one
+        assert "decision" not in saved(d)["members"]["w"]
+        run(d, "read", "w")
+        assert "-> @w" in run(d, "resume", "w")
+        assert not {"paused", "paused_by", "decision"} & saved(d)["members"]["w"].keys()
+        assert "@w" in woken(d)
+
+    def test_a_pause_of_the_run_carries_its_decision_until_the_resume(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w")
+        run(d, "pause", "w is stuck", '--options=["go on", "stop"]')  # one argument: no member's name, so the run's reason
+        assert saved(d)["paused"] == "w is stuck"
+        assert "paused" not in saved(d)["members"]["w"]
+        [item] = self.items(d, "paused")
+        assert item["options"] == ["go on", "stop"], item
+        assert "recommend" not in item, item
+        run(d, "resume")
+        assert "decision" not in saved(d)
+
+    def test_a_pause_that_names_no_member_to_hold_changes_nothing(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "old id=agent-old")
+        run(d, "member", "old", "killed=1")
+        before = saved(d)
+        for args, why in ((["w"], "takes a reason"), (["@nobody", "why"], "unknown member"), (["old", "why"], "it is retired"),
+                          (["coordinator", "why"], "cannot be held"), (["w", "why", "--options=a,b"], "JSON list"),
+                          (["w", "why", '--options=["a"]'], "JSON list"), (["w", "why", '--options=["a", "a"]'], "JSON list"),
+                          (["w", "why", "--options=" + json.dumps(["a", "b" * 81])], "JSON list"),
+                          (["w", "why", '--options=["a", "b"]', "--recommend=c"], "word for word"),
+                          (["why", "--recommend=a"], "word for word")):
+            refused = subprocess.run([sys.executable, BOARD, d, "pause", *args], capture_output=True, text=True)
+            assert refused.returncode, args
+            assert why in refused.stderr, (args, refused.stderr)
+            assert saved(d) == before, args
+
+    def test_a_hold_and_a_token_budget_each_keep_their_own_way_out(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w budget=100", "x id=agent-x budget=100")
+        assert self.account(d, "agent-x", 100)["member_paused"] == "x"
+        refused = subprocess.run([sys.executable, BOARD, d, "pause", "x", "why"], capture_output=True, text=True)
+        assert "already paused: token budget of 100 spent" in refused.stderr, refused.stderr
+        run(d, "pause", "w", "token budget of the plan is unclear")
+        assert "member_paused" not in self.account(d, "agent-w", 60)
+        run(d, "member", "w", "budget=50")  # under what it has spent: still held, for the reason it was held
+        assert saved(d)["members"]["w"]["paused"] == "token budget of the plan is unclear"
+        assert saved(d)["members"]["w"]["paused_by"] == "pause"
+        refused = subprocess.run([sys.executable, BOARD, d, "resume", "w"], capture_output=True, text=True)
+        assert "60 of its 50 tokens" in refused.stderr, refused.stderr
+        run(d, "member", "w", "budget=-")
+        run(d, "limit", "--raise", "budget=9000000")  # lifts what a budget paused, never a hold whose words begin alike
+        assert saved(d)["members"]["w"]["paused"] == "token budget of the plan is unclear"
+
+    def test_a_held_member_counts_as_not_ready_for_a_candidate(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x", "after id=agent-after depends=w")
+        for name in ("w", "x", "after"):
+            run(d, "ready", name, "--uncovered=[]", stdin="done")
+        state, posts = board.load(d)
+        assert set(verify.inputs_in(state, posts, "shared")) == {"w", "x", "after"}
+        run(d, "pause", "w", "which API?")
+        state, posts = board.load(d)
+        for among in (None, {"w", "x", "after"}):  # a new candidate, and one already prepared with its work
+            with self.assertRaisesRegex(ValueError, "waiting for READY from @w: it is held"):
+                verify.inputs_in(state, posts, "shared", among=among)
+        # Its report still stands for whoever builds on it: every other member goes on.
+        assert "after" in board.readiness(state["members"], posts)
+        before = len(posts)
+        assert "no longer held" in run(d, "resume", "w")
+        state, posts = board.load(d)
+        assert len(posts) == before, posts[-1]  # it had reported: nobody is woken for nothing
+        assert set(verify.inputs_in(state, posts, "shared")) == {"w", "x", "after"}
+
+    def test_a_run_that_waits_only_on_a_hold_sends_no_idle_wake(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x")
+        assert json.loads(run(d, "attention", "--json"))["quiet"], "an idle run is quiet"
+        run(d, "pause", "w", "which API?")
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is None
 
     def test_a_derived_effort_stays_derived_when_a_member_starts(self):
         d = self.init_run()
@@ -6907,6 +7005,30 @@ class PieceHandover(unittest.TestCase):
             assert ("The hooks start it" in item["text"]) is bool(expect), (name, item)
             assert (report["next_action"]["kind"] == "none") is bool(expect), (name, report["next_action"])
 
+    def test_a_start_the_hooks_could_not_make_is_the_coordinators_until_a_new_brief(self):
+        d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
+        run(d, "member", "n", "paths=docs")
+        run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+        def told():
+            report = json.loads(run(d, "attention", "--json"))
+            item = next(one for one in report["items"] if one["kind"] == "unstarted")
+            return item["seq"], item.get("start"), item["text"], report["next_action"]["kind"]
+        seq, start, _, kind = told()
+        assert start == "hooks", start
+        assert kind == "none", kind
+        run(d, "start-failed", "n", "x", ok=False)
+        run(d, "start-failed", "n", str(seq + 1))
+        assert told()[1] == "hooks", "a failure for another brief leaves this one the hooks'"
+        run(d, "start-failed", "n", str(seq))
+        _, start, text, kind = told()
+        assert start == "failed", start
+        assert "Start it once with Agent" in text, text
+        assert kind == "unstarted", kind
+        run(d, "started", "n", "n1", "", "isolated=0")
+        assert "start_failed" not in saved(d)["members"]["n"], "the start that came through settles it"
+        run(d, "start-failed", "n", str(seq))
+        assert saved(d)["members"]["n"].get("start_failed") is None, "a member with an agent has no failed start"
+
     def test_auto_spawn_starts_the_successor_of_a_piece_that_changed_hands(self):
         d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
         run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
@@ -6923,6 +7045,63 @@ class PieceHandover(unittest.TestCase):
         put_saved(d, state)
         reports.append(json.loads(run(d, "attention", "--json")))
         assert reports[0] == reports[1]
+
+    def test_a_verifier_on_a_lower_family_than_a_writer_it_reviews_is_named(self):
+        opus = {"model": "opus"}
+        cases = (("a stronger writer", (), opus, {}, "stays where it is unless you name model=opus"),
+                 ("one whose limits allow no verifier", ("opus=worker",), opus, {}, "limits keep a verifier off Opus"),
+                 ("under match", ("verifier_tier=match",), opus, {}, "is registered on Opus"),
+                 ("an exact model", (), {"model": "claude-opus-5-6"}, {}, "model=opus"),
+                 ("a designer on its own default", (), {"profile": "designer", "model": ""}, {}, "model=opus"),
+                 ("the same family", (), {}, {}, None),
+                 ("a stronger verifier", (), opus, {"model": "fable"}, None),
+                 ("a writer that only reads", (), {**opus, "writes": "0"}, {}, None),
+                 ("a consultant", (), {**opus, "consult": "1"}, {}, None),
+                 ("a retired writer", (), {**opus, "killed": "1"}, {}, None),
+                 ("a writer held for a later milestone", (), {**opus, "milestone_held": "1"}, {}, None),
+                 ("another milestone's writer", (), {**opus, "milestone": "b"}, {"milestone": "a"}, None),
+                 ("a model of no known family", (), opus, {"model": "inherit"}, None))
+        for name, limits, writer, verifier, expect in cases:
+            d = self.crew()
+            run(d, "member", "v", "role=verifier")
+            for limit in limits:
+                run(d, "limit", limit)
+            state = saved(d)
+            state["members"]["w"].update(writer)
+            state["members"]["v"].update(verifier)
+            report = board.attention(state, board_posts(d), d)
+            found = [one for one in report["items"] if one["kind"] == "tier"]
+            assert [one["member"] for one in found] == (["v"] if expect else []), (name, found)
+            assert not expect or expect in found[0]["text"], (name, found)
+            assert report["next_action"]["kind"] != "tier", (name, report["next_action"])
+
+    def test_verifier_tier_match_registers_the_next_verifier_on_the_writers_family(self):
+        cases = (("match", ("verifier_tier=match",), (), "opus"),
+                 ("the default", (), (), None),
+                 ("a model the command names", ("verifier_tier=match",), ("model=sonnet",), "sonnet"),
+                 ("limits that keep verifiers off it", ("verifier_tier=match", "opus=worker"), (), None))
+        for name, limits, typed, expect in cases:
+            d = self.crew(model="opus")
+            run(d, "member", "v", "role=verifier")
+            for limit in limits:
+                run(d, "limit", limit)
+            out = run(d, "replace", "v", "v-2", *typed)
+            assert saved(d)["members"]["v-2"].get("model") == expect, name
+            matched = [(one["member"], one["writer"], one["model"]) for one in board_events(d) if one["kind"] == "verifier-tier"]
+            assert matched == ([("v-2", "w", "opus")] if expect == "opus" else []), name
+            assert ("@v-2 is registered on Opus, as @w is" in out) is bool(matched), (name, out)
+        # a member that is no verifier keeps its model
+        d = self.crew("verifier_tier=match", model="opus")
+        run(d, "member", "n", "paths=docs")
+        run(d, "replace", "n", "n-2")
+        assert "model" not in saved(d)["members"]["n-2"]
+
+    def test_stats_counts_the_verifiers_registered_on_their_writers_family(self):
+        d = self.crew("verifier_tier=match", model="opus")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "v", "v-2")
+        assert json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["verifier_matches"] == 1
+        assert "verifiers registered on their writer's model family (verifier_tier): 1" in run(os.path.dirname(d), "stats")
 
     def test_stats_counts_the_starts_the_hooks_made(self):
         d = self.crew("auto_spawn=on")
@@ -8170,6 +8349,43 @@ class DetachedChecks(unittest.TestCase):
         assert table(d)["detached"] is True, table(d)  # the policy the candidate was prepared under
         run(d, "limit", "detached_checks=off")  # takes effect at the next candidate: this one still holds
         assert board.held_verifiers(d, saved(d)) == {"held"}
+
+    def test_the_leader_is_told_that_checks_run_and_when_the_coordinator_is_next_due(self):
+        """Seen 2026-12-25: a READY left for the coordinator's next turn read as a stalled run, and the leader nudged it."""
+        d, _ = self._fresh("coordinator=agent")
+        enroll(d, "w", "v role=verifier")
+        self._hold(d)
+        put_plan(d, ["shared", "--check=true"])  # so that the READY owes no prepare, which would wake
+        run(d, "ready", "w", "--no-ask", "--uncovered=[]", stdin="done")
+        seq = last_post(d, agent="w")["seq"]
+        said = "The run is not stalled"
+        self._check(d, "green")
+        assert said not in run(d, "status"), "no checks run"
+        self._check(d, "running")
+        for command in ("status", "goals", "attention"):
+            out = run(d, command)
+            assert "Checks of candidate %s are running since " % table(d)["candidate"] in out, (command, out)
+            assert "@coordinator is next due when they end" in out, (command, out)
+            assert "post #%d waits for its next turn, as intended" % seq in out, (command, out)
+            assert said in out, (command, out)
+        assert said not in run(d, "read", "coordinator", "--peek", "--attention"), "the coordinator's own page"
+        self._check(d, "green")
+        assert said not in run(d, "status"), "the checks ended"
+        self._check(d, "running")
+        run(d, "post", "w", "--ask", "@coordinator which port?")
+        asked = last_post(d, agent="w")["seq"]
+        out = run(d, "status")
+        assert "@coordinator is due for #%d:" % asked in out, out
+        assert said not in out, out
+
+    def test_a_run_its_conversation_coordinates_prints_no_word_of_when_it_is_due(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        self._hold(d)
+        self._check(d, "running")
+        assert "Checks of candidate" not in run(d, "status")
 
     def test_red_checks_start_no_verifier_and_green_ones_one_candidate_post(self):
         d, project = self._fresh("detached_checks=off")  # the hold comes from after_checks=1 alone
@@ -10843,6 +11059,20 @@ class M2BoardTests(unittest.TestCase):
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
 
+    def test_a_hold_on_a_member_whose_work_passed_leaves_nothing_to_accept(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        run(d, "pause", "w", "which API?")
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att  # the accept would be refused, so nobody is asked to approve it
+        assert att["next_action"]["kind"] != "accept", att
+        code, _, err = engine.board(d, "approve", "accept")
+        assert code
+        assert "no candidate is ready to accept" in err, err
+        run(d, "resume", "w")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+
     def test_the_cutoff_reads_each_input_sequence_out_of_its_pair(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
         record = table(d)
@@ -11105,7 +11335,7 @@ class M3BoardTests(unittest.TestCase):
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
         read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run", "ledger"}
-        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "start-failed", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
@@ -13353,6 +13583,15 @@ class FreshVerifier(unittest.TestCase):
         brief = board_posts(d)[-1]["text"]
         assert "read its briefs first (#%d)" % asked in brief, brief
 
+    def test_verifier_tier_match_moves_a_fresh_verifiers_slot_up_to_its_writer(self):
+        for policy, expect in (("verifier_tier=match", "opus"), ("verifier_tier=warn", "sonnet")):
+            d, _ = self._fresh()
+            run(d, "limit", policy)
+            run(d, "member", "w", "model=opus")
+            run(d, "member", "v", "model=sonnet")
+            fail(d, "v", ["w"], "the retry sends two fetches")
+            assert self._successor(d)["model"] == expect, policy
+
     def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
         members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}
         posts = [{"seq": 1, "agent": "coordinator", "to": ["x"], "text": "@x BRIEF", "brief": "x"}]
@@ -14190,6 +14429,17 @@ class MemberReading(unittest.TestCase):
         run(d, "member", "probe", "killed=1", "why=done")
         self.assertIn("active member", engine.board(d, "note", "probe", "x")[2])
         self.assertIn("active member", engine.board(d, "note", "coordinator", "x")[2])
+
+
+class MembersAdvisor(unittest.TestCase):
+    def test_every_member_reads_the_advisor_rule_in_a_paragraph_of_its_own(self):
+        """Seen 2026-12-25: at the end of the paragraph that tells members to send calls together, three workers of one
+        run missed it within 90 seconds, and each lost its advisor call."""
+        agents = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents")
+        for name in ("architect", "designer", "explorer", "investigator", "verifier", "worker"):
+            with self.subTest(agent=name), open(os.path.join(agents, name + ".md"), encoding="utf-8") as file:
+                paragraphs = file.read().split("\n\n")
+                self.assertIn("**Send `advisor` alone**: beside another tool call it never runs.", [one.strip() for one in paragraphs])
 
 
 class AgentCoordinator(unittest.TestCase):

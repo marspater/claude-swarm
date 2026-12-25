@@ -2,13 +2,13 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
-import type { AttentionItem, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
+import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, ownClaim, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -853,6 +853,9 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
     return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
   }
+  // Read before the host is asked: a background start's tool call can end first, and its entry goes with it.
+  const hasIsolation = spawnIsolations.has(e.tool_use_id)
+  const isIsolated = spawnIsolations.get(e.tool_use_id) === 'worktree'
   const epoch = sessionEpoch
   let requestedUnder = generation
   const named = parseDescribedName(e.description)
@@ -944,6 +947,14 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       return { deny: 'This project has an open Swarm run. Register the member with the board\'s member command, then start it with a description that begins "@<its name>: ".' }
     }
     return { deny: NO_RUN_AGENT }
+  }
+  const unseen = e.resume || !named ? undefined : unseenStarts.get(named)
+  if (named && unseen) {
+    const agents = await $.agent.list().catch(() => undefined)
+    if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
+    const { ids } = startedWorker({ model: '' }, agents, unseen, { name: named, type: WORKER_TYPE, plugin: $.plugin.name, model: '' })
+    await Promise.all(ids.map(id => retireLateSpawn($, id)))
+    unseenStarts.delete(named)
   }
   const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
   if (!e.resume && requestedUnder !== generation) {
@@ -1060,9 +1071,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       }
     }
     if (isUnrecorded && named && again.agentId) {
-      const hasIsolation = spawnIsolations.has(e.tool_use_id)
       const iso = resumed?.isolated === '1' || isolatedAgents.has(again.agentId) || (e.resume && isolatedAgents.has(e.resume.agentId)) ||
-        (hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree')
+        isIsolated
         ? '1'
         : resumed?.isolated === '0' || sharedAgents.has(again.agentId) || (e.resume && sharedAgents.has(e.resume.agentId)) ||
           hasIsolation
@@ -1248,8 +1258,6 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
         await stopHeld(started.agentId)
         return { model: started.model }
       }
-      const hasIsolation = spawnIsolations.has(e.tool_use_id)
-      const isIsolated = hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree'
       const address = started.teammateId ?? started.agentId
       const startedArgs = ['started', named, address, member.id ?? '']
       if (hasIsolation) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
@@ -1281,8 +1289,13 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
 const WORKER_TYPE = 'swarm:worker'
+// The hooks' own starts whose agent no list showed, by member name, with the agents listed before each: one may be at
+// work outside the roster, so the next start of that name stops it first.
+const unseenStarts = new Map<string, ReadonlySet<string>>()
 // The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
 const PIECE_CHARS = 60
+// How long a start of the hooks' own waits before it asks again for a list of agents that failed.
+const RELIST_MS = 1000
 /**
  * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
@@ -1294,20 +1307,27 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   const { prompt, description, subagentType, parentAgentId } = start
   const launched = await $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
   if (launched.deny !== undefined) return launched
-  // The agent is at work by now: a list that fails must not lose the id it answered with.
-  const listed = await $.agent.list().catch(() => [])
-  const { ids, model, isRight } = startedWorker(launched, listed, before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
+  // The agent is at work by now. A list that fails is asked once more, since an answer with no id leaves nothing else to
+  // know the agent by; one that fails again must not lose the id the host did answer with.
+  const listed = await $.agent.list().catch(async () => {
+    await $.clock.sleep(RELIST_MS)
+    return $.agent.list().catch(() => undefined)
+  })
+  const { ids, model, isRight } = startedWorker(launched, listed ?? [], before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
+  if (!ids.length) unseenStarts.set(name, before)
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
-/** Starts NAME's worker for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
-async function startWorker($: EngineInterface, dir: string, title: string, name: string, member: Roster[string], key: string): Promise<void> {
+/** Starts the worker an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
+async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, member: Roster[string], key: string): Promise<void> {
   ownStarts.set(key, 'starting')
   const epoch = generation
   const id = `auto:${key}`
   // As the coordinator's own call with no `isolation`: the board records the shared checkout.
   spawnIsolations.set(id, undefined)
+  // Nor can it name an effort, so one the roster was given since the board's report refuses the start.
+  spawnEfforts.set(id, undefined)
   let answer: AgentSpawnResult
   try {
     const parentAgentId = holderOf(ownedRoster)
@@ -1320,13 +1340,18 @@ async function startWorker($: EngineInterface, dir: string, title: string, name:
     answer = { deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }
   } finally {
     spawnIsolations.delete(id)
+    spawnEfforts.delete(id)
   }
   if (epoch !== generation || isEnding) return
   // No agent and no reason: `memberSpawn` stopped one the run changed under, or the board did not record.
   ownStarts.set(key, answer.agentId ? 'started' : 'failed')
   logEvent($, dir, 'auto-spawn', answer.agentId ? { member: name, started: true }
     : { member: name, started: false, why: clipPlain(answer.deny ?? 'The run changed while it started, so it was stopped.', WHY_CHARS) })
-  if (!answer.agentId) $.clock.after(0, () => void refresh($))
+  if (answer.agentId) return
+  // On the roster too: the board's report then gives the start to the coordinator, as the wake does, and hooks loaded
+  // again do not try once more. Lost, the wake still asks, from `ownStarts`.
+  await boardCommand($, dir, ['start-failed', name, String(seq)]).catch(() => undefined)
+  $.clock.after(0, () => void refresh($))
 }
 const actorTools = new Map<string, Map<string, [number, number]>>()
 const stepTools = new Map<string, string>()
@@ -1411,8 +1436,11 @@ let opened = ''
 const NONE = { count: 0, first: 0, last: 0, since: 0 }
 const MENTION_GRACE_MS = 10_000
 // A READY while others still work changes nothing the coordinator can act on: it waits to be read with the next
-// one, or until the last member stops, or this long. Questions, findings and verdicts are never held.
+// one, or until the last member stops, or this long. Questions and verdicts are never held.
 const ROUTINE_GRACE_MS = 600_000
+// A FINDING is work the coordinator owes (confirm it, and brief who acts on it), so it waits only long enough for the
+// others of its batch: seen 2026-12-25, three reports held ten minutes for one probe, with every investigator done.
+const FINDING_GRACE_MS = 120_000
 // The coordinator's conversation at this size makes every further wake dear: the person is told once per run.
 // The swarm skill itself, with or without the plugin's prefix. Matches "swarm", "swarm:swarm"; rejects "swarm:plan", "plan".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aswarm%3A%29%3Fswarm%24&flags=gm&testString=swarm%0Aswarm%3Aswarm%0Aswarm%3Aplan%0Aplan
@@ -1471,6 +1499,7 @@ const LONG_SHARE = 0.8
 const shownPosts = { through: 0, posts: new Set<number>() }
 // The posts `owed` counts, and whether all of them are routine (see ROUTINE_GRACE_MS).
 let owedSeqs: number[] = []
+let owedHasFinding = false
 let isOwedRoutine = false
 let bgWarnedRun = ''
 let sawSwarmCommand = false
@@ -1550,7 +1579,7 @@ const memberPauseNotice = (name: string) => memberNamed(ownedRoster?.members ?? 
   ? `@${name} passed the run's limit on advisor calls and is paused: its tool calls are refused. Raise it with the board's limit advisor_calls=<count>, or lift it with limit advisor_calls=, and then run resume ${name}, or replace it.`
   : `@${name} has spent its own token budget and is paused: its tool calls are refused. With the user's word, raise its budget with the board's member ${name} budget=+<tokens> and then run resume ${name}, or replace it.`
 /** What lifts a member's own pause, before the `resume` that ends it. */
-const pauseRemedy = (name: string, member: Roster[string] | undefined): string => member?.paused_by === 'advisor'
+const pauseRemedy = (name: string, member: Roster[string] | undefined): string => isHeldMember(member) ? 'Settle what it is held for' : member?.paused_by === 'advisor'
   ? "Raise or lift the run's limit on advisor calls (the board's limit advisor_calls=<count>)"
   : `With the user's word, raise its budget (the board's member ${name} budget=+<tokens>)`
 let budgetPauseNotifiedFor = ''
@@ -1560,6 +1589,12 @@ let polls = 1
 const pauseExpected = () => { pauseQuiet = polls }
 const pauseNotice = (title: string, reason: string) =>
   `${title} is paused: ${reason}. Tell the user what is done and why the run stopped, and ask how to go on. The board's resume command continues the run once its reason is settled; a spent budget needs a figure from the user first (limit --raise budget=<tokens>, or milestone NAME --raise budget=<tokens> for a milestone's).`
+/** What the leader hears of the member NAME that the coordinator holds. */
+const holdNotice = (name: string, reason: string): string =>
+  `@${name} is held: ${reason}. The rest of the run goes on. Put the question to the user, then post their answer to @coordinator, which lifts the hold.`
+/** The answers a pause offers, for the notice that tells of it: '' for none. */
+const offered = ({ options, recommend }: Decision): string => options?.length
+  ? ` The answers to offer, as the choices of your question (the coordinator's words): ${JSON.stringify(options.map(clean))}.${recommend ? ` Recommended: ${JSON.stringify(clean(recommend))}.` : ''}` : ''
 // Who closes a run, as the idle notice tells the coordinator: the board refuses its own close only under close=user.
 // Who ends a run whose budget is spent, as the coordinator tells the user.
 const BUDGET_CLOSE = { user: 'they do with /swarm-approve close', coordinator: 'you do with the board\'s close', preapproved: 'you do with the board\'s close' } as const satisfies Record<Policy['close'], string>
@@ -2046,6 +2081,7 @@ function resetMonitoring(): void {
   specialistWakes = []
   startupReads.clear()
   ownStarts.clear()
+  unseenStarts.clear()
   mentionHolds.clear()
   relayRun = relayHinted = relayPrompted = ''
   roleWake = roleTaken = undefined
@@ -2223,9 +2259,9 @@ async function invoke($: EngineInterface): Promise<void> {
           brief: { type: 'string', description: 'post: member(s) it briefs: a,b' },
           slice: { type: 'array', items: { type: 'string' }, description: 'post: DOC:KEY,KEY' },
           title: { type: 'string', description: 'init: title' },
-          name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
+          name: { type: 'string', description: 'init: folder name; milestone: its name; else: member.' },
           newName: { type: 'string', description: 'replace: successor name.' },
-          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace/confirm/goals: key=value' },
+          options: { type: 'array', items: { type: 'string' }, description: 'key=value; pause: options=["a","b"], recommend=a' },
           out: { type: 'string', description: 'export: path (default summary.md).' },
           paths: { type: 'string', description: 'grant: paths' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
@@ -3476,11 +3512,12 @@ function nameTurn(holder: string | undefined, trigger: string, source: string): 
 const closesOf = (posts: readonly Post[], policy: Policy): readonly Post[] => posts.filter(post => wakesLead({ on: 'post', post, policy }) === 'approval')
 // The attention kinds the Attention tab draws as an error, and as a warning.
 const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'])
-const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch', 'uncovered', 'goal'])
+const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'tier', 'dispatch', 'uncovered', 'goal'])
 /** The states of a member, or of the coordinator, that is in a turn. */
 const MID_TURN: ReadonlySet<string> = new Set(['working', 'coordinating'])
 /** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. CLOSES are the posts whose close is the user's. */
-function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Policy, closes: readonly Post[]): readonly LeadWake[] {
+function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, closes: readonly Post[]): readonly LeadWake[] {
+  const entry = state.members.coordinator
   const why = entry?.id ? '' : entry?.revoked ?? ''
   const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
@@ -3496,7 +3533,9 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
       text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${refused} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
-      ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) }] : []),
+      ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) + offered(decisionOf(state)) }] : []),
+      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
+        key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
       ...closes.map(post => ({ key: `close:${post.seq}`, trigger: 'approval' as const, source: `#${post.seq}`,
@@ -3869,10 +3908,13 @@ async function refresh($: EngineInterface): Promise<void> {
     owed = last === 0 ? NONE : { count: unreadSeqs.length, first: unreadSeqs[0] ?? last, last, since }
     owedSeqs = unreadSeqs
     // A consultant's READY is the answer the coordinator asked for, a READY that asks something is a question, and one
-    // that mentions the coordinator asks it to rule on something. Independent FINDING posts (no active dependent) also
-    // coalesce while other members still work.
+    // that mentions the coordinator asks it to rule on something. While a candidate's checks run there is nothing to
+    // rule on yet, and `ask` says what cannot wait (seen 2026-12-25: such a READY cost 33k in a turn that did nothing,
+    // 60 seconds before the checks ended). Independent FINDING posts (no active dependent) also coalesce while other
+    // members still work, for FINDING_GRACE_MS.
     const hasActiveDependent = (sender: string) => Object.entries(state.members).some(([name, m]) =>
       name !== 'coordinator' && !m.killed && (m.depends ?? '').split(',').map(d => d.trim()).includes(sender))
+    owedHasFinding = unread.some(post => post.kind === 'finding')
     isOwedRoutine = !full.attentionUnavailable && unread.length > 0 && unread.every(post => {
       // The board's fields alone say what a post is, never its words.
       const label = post.kind && post.kind !== 'grant' && KIND_WORDS[post.kind]
@@ -3884,7 +3926,7 @@ async function refresh($: EngineInterface): Promise<void> {
         // `uncovered` is no reason to wake at once: the gap is planned for when the others stop, in the same turn
         // (seen 2026-12-07: two such READYs cost 94k in turns that did nothing). A member stopped at its ceiling still is.
         sender?.consult !== '1' && !sender?.ceiling && post.owes_prepare !== true &&
-        post.ask === false && (isHandback || !mentions(post.text).has('coordinator')) &&
+        post.ask === false && (isHandback || isChecking(full) || !mentions(post.text).has('coordinator')) &&
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
       // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
@@ -4032,7 +4074,7 @@ async function refresh($: EngineInterface): Promise<void> {
       }
     }
     if (owned && isFresh() && isAgentLed(ownedRoster)) {
-      await tellLead($, dir, full.title, leadWakes(full, state.members.coordinator, policy, closesOf(allUnread, policy)))
+      await tellLead($, dir, full.title, leadWakes(full, state, policy, closesOf(allUnread, policy)))
       if (epoch !== generation || isEnding) return
     }
     // A roster older than a pause set since queues no wake or relay: the next poll reads the one that stands.
@@ -4070,18 +4112,19 @@ async function refresh($: EngineInterface): Promise<void> {
     const ownKey = (item: AttentionItem): string => `${dir}/${item.member}#${item.seq}`
     // Whose start it is: the hooks' own only where the run's policy and the board's item both say so.
     const startOf = (item: AttentionItem): { start?: 'hooks' | 'failed' } => {
-      if (policy.auto_spawn !== 'on' || item.start !== 'hooks') return {}
-      return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : 'hooks' }
+      if (policy.auto_spawn !== 'on' || !item.start) return {}
+      return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : item.start }
     }
     for (const item of canStart) {
       const member = memberNamed(state.members, item.member)
-      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item.member, member, ownKey(item))
+      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, member, ownKey(item))
     }
     const unstartedItems = canStart.filter(item => wakesCoordinator({ on: 'unstarted', ...startOf(item), policy }) === 'spawn')
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
     // A wake sent anyway takes the unread posts along: the READY a piece changed hands at would be a second one.
-    const mentionGrace = isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS
+    const routineGrace = owedHasFinding ? FINDING_GRACE_MS : ROUTINE_GRACE_MS
+    const mentionGrace = isOwedRoutine ? routineGrace : MENTION_GRACE_MS
     const answerThrough = owed.last > prompted && (askRelay || askSpawn || now - owed.since >= mentionGrace) ? owed.last : 0
     // What waits to be said to an agent in no post of the board; this conversation hears its own on its next tool call.
     const askNotes = holder !== undefined && Boolean(roleNotes.length)
@@ -4317,6 +4360,26 @@ function wroteBoard(agentId: string | undefined, printed: string): void {
   const seq = Number(POSTED.exec(printed)?.[1] ?? 0)
   boardWrites.set(agentId, seq ? { seq, isWorkAfter: false } : { seq: 0, isWorkAfter: true })
 }
+/**
+ * The effort the roster holds for the member an Agent call starts, where it differs from the type's own; undefined for
+ * any other call. Read fresh: a member is often registered in the same turn. A roster that cannot be read fills
+ * nothing in, and `memberSpawn` then checks the call as the model wrote it.
+ */
+async function rosterEffort($: EngineInterface, call: { readonly subagent_type?: string; readonly description?: string }): Promise<string | undefined> {
+  if (!SWARM_AGENTS.has(call.subagent_type ?? '') || call.subagent_type === COORDINATOR_TYPE) return undefined
+  try {
+    const dir = await read($, run)
+    if (!dir) return undefined
+    const { members } = JSON.parse(await $.fs.read(`${dir}/members.json`)) as { members?: Roster }
+    const member = memberNamed(members ?? {}, parseDescribedName(call.description))
+    if (!member) return undefined
+    const kind = member.profile || member.role || 'worker'
+    const effort = member.effort || sizedEffort(kind, member.size)
+    return effort === DEFAULT_EFFORT[kind] ? undefined : effort
+  } catch {
+    return undefined
+  }
+}
 /** A member's tool call after its write: what it ends its turn with may be news the board lacks. */
 function workedAfter(agentId: string): void {
   const write = boardWrites.get(agentId)
@@ -4365,20 +4428,23 @@ function othersWork(end: TurnEnd): boolean {
 /**
  * Keeps a member's hand-back from a coordinator agent that is mid-turn, and gives the reason for the host's log. It
  * would arrive twice, as a message and as a task notification, and each stops a call the coordinator is making (seen
- * live, 2026-12-24). Only words whose report is on the board, that ask nothing, while others work: they go to a file,
- * and the coordinator's next tool call says where. Anything in doubt is delivered.
+ * live, 2026-12-24). Only words whose report is on the board, or of a turn that only read it (seen 2026-12-25: a
+ * verifier's "nothing to do now" cost 22k), that ask nothing, while others work: they go to a file, and the
+ * coordinator's next tool call says where. Anything in doubt is delivered.
  */
 async function keepFromBusy($: EngineInterface, e: { readonly agentId: string; readonly parentAgentId?: string; readonly text: string }): Promise<string | undefined> {
   const holder = holderOf(ownedRoster)
   if (halted || holder === undefined || e.parentAgentId === undefined || !actsAsCoordinator({ agentId: e.parentAgentId }) || hasQuestion(e.text)) return undefined
   const end = await turnEnd($, { origin: { kind: 'peer' }, text: `<agent-message from="${e.agentId}">` })
   const write = end && closingWrite(end)
-  if (!end || !write || !othersWork(end) || !isRoleBusy(await $.agent.list(), holder)) return undefined
-  const kept = await keepClosing($, end, write.seq, e.text.trim())
+  const beside = end && (write?.seq ?? readOnlyAfter(end))
+  if (!end || beside === undefined || !othersWork(end) || !isRoleBusy(await $.agent.list(), holder)) return undefined
+  const kept = await keepClosing($, end, beside, e.text.trim())
   if (!kept || end.owner !== generation || isEnding) return undefined
-  notesOwed.push(reportedPointer(end, write.seq, kept))
+  notesOwed.push(write ? reportedPointer(end, write.seq, kept) : readOnlyPointer(end, kept))
   logEvent($, end.dir, 'turn-end', { member: end.name, origin: 'report', outcome: 'dropped: the coordinator is mid-turn', dropped: true, kept })
-  return `Swarm: the coordinator is mid-turn; @${end.name}'s report is on the board in #${write.seq}.`
+  return write ? `Swarm: the coordinator is mid-turn; @${end.name}'s report is on the board in #${write.seq}.`
+    : `Swarm: the coordinator is mid-turn; @${end.name} only read the board, and its words are kept in ${kept}.`
 }
 
 async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undefined> {
@@ -4461,14 +4527,20 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   // board reads and nothing else has nothing new to report: its words are kept beside its newest post, never posted.
   // One with no post of its own, or that read nothing, is heard as before: its words may be all it has said. Nor one
   // asked a question (a post with `ask`, to it, from another) since its own newest post: its words may be the answer.
-  const newest = end.posts.findLast(post => post.agent === end.name)?.seq
-  const isAsked = newest !== undefined && end.posts.some(post => post.seq > newest && post.ask === true && post.agent !== end.name && post.to.includes(end.name))
-  // A turn of the member's that started since the flag was taken makes it no longer certainly this end's: heard.
-  if (end.readsOnly && memberTurns.get(end.from) === end.turn && newest !== undefined && !asks && !isAsked) {
-    return keepHandback($, back, newest, false, kept => `@${end.name} ran no tool but board reads in its last turn, so it has nothing new on the board. Its closing words are kept whole in ${kept}: read them there only if you need them.`)
-  }
+  const newest = asks ? undefined : readOnlyAfter(end)
+  if (newest !== undefined) return keepHandback($, back, newest, false, kept => readOnlyPointer(end, kept))
   return postHandback($, back)
 }
+/** The newest post of END's member when its turn only read the board and no question to it is open since, else undefined. */
+function readOnlyAfter(end: TurnEnd): number | undefined {
+  const newest = end.posts.findLast(post => post.agent === end.name)?.seq
+  // A turn of the member's that started since the flag was taken makes it no longer certainly this end's: heard.
+  if (newest === undefined || !end.readsOnly || memberTurns.get(end.from) !== end.turn) return undefined
+  const isAsked = end.posts.some(post => post.seq > newest && post.ask === true && post.agent !== end.name && post.to.includes(end.name))
+  return isAsked ? undefined : newest
+}
+const readOnlyPointer = (end: TurnEnd, kept: string): string =>
+  `@${end.name} ran no tool but board reads in its last turn, so it has nothing new on the board. Its closing words are kept whole in ${kept}: read them there only if you need them.`
 
 /** Closing words kept in a file beside post SEQ, the coordinator told where (POINTER, given the file's path). */
 async function keepHandback($: EngineInterface, back: HandBack, seq: number, reported: boolean, pointerTo: (kept: string) => string): Promise<Mirrored | undefined> {
@@ -5443,15 +5515,8 @@ const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
 /** Whether each member's requests go without an advisor, as its first one settled it or a later one dropped it. */
 const advisorSpared = new Map<string, boolean>()
-const ADVISOR_SPARED = 'advisor-spared'
-const SPARED_KEPT = 200
-/** Keeps what `advisorSpared` settled for the agent KEY names past a reload of these hooks, which empties the map: a
- *  conversation under way must not get another set of tools because its member's size was changed meanwhile. */
-function keepSpared($: EngineInterface, key: string, isSpared: boolean): void {
-  void $.store.get(ADVISOR_SPARED).then(existing => $.store.set(ADVISOR_SPARED, Object.fromEntries(Object.entries({
-    ...(existing && typeof existing === 'object' ? existing as Record<string, boolean> : {}), [key]: isSpared,
-  }).slice(-SPARED_KEPT)))).catch(() => undefined)
-}
+// The host takes `$.store` only as the calls themselves, never as a value.
+const sparedStore = ($: EngineInterface): Parameters<typeof keepSpared>[0] => ({ get: key => $.store.get(key), set: (key, value) => $.store.set(key, value) })
 /** The members with an answered call whose tokens the board has not taken yet: the next charge is that call's, and counts. */
 const advisorAnswered = new Set<string>()
 /** The members told once to call the advisor alone, `owed` until a tool result carries it. */
@@ -5797,7 +5862,7 @@ async function account(
 // A pause is no retirement: what the member found so far is paid for, so its last report carries it. That report is
 // never refused (see the tool.call guard), or the host asks for it again and again at the member's full context.
 const HAND_BACK = 'Make no other tool call but one: if your findings are not on the board yet, put them there now, which is taken while the run is paused: use the board\'s post action, asking nothing (ask false; --no-ask in a board command), with handback true (--handback in a board command) and a text that mentions @coordinator (everything you have found so far, what you covered, what you did not). Use ready instead only if the whole assignment is done. Then end your turn now with your final report (SubagentHandback, if you were told to use it).'
-const MEMBER_PAUSED = `This Swarm member has spent its own token budget or passed its limit on advisor calls, so this tool call was not run. ${HAND_BACK} The coordinator decides whether you go on.`
+const MEMBER_PAUSED = `This Swarm member is paused: it is held for a decision, has spent its own token budget or has passed its limit on advisor calls, so this tool call was not run. ${HAND_BACK} The coordinator decides whether you go on.`
 /** The refusal the roster alone settles, with no lookup that can fail: a retired member, or one paused on its own budget. */
 function stoppedMember(agentId: string, reporting = false): string | undefined {
   const address = teammates.get(agentId)
@@ -5848,7 +5913,8 @@ const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDG
 /** Why a Bash command is refused in a run an agent coordinates: it changes who coordinates, is this conversation's and does what the agent does, or is the agent's and posts as another. A reader that throws refuses. */
 function roleDenial(e: Caller, command: string): string | undefined {
   try {
-    if (isLeading(e)) return runsRoleChange(command) || runsEngineBeyond(command, leaderMayRun) ? leaderDenial(enginePartsOf(command, leaderMayRun)) : undefined
+    const mayRun = (call: ParsedBoardCall): boolean => leaderMayRun(call, ownedRoster?.members)
+    if (isLeading(e)) return runsRoleChange(command) || runsEngineBeyond(command, mayRun) ? leaderDenial(enginePartsOf(command, mayRun)) : undefined
     if (runsRoleChange(command)) return ROLE_COMMANDS_DENIAL
     // The leader's word wakes the coordinator past every policy key and is its successor's charter: no agent writes it.
     return e.agentId !== undefined && actsAsCoordinator(e) && postsAsOther(command, COORDINATOR) ? POSTS_AS_ITSELF : undefined
@@ -6751,7 +6817,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'show': return shown
       case 'confirm': return [action, ...when(name, name), String(e.seq), ...options]
       case 'replace': return [action, name, newName, ...options]
-      case 'pause': return [action, ...when(text, text)]
+      case 'pause': return [action, ...when(name, name), ...when(text, text), ...options.map(option => `--${option}`)]
       case 'close': return [action, ...when(text, `--partial=${text}`)]
       case 'resume': return [action, ...when(name, name)]
       case 'handover': return [action, name]
@@ -7132,8 +7198,11 @@ export const register: Register = on => {
       if (e.tool === 'Agent' && SWARM_AGENTS.has(String(e.subagent_type ?? '')) && e.isolation === 'remote') {
         return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
       }
+      // A start that names no effort gets the roster's, as `memberSpawn` gives it the roster's model (seen 2026-12-25:
+      // five starts of one run were refused for leaving it out, a coordinator step each).
+      const filled = agentCall && e.tool === 'Agent' && e.effort === undefined ? await rosterEffort($, e) : undefined
       if (agentCall && e.tool === 'Agent') {
-        spawnEfforts.set(agentCall, e.effort)
+        spawnEfforts.set(agentCall, e.effort ?? filled)
         spawnIsolations.set(agentCall, e.isolation)
       }
       // The board command(s) this call runs, if any: each run folder and subcommand.
@@ -7291,6 +7360,9 @@ export const register: Register = on => {
               // A roster read just now may have retired it.
               const stoppedNow = stoppedMember(memberId, reporting)
               if (stoppedNow) return { deny: stoppedNow }
+              // Nor is a Swarm agent the lookup names no run for a stranger: a failed lookup, and one that two open runs
+              // answer to, read the same.
+              if (!guarded && !placed && await looksLikeMember($, memberId)) return { deny: ROSTER_UNREAD }
               // The owned roster naming this agent settles its run: a lookup that fails, by throwing or by an
               // error exit, must not let a known member past the guard.
               const memberDir = guarded ? activeDir : agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed)
@@ -7328,7 +7400,8 @@ export const register: Register = on => {
       const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
-        return await next(e)
+        // The host checks a rewritten call against the tool's own schema, as it does the model's.
+        return await next(filled === undefined ? e : { ...e, effort: filled } as typeof e)
       }).finally(() => {
         if (agentCall) {
           spawnEfforts.delete(agentCall)
@@ -7585,7 +7658,7 @@ export const register: Register = on => {
     })
     if (id !== undefined && rules && advisorSpared.get(id) !== rules.isSpared) {
       advisorSpared.set(id, rules.isSpared)
-      keepSpared($, sparedKey, rules.isSpared)
+      void keepSpared(sparedStore($), sparedKey, rules.isSpared)
     }
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
@@ -7598,7 +7671,7 @@ export const register: Register = on => {
       }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, () => {
         if (!id) return
         advisorSpared.set(id, true)
-        keepSpared($, sparedKey, true)
+        void keepSpared(sparedStore($), sparedKey, true)
       }))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 
@@ -9310,7 +9383,12 @@ export const register: Register = on => {
                   onPress: () => control($, shown.dir, ['resume']),
                 })}
                 {item.kind === 'paused' && isDriven && pausedAction === 'none' && disabledControl($, e, `attention-resume-run-${itemKey}`, 'Resume run')}
-                {item.kind === 'member_paused' && item.paused_by !== 'advisor' && isDriven && pillButton($, e, {
+                {item.kind === 'member_paused' && item.paused_by === 'pause' && isDriven && pillButton($, e, {
+                  key: `attention-resume-${itemKey}`,
+                  label: `Resume @${item.member}`,
+                  onPress: () => control($, shown.dir, ['resume', item.member]),
+                })}
+                {item.kind === 'member_paused' && item.paused_by === undefined && isDriven && pillButton($, e, {
                   key: `attention-resume-${itemKey}`,
                   label: '+250k & resume',
                   variant: 'primary',

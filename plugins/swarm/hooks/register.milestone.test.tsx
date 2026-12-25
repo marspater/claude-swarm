@@ -691,6 +691,20 @@ test('while the checks run, the last READY, a stall and a repeated turn end wake
   expect(wakes()).toEqual([])
 })
 
+// Seen 2026-12-25: a READY that named the coordinator and asked nothing cost it 33k in a turn that did nothing, a minute
+// before the checks ended. One that asks is heard at once.
+for (const [ask, count] of [[false, 0], [true, 1]] as const) {
+  test(`while the checks run, a READY that names the coordinator with ask ${ask} wakes it ${count} times`, async ($, on) => {
+    const { files, list, clock, wakes } = await checkRun($, on)
+    files.check = { ...CHECKED, state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
+    files.verification = '{"check":"running"}'
+    await clock.advance(2000)
+    list.push({ agent: 'parser', to: ['coordinator'], text: 'READY\n@coordinator PARTIAL', ask, kind: 'ready' })
+    for (let i = 0; i < 3; i++) await clock.advance(12_000)
+    expect(wakes().length).toBe(count)
+  })
+}
+
 // A waiter that died leaves no file changing: the poll still asks the board every 2 s while the checks work, so the
 // board restarts the waiter or says none runs them. Once they end, an unchanged run is asked nothing more.
 test('while the checks work, every poll asks the board for its attention report though no file changes', async ($, on) => {

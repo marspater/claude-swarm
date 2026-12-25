@@ -31,8 +31,8 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR woke NAME SEQ TOKEN           acknowledge a successful delivery
        board.py DIR unclaim NAME SEQ TOKEN        give back a claim nothing was sent for: it counts as no failed attempt
        board.py DIR rearm TURN_MS ID...           after agent ID's turn of TURN_MS: wake it again for mentions it left unread
-       board.py DIR pause [REASON]                 pause automation while awaiting a decision
-       board.py DIR resume [NAME | --budget]       resume automation, or one member its own token budget paused; --budget lifts only a pause the budget set
+       board.py DIR pause [NAME] [REASON] [--options=JSON --recommend=OPTION]  pause automation while awaiting a decision, or hold one member (a reason is then required); the options are the answers the user is offered
+       board.py DIR resume [NAME | --budget]       resume automation, or one member that is held or that its own token budget paused; --budget lifts only a pause the budget set
        board.py DIR milestone NAME| --next ...     define or update a milestone, or start the next milestone after compaction (--binding=KEY: only while that conversation holds the run)
        board.py DIR handover NAME                  write a handover record for NAME, reading optional {"dead_ends": [...]} on stdin
        board.py DIR bind KEY                       bind this run to a private lookup key
@@ -41,6 +41,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py .swarm locate KEY NAME [HINT]      find the one open run that has member NAME without binding it
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
+       board.py DIR start-failed NAME SEQ         mark that the hooks could not start NAME's agent for its brief #SEQ: their own, with auto_spawn=on
        board.py DIR handing ID                    mark that the coordinator's agent ID was asked for its handoff record: the hooks' own, with coordinator=agent
        board.py DIR revoke ID WHY [REFUSAL]       take the coordinator's role from agent ID (unreachable, rollover or start-failed, with what refused the successor's start): the hooks' own, with coordinator=agent
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
@@ -98,7 +99,7 @@ from common import HEAD_COMMIT, RUN_CLOSED, atomic_write, path_covers
 from .budget import (
     BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
     advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
-    charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget, member_stop, outgrown,
+    charged_member, cold_wake, decision_args, envelope_note, heavy, hold, is_held, keys_by_name, member_budget, member_stop, outgrown,
     parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
     spent, usage_key, usage_keys, used_by,
 )
@@ -140,7 +141,7 @@ from .roster import (
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault,
-    has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of,
+    has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
@@ -151,7 +152,7 @@ from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
-from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause
+from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause, checks_wait
 from .waiters import (
     VERIFY_SCRIPT, check_event, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, stop_checks, stop_gate, stop_gates,
@@ -165,7 +166,7 @@ NOTHING_CHANGED = "; nothing was changed"
 
 ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
-    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
+    "agent-run": (2, 3), "started": (3, 4), "start-failed": (2, 2), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
@@ -926,7 +927,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and (cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"} or (cmd == "goals" and args)):
+        if state.get("closed") and (cmd in {"member", "started", "start-failed", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"} or (cmd == "goals" and args)):
             sys.exit(RUN_CLOSED)
 
         def unread(name):
@@ -1009,6 +1010,12 @@ def main(argv):
         ONE_VERDICT = ("You give one verdict and end your turn: after a fail or a blocked verdict the board retires you "
                        "too and registers a fresh verifier.")
 
+        def tell_match(new, above):
+            """Log and print that verifier NEW was registered on the family of the writer ABOVE (`match_writer`), if it was."""
+            if above:
+                event(d, "verifier-tier", member=new, writer=above[0], model=above[1])
+                print("@%s is registered on %s, as @%s is (verifier_tier=match)" % (new, above[1].capitalize(), above[0]))
+
         def successor_verifier(old):
             """Retire verifier OLD once the verdict its `rotating` names is on the board and register its successor with the findings still
             open to rule on: a fresh verifier per candidate, in the engine (Mode B), so the spawn stays the
@@ -1041,6 +1048,7 @@ def main(argv):
                 # Released onto it while it stands (`hold_checks`): one that holds only some of the workers was reviewed
                 # before the rest were ready, and is to be again.
                 entry["start_on"] = after
+            above = match_writer(state, entry)
             members[new] = entry
             members[old]["killed"] = "1"
             members[old]["replaced_by"] = new
@@ -1093,6 +1101,7 @@ def main(argv):
                 % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + sent + held),
                 [new], save_roster=True, brief=new))
             save(d, state)
+            tell_match(new, above)
             if again:
                 start_waiter()
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,
@@ -1925,6 +1934,7 @@ def main(argv):
                 entry.pop("group", None)
             if "depends" in given:
                 entry["depends"] = ",".join(dependencies(entry))
+            above = None if "model" in given else match_writer(state, entry)
             members[new] = entry
             # Resolved through the chain: a question put to an earlier, already retired member is the successor's too.
             open_questions = [seq for seq, _, recip in unanswered(members, posts) if successor(recip, members) == new]
@@ -2052,6 +2062,7 @@ def main(argv):
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, told=not trigger, brief=new)
+            tell_match(new, above)
             if not trigger:
                 print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
                       "shows none)" % (new, kind_of(entry), new))
@@ -2142,6 +2153,7 @@ def main(argv):
                 member.pop(key, None)
             readdressed(state, member)
             member["id"] = address
+            member.pop("start_failed", None)
             started_as(member)
             cap_advisor(state, member)
             if isolated is not None:
@@ -2157,6 +2169,14 @@ def main(argv):
                 event(d, "transition", what="coordinator-revoked", why=args[1], **refusal)
             if args[1] == ROLLOVER:  # the handoff record its successor is started on, asked again after a reload too
                 print(close_record(d, state))
+
+        elif cmd == "start-failed":  # the hooks' own: their one try is spent, so the start is the coordinator's
+            if re.fullmatch(r"[0-9]{1,15}", args[1]) is None:
+                sys.exit("start-failed takes the number of the brief the start was for")
+            member = members[known(args[0])]
+            if not member.get("id") and not member.get("killed"):
+                member["start_failed"] = int(args[1])
+                save(d, state)
 
         elif cmd == "handing":  # the hooks' own: the coordinator's agent is asked for its record, once
             if ask_record(state, args[0]):
@@ -2533,7 +2553,7 @@ def main(argv):
                     member.pop("alloc", None)
                     # A pause that share set lifts with it: there is no budget left for `resume NAME` to raise, and a
                     # member left paused for a budget that is gone is a run nothing goes on with (seen in the pr62 sweep).
-                    if (name != COORDINATOR and member.get("paused", "").startswith("token budget of ")
+                    if (name != COORDINATOR and member.get("paused", "").startswith("token budget of ") and not is_held(member)
                             and not member_budget(state, member)):
                         del member["paused"]
                         freed.append(name)
@@ -2799,7 +2819,8 @@ def main(argv):
             if args:
                 change_goals(state, args, len(posts))
                 save(d, state)
-            print(goals_text(attention(state, posts, d)["goals"]))
+            report = attention(state, posts, d)
+            print("\n".join(filter(None, (goals_text(report["goals"]), checks_wait(state, posts, d, report)))))
 
         elif cmd == "attention":
             if args and args != ["--json"]:
@@ -2808,7 +2829,7 @@ def main(argv):
             if "--json" in args:  # the pane's: it also draws the routes
                 print(json.dumps({**report, **journal_view(posts)}))
             else:
-                print(attention_text(report))
+                print("\n".join(filter(None, (attention_text(report), checks_wait(state, posts, d, report)))))
 
         elif cmd == "retry":
             name = known(args[0])
@@ -4337,15 +4358,43 @@ def main(argv):
             if stop:  # what stops it now, which may be another limit than the one that paused it
                 sys.exit("@%s has had %d advisor answers, over the %d each member may have. %s"
                          % (name, advisor_answers(state, member), advisor_limit(state), pause_remedy(name, stop)))
-            del member["paused"]
-            member.pop("paused_by", None)
+            was_held = is_held(member)
+            for key in ("paused", "paused_by", "decision"):
+                member.pop(key, None)
+            ready = readiness(members, posts)
+            if was_held and (not member.get("id") or name in ready or unmet(member, members, ready)):
+                # Held before it started, after it had reported or while it waits for another: nothing to go on with.
+                save(d, state)
+                print("@%s is no longer held" % name)
+                run_plan(COORDINATOR)  # its READY counts for a candidate again, and may be all the plan waited for
+                return
             # Its tool calls were refused, so it stopped mid-work with nothing unread to wake it for.
             return post_message(COORDINATOR, "@%s Your pause is lifted. Go on from where it stopped you." % name,
                                 [name], save_roster=True)
 
         elif cmd in {"pause", "resume"}:
             if cmd == "pause":
-                state["paused"], state["paused_by"] = " ".join(args).strip() or "by the coordinator", "pause"
+                try:
+                    rest, decision = decision_args(args)
+                except ValueError as error:
+                    sys.exit("%s%s" % (error, NOTHING_CHANGED))
+                named = rest[0].lstrip("@").lower() if rest else ""
+                if named in members or (rest and rest[0].startswith("@") and NAME.fullmatch(named)):
+                    member = members[known(named)]
+                    if named == COORDINATOR or member.get("killed"):
+                        sys.exit("@%s cannot be held: %s%s" % (named, "it is retired" if member.get("killed") else
+                                                               "to stop the whole run, give a reason that does not begin with a name", NOTHING_CHANGED))
+                    reason = " ".join(rest[1:]).strip()
+                    if not reason:
+                        sys.exit("pause %s takes a reason, and holds that member alone. To pause the run, give a reason that "
+                                 "does not begin with a member's name%s" % (named, NOTHING_CHANGED))
+                    if member.get("paused") and not is_held(member):
+                        sys.exit("@%s is already paused: %s. %s%s" % (named, member["paused"], pause_remedy(named, member), NOTHING_CHANGED))
+                    hold(member, reason, decision)
+                    print("@%s is held, and the rest of the run goes on: its next tool call is refused, and no candidate is "
+                          "prepared with its work. Lift it with resume %s" % (named, named))
+                else:
+                    hold(state, " ".join(rest).strip() or "by the coordinator", decision)
             else:
                 if args == ["--budget"] and state.get("paused") and not budget_pause(state):
                     # The resume that follows a budget raise lifts only what the budget stopped.
@@ -4409,6 +4458,7 @@ def main(argv):
                 )]
                 was_paused = state.pop("paused", None)
                 state.pop("paused_by", None)
+                state.pop("decision", None)
                 team = team_of(members)
                 if (was_paused and team and not any(member.get("id") for member in team.values())
                         and any(name not in ready and not member.get("paused") for name, member in team.items())):
@@ -4637,6 +4687,9 @@ def main(argv):
                 amount = f"{total} of {budget}" if budget else str(total)
                 print(f"Usage: {amount} tokens{envelope_note(state)}")
             print(budget_line(state))
+            waits = checks_wait(state, posts, d)
+            if waits:
+                print(waits)
             for name, m in members.items():
                 mine = [p["seq"] for p in posts if p["agent"] == name]
                 extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped", "refusal"})

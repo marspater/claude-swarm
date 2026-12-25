@@ -179,6 +179,10 @@ POLICY = {
     "rework_cap": (("2", "3", "4", "5", "6", "7", "8", "9"), "4"),
     # A candidate passes only when each verifier at work gave a pass of its own (`verify.owed_passes`), not on the first.
     "each_verifier": (("on", "off"), "off"),
+    # A verifier on a lower model family than a writer it reviews (`writer_above`): attention says so, and under `match` its
+    # next slot is registered on that writer's family. Warns alone until a run shows the match pays: one verifier costs
+    # 0.3 to 1.3 million tokens.
+    "verifier_tier": (("warn", "match"), "warn"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),
@@ -772,6 +776,40 @@ def family_limit_errors(state):
                     errors.append("@%s (%s) would run on %s, which this run allows only for: %s. Register it with another model="
                                   % (member, kind_of(entry), name, ", ".join(sorted(allowed)) or "nobody"))
     return errors
+
+
+def family_allowed(state, step, kind):
+    """Whether the run's limits let any member of KIND run on model family STEP. One that names a member by its own name
+    allows the family to it alone, not to the new name its replacement takes."""
+    limits = state.get("limits", {})
+    return step not in limits or kind in limits[step].split(",")
+
+
+def writer_above(state, verifier):
+    """(name, family) of the writer on the highest model family above VERIFIER's own, among those it reviews, or None. A
+    verifier tests the whole candidate, so it reviews every active writer but another milestone's, whatever its reviews=
+    names. A model of no known family, as `inherit` is, ranks nowhere."""
+    own, found = family(model_of(verifier)), None
+    if own not in FAMILIES:
+        return None
+    for name, entry in state["members"].items():
+        step = family(model_of(entry))
+        if (step not in FAMILIES or not writes(entry) or entry.get("milestone_held") == "1"
+                or len({entry.get("milestone"), verifier.get("milestone")} - {None}) == 2):
+            continue
+        if FAMILIES.index(step) > FAMILIES.index(found[1] if found else own):
+            found = (name, step)
+    return found
+
+
+def match_writer(state, entry):
+    """Put ENTRY, a verifier about to be registered, on the family of the `writer_above` it where `verifier_tier=match` and
+    the run's limits allow; return that writer's (name, family), or None when ENTRY stays as it is."""
+    above = writer_above(state, entry) if entry.get("role") == "verifier" and policy_of(state)["verifier_tier"] == "match" else None
+    if above is None or not family_allowed(state, above[1], "verifier"):
+        return None
+    entry["model"] = above[1]
+    return above
 
 
 def limit_errors(state):

@@ -22,6 +22,30 @@ export interface MemberRules {
 const MEMBER_CALLS = 1
 /** The context a member may hold and still be given back its advisor on a cold request: each call reads all of it again. */
 export const ADVISOR_HELD = 110_000
+/** How long the longer of the host's two prompt caches stays warm unread. */
+const LONG_CACHE_SECONDS = 3600
+export const ADVISOR_SPARED = 'advisor-spared'
+const SPARED_KEPT = 200
+let sparing: Promise<void> = Promise.resolve()
+/**
+ * Keeps in STORE whether the agent KEY names goes without an advisor, past a reload of the hooks: a conversation under
+ * way must not get another set of tools because its member's size was changed meanwhile. One write at a time: each puts
+ * the whole record back, so two that read the same one would lose an entry.
+ */
+export function keepSpared(store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<unknown> }, key: string, isSpared: boolean): Promise<void> {
+  const earlier = sparing
+  sparing = (async () => {
+    await earlier
+    try {
+      const kept = await store.get(ADVISOR_SPARED)
+      const entries = Object.entries({ ...(kept && typeof kept === 'object' ? kept : {}), [key]: isSpared })
+      await store.set(ADVISOR_SPARED, Object.fromEntries(entries.slice(-SPARED_KEPT)))
+    } catch {
+      // The map in memory still holds it: only a reload would ask again.
+    }
+  })()
+  return sparing
+}
 
 /**
  * The rules for the request of the agent known as NAME on the roster (its entry MEMBER) and as TYPE to the host.
@@ -38,7 +62,7 @@ export function memberRules(caller: {
   const effort = member && (member.effort || sizedEffort(member.profile || member.role || 'worker', member.size))
   return {
     isSpared: isSpared ?? (member?.size === 's' || effort === 'low'),
-    isCold: held > ADVISOR_HELD && !hasLongCache && member !== undefined && coldWake(member, now),
+    isCold: held > ADVISOR_HELD && member !== undefined && coldWake(member, now, hasLongCache ? LONG_CACHE_SECONDS : undefined),
     maxUses: advisorCap(member, limits) ?? MEMBER_CALLS,
   }
 }

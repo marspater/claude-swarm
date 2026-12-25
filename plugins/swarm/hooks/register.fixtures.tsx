@@ -759,8 +759,9 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
+  // `isListLost`: the agent list cannot be read.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -824,7 +825,10 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     if (action === 'revoke' && args[1] === 'rollover' && lease.handing === 'filed') return engine.answer(`${OWNED}/handovers/coordinator-1.json\n`)
     return engine.answer(stdout)
   })
-  on('agent.list', () => ({ value: agents as never }))
+  on('agent.list', () => {
+    if (reach.isListLost) throw new Error('the list is unavailable')
+    return { value: agents as never }
+  })
   on('tool.call', (_, e) => {
     if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
     else ran.push(e.tool)

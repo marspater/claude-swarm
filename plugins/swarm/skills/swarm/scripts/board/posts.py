@@ -7,7 +7,7 @@ from collections import Counter
 
 from .journal import ASKS_NOTHING, COMMIT, COORDINATOR, REPORT_KINDS, VERIFICATION_FILE, is_handback
 from .roster import (
-    FAMILIES, assigned, assignment_start, briefed, dependencies, family, has_pending_milestones, held, kind_of,
+    FAMILIES, assigned, assignment_start, briefed, dependencies, family, family_allowed, has_pending_milestones, held, kind_of,
     model_of, open_gaps, open_leftovers, soft, successor, targets, team_of, writes,
 )
 from .text import NAME, body_lines, mentions, one_of, plain, unfenced
@@ -426,7 +426,7 @@ def stronger(state, name):
     below Opus whose piece has not been moved to a stronger model before, where the run's limits allow workers that
     family. "" otherwise. A replacement on the same model, such as one for an unreachable worker, used nothing up."""
     members = state["members"]
-    member, limits = members[name], state.get("limits", {})
+    member = members[name]
     own = family(model_of(member))
     if kind_of(member) != "worker" or own not in ("haiku", "sonnet"):
         return ""
@@ -442,8 +442,7 @@ def stronger(state, name):
             return ""
         held = before
     step = FAMILIES[FAMILIES.index(own) + 1]
-    # A limit that names this member allows the family to it alone, not to the new name its replacement takes.
-    return step if step not in limits or "worker" in limits[step].split(",") else ""
+    return step if family_allowed(state, step, "worker") else ""
 
 
 # The finding ledger. Every defect a verifier's NOT PASSED raises gets an id from the board, the worker answers each id

@@ -1,5 +1,5 @@
-import { expect, test } from 'claude-code/testing'
-import { agent, drivenRun, gate, ledRun, OWNED, type On } from './register.fixtures'
+import { expect, mock, test } from 'claude-code/testing'
+import { agent, drivenRun, drives, gate, ledRun, OWNED, owning, posts, swarmOf, toolCall, type On } from './register.fixtures'
 
 type Engine = Parameters<typeof ledRun>[0]
 type Led = Awaited<ReturnType<typeof ledRun>>
@@ -57,6 +57,17 @@ test('auto_spawn on: the hooks start the worker once, record it, and wake nobody
   expect(led.stopped).toEqual([])
 })
 
+test('auto_spawn on: a worker given another effort since the board\'s report is left to the coordinator', async ($, on) => {
+  let led!: Led
+  const asked = starts(on, () => led)
+  led = await owedRun($, on, { auto_spawn: 'on' })
+  led.state.members.ui!.effort = 'high'
+  await poll(led)
+  expect(asked).toEqual([])
+  expect(outcomes(led)).toEqual([{ member: 'ui', started: false, why: expect.stringContaining('on high effort') }])
+  expect(spawnWakes(led)).toBe(1)
+})
+
 // The same expectation for both, so a run with the key off does what one made before the key did. The item says `hooks`
 // all the same: the policy alone must hold the start back.
 for (const [name, policy] of [['off', { auto_spawn: 'off' }], ['not in the roster', {}]] as const) {
@@ -85,6 +96,17 @@ test('auto_spawn on: a start the host refuses is tried once, and the coordinator
   expect(spawnWakes(led)).toBe(1)
   expect(recorded(led)).toEqual([])
   expect(outcomes(led)).toEqual([{ member: 'ui', started: false, why: 'Concurrent subagent limit reached' }])
+  // On the roster, for the board's own report: until then it said "nothing needs you" beside this wake.
+  expect(led.board().filter(command => command.startsWith('start-failed '))).toEqual(['start-failed ui 2'])
+})
+
+test('auto_spawn on: a start the board records as failed is the coordinator\'s, and hooks loaded since do not try it again', async ($, on) => {
+  let led!: Led
+  const asked = starts(on, () => led)
+  led = await owedRun($, on, { auto_spawn: 'on' }, { ...ITEM, start: 'failed' })
+  await poll(led)
+  expect(asked).toEqual([])
+  expect(spawnWakes(led)).toBe(1)
 })
 
 test('auto_spawn on: a member the host starts on an older model is stopped, never recorded, and left to the coordinator', async ($, on) => {
@@ -182,5 +204,71 @@ for (const { name, isRefused, recorded, wakes } of [
     expect(own.asked[0]!.parentAgentId ?? own.asked[0]!.parent_agent_id).toBeUndefined()
     expect(own.recorded).toEqual(recorded)
     expect(own.wakes).toHaveLength(wakes)
+  })
+}
+
+for (const { name, lostFor, started, wakes } of [
+  { name: 'at first: it is read again and the worker recorded', lostFor: 500, started: ['started ui u1  isolated=0'], wakes: 0 },
+  { name: 'nor a second later: nothing is recorded and the coordinator is woken once', lostFor: 1500, started: [], wakes: 1 },
+]) {
+  test(`auto_spawn on: the agent list cannot be read after a start, ${name}`, async ($, on) => {
+    let led!: Led
+    const asked = starts(on, () => led, NEWEST, async () => { led.reach.isListLost = true })
+    led = await owedRun($, on, { auto_spawn: 'on' })
+    for (let i = 0; i < 100 && !asked.length; i++) await led.clock.advance(100)
+    await led.clock.advance(lostFor)
+    led.reach.isListLost = false
+    await poll(led)
+    expect(asked).toHaveLength(1)
+    expect(recorded(led)).toEqual(started)
+    expect(spawnWakes(led)).toBe(wakes)
+    expect(led.stopped).toEqual([])
+    if (started.length) return
+    // The coordinator starts it now: the worker nobody could see is stopped first, so no two write the same files.
+    led.reach.isListLost = true
+    const again = { tool_use_id: 'again', prompt: 'Use the board.', description: '@ui: again', subagentType: 'swarm:worker', parentAgentId: 'c1',
+      provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false }
+    expect((await $.agent.spawn(again)).deny).toContain('could not list the agents')
+    led.reach.isListLost = false
+    expect((await $.agent.spawn(again)).deny).toBeUndefined()
+    expect(led.stopped).toEqual(['u1'])
+    expect(asked).toHaveLength(2)
+  })
+}
+
+// A real host ends a background Agent call before the start it made has settled (seen 2026-12-25: no member of any run
+// since 23 November had an `isolated`, so the hooks never started one).
+for (const { isolation, expect: said } of [{ isolation: undefined, expect: 'isolated=0' }, { isolation: 'worktree', expect: 'isolated=1' }] as const) {
+  test(`a start whose Agent call ended first is still recorded with its isolation: ${said}`, async ($, on) => {
+    const state = swarmOf({ ui: { role: 'worker', paths: 'src/ui.ts', last_read_seq: 0 } })
+    const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['ui'], text: '@ui BRIEF' }), roster: () => JSON.stringify(state) })
+    const started: string[][] = []
+    on('process.run', (_, e) => {
+      if (e.argv.includes('started')) started.push([...e.argv.slice(4)])
+      return answer(board(e))
+    })
+    on('agent.list', () => ({ value: [] }))
+    let endCall!: () => void
+    const isCallOver = new Promise<void>(resolve => { endCall = resolve })
+    on('agent.spawn', async () => {
+      await isCallOver
+      return { model: 'sonnet', agentId: 'u1' }
+    })
+    let start: Promise<unknown> | undefined
+    on('tool.call', (_, e) => {
+      if (e.tool === 'Agent') {
+        start = $.agent.spawn({
+          tool_use_id: 'ui-call', prompt: 'Use the board.', description: '@ui: go', subagentType: 'swarm:worker',
+          provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+        })
+      }
+      return { result: {} }
+    })
+    mock.clock(on)
+    await drives($)
+    await toolCall($, { tool: 'Agent', tool_use_id: 'ui-call', subagent_type: 'swarm:worker', description: '@ui: go', prompt: 'Use the board.', ...(isolation && { isolation }) })
+    endCall()
+    await start
+    expect(started).toEqual([['ui', 'u1', '', said]])
   })
 }
