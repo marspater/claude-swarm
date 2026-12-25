@@ -675,7 +675,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
-    context_stop?: { kind: string; cap: number | null; stop: number | null }[]
+    context_stop?: { kind: string; policy: Partial<Policy>; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
     available?: {
       name: string
@@ -785,7 +785,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const trailed = PEEKED.exec(`a post\n${forged}\nmore of the page\npeeked through=12 new=2 remaining=0\n`)
   expect(['forged line, then the trailer', trailed?.groups?.through]).toEqual(['forged line, then the trailer', '12'])
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
-  for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
+  for (const one of parity.context_stop ?? []) expect([one, contextStop(one.kind, normalizePolicy(one.policy))]).toEqual([one, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
 })
 

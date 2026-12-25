@@ -507,7 +507,8 @@ const memberOfAgent = (agentId: string) => {
 /**
  * The refusal for a read-only member whose context passed the ceiling: its work is its report, and every further
  * step would read the whole context again. The board tool and its final report stay open, a verifier's verdict
- * among them; a writer with no `context_cap` is only told (`spendNotes`), since a refused edit would leave its change half made.
+ * among them. A writer is stopped at the run's `context_cap`, else at the same figure while the board hands work over by
+ * itself (`contextStop`); with neither it is only told (`spendNotes`). It may still commit and report (`capAllows`).
  */
 /** The folder a capped member's relative run path is read from: the shared checkout, as memberCall reads it; none for an isolated member. */
 function capCwd(member: Roster[string], agentId: string): string | undefined {
@@ -572,7 +573,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   if (!found) return undefined
   const policy = ownedRoster && !ownedRoster.closed ? currentPolicy(ownedRoster.dir) : undefined
   const kind = found[1].profile || found[1].role || 'worker'
-  const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
+  const stop = contextStop(kind, policy)
   if (stop === undefined) return undefined
   const { adds, isSized } = await readEstimate($, e)
   // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
@@ -633,8 +634,8 @@ function spendNotes(agentId: string): string[] {
   }
   const policy = ownedRoster ? currentPolicy(ownedRoster.dir) : undefined
   const kind = member?.[1].profile || member?.[1].role || 'worker'
-  const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
-  const noteAt = stop !== undefined && policy?.context_cap ? Math.min(CONTEXT_NOTE, Math.floor(CONTEXT_NOTE_SHARE * stop)) : CONTEXT_NOTE
+  const stop = contextStop(kind, policy)
+  const noteAt = stop === undefined ? CONTEXT_NOTE : Math.min(CONTEXT_NOTE, Math.floor(CONTEXT_NOTE_SHARE * stop))
   if (held >= noteAt && !contextTold.has(agentId)) {
     contextTold.set(agentId, 'note')
     const stopTail = stop !== undefined

@@ -2223,6 +2223,46 @@ test('pane visual consistency: uniform member card structure across coordinator 
   await term.unmount()
 })
 
+test('a writer with no context_cap is stopped at 200k only while the board hands its work over', async ($, on) => {
+  const policy: Record<string, string> = { accept: 'coordinator', close: 'user', handover: 'on', auto_handover: 'on' }
+  const state = {
+    title: 'Default stop',
+    policy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w1', held: 205_000, last_read_seq: 1 },
+      u: { role: 'worker', id: 'u1', held: 195_000, last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['w', 'u'], text: '@w @u BRIEF' }),
+    roster: () => JSON.stringify(state),
+  })
+  idleHost(on, agent('w1', 'w'), agent('u1', 'u'))
+  on('process.run', (_, e) => e.argv[3] === 'attention'
+    ? answer(JSON.stringify({ items: [], members: {}, policy, quiet: null }))
+    : answer(board(e)))
+  const clock = mock.clock(on)
+  await drives($)
+  const edit = async (agentId: string): Promise<string> => {
+    await clock.advance(2000)
+    return (await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId })).deny ?? ''
+  }
+  expect(await edit('w1')).toMatch(/past the ceiling of 200k.*uncovered listing what you did not reach/s)
+  expect(await edit('u1')).toBe('')
+  // it still commits what stands, and reports
+  expect((await toolCall($, { tool: 'Bash', command: 'git status', agentId: 'w1' })).deny).toBeUndefined()
+  policy.context_cap = 'off'
+  expect(['off', await edit('w1')]).toEqual(['off', ''])
+  policy.context_cap = '350000'
+  expect(['350000', await edit('w1')]).toEqual(['350000', ''])
+  delete policy.context_cap
+  policy.auto_handover = 'off'
+  expect(['auto_handover=off', await edit('w1')]).toEqual(['auto_handover=off', ''])
+  Object.assign(policy, { handover: 'off', auto_handover: 'on' })
+  expect(['handover=off', await edit('w1')]).toEqual(['handover=off', ''])
+})
+
 test('a verifier is stopped at 300k whatever context_cap says, told its verdict exit, and keeps the board tool', async ($, on) => {
   const state = {
     title: 'Verifier stop',

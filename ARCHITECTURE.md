@@ -120,8 +120,9 @@ Verifiers are handed over on a cold wake only.
 | 100,000 | a cold wake becomes a handover, with `auto_handover=on` | `HANDOVER_COLD_HELD` |
 | 125,000 | a READY that leaves work over becomes a handover, with `auto_handover=on` | `HANDOVER_READY_HELD` |
 | 200,000 | a read-only member may only report | `CONTEXT_STOP` |
+| 200,000 | a writer may only commit and report, with `handover=on` and `auto_handover=on` and no `context_cap` | `CONTEXT_STOP` |
 | 300,000 | a verifier may only file its verdicts | `VERIFIER_STOP` |
-| user's figure | any member but a verifier may only commit and report | policy `context_cap` |
+| user's figure | a writer may only commit and report: it replaces the 200,000, higher or lower, and `context_cap=off` leaves a writer no stop. It can only lower a read-only member's | policy `context_cap` |
 
 A cache counts as cold 300 seconds after the member's last step (`CACHE_TTL_SECONDS`, `cold_wake`). A member at its stop is not woken again once its report is on the board (`heavy`).
 
@@ -150,7 +151,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `close` | user | who closes the run |
 | `handover` | on | write a handover record on replacement |
 | `auto_handover` | on | the engine replaces members by itself |
-| `context_cap` | unset | a context limit for non-verifiers, on the user's word |
+| `context_cap` | unset | a context limit for non-verifiers in place of a writer's default, or `off` for none, on the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |

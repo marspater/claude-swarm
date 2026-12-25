@@ -20,7 +20,7 @@ from .posts import (
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, cap, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
+    accept_policy, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
     team_of,
 )
 from .wakes import (
@@ -105,9 +105,9 @@ def attention(state, posts, d=None):
             if used > whole * share:
                 items.append({"kind": "spend", "member": name, "seq": 0,
                               "text": "@%s has used %s of %s (%d%%)" % (name, f"{used:,}", of % f"{whole:,}", used * 100 // whole)})
-    run_cap = cap(state)
+    policy = policy_of(state)
     for name, member in team.items():
-        if heavy(name, member, posts, run_cap):
+        if heavy(name, member, posts, policy):
             report = max(p["seq"] for p in posts if p["agent"] == name)
             rec_note = (" Its handover record: %s." % handover_path(d, name, member["handover"])) if d is not None and type(member.get("handover")) is int else ""
             items.append({"kind": "heavy", "member": name, "seq": report,
@@ -245,7 +245,7 @@ def attention(state, posts, d=None):
                    "ready": name in ready,
                    "blocked_on": [] if closed or name in ready or member.get("killed") else unmet(member, members, ready),
                    "asked": asked.get(name, 0), "unreachable": not closed and name in awake and unreachable(name, members, posts),
-                   "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, cap(state))}
+                   "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, policy_of(state))}
             for name, member in members.items() if name != COORDINATOR}
     # Counted over the whole journal: the pane reads only the newest posts of a board past its read limit.
     sent, unread, through = {}, {}, {}
