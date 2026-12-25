@@ -137,9 +137,10 @@ def toplevel(project: "Path | str", *, deadline: "float | None" = None) -> "byte
         raise ValueError(f"git could not read {project}: {error}") from None
 
 
-def checked_out(path):
-    """True when PATH is the top of a repository of its own, as a checked-out submodule is."""
-    top = toplevel(path) if (path / ".git").exists() else None
+def checked_out(path, *, deadline=None):
+    """True when PATH is the top of a repository of its own, as a checked-out submodule is. DEADLINE bounds the Git
+    call (`time_left`)."""
+    top = toplevel(path, deadline=deadline) if (path / ".git").exists() else None
     return top is not None and Path(os.fsdecode(top.rstrip(b"\n"))).resolve() == path.resolve()
 
 
@@ -195,24 +196,25 @@ def _hash_dir(update, root_dir):
 ALL_SUBMODULES = "--ignore-submodules=none"
 
 
-def repositories_in(project: "Path | str") -> "Iterator[str]":
+def repositories_in(project: "Path | str", *, deadline: "float | None" = None) -> "Iterator[str]":
     """Each repository below PROJECT, a folder that is none itself, by its path from there. One inside another is that
     one's own matter, as `landing_guards` reads it. The walk's own listing shows a `.git`: a folder costs no call more."""
     top = os.fspath(project)
     for dirpath, dirnames, filenames in os.walk(top):
         if dirpath == top:
             dirnames[:] = [name for name in dirnames if name not in (".git", ".swarm")]
-        elif (".git" in dirnames or ".git" in filenames) and checked_out(Path(dirpath)):
+        elif (".git" in dirnames or ".git" in filenames) and checked_out(Path(dirpath), deadline=deadline):
             dirnames[:] = []
             yield Path(dirpath).relative_to(top).as_posix()
         else:
             dirnames[:] = [name for name in dirnames if name != ".git"]
 
 
-def held_repositories(project: "Path | str") -> "list[str]":
+def held_repositories(project: "Path | str", *, deadline: "float | None" = None) -> "list[str]":
     """The repositories a project folder that is none itself holds, at any depth, by path: where its work is committed,
-    one commit a repository (`commit --in`). Read by the fingerprint, `accept`, `commit` and the board alike."""
-    return sorted(repositories_in(project))
+    one commit a repository (`commit --in`). Read by the fingerprint, `accept`, `commit` and the board alike.
+    DEADLINE bounds the Git calls (`time_left`)."""
+    return sorted(repositories_in(project, deadline=deadline))
 
 
 def _walked_files(root, nested, held=()):
@@ -3812,8 +3814,8 @@ def untracked_sources(project: Path, *, deadline: "float | None" = None) -> "set
     found = repository(project, deadline=deadline)
     if found is not None:
         return set(new_sources(found[0], not_source(found, deadline=deadline), deadline=deadline))
-    held = held_repositories(project)
-    names = outside_files(project, held)
+    held = held_repositories(project, deadline=deadline)
+    names = outside_files(project, held, deadline=deadline)
     for folder in held:
         home = project / folder
         names |= {os.fsencode(folder) + b"/" + name for name in new_sources(home, held_skip(home, deadline=deadline), deadline=deadline)}
@@ -4929,11 +4931,11 @@ def changed_repositories(run, project):
 OUTSIDE_FILE = "outside-files.json"  # the files no repository of the project folder held as the run began
 
 
-def outside_files(project: Path, held: "list[str]") -> "set[bytes]":
+def outside_files(project: Path, held: "list[str]", *, deadline: "float | None" = None) -> "set[bytes]":
     """The files of PROJECT, a folder that is no repository, outside the ones it holds (HELD), by path from it: no
-    commit takes them. Without a check's own output (`set_aside`)."""
+    commit takes them. Without a check's own output (`set_aside`). DEADLINE bounds the Git call (`time_left`)."""
     names = [name for name in _walked_files(project, False, held) if os.fsdecode(name) not in held]
-    return set(names) - set_aside(project, names)
+    return set(names) - set_aside(project, names, deadline=deadline)
 
 
 def outside_stats(project: Path, held: "list[str]") -> "dict[str, list[int]]":

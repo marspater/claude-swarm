@@ -7422,6 +7422,21 @@ class HeldRepositories(Folders):
     def _attention(self, post):
         return json.loads(run(*post, "attention", "--json"))
 
+    def test_every_git_call_of_a_bounded_listing_is_bounded(self):
+        """Seen in review 2026-12-25: `rearm` lists these files under the board lock, and the calls that find the
+        repositories and the check output outside them had no limit, so a stalled one held the whole board."""
+        proj = self._held("Bounded")[0]
+        real, unbounded = verify.git, []
+
+        def watched(*args, **options):
+            if options.get("timeout") is None:
+                unbounded.append(args[1:])
+            return real(*args, **options)
+        with mock.patch.object(verify, "git", watched):
+            found = verify.untracked_sources(proj, deadline=time.monotonic() + 60)
+        assert unbounded == [], unbounded
+        assert b"notes.md" in found, found
+
     def test_a_candidate_lands_with_one_commit_in_each_repository_it_changed(self):
         """Seen 2026-12-24: a project of two repositories under a folder that is none. The engine could commit in
         neither, the leader's own commit was refused while the run was open, and the pane said Landed over 100
