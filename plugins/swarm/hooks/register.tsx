@@ -8388,6 +8388,9 @@ export const register: Register = on => {
     runEdge = { dir: '' }
     edgesAsked = ''
     const result = await next(e)
+    // When the pane came and went, and by whom: a pane that vanishes on a switch of chats is read against these lines.
+    const placed = result.value
+    if (placed) logEvent($, ownedRoster?.dir, 'pane', { opened: placed.isPlaced, ...(!placed.isPlaced && { reason: placed.reason }) })
     invalidateRender($, 'open')
     return result
   })
@@ -8395,6 +8398,7 @@ export const register: Register = on => {
     isPaneOpen = isWatched = false
     for (const clock of clocks.values()) clock.visible = false
     clearHeldStatuses()
+    logEvent($, ownedRoster?.dir, 'pane', { closed: e.origin })
     const result = await next(e)
     talk = undefined  // nothing reads a conversation behind a closed pane
     await stop($)

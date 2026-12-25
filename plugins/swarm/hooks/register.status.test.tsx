@@ -92,6 +92,15 @@ test('the app pins no line while the pane shows it, and pins it again when the p
   expect(run.told.status.at(-1)).toContain('3.1M of 5.0M tokens')
 })
 
+// Seen on 0.10.0: after a switch of chats the pane was gone for a while. The run's log says when it came back; its
+// closing is logged the same way with who closed it, which the test kit does not raise through the plugin's hook.
+test('the run logs the pane opening', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  await $.command.run({ command: 'swarm-board', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
+  expect(run.seen.commands.filter(command => command.includes('event pane')).at(-1)).toContain('"opened":true')
+})
+
 // Seen 2026-12-25: 42 lines "A hook blocked a background message" in one run, one for every closing report stopped
 // at `prompt.submit`. What the sender alone settles is taken where the message arrives, which shows the person nothing.
 test("the coordinator's own closing words are taken as they arrive, and a member's go on", async ($, on) => {
