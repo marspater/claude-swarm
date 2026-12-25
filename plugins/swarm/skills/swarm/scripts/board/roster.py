@@ -368,6 +368,12 @@ def file_claims(member: dict) -> "list[str]":
     return [path for path in str(member.get("files") or "").split(",") if path]
 
 
+def own_claim(member: dict, path: str) -> "str | None":
+    """The claim of MEMBER's that covers PATH, or None: one granted as a single file covers itself alone."""
+    single = file_claims(member)
+    return next((c for c in claims(member) if path_covers(c, path) and (c not in single or path_covers(path, c))), None)
+
+
 def auto_grant(project: str, name: str, needs: "list[str]", members: dict, policy: dict) -> "tuple[list[str], tuple[str, str] | None]":
     """(the files NAME's request for NEEDS is granted, None), or ([], (the path refused, why)): all of them or none."""
     if len(needs) > AUTO_GRANT_MAX:
@@ -397,9 +403,7 @@ def request_fault(project: str, name: str, raw: str, path: str, members: dict, p
     if any(other not in (name, COORDINATOR) and writes(entry) and any(path_covers(c, path) or path_covers(path, c) for c in claims(entry))
            for other, entry in members.items()):
         return "claimed"
-    # A claim granted as one file covers itself alone: a file under one made a folder is asked for like any other.
-    single = file_claims(members[name])
-    return "covered" if any(path_covers(c, path) and (c not in single or c == path) for c in claims(members[name])) else None
+    return None if own_claim(members[name], path) is None else "covered"
 
 
 def detached(state):
@@ -573,8 +577,10 @@ def off_claims(name, member, members, files):
                                                  for c in claims(e) if path_covers(c, path)), None)
         if other:
             refused.append((shown, "claimed by @%s, paths=%s" % other))
-        elif own and (path is None or not any(path_covers(c, path) for c in own)):
-            refused.append((shown, "outside its paths=%s" % ",".join(own)))
+        elif own and (path is None or own_claim(member, path) is None):
+            under = next((c for c in own if path is not None and path_covers(c, path)), None)
+            refused.append((shown, "outside its paths=%s" % ",".join(own) if under is None else
+                            "under %s, which was granted as one file" % under))
     return refused
 
 

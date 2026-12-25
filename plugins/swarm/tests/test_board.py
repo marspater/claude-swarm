@@ -10146,6 +10146,25 @@ class M2BoardTests(unittest.TestCase):
         run(d, "grant", "w2", "paths=src/c.py")  # a folder by now, and the coordinator's to give whole
         assert saved(d)["members"]["w2"]["files"] == "src/c.py/deep.py"
 
+    def test_ready_holds_a_commit_to_a_claim_the_engine_granted_as_one_file(self):
+        """Seen in review 2026-12-25: a granted name a Bash command made a folder let the commit hold all under it."""
+        d, project, git = self._git_project()
+        enroll(d, "w1 paths=src/a.py")
+        self._asked(d, "extra")
+
+        def commit(name):
+            git("switch", "-q", "-C", "work", "main")
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), "x\n")
+            git("add", name)
+            git("commit", "-q", "-m", name)
+            return git("rev-parse", "HEAD")
+        code, _, err = engine.board(d, "ready", "w1", commit("extra/child.py"), stdin="done")
+        assert code, err
+        assert "extra/child.py (under extra, which was granted as one file)" in err, err
+        code, _, err = engine.board(d, "ready", "w1", commit("extra"), stdin="done")
+        assert not code, err
+
     def test_auto_grant_takes_no_new_file_through_a_link_or_a_file(self):
         d, project, _ = self._git_project()
         enroll(d, "w1 paths=src/a.py", "w2 paths=lib/theirs")
