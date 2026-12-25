@@ -79,7 +79,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
 
 1. **Register** every member of the charter's split before you post any brief: `member` with `owns=`, `size=` (`s` for one file or question, `m` for a few files, `l` across sub-systems), and `paths=` for a writer, relative to the project. No path has two writers. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or the parts of one (`parser.iso`), the member's work settles: the user follows the task by them. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only where the charter says so.
 2. **Record the checks** the charter lists: `VERIFY prepare shared --when-ready --check '<command>'` (`isolated` when writers have worktrees), one `--check` each. The board then prepares each candidate itself.
-3. **Brief** each member with a post of its own and `brief: "<name>"`. When members share a contract, post it first, once: a first line that names them and the verifier and ends in BRIEF, a `Seams:` block, and every member it binds in `brief`. Put `@` only before the member a brief is for. For part of a long document, add `slice: ["AUDIT.md:B7,L40-95"]`, never "read AUDIT.md".
+3. **Brief** each member with a post of its own and `brief: "<name>"`. When members share a contract, post it first, once: a first line that names them and the verifier and ends in BRIEF, a `Seams:` block, and every member it binds in `brief`. Put `@` only before the member a brief is for. For part of a long document add `slice: ["AUDIT.md:B7,L40-95"]`, never "read AUDIT.md".
 
    ```text
    @parser BRIEF
@@ -91,7 +91,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
    ```
 
    "Done when" is a check the member can run. In shared work a writer does not commit, runs only the fast check for its piece, and always compiles or type-checks what it touched. Copy each command the charter gives word for word into the brief of the member that runs it. Read-only means no writes, never no reads or read-only commands; an explorer, investigator or architect has no shell, so name the base of a diff it must see, for its board action `diff`. The verifier's brief names the workers, the checks, shared or isolated, and the absolute project and script paths, and tells it to wait for a candidate.
-4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks you to.
+4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
    - `model` and `effort`: leave both out unless the roster differs from the type's default; a member registered `size=s` or `size=l` takes `effort` as `plan` shows it.
