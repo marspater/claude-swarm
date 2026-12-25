@@ -77,6 +77,8 @@ export type Policy = {
   auto_spawn?: 'on' | 'off'
   /** The fails a piece may get since its last pass, whatever they name, before the run pauses. */
   rework_cap?: '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+  /** A candidate passes only when each verifier at work gave a pass of its own. */
+  each_verifier?: 'on' | 'off'
   /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
   coordinator?: 'session' | 'agent'
 }

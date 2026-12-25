@@ -12663,6 +12663,96 @@ class TaskGoals(unittest.TestCase):
         assert table(d)["verifiers"] == ["sec", "v"], table(d)
         assert self._goals(d)["safe"][0] == "verified"
 
+    def _two_verifiers(self, *policy, run_checks: bool = True):
+        """(the run, its shared candidate, tested by @v): @v and @sec at work under each_verifier=on and POLICY."""
+        d = self._run("close=user", "each_verifier=on", *policy)
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe", "code=The code is right")
+        enroll(d, "wa paths=a.py goals=code", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        if run_checks:
+            verified(d, self.project, "test", cand, "v")
+        return d, cand
+
+    def _to_accept(self, d):
+        return json.loads(run(d, "attention", "--json"))["ready_to_accept"]
+
+    def test_with_each_verifier_on_a_candidate_waits_for_every_ones_own_pass(self):
+        """One verifier's pass settled the goal of another that had given none, and landed the work with it."""
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        first = last_post(d, outcome="pass")
+        assert "Not the run's pass yet: @sec's own pass is still owed" in first["text"], first
+        assert "sec" in first["to"], first
+        assert self._to_accept(d) is None
+        assert {self._goals(d)[one][0] for one in ("tests", "safe")} == {"work"}
+        assert self._goals(d)["code"][0] == "reported"
+        code, _, err = engine.verify(d, self.project, "accept", cand)
+        assert code, err
+        assert "@sec's own pass is still owed" in err, err
+        assert "verified by @v; @sec's own pass is still owed" in exported(d)
+        said = verified(d, self.project, "test", cand, "sec")
+        assert "nothing was re-run" in said, said
+        assert "finish your own review" in said, said
+        verdict(d, "sec", "pass", candidate=cand)
+        assert "own pass is still owed" not in last_post(d, outcome="pass")["text"]
+        assert table(d)["verified_by"] == "v"
+        assert self._to_accept(d) == cand
+        assert {self._goals(d)[one][0] for one in ("tests", "safe", "code")} == {"verified"}
+        seen = json.loads(run(os.path.join(self.project, ".swarm"), "stats", "--json"))["runs"][0]["transitions"]
+        assert (seen["pass-owed"], seen["ready-to-accept"]) == (1, 1), seen
+        verified(d, self.project, "accept", cand)
+
+    def test_a_verifier_may_pass_before_the_one_that_ran_the_checks_has_said_so(self):
+        d, cand = self._two_verifiers()
+        verdict(d, "sec", "pass", candidate=cand)
+        assert "@v's own pass is still owed" in last_post(d, outcome="pass")["text"]
+        assert self._to_accept(d) is None
+        verdict(d, "v", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+
+    def test_a_fail_or_blocked_verdict_withdraws_the_pass_of_both_verifiers(self):
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        fail(d, "sec", ["wa"], "a.py takes any input", candidate=cand)
+        assert "verified_by" not in table(d)
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "blocked", candidate=cand, note="no simulator")
+        assert "verified_by" not in table(d)
+        verified(d, self.project, "test", cand, "sec")
+        verdict(d, "sec", "pass", candidate=cand)
+        assert "@v's own pass is still owed" in last_post(d, outcome="pass")["text"], "the pass before it counts no more"
+
+    def test_a_retired_verifier_owes_nothing_and_its_replacement_does(self):
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        run(d, "replace", "sec", "sec-2")
+        assert self._to_accept(d) is None, "not started, and still to pass it"
+        said = run(d, "member", "sec-2", "killed=1", "why=not needed")
+        assert "never passed a candidate" in said, said
+        assert self._to_accept(d) == cand
+        assert self._goals(d)["safe"][0] == "open", "another's pass settles no goal here"
+        assert self._goals(d)["tests"][0] == "verified"
+
+    def test_each_verifier_holds_green_detached_checks_and_a_preapproved_landing(self):
+        d, cand = self._two_verifiers("accept=preapproved", run_checks=False)
+        put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})
+        verdict(d, "sec", "pass", candidate=cand)
+        assert not table(d).get("accepted"), "the first pass lands nothing"
+        verdict(d, "v", "pass", candidate=cand)
+        assert table(d)["accepted"]
+        assert table(d)["verified_by"] == "sec"
+
+    def test_each_verifier_turned_on_later_holds_a_pass_given_before(self):
+        d, cand = self._two_verifiers()
+        run(d, "limit", "each_verifier=off")
+        verdict(d, "v", "pass", candidate=cand)
+        assert self._to_accept(d) == cand, "off, the first pass speaks for all"
+        assert "%s is not accepted yet: @sec's own pass is still owed" % cand in run(d, "limit", "each_verifier=on")
+        assert self._to_accept(d) is None
+
     def test_only_a_goal_nobody_owns_is_settled_by_a_command_and_a_post_settles_none(self):
         d = self._run()
         run(d, "goals", "parser=Dates parse", "push=Pushed")

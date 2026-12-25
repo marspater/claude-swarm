@@ -292,7 +292,7 @@ def attention(state, posts, d=None):
     last_table = table_of(d) if d is not None else None
     last_cand = (last_table or {}).get("candidate")
     cand_table = None if closed else last_table
-    rta = None if cand_table is None else ready_to_accept(d, posts, cand_table, policy)
+    rta = None if cand_table is None else ready_to_accept(d, posts, cand_table, policy, members)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's

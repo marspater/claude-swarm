@@ -2299,7 +2299,8 @@ def main(argv):
                 stop_gate(d, state, name, "killed", persist=False)
                 table = table_of(d) or {}
                 # another verifier's pass settles its goals too (`verify.pass_record`)
-                settled = table.get("verified_by") and not table.get("partial") and name in (table.get("verifiers") or ())
+                settled = (table.get("verified_by") and not table.get("partial") and name in (table.get("verifiers") or ())
+                           and policy_of(state)["each_verifier"] != "on")
                 if (tied(member) and not settled and latest_reports(posts).get(name, {}).get("kind") != "ready"
                         and not any(post["agent"] == name and post.get("outcome") == "pass" for post in posts)):
                     print("note: @%s never %s, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
@@ -2567,6 +2568,10 @@ def main(argv):
                     print("Candidate %s's pass left a test unconfirmed, so it is not accepted under require_guarded=on: @%s confirms "
                           "each and passes it again with unguarded [], or run limit require_guarded=off"
                           % (held_pass["candidate"], held_pass["verified_by"]))
+                import verify  # late: verify.py imports this module
+                if ready_to_accept(d, posts, held_pass) and (owed := verify.owed_passes(members, posts, held_pass, policy_of(state))):
+                    print("Candidate %s is not accepted yet: %s. Ask for it with a post, or run limit each_verifier=off"
+                          % (held_pass["candidate"], verify.owed_note(owed)))
             if changes and led_by_agent(state) and members[COORDINATOR].get("id"):
                 print("The coordinator is told of the limits with its next wake: post nothing about them.")
             for error in limit_errors(state):
@@ -2902,7 +2907,7 @@ def main(argv):
                 eff_accept = accept_policy(state)
                 if eff_accept != "user":
                     sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
-                cand = ready_to_accept(d, posts, policy=policy_of(state))
+                cand = ready_to_accept(d, posts, policy=policy_of(state), members=members)
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
                 if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it
@@ -3262,8 +3267,15 @@ def main(argv):
                         ", ".join(finding["id"] for finding in kept), sender)
                     state["paused"], state["paused_by"] = stuck, "verdict"
                     verdict["paused_run"] = stuck
-            if passed and (table_of(d) or {}).get("verified_by") != sender:
+            if passed and passed["verified_by"] == sender and (table_of(d) or {}).get("verified_by") != sender:
                 write_table(d, passed)  # a pass of green detached checks, recorded once nothing above refused it
+            owed = []
+            if passed:  # the run's pass waits for each verifier's own: the ones left are told, and the acceptor reads why
+                import verify  # late: verify.py imports this module
+                owed = verify.owed_passes(members, posts + [{"seq": len(posts) + 1, "agent": sender, **verdict}], passed, policy_of(state))
+                if owed:
+                    text += "\n\nNot the run's pass yet: %s." % verify.owed_note(owed)
+                    recipients += [name for name in owed if name not in recipients]
             grant_added = []
             grant_refused = None
             if needs:
@@ -3297,7 +3309,9 @@ def main(argv):
             elif grant_refused is not None:
                 event(d, "transition", what="grant-refused", member=sender, path=grant_refused[0],
                       why=grant_refused[1], seq=post["seq"])
-            if passed:
+            if owed:
+                event(d, "transition", what="pass-owed", candidate=passed["candidate"], verifier=sender)  # `stats` counts it
+            elif passed:
                 eff_accept = accept_policy(state)
                 event(d, "transition", what="ready-to-accept", candidate=passed["candidate"],
                       verifier=sender, accept=eff_accept)
@@ -4545,7 +4559,9 @@ def main(argv):
                 elif stale:
                     verdict_line = "passed earlier, now stale: %s; verified by @%s" % (stale, candidate["verified_by"])
                 elif passed:
-                    verdict_line = "passed, verified by @%s" % candidate["verified_by"]
+                    import verify  # late: verify.py imports this module
+                    owed = verify.owed_passes(members, posts, candidate, policy_of(state))
+                    verdict_line = "passed, verified by @%s%s" % (candidate["verified_by"], "; " + verify.owed_note(owed) if owed else "")
                 lines.append("Candidate %s (%s%s), %s: %s." % (
                     candidate.get("candidate"), candidate.get("mode"),
                     ", partial: " + ", ".join("@" + n for n in candidate.get("members", [])) if candidate.get("partial") else "",

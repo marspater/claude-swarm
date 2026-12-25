@@ -175,6 +175,8 @@ POLICY = {
     # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
     # pause for a defect that comes back (triage.py REWORK_PAUSE), which so fires first.
     "rework_cap": (("2", "3", "4", "5", "6", "7", "8", "9"), "4"),
+    # A candidate passes only when each verifier at work gave a pass of its own (`verify.owed_passes`), not on the first.
+    "each_verifier": (("on", "off"), "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),

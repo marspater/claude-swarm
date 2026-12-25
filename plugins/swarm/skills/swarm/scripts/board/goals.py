@@ -11,7 +11,7 @@ from typing import Any, Container, Iterable, Tuple
 
 from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
 from .posts import latest_reports, verdict_word
-from .roster import assigned, briefed, landed_commit, own_report, successor, writes
+from .roster import assigned, briefed, landed_commit, own_report, policy_of, successor, writes
 from .text import plain
 from .wakes import can_receive_turn, unwoken_of
 
@@ -210,6 +210,11 @@ class Board:
         is_given = (self.members.get(passer) or {}).get("role") == "verifier"
         self.passers = {successor(str(name), self.members)
                         for name in (passer, *(among if isinstance(among, list) else ()))} if is_given else set()
+        import verify  # late: verify.py imports this package
+        policy = policy_of(state)
+        if policy["each_verifier"] == "on":  # then nobody's pass speaks for another
+            self.passers &= verify.own_passes(self.members, posts, candidate, policy)
+            holds = holds and not verify.owed_passes(self.members, posts, candidate, policy)
         self.is_accepted = bool(candidate.get("accepted"))
         # What an accepted candidate held that was replaced before its commit was made: in the project only with this one.
         replaced = candidate.get("superseded")

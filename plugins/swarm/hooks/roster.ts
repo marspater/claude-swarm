@@ -104,6 +104,7 @@ export const DEFAULT_POLICY: Policy = {
   require_guarded: 'off',
   auto_spawn: 'off',
   rework_cap: '4',
+  each_verifier: 'off',
   coordinator: 'session',
 }
 
@@ -154,6 +155,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
     auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
     rework_cap: REWORK_CAPS.find(cap => cap === raw?.rework_cap) ?? DEFAULT_POLICY.rework_cap,
+    each_verifier: onOff(raw?.each_verifier, DEFAULT_POLICY.each_verifier ?? 'off'),
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')

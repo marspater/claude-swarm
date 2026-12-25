@@ -119,12 +119,13 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
     return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
 
 
-def ready_to_accept(d, posts, table=None, policy=None):
+def ready_to_accept(d, posts, table=None, policy=None, members=None):
     """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
     now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
     post beside it, so POSTS must show one. `verify.py`'s own `files_pass`
     and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take.
-    POLICY is the run's: under require_guarded=on a pass that left a test unconfirmed is none (`verify.is_guarded`)."""
+    POLICY is the run's: under require_guarded=on a pass that left a test unconfirmed is none (`verify.is_guarded`),
+    and under each_verifier=on none of MEMBERS may still owe its own (`verify.owed_passes`)."""
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
@@ -138,6 +139,8 @@ def ready_to_accept(d, posts, table=None, policy=None):
     cutoff = verify.verdict_cutoff(posts, table)
     if not any(post["seq"] > cutoff and verify.files_pass(post, table["verified_by"], table)
                and verify.is_guarded(post, policy or {}) for post in posts):
+        return None
+    if verify.owed_passes(members or {}, posts, table, policy or {}):
         return None
     return cand
 
@@ -557,11 +560,13 @@ def checks_item(d, state):
 def verified_pass(d, verifier, named):
     """The current candidate when NAMED is its id and this verifier's pass of it holds; else False. With detached
     checks, a pass of a candidate whose checks are green, for this digest, is this verifier's from here on: the caller
-    records `verified_by` once nothing else refuses the verdict."""
+    records `verified_by` once nothing else refuses the verdict. Under each_verifier=on a pass beside another's leaves the
+    record as it is (`verify.joins_pass`)."""
+    import verify  # late: verify.py imports this module
     candidate = table_of(d)
     if not candidate or candidate.get("candidate") != named:
         return False
-    if candidate.get("verified_by") != verifier:
+    if candidate.get("verified_by") != verifier and not verify.joins_pass(verify.Path(d), candidate, verifier):
         candidate = claimed_pass(d, verifier, candidate)
         if not candidate:
             return False

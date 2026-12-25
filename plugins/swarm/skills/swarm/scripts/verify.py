@@ -1596,6 +1596,38 @@ def is_guarded(post, policy):
     return policy.get("require_guarded") != "on" or post.get("unguarded") == []
 
 
+def own_passes(members, posts, candidate, policy):
+    """Who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now."""
+    cutoff = verdict_cutoff(posts, candidate)
+    return {successor(post["agent"], members) for post in posts if post["seq"] > cutoff
+            and files_pass(post, post["agent"], candidate) and is_guarded(post, policy)}
+
+
+def owed_passes(members, posts, candidate, policy):
+    """The verifiers whose own pass of CANDIDATE is still missing under each_verifier=on, sorted: each at work now, and
+    whoever took the place of one that was when the first pass was given. Nobody with the key off, nor for a partial
+    candidate. One retired with nobody in its place owes nothing, or the run could never go on."""
+    if policy.get("each_verifier") != "on" or candidate.get("partial"):
+        return []
+    owing = {name for name, member in members.items() if member.get("id")}
+    owing |= {successor(name, members) for name in candidate.get("verifiers") or ()}
+    owing -= own_passes(members, posts, candidate, policy)
+    return sorted(name for name in owing if name in members and members[name].get("role") == "verifier"
+                  and not members[name].get("killed"))
+
+
+def owed_note(owed):
+    """What is said of a candidate that waits for the OWED verifiers."""
+    return "%s own pass is still owed (each_verifier=on)" % " and ".join("@%s's" % name for name in owed)
+
+
+def joins_pass(run, candidate, verifier):
+    """Whether VERIFIER adds a pass of its own beside the one CANDIDATE records, under each_verifier=on: the checks ran
+    for the first, so only the review is its own. One it holds the place of is claimed instead (`pass_claims`)."""
+    return (policy_of(load_state(run))["each_verifier"] == "on" and not candidate.get("partial") and pass_holds(candidate)
+            and is_active_verifier(run, verifier) and not pass_claims(run, candidate, verifier))
+
+
 def input_seq(value):
     """The sequence of one recorded input, `[seq, revision]` as `prepare` writes it."""
     return value[0] if isinstance(value, (list, tuple)) and value and isinstance(value[0], int) else 0
@@ -3931,6 +3963,14 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
             claimed = pass_claims(run, candidate, verifier)
+            if not claimed and joins_pass(run, candidate, verifier):
+                print(f"Candidate {identifier}: its checks passed for @{passed_by}, and nothing it holds has changed since, so "
+                      "nothing was re-run. This run takes a pass from each verifier (each_verifier=on): finish your own review, "
+                      f"then post your verdict on {identifier} {candidate.get('commit') or candidate.get('digest')}")
+                state = load_state(run)
+                state["members"][verifier]["tested"] = identifier  # a verdict that names none answers this one
+                save(run, state)
+                return
             if not claimed:
                 print(f"Candidate {identifier} already passed: @{passed_by} verified it, and nothing it holds has changed since. "
                       "Nothing was run. This is no result of yours: post no verdict on it, only what your own review finds")
@@ -5435,6 +5475,10 @@ def _accept_locked(run, project, identifier):
         raise ValueError(f"this run takes a pass only with every new test confirmed (require_guarded=on), and @{verifier}'s "
                          f"pass of {identifier} was given before that and does not say so: @{verifier} confirms each fix's "
                          f"new test reaches the changed code and passes it again with unguarded []")
+    owed = owed_passes(state["members"], posts, candidate, policy_of(state))
+    if owed:
+        raise ValueError(f"candidate {identifier} is not passed yet: {owed_note(owed)}. Wait for it, or retire a verifier "
+                         "the run no longer needs")
     guidance, aside = None, ""  # ASIDE is said and owes nothing: with no GUIDANCE the candidate has landed
     if candidate["mode"] == "isolated":
         # A candidate built on a named base is accepted from whatever branch sits on that base, not from the
