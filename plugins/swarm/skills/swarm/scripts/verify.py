@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -875,10 +875,10 @@ DEFINITIONS = {
 
 
 def declared(*sources):
-    """{REWRITE, REFORMAT, REMOVED, NEWLINE: the exact targets SOURCES declare}: a READY's `declares` field, each
+    """{REWRITE, REFORMAT, REMOVED, NEWLINE, DELETED: the exact targets SOURCES declare}: a READY's `declares` field, each
     `KIND: target` as `allowances` writes them, or the coordinator's own allowances in the same shape. No text declares
     anything."""
-    found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set()}
+    found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set(), "DELETED": set()}
     for source in sources:
         for line in source.get("declares", []):
             kind, _, target = line.partition(": ")
@@ -1359,6 +1359,32 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
     return issues + [where + issue for issue in caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)]
 
 
+def deleted_tests(root, base, commit, skip):
+    """The test files COMMIT, or the checkout's own files when it is None, no longer has of BASE's, sorted. A renamed
+    one is among them, as every guard here reads a rename. SKIP is what `not_source` returns."""
+    excluded = [":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip]
+    names = git(root, "diff", "--no-renames", "--no-ext-diff", "--name-only", "--diff-filter=D", "-z", base,
+                *([commit] if commit else []), "--", ":/", *excluded) or b""
+    return sorted(name for name in map(os.fsdecode, names.split(b"\0")) if TEST_FILE.search(name))
+
+
+def deletion_issues(deleted, project, members, reports, allowed):
+    """A line for each of DELETED, test files by their path from the repository's root, that nobody declared: to the
+    worker of REPORTS, {name: its READY}, whose `paths=` hold it, by its own READY alone, or, where nobody claims it, by
+    any of them. ALLOWED is the coordinator's word."""
+    prefix = os.fsdecode((git(project, "rev-parse", "--show-prefix", optional=True) or b"").rstrip(b"\n"))
+    allowed, issues = declared({"declares": list(allowed)})["DELETED"], []
+    for name in deleted:
+        path = name[len(prefix):] if name.startswith(prefix) else name  # claims are named from the project folder
+        owners = [owner for owner in reports if any(path_covers(claim, path) for claim in claims(members.get(owner, {})))]
+        if name in allowed | declared(*(reports[owner] for owner in owners or reports))["DELETED"]:
+            continue
+        issues.append("%s%s is a test file the candidate deletes (a renamed one counts): put it back, or declare it with "
+                      "`--declare=deleted:%s` on the BOARD ready command (the board tool's `declares`) if it is meant"
+                      % ("".join("@%s " % owner for owner in owners), name, name))
+    return issues
+
+
 def allowances(given):
     """`--allow` values as declaration lines, KIND: target. The coordinator's own word on a case it has checked: the
     name matching of the caller check resolves no module path, so it can name a caller that imports another symbol
@@ -1366,9 +1392,9 @@ def allowances(given):
     lines = []
     for value in given or ():
         kind, _, target = value.partition(":")
-        if (kind.upper() not in {"REWRITE", "REFORMAT", "REMOVED", "NEWLINE"} or not target.strip() or "\n" in target
+        if (kind.upper() not in {"REWRITE", "REFORMAT", "REMOVED", "NEWLINE", "DELETED"} or not target.strip() or "\n" in target
                 or (kind.upper() == "REMOVED" and any(c.isspace() for c in target.strip()))):
-            raise ValueError("--allow takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>")
+            raise ValueError("--allow takes rewrite:<path>, reformat:<path>, newline:<path>, deleted:<path> or removed:<symbol>")
         lines.append("%s: %s" % (kind.upper(), target.strip()))
     return list(dict.fromkeys(lines))
 
@@ -1391,6 +1417,10 @@ def check_hygiene(run, homes, base, commit, recorded, allowed=()):
     removed, paths = {}, set()
     issues = [issue for home, skip, prefix in homes
               for issue in hygiene_issues(home, base, commit, sources, skip, removed, paths, prefix)]
+    deleted = [prefix + name for home, skip, prefix in homes for name in deleted_tests(home, base, commit, skip)]
+    paths.update(deleted)  # a binary one is in no line count
+    issues += deletion_issues(deleted, run.parent.parent, state["members"], {
+        post.get("subject", post["agent"]): post for post in posts if post["seq"] in reports}, allowed)
     # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
     for line in allowed:
         kind, _, target = line.partition(": ")
@@ -1403,7 +1433,7 @@ def check_hygiene(run, homes, base, commit, recorded, allowed=()):
         raise ValueError("the candidate is not ready for a verifier:\n- %s\nSend each to its worker; a new READY and a new "
                          "`prepare` follow the fix. One you have checked yourself, such as a caller a passing type check "
                          "clears, you can allow on `prepare` with --allow rewrite:<path>, reformat:<path>, "
-                         "newline:<path> or removed:<symbol>: the candidate records it and the verifier reports it" % "\n- ".join(issues))
+                         "newline:<path>, deleted:<path> or removed:<symbol>: the candidate records it and the verifier reports it" % "\n- ".join(issues))
 
 
 def check_current(run, candidate, *, allow_closed=False):

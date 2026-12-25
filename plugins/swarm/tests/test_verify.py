@@ -3454,6 +3454,44 @@ class DiffHygiene(Folders):
         assert verify.imports_symbol("app.go", "package a\n" + "x /* y\n" * lines, "Helper", "a/lib.go") is False
         assert time.monotonic() - start < 3
 
+    def test_a_deleted_test_file_goes_to_its_owner_unless_its_own_ready_declares_it(self):
+        """No check named a test file that was gone: finding it was left to whoever read the diff."""
+        proj = self._folder()
+        g = engine.repository(proj, {"tests/test_a.py": "a\n", "tests/test_b.py": "b\n", "src/a.py": "x\n"})
+        _, post, gate = started(proj, "Deleted tests")
+        run(*post, "member", "a", "paths=tests/test_a.py,src")
+        run(*post, "member", "b", "paths=tests/test_b.py")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "tests" / "test_a.py").rename(proj / "tests" / "test_moved.py")
+        (proj / "src" / "a.py").unlink()
+        prepare = (*gate, "prepare", "shared", "--check=true")
+        run(*post, "ready", "a", text="deleted tests/test_a.py")
+        run(*post, "ready", "b", "--declare=deleted:tests/test_a.py", text="done")
+        refused = attempt(*prepare)
+        assert refused.returncode != 0, refused
+        assert "- @a tests/test_a.py is a test file the candidate deletes" in refused.stderr, refused
+        assert "--declare=deleted:tests/test_a.py" in refused.stderr, refused
+        assert "src/a.py" not in refused.stderr, refused
+        assert "@b" not in refused.stderr, refused
+        allowed = attempt(*prepare, "--allow=deleted:tests/test_a.py")
+        assert allowed.returncode == 0, allowed
+        wrong = attempt(*prepare, "--allow=deleted:tests/test_b.py")
+        assert "--allow deleted:tests/test_b.py names nothing" in wrong.stderr, wrong
+        run(*post, "ready", "a", "--declare=deleted:tests/test_a.py", text="moved it")
+        declared = attempt(*prepare)
+        assert declared.returncode == 0, declared
+        assert g("status", "--porcelain")  # nothing here was committed
+
+    def test_a_test_file_nobody_claims_may_be_declared_deleted_by_any_worker_whose_work_is_in(self):
+        files: "dict[str, str | None]" = {"tests/logo.png": "\0a", "a.py": "x\n"}
+        changes: "dict[str, str | None]" = {"tests/logo.png": None}
+        with mock.patch.object(verify, "claims", lambda member: []):
+            refused = self._hygiene(files, changes)
+            assert refused.returncode, refused
+            assert "- tests/logo.png is a test file the candidate deletes" in refused.stderr, refused
+            self._passes(self._hygiene(files, changes, declares=["deleted:tests/logo.png"]), "declared")
+            self._passes(self._hygiene(files, changes, flags=("--allow", "deleted:tests/logo.png")), "allowed")
+
     def test_an_allow_naming_nothing_the_candidate_changed_is_refused(self):
         files, changes = {"cfg.txt": self.BIG}, {"cfg.txt": "".join(f"other {n}\n" for n in range(15)) + self.BIG[self.BIG.index("line 15"):]}
         # The first end to end (`prepare` reaches the allowance check); every other row in this process.
@@ -3580,7 +3618,7 @@ class DiffHygiene(Folders):
         # a READY declares by its `declares` field, whatever its text says
         fields = {"text": "READY\nREWRITE: words.py", "declares": ["REMOVED: helper", "NEWLINE: ./cfg"]}
         assert verify.declared(fields, {"text": "READY\nREWRITE: old.py"}) == {
-            "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}}
+            "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}, "DELETED": set()}
 
     def test_removed_from_index_or_init_with_namesake_and_colon_reason_declared(self):
         ts = {
@@ -7586,7 +7624,7 @@ class HeldRepositories(Folders):
         proj = self._folder()
         for name in ("app", "deps", "unborn"):
             (proj / name).mkdir()
-            engine.repository(proj / name, {"a.py": "def gone():\n    pass\n", "b.py": "from a import gone\n",
+            engine.repository(proj / name, {"a.py": "def gone():\n    pass\n", "b.py": "from a import gone\n", "test_x.py": "",
                                             "long.txt": "".join("line %d\n" % at for at in range(40))})
         engine.git_in(proj / "unborn")("update-ref", "-d", "HEAD")  # nothing to compare its files with
         _, post, gate = started(proj, "Guards")
@@ -7594,8 +7632,13 @@ class HeldRepositories(Folders):
         run(*post, "member", "v", "role=verifier")
         (proj / "app" / "long.txt").write_text("rewritten\n")
         (proj / "deps" / "a.py").write_text("")
-        run(*post, "ready", "w", text="done")
+        (proj / "deps" / "test_x.py").unlink()
+        run(*post, "ready", "w", "--declare=deleted:test_x.py", text="done")
         refused = attempt(*gate, "prepare", "shared", "--check=true")
+        assert "@w deps/test_x.py is a test file the candidate deletes" in refused.stderr, refused
+        run(*post, "ready", "w", "--declare=deleted:deps/test_x.py", text="done")
+        refused = attempt(*gate, "prepare", "shared", "--check=true")
+        assert "test_x.py" not in refused.stderr, refused
         assert refused.returncode != 0, refused
         assert "app/long.txt lost 40 of its 40 lines" in refused.stderr, refused
         assert "--declare=rewrite:app/long.txt" in refused.stderr, refused

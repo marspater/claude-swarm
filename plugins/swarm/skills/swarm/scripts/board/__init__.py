@@ -17,7 +17,7 @@ from .budget import DEFAULT_BUDGET, allocation, budget_bound, budget_usage, cold
 from .candidate import (
     FAILING, GATE_RUNNING_PREFIX, JSON_EXT, checks_running, gate_file, gate_waiter_running, held_verifiers,
     landing_candidate, open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
-    TURN_FILES, table_of, verifier_gone, waiter_running,
+    TEST_FILE, TURN_FILES, table_of, verifier_gone, waiter_running,
 )
 from .commands import ARG_COUNTS, close_by_policy, main, peeked_line
 from .commits import commit_before, is_ancestor, predecessor_work, project_is_repo, withdrawn_in, work_apart
