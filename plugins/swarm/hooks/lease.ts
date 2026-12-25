@@ -1,6 +1,6 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
-import { shellQuote, type ParsedBoardCall } from './command'
+import { QUOTED_CHAR, shellQuote, shellWords, UNREAD, withoutRedirects, type ParsedBoardCall } from './command'
 import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
@@ -59,11 +59,36 @@ export function leaderDenial(parts: EngineParts | undefined): string {
 }
 /** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to set and lift, the run's is not. */
 export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !((action === 'resume' || action === 'pause') && name)
-/** Whether a `pause` typed with the first word WORD holds one of MEMBERS, as the board reads it, rather than pausing the run. */
-const holdsMember = (word: string | undefined, members: Roster): boolean => word !== undefined && (word.startsWith('@') || Object.hasOwn(members, word))
-/** The same of a board command typed in Bash in a run of MEMBERS, where a post names its sender and a pause's first word may be its reason's. */
-export const leaderMayRun = (call: ParsedBoardCall, members: Roster = {}): boolean =>
-  leaderMay(call.action, call.action === 'pause' && !holdsMember(call.subarg, members) ? '' : call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
+// The words of a `pause` that offer the user answers: the board takes them out before it reads who is held.
+const DECISION_FLAGS: readonly string[] = ['--options=', '--recommend=']
+const isDecision = (word: string): boolean => DECISION_FLAGS.some(flag => word.startsWith(flag))
+// The @s a name may be typed with. "@parser" → "parser"; "a@b" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5E%40%2B&flags=gm&testString=%40parser%0Aa%40b
+const LEADING_AT = /^@+/
+// A member's name (board/text.py NAME). Matches "parser", "release-2"; rejects "parser is stuck", "-x", "a-".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Ba-z%5D%28%3F%3A%5Ba-z0-9_-%5D*%5Ba-z0-9%5D%29%3F%24&flags=gm&testString=parser%0Arelease-2%0Aparser%20is%20stuck%0A-x%0Aa-
+const MEMBER_NAME = /^[a-z](?:[a-z0-9_-]*[a-z0-9])?$/
+/** The member a `pause` of WORDS holds, or '' for a pause of the run: board/budget.py `held_name` (parity `held_names`). */
+export function heldName(words: readonly string[], members: Roster): string {
+  const word = words.find(one => !isDecision(one)) ?? ''
+  const name = word.replace(LEADING_AT, '').toLowerCase()
+  return Object.hasOwn(members, name) || (word.startsWith('@') && MEMBER_NAME.test(name)) ? name : ''
+}
+// What the shell may still turn into another word, or into several, where it is not quoted.
+const EXPANDS = `$\`*?[{(~${UNREAD}`
+const mayExpand = (word: string): boolean => [...word].some((ch, at, all) => EXPANDS.includes(ch) && all[at - 1] !== QUOTED_CHAR)
+/** Whom a `pause` or `resume` typed in Bash names in a run of MEMBERS, '' for the run itself. A word nobody can read before the shell has run it counts as a name. */
+function stoppedName(call: ParsedBoardCall, members: Roster): string {
+  const words = withoutRedirects(shellWords(call.rest, true)).words.slice(1)
+  if (call.action === 'resume') return words.length === 1 && words[0] === '--budget' ? '' : words[0] ?? ''
+  const first = words.findIndex(word => !isDecision(word))
+  return (first < 0 ? words : words.slice(0, first + 1)).find(mayExpand) ?? heldName(words, members)
+}
+/** Whether the leader may run a board command typed in Bash in a run of MEMBERS, where a post names its sender. */
+export function leaderMayRun(call: ParsedBoardCall, members: Roster = {}): boolean {
+  const isStop = call.action === 'pause' || call.action === 'resume'
+  return leaderMay(call.action, isStop ? stoppedName(call, members) : call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
+}
 
 /** The most characters of one board page the agent that coordinates reads, and of one Bash output. */
 export const ROLE_PAGE = 16_000

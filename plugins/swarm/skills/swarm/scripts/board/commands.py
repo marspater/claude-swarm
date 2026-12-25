@@ -99,7 +99,7 @@ from common import HEAD_COMMIT, RUN_CLOSED, atomic_write, path_covers
 from .budget import (
     BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
     advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
-    charged_member, cold_wake, decision_args, envelope_note, heavy, hold, is_held, keys_by_name, member_budget, member_stop, outgrown,
+    charged_member, cold_wake, decision_args, envelope_note, heavy, held_name, hold, is_held, keys_by_name, member_budget, member_stop, outgrown,
     parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
     spent, usage_key, usage_keys, used_by,
 )
@@ -4378,8 +4378,8 @@ def main(argv):
                     rest, decision = decision_args(args)
                 except ValueError as error:
                     sys.exit("%s%s" % (error, NOTHING_CHANGED))
-                named = rest[0].lstrip("@").lower() if rest else ""
-                if named in members or (rest and rest[0].startswith("@") and NAME.fullmatch(named)):
+                named = held_name(rest, members)
+                if named:
                     member = members[known(named)]
                     if named == COORDINATOR or member.get("killed"):
                         sys.exit("@%s cannot be held: %s%s" % (named, "it is retired" if member.get("killed") else

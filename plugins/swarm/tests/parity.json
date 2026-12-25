@@ -2225,5 +2225,19 @@
   {"name": "its_advisor_calls", "entry": {"paused": "limit of 2 advisor call(s) passed", "paused_by": "advisor"}, "held": false, "decision": {}},
   {"name": "a_pause_the_board_made_after_answers", "entry": {"paused": "@w failed", "paused_by": "verdict", "decision": {"options": ["v1", "v2"]}}, "held": false, "decision": {}},
   {"name": "answers_left_by_a_lifted_pause", "entry": {"paused_by": "pause", "decision": {"options": ["v1", "v2"]}}, "held": false, "decision": {}}
+ ],
+ "held_names": [
+  {"name": "no_words", "args": [], "expect": ""},
+  {"name": "a_reason", "args": ["waiting", "for", "the", "user"], "expect": ""},
+  {"name": "a_member", "args": ["parser", "stuck"], "expect": "parser"},
+  {"name": "a_member_with_at_and_capitals", "args": ["@Parser", "stuck"], "expect": "parser"},
+  {"name": "a_reason_in_one_word", "args": ["parser is stuck"], "expect": ""},
+  {"name": "an_at_name_of_nobody", "args": ["@ghost", "stuck"], "expect": "ghost"},
+  {"name": "an_at_that_is_no_name", "args": ["@parser is stuck"], "expect": ""},
+  {"name": "options_before_the_member", "args": ["--options=[\"ship it\", \"wait\"]", "parser", "stuck"], "expect": "parser"},
+  {"name": "both_before_the_member", "args": ["--recommend=wait", "--options=[\"ship it\", \"wait\"]", "parser", "stuck"], "expect": "parser"},
+  {"name": "options_before_a_reason", "args": ["--options=[\"ship it\", \"wait\"]", "which", "one?"], "expect": ""},
+  {"name": "options_alone", "args": ["--options=[\"ship it\", \"wait\"]"], "expect": ""},
+  {"name": "another_flag_is_a_reason", "args": ["--why", "parser"], "expect": ""}
  ]
 }
