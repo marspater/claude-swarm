@@ -6890,6 +6890,32 @@ function watchBand($: EngineInterface): void {
 
 
 
+/**
+ * What the closing words of a retired agent, or of the coordinator's own agent, are told at the door, or undefined
+ * for words that go on. Read off the sender and the roster alone: it is asked where a message arrives
+ * (`session.receive`), which takes it with nothing shown to the person, and again where it would enter as a prompt
+ * (`prompt.submit`), whose drop the app announces as a hook blocking a message (42 such lines in one run, 2026-12-25).
+ */
+async function turnedAway($: EngineInterface, e: Delivery, from: string, via?: 'receive'): Promise<string | undefined> {
+  if (cancelledSpawns.has(from)) return KILL_DROP
+  if (killedIds.has(from)) {
+    // A teammate's address can come back in a later run: a live member of the run driven now by that id is heard.
+    // Not the killed run itself, whose retirements stand until another run is owned.
+    const now = ownedRoster
+    const isLive = !killConfirmed.has(from) && now !== undefined && !now.closed && now.dir === await read($, run).catch(() => '') &&
+      Object.values(now.members).some(member => member.id === from && member.killed !== '1')
+    if (!isLive) return KILL_DROP
+  }
+  // Another agent coordinates: how its own turn ended, or a former one's, is no turn of the leader's. Its words are
+  // kept in the run's log, where its successor's handoff record reads them.
+  const roleRun = ownedRoster
+  if (!roleRun || !(actsAsCoordinator({ agentId: from }) || lostRole(roleRun, [from, teammates.get(from)]))) return undefined
+  const origin = e.origin.kind
+  const said = origin === 'peer' ? unframed(HANDBACK.exec(e.text)?.[2] ?? '').trim() : ''
+  logEvent($, roleRun.dir, 'turn-end', { member: COORDINATOR, origin, outcome: 'dropped: the coordinator\'s own turn', dropped: true, ...(via && { via }), ...(said && { kept: head(clean(said), ROLE_WORDS) }) })
+  return 'Swarm: the coordinator\'s turn ended. What needs you comes as a notice of its own.'
+}
+
 export const register: Register = on => {
   // Keep the SVG source stable while it is on screen: the app keeps an image whose source did not change, and loads a
   // new one for every source that did. Only a different drawing or a remount needs a fresh offset.
@@ -8178,6 +8204,13 @@ export const register: Register = on => {
     const consumed = await keepFromBusy($, e).catch(() => undefined)
     return consumed === undefined ? reviewed : { consumed }
   })
+  // Taken as it arrives, a message is neither queued nor shown: only what `turnedAway` settles off the sender alone.
+  // Anything else, a failure here included, goes on to `prompt.submit`, which judges it as before.
+  on('session.receive', async ($, e, next) => {
+    const from = e.agentId === undefined && e.origin.kind === 'peer' ? senderOf(e) : undefined
+    const away = from === undefined ? undefined : await turnedAway($, e, from, 'receive').catch(() => undefined)
+    return away === undefined ? next(e) : { consumed: away }
+  })
   on('prompt.submit', async ($, e, next) => {
     // Seen live: a member's turn ended on a routine READY while three others worked, and its hand-back and its task
     // notification each started a coordinator turn the board's own notice would start again.
@@ -8194,23 +8227,8 @@ export const register: Register = on => {
     const held = from !== undefined && !isCoordinatorBusy && (origin === 'peer' || origin === 'task-notification') ? holdNotices($) : undefined
     // One that is dropped starts no turn: the notices the board owes come as if it had not arrived.
     const dropped = <T,>(drop: T): T => { void held?.then(release => release()); return drop }
-    if (from !== undefined && cancelledSpawns.has(from)) return dropped({ drop: KILL_DROP })
-    if (from !== undefined && killedIds.has(from)) {
-      // A teammate's address can come back in a later run: a live member of the run driven now by that id is heard.
-      // Not the killed run itself, whose retirements stand until another run is owned.
-      const now = ownedRoster
-      const isLive = !killConfirmed.has(from) && now !== undefined && !now.closed && now.dir === await read($, run).catch(() => '') &&
-        Object.values(now.members).some(member => member.id === from && member.killed !== '1')
-      if (!isLive) return dropped({ drop: KILL_DROP })
-    }
-    // Another agent coordinates: how its own turn ended, or a former one's, is no turn of the leader's. Its words are
-    // kept in the run's log, where its successor's handoff record reads them.
-    const roleRun = ownedRoster
-    if (from !== undefined && roleRun && (actsAsCoordinator({ agentId: from }) || lostRole(roleRun, [from, teammates.get(from)]))) {
-      const said = origin === 'peer' ? unframed(HANDBACK.exec(e.text)?.[2] ?? '').trim() : ''
-      logEvent($, roleRun.dir, 'turn-end', { member: COORDINATOR, origin, outcome: 'dropped: the coordinator\'s own turn', dropped: true, ...(said && { kept: head(clean(said), ROLE_WORDS) }) })
-      return dropped({ drop: 'Swarm: the coordinator\'s turn ended. What needs you comes as a notice of its own.' })
-    }
+    const away = from === undefined ? undefined : await turnedAway($, e, from)
+    if (away !== undefined) return dropped({ drop: away })
     // A member's end that would start the coordinator's turn starts the agent's, by the next poll, and never the leader's.
     const handOn = (text: string): { drop: string } | undefined => {
       if (holderOf(ownedRoster) === undefined) return undefined

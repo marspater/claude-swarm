@@ -92,6 +92,26 @@ test('the app pins no line while the pane shows it, and pins it again when the p
   expect(run.told.status.at(-1)).toContain('3.1M of 5.0M tokens')
 })
 
+// Seen 2026-12-25: 42 lines "A hook blocked a background message" in one run, one for every closing report stopped
+// at `prompt.submit`. What the sender alone settles is taken where the message arrives, which shows the person nothing.
+test("the coordinator's own closing words are taken as they arrive, and a member's go on", async ($, on) => {
+  const run = ledRun(on)
+  on('session.receive', (_, e) => ({ text: e.text }))
+  await opened($, run)
+  const ends = (): string[] => run.seen.commands.filter(command => command.includes('turn-end'))
+  const words = (from: string, said: string): string => `<agent-message from="${from}">\n[Subagent hand-back] ${said}\n</agent-message>`
+  // Cast: the kit raises the event as the host does; its result is the hook's own answer.
+  const arrive = (text: string, agentId?: string) => $.session.receive({ origin: { kind: 'peer' }, text, ...(agentId && { agentId }) } as never) as Promise<{ consumed?: string; text?: string }>
+  const taken = await arrive(words('co-1', 'The run rests until a member reports.'))
+  expect(taken.consumed).toContain("the coordinator's turn ended")
+  expect(ends().at(-1)).toContain('"via":"receive"')
+  expect(ends().at(-1)).toContain('The run rests until a member reports.')
+  // A member's words are judged where they enter, as before; so is anything delivered to an agent.
+  expect((await arrive(words('w-1', 'READY: the dates parse.'))).consumed).toBeUndefined()
+  expect((await arrive(words('co-1', 'Told to a member.'), 'w-1')).consumed).toBeUndefined()
+  expect(ends().length).toBe(1)
+})
+
 // The analysed run of 2026-12-24: a shared candidate landed by `commit`, so no post on the board carries an approval,
 // the coordinator's agent ended, and nobody told the user.
 test('a landing that no post announces is told once by the plugin, with no prompt and no model step', async ($, on) => {
