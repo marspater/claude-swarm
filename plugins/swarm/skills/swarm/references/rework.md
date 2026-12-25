@@ -18,7 +18,7 @@ A second count has no such reset: `rework_cap` (4 by default) is how many `NOT P
 From the second verdict on a piece, each new finding names its file in `path`, and the board takes it only when that file changed since the commit the last verdict judged. One outside that diff needs `missed: true`: it counts as a failure like any other, and it wakes you, not the worker, unless the verdict also holds something of the worker's own to fix. Decide whether the piece grows by it:
 
 - **Yes:** post the finding's id and what to do to the worker. It answers the id in its next `READY`.
-- **No:** have the verifier give a new verdict whose `rulings` resolve it, and tell the user what is left.
+- **No:** have the verifier give a new verdict whose `rulings` resolve it, then post to the worker to report `READY` again: the fail withdrew its report, a ruling does not bring it back, and no candidate is prepared without it. Tell the user what is left.
 
 Where the board has no commit to compare (a shared candidate, or a first verdict), nothing is asked for and a new finding goes to the worker as before.
 
