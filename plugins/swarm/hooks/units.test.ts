@@ -6,6 +6,7 @@ import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { clipToFile } from './diet'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -3606,6 +3607,22 @@ test('bashWriteTargets: the folder `mktemp -d` makes is a temporary one, down th
 
 // The eight "cannot name" refusals of the reference run (2026-12-24), their paths and bodies shortened.
 const SCRATCH = '/tmp/T/scratchpad'
+test('clipToFile names the lines it leaves out, and cuts one long line where it must', () => {
+  const lines = Array.from({ length: 100 }, (_, at) => `l${at + 1}`)
+  const listing = lines.join('\n')
+  expect(clipToFile(listing, '/r/o.txt', listing.length)).toBe(listing)
+  const clipped = clipToFile(listing, '/r/o.txt', 60).split('\n')
+  const note = clipped.findIndex(line => line.startsWith('[Swarm:'))
+  // The note's range. Matches "lines 11-90 of 100" -> ("11", "90"); rejects "lines 11-90 of 99".
+  // https://regex101.com/?flavor=javascript&regex=lines%20%28%5Cd%2B%29-%28%5Cd%2B%29%20of%20100&flags=gm&testString=lines%2011-90%20of%20100%0Alines%2011-90%20of%2099
+  const [, from, to] = /lines (\d+)-(\d+) of 100/.exec(clipped[note]!)!
+  expect(clipped.slice(0, note)).toEqual(lines.slice(0, Number(from) - 1))
+  expect(clipped.slice(note + 1)).toEqual(lines.slice(Number(to)))
+  const wide = clipToFile('x'.repeat(100), '/r/o.txt', 60)
+  expect(wide).toContain('lines 1-1 of 1 are left out')
+  expect(wide.startsWith(`${'x'.repeat(30)}\n`)).toBe(true)
+})
+
 test('bashWriteTargets: a mkdir may stand before the cd it makes the folder for', () => {
   const read = (command: string) => writesOf(command, '/project', '/tmp/T')
   for (const [command, targets] of [

@@ -14,6 +14,7 @@ import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, secti
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt } from './lease'
+import { clippedForMember, wholeOutputRead } from './diet'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -6577,6 +6578,8 @@ export const register: Register = on => {
         return READ_UNCHECKED
       })
       if (ceiling) return { deny: ceiling }
+      const whole = memberId !== undefined && e.tool === 'Read' && ownedRoster ? wholeOutputRead(e, ownedRoster.dir) : undefined
+      if (whole) return { deny: whole }
       const lookup = actsAsCoordinator(e)
         ? await coordinatorRead($, e.tool, String((e as { file_path?: unknown; path?: unknown }).file_path ?? (e as { path?: unknown }).path ?? ''))
         : {}
@@ -6875,6 +6878,9 @@ export const register: Register = on => {
       // After the board commands took effect: a new run's bind leaves nothing of the old one's owed, and a resume or
       // replace drops the pause notices it settled.
       if (memberId === undefined && e.tool === 'SendMessage' && raw.deny === undefined) forgetWrites(String(e.to))
+      // A command that holds a board call prints the board's own pages, which are sized already.
+      const printer = memberId !== undefined && e.tool === 'Bash' && !calls.length && ownedRoster?.closed === false ? memberOfAgent(memberId)?.[0] : undefined
+      if (printer && ownedRoster) result = await clippedForMember($, result, ownedRoster.dir, printer, e.tool_use_id)
       if (!actsAsCoordinator(e)) return result
       if (e.agentId !== undefined && e.tool === 'Bash') result = clippedOutput(result)
       return coordinatorNotes($, calls, isWakeRelay(e), raw, result)

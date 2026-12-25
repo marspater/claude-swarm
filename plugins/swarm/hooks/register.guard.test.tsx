@@ -4487,7 +4487,45 @@ test('the coordinator\'s agent reads pages of 16 KB, and a long Bash output keep
   const output = async (agentId?: string) => ((await asked($, { tool: 'Bash', command: 'make', ...(agentId ? { agentId } : {}) })).result as { stdout: string }).stdout
   const clipped = await output('c1')
   expect([clipped.length, clipped.startsWith('START'), clipped.endsWith('Error: the last line'), clipped.includes('left out here')]).toEqual([16_000, true, true, true])
-  for (const who of [undefined, 'a1']) expect([who, await output(who) === long]).toEqual([who, true])
+  expect(await output() === long).toBe(true)
+})
+
+test('a member\'s long output is kept in the run folder and reaches it as one page, and no Read brings it back whole', async ($, on) => {
+  const roster = { title: 'Team', closed: false, members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+  } }
+  served(on, { board: () => '', roster: () => JSON.stringify(roster) })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
+  const kept: Record<string, string> = {}
+  let isFull = false
+  on('fs.write', (_, e) => {
+    if (isFull) return { deny: 'disk full' }
+    kept[e.path] = e.text
+    return { value: undefined }
+  })
+  const listing = Array.from({ length: 1000 }, (_, at) => `line ${at + 1} of a source file`).join('\n')
+  const saved = { stdout: listing, stderr: '', persistedOutputPath: '/tmp/host.txt' }
+  on('tool.call', (_, e) => ({ result: (e as { command?: string }).command === 'host saved' ? saved : { stdout: listing, stderr: 'warned' } }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const printed = async (command: string, id: string) =>
+    ((await toolCall($, { tool: 'Bash', command, agentId: 'alice-1', tool_use_id: id })).result as { stdout: string }).stdout
+  const path = `${OWNED}/outputs/alice-toolu_1.txt`
+  const page = await printed('cat src/big.ts', 'toolu_1')
+  expect(page.length).toBeLessThan(12_400)
+  expect(page).toContain(`${path} holds the whole output`)
+  expect(page.endsWith('warned')).toBe(true)
+  expect(kept[path]).toBe(`${listing}\nwarned`)
+  // The host shows the model a short preview of an output it saved itself, and the board sizes its own pages.
+  expect(await printed('host saved', 'toolu_2')).toBe(listing)
+  expect(await printed(`python3 /p/board.py "${OWNED}" read alice`, 'toolu_3')).toBe(listing)
+  isFull = true
+  expect(await printed('cat src/big.ts', 'toolu_4')).toBe(listing)
+  const read = async (range: object) => (await toolCall($, { tool: 'Read', file_path: path, agentId: 'alice-1', ...range })).deny ?? ''
+  expect(await read({})).toContain('offset and limit')
+  expect(await read({ offset: 1, limit: 2000 })).toContain('offset and limit')
+  expect(await read({ offset: 200, limit: 100 })).toBe('')
 })
 
 test('a milestone boundary is the agent\'s wake: this conversation is not compacted for it', async ($, on) => {
