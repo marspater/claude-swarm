@@ -242,6 +242,8 @@ export function sectionHex(tone: StatusToken): string {
 
 // 12x12 regular pointy-top hexagonal cell geometry centered at (6, 6).
 const DOT_HEX_FILL = 'M6 2L9.46 4V8L6 10L2.54 8V4Z'
+// A filled cell reads larger than an outline: 9.5 tall here sits level with the outlined cells' 10.5.
+const DOT_HEX_CORE = 'M6 1.25L10.11 3.63V8.38L6 10.75L1.89 8.38V3.63Z'
 const DOT_HEX_OUTER = 'M6 1.5L9.9 3.75V8.25L6 10.5L2.1 8.25V3.75Z'
 
 /** 12x12 hexagonal cell status dot with distinct per-status glyphs, zero-clipping pulse rings, and reduced-motion opt-out. */
@@ -268,7 +270,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
       '@keyframes sw-core{0%,100%{transform:scale(1)}45%{transform:scale(1.06)}}'
     glyph =
       `<path class="pulse" d="${DOT_HEX_FILL}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
-      `<path class="core-dot" d="${DOT_HEX_FILL}" fill="${color}"/>` +
+      `<path class="core-dot" d="${DOT_HEX_CORE}" fill="${color}"/>` +
       '<circle cx="5.1" cy="4.8" r=".7" fill="#fff" opacity=".44"/>'
   } else if (status === 'coordinating') {
     extraCss = '.aura{opacity:0}'
@@ -413,6 +415,8 @@ export function swarmEmblem(state: EmblemState, elapsed = 0): string {
   const hexTop = 'M10 4.4L12.8 6V9.2L10 10.8L7.2 9.2V6Z'
   const hexLeft = 'M7.2 9.2L10 10.8V14L7.2 15.6L4.4 14V10.8Z'
   const hexRight = 'M12.8 9.2L15.6 10.8V14L12.8 15.6L10 14V10.8Z'
+  // The top cell filled out to its outline's edge, for a mark cut out of it: two 1.5 px bars at 16 px do not fit inside the outline.
+  const solidTop = 'M10 3.65L13.42 5.63V9.58L10 11.55L6.58 9.58V5.63Z'
   // Outer breathing ring (R=7.8, max scale 1.12 => peak radius 8.74 + 0.55 stroke = 9.29 < 10.0, zero edge clipping).
   const hexPulse = 'M10 2.2L16.75 6.1V13.9L10 17.8L3.25 13.9V6.1Z'
 
@@ -433,20 +437,21 @@ export function swarmEmblem(state: EmblemState, elapsed = 0): string {
         '@media(prefers-reduced-motion:reduce){.ring,.c-hi{animation:none}.ring{opacity:0}}'
       : '')
 
+  const top = `<path class="c-hi" d="${hexTop}"/>`
   const ring = `<path class="ring" d="${hexPulse}" vector-effect="non-scaling-stroke"/>`
   const badgeByState: Record<EmblemState, string> = {
-    attention: `${ring}<rect class="dot" x="9.4" y="5.5" width="1.2" height="2.2" rx=".55"/><circle class="dot" cx="10" cy="8.95" r=".65"/>`,
-    working: `${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
-    coordinating: `${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
-    paused: '<rect x="8.3" y="6.2" width="1.15" height="2.8" rx=".45" class="dot"/><rect x="10.55" y="6.2" width="1.15" height="2.8" rx=".45" class="dot"/>',
-    closed: '<path d="M10 6.2L11.2 6.9V8.3L10 9L8.8 8.3V6.9Z" fill="none" stroke="var(--cell-stroke)" stroke-width="1" stroke-linejoin="round"/>',
-    idle: '',
+    attention: `${ring}<path class="dot" fill-rule="evenodd" d="${solidTop}M8.9 4.9H11.1L10.75 7.1H9.25ZM9.1 8.4a.9 .9 0 1 0 1.8 0a.9 .9 0 1 0-1.8 0z"/>`,
+    working: `${top}${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
+    coordinating: `${top}${ring}<path class="dot" d="M10 5.9L11.7 7.6L10 9.3L8.3 7.6Z"/>`,
+    paused: `<path class="dot" fill-rule="evenodd" d="${solidTop}M7.45 5.8h1.9v2.5h-1.9zM10.65 5.8h1.9v2.5h-1.9z"/>`,
+    closed: `${top}<path d="M10 6.2L11.2 6.9V8.3L10 9L8.8 8.3V6.9Z" fill="none" stroke="var(--cell-stroke)" stroke-width="1" stroke-linejoin="round"/>`,
+    idle: top,
   }
   const badge = badgeByState[state]
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><style>${style}</style>` +
-    `<path class="c" d="${hexLeft}"/><path class="c" d="${hexRight}"/><path class="c-hi" d="${hexTop}"/>${badge}</svg>`
+    `<path class="c" d="${hexLeft}"/><path class="c" d="${hexRight}"/>${badge}</svg>`
   )
 }
 
@@ -457,8 +462,6 @@ export const progressUnits = (ratio: number): number =>
 
 const MAX_NOTCHES = 200
 const MAX_BAR_WIDTH = 100_000
-// One breath of a bar's used part, in and out.
-const BREATH_MS = 4200
 /** How long a bar takes to go from the ratio it showed to the one it shows. */
 export const GROW_MS = 700
 /** The ratio a bar showed before, and how long ago it changed. */
@@ -478,7 +481,7 @@ function playOnce(target: string, name: string, ms: number, elapsed: number | un
 }
 /**
  * Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion
- * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades. GROWTH slides
+ * opt-out shimmer. GROWTH slides
  * the used part, comb and all, from the ratio it had to RATIO once, then rests: nothing in it is stretched.
  */
 export function progressBar(
@@ -487,7 +490,8 @@ export function progressBar(
   animate = false,
   elapsed = 0,
   width = 200,
-  breathe = false,
+  // shortcut: an inert place that keeps GROWTH the seventh argument, drop it with `lead.tsx`'s `false` when this signature next changes
+  _breathe = false,
   growth?: BarGrowth,
 ): string {
   // Bounded, so `clamped * w * 10` stays finite and the drawing a size a surface can hold.
@@ -506,7 +510,6 @@ export function progressBar(
   const lead = growCss && fromW > drawW ? Math.round((fromW - drawW) * 10) / 10 : 0
   const shownW = growCss ? drawW : fillW
   const glowing = animate && fillW > 12
-  const breathing = breathe && fillW > 0
   const shineW = Math.round(Math.max(18, Math.min(54, fillW * 0.45)))
   const fillToken: Record<BarTone, PaletteToken> = {
     accent: beehivePalette.honeyDeep,
@@ -525,11 +528,6 @@ export function progressBar(
       ? `.shimmer{opacity:0;animation:sw-shim 3.1s ${easeInOut} ${loopDelay(elapsed, 3100)} infinite}` +
         `@keyframes sw-shim{0%{transform:translateX(-${shineW}px);opacity:0}18%{opacity:.62}54%{opacity:.46}70%,100%{transform:translateX(${fillW}px);opacity:0}}` +
         '@media(prefers-reduced-motion:reduce){.shimmer{animation:none;opacity:0}}'
-      : '') +
-    (breathing
-      ? `.breath{opacity:0;animation:sw-breath ${BREATH_MS}ms ${easeInOut} ${loopDelay(elapsed, BREATH_MS)} infinite}` +
-        '@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}' +
-        '@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}'
       : '') +
     // The emptied part rests out of the track, so with no motion wanted the bar is simply empty.
     (growCss && isEmptying ? `.grow{transform:translateX(-${drawW}px)}` : '') +
@@ -562,9 +560,7 @@ export function progressBar(
     ? `<rect class="shimmer" x="0" y="0" width="${shineW}" height="6" fill="url(#sg)"/>`
     : ''
 
-  // Under the notches and the sheen, so the comb stays crisp while the honey beneath it glows.
-  const breath = breathing ? `<rect class="breath" x="0" y="0" width="${fillW}" height="6" fill="#fff"/>` : ''
-  const fillOverlay = `${breath}${sheen}${notches}${shimmer}`
+  const fillOverlay = `${sheen}${notches}${shimmer}`
   const clippedOverlay = fillOverlay ? `<g clip-path="url(#bf)">${fillOverlay}</g>` : ''
   const fill = shownW > 0 ? `<rect x="${-lead}" y="0" width="${shownW + lead}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
   const fillGroup = growCss ? `<g class="grow">${fill}</g>` : fill
@@ -576,11 +572,11 @@ export function progressBar(
   )
 }
 
-// The switch's own tones: honey when it is on, and grey, never white, when it is off.
+// The switch's own tones: honey when it is on, and grey, never white, when it is off. Each track is 3:1 on the page, the off knob 3:1 on its track.
 const switchTokens = {
   on: { light: '#996314', lightP3: 'color(display-p3 .5695 .3976 .1553)', dark: '#b98527', darkP3: 'color(display-p3 .6948 .5300 .2314)' },
-  off: { light: '#8f8b86', lightP3: 'color(display-p3 .5580 .5456 .5276)', dark: '#4a4a4a', darkP3: 'color(display-p3 .2902 .2902 .2902)' },
-  knobOff: { light: '#ffffff', lightP3: 'color(display-p3 1 1 1)', dark: '#bdbdbd', darkP3: 'color(display-p3 .7412 .7412 .7412)' },
+  off: { light: '#8f8b86', lightP3: 'color(display-p3 .5580 .5456 .5276)', dark: '#6e6e6e', darkP3: 'color(display-p3 .4314 .4314 .4314)' },
+  knobOff: { light: '#ffffff', lightP3: 'color(display-p3 1 1 1)', dark: '#cccccc', darkP3: 'color(display-p3 .8 .8 .8)' },
 } as const satisfies Record<string, PaletteToken>
 export const SWITCH_PX = { width: 24, height: 14 } as const
 

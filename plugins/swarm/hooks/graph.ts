@@ -311,7 +311,7 @@ export function graphHeight(columns: number, members: Swarm['members'], legendHe
 
 /** The on-screen size of a member's name, in CSS pixels, in a pane `columns` wide: an estimate, at 8.77 px a column. */
 export function labelPx(columns: number, members: Swarm['members'], legendHeight = LEGEND): number {
-  return 14 * graphBox(columns, members, legendHeight).scale
+  return NAME_FONT * graphBox(columns, members, legendHeight).scale
 }
 
 /** Each member's name as its pill shows it: a long one keeps its start and its end, and two never read the same. */
@@ -348,6 +348,12 @@ const DEFAULT_ADVANCE = 6.6
 /** How wide a legend label is drawn at the 12px system-ui the key uses, so its glyph stands clear of it. */
 export const labelWidth = (text: string): number =>
   [...text].reduce((w, ch) => w + (GLYPH_ADVANCES.find(([glyphs]) => glyphs.includes(ch))?.[1] ?? DEFAULT_ADVANCE), 0)
+// The small type (counts, `@all N`, the key) is drawn at the name's size once its own would fall under MIN_LABEL_PX, so
+// its places are measured for that size, at any scale.
+const NAME_FONT = 14
+const CHIP_FONT = 11.2
+const smallWidth = (text: string): number => labelWidth(text) * NAME_FONT / 12
+const chipWidth = (count: number): number => 43 + String(count).length * 9
 // Line width grows with the count and stays readable for one mention and for fifty.
 const weightOf = (count: number) => Math.min(4.6, 1.3 + 0.75 * Math.log2(Math.max(1, count)))
 
@@ -704,7 +710,7 @@ export function drawGraph(
       const mx = (x1 + x2) / 2
       const my = (y1 + y2) / 2
       const side = (-(cx - mx) * uy + (cy - my) * ux) < 0 ? -1 : 1
-      const bw = Math.max(20, 10 + String(total).length * 7)
+      const bw = 10 + String(total).length * 9
       const rawX = (x1 + 2 * cx + x2) / 4 + (short ? -uy * 15 * side : 0)
       const rawY = (y1 + 2 * cy + y2) / 4 + (short ? ux * 15 * side : 0)
       const x = Math.max(bw / 2 + 4, Math.min(width - bw / 2 - 4, rawX))
@@ -839,7 +845,7 @@ export function drawGraph(
         )
       }
     }
-    const cw = Math.max(44, 30 + String(sent).length * 6.5)
+    const cw = chipWidth(sent)
     const chip = sent > 0
       ? `<g class="chip${sender && isCurrentBroadcast ? ' on' : ''}" transform="translate(${n1(p.half - cw / 2 - 4)} ${-PILL_HEIGHT / 2})">` +
         `<rect x="${n1(-cw / 2)}" y="-8" width="${n1(cw)}" height="16" rx="8"/><text dy=".35em">@all ${sent}</text></g>`
@@ -873,13 +879,13 @@ export function drawGraph(
   const presentStatuses = live ? STATUS_ORDER.filter(s => nodeStatuses.has(s)) : []
   const rowStatuses = presentStatuses.filter(s => s !== 'closed')
   const row = height + 14
-  const lcw = Math.max(44, 30 + String(allPosts).length * 6.5)
+  const lcw = chipWidth(allPosts)
   let lx = 16
   let rowY = row + 42
   let statusRows = rowStatuses.length > 0 ? 1 : 0
   const statusLegendParts: string[] = []
   for (const st of rowStatuses) {
-    const itemW = 14 + labelWidth(statusLabel(st))
+    const itemW = 14 + smallWidth(statusLabel(st))
     if (lx > 16 && lx + itemW > width - 12) {
       lx = 16
       rowY += 18
@@ -891,18 +897,19 @@ export function drawGraph(
     )
     lx += itemW + 14
   }
-  // Its own entry, right-aligned on the @all row: the pane's word for the status, as every other entry's is, and its
+  // Its own entry, at the right of the @all row: the pane's word for the status, as every other entry's is, and its
   // glyph 8.5 left of where that word starts.
   const closedLabel = statusLabel('closed')
+  const closedX = width - 16 - smallWidth(closedLabel)
   const inlineClosed = live && nodeStatuses.has('closed')
-    ? `<g transform="translate(0 ${row + 21})">${statusGlyph('closed', width - 16 - labelWidth(closedLabel) - 8.5, false, 0)}</g>` +
-      `<text x="${n1(width - 16)}" y="${row + 21}" dy=".35em" text-anchor="end">${esc(closedLabel)}</text>`
+    ? `<g transform="translate(0 ${row + 21})">${statusGlyph('closed', closedX - 8.5, false, 0)}</g>` +
+      `<text x="${n1(closedX)}" y="${row + 21}" dy=".35em">${esc(closedLabel)}</text>`
     : ''
   const legendHeight = statusRows === 0 ? 50 : LEGEND + (statusRows - 1) * 18
   const legend =
-    `<g class="legend"><g opacity=".72"><path class="edge" d="M16 ${row}H40" stroke-width="2.4"/><path class="tip" d="M48 ${row}l-9 -4.2v8.4z"/></g>` +
+    `<g class="legend"><g opacity=".74"><path class="edge" d="M16 ${row}H40" stroke-width="2.4"/><path class="tip" d="M48 ${row}l-9 -4.2v8.4z"/></g>` +
     `<text x="56" y="${row}" dy=".35em">@mention, width = count</text>` +
-    `<g opacity=".72"><path class="edge via-all" d="M234 ${row}H258" stroke-width="1.6"/><path class="tip" d="M266 ${row}l-9 -4.2v8.4z"/></g>` +
+    `<g opacity=".74"><path class="edge via-all" d="M234 ${row}H258" stroke-width="1.6"/><path class="tip" d="M266 ${row}l-9 -4.2v8.4z"/></g>` +
     `<text x="274" y="${row}" dy=".35em">via @all</text>` +
     `<rect class="pill quiet" x="350" y="${row - 7}" width="26" height="14" rx="6"/>` +
     `<text x="384" y="${row}" dy=".35em">posted with no mention</text>` +
@@ -953,7 +960,7 @@ export function drawGraph(
     '@media(prefers-color-scheme:dark){svg:not([data-mode=light]){--edge:color(display-p3 .647 .608 .553);--pill:color(display-p3 .153 .141 .125);--border:color(display-p3 .478 .439 .384);--ink:color(display-p3 .953 .937 .910);--accent:color(display-p3 .9166 .7493 .4652);--tint:color(display-p3 .216 .176 .122);--failed-tint:color(display-p3 .220 .125 .135);--status-closed:color(display-p3 .659 .608 .525);--status-killed:color(display-p3 .6169 .6044 .5792)}}}' +
     '.edge,.route,.route-base,.coord-hex-outer,.arrival,.ripple,.origin-pulse,.presence,.presence-ring,.presence-x,.presence-slash,.presence-sig{fill:none}' +
     '.edge,.route,.route-base,.presence.paused,.presence-slash,.presence-x,.presence-sig{stroke-linecap:round}' +
-    `.history-edge{opacity:.64;transition:opacity .18s ${easeOut}}.history-edge:hover{opacity:1}.history-edge:hover .edge{stroke:var(--accent)}.history-edge:hover .tip{fill:var(--accent)}` +
+    `.history-edge{opacity:.74;transition:opacity .18s ${easeOut}}.history-edge:hover{opacity:1}.history-edge:hover .edge{stroke:var(--accent)}.history-edge:hover .tip{fill:var(--accent)}` +
     `.edge{stroke:var(--edge);transition:stroke .18s ${easeOut}}.tip{fill:var(--edge);transition:fill .18s ${easeOut}}` +
     '.via-all{stroke-dasharray:6 5;stroke-linecap:butt}' +
     (loopRoutes
@@ -979,11 +986,12 @@ export function drawGraph(
     '.failed .pill{stroke:var(--status-failed);fill:var(--failed-tint)}' +
     '.unreachable .pill{stroke:var(--status-unreachable);stroke-dasharray:3 2.5}' +
     '.arrival,.ripple,.origin-pulse{stroke:var(--accent)}.arrival{stroke-width:4}.ripple{stroke-width:1.8}.origin-pulse{stroke-width:1.6}' +
-    '.name,.count{fill:var(--ink);text-anchor:middle;font-weight:600}.name{font-size:14px}.count{font-size:12px}' +
+    `.name,.count{fill:var(--ink);text-anchor:middle;font-weight:600}.name{font-size:${NAME_FONT}px}.count{font-size:12px}` +
     '.badge{fill:var(--tint);stroke:var(--accent);filter:url(#sh)}' +
-    '.chip rect{fill:var(--pill);stroke:var(--border)}.chip text{fill:var(--ink);opacity:.82;font-size:11.2px;font-weight:600;text-anchor:middle}' +
+    `.chip rect{fill:var(--pill);stroke:var(--border)}.chip text{fill:var(--ink);opacity:.82;font-size:${CHIP_FONT}px;font-weight:600;text-anchor:middle}` +
     '.chip.on rect{fill:var(--tint);stroke:var(--accent)}' +
     '.legend>text{fill:var(--ink);opacity:.72;font-size:12px}' +
+    `@media(max-width:${Math.ceil(width * MIN_LABEL_PX / CHIP_FONT)}px){.count,.chip text,.legend>text{font-size:${NAME_FONT}px}}` +
     '.legend .pill{filter:none;stroke-dasharray:3.5 2.5;stroke-width:1.15}' +
     statusAnimCss +
     '.presence{stroke:var(--status-inactive);stroke-width:1.2}' +

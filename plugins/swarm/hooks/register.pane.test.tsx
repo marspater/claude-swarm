@@ -209,7 +209,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         expect(art?.props).toMatchObject({ flexShrink: 0 })
         if (surface === 'desktop') expect(art?.props).toMatchObject({ paddingRight: 'xs' })
         expect(art?.children?.[0]?.type).toBe('Svg')
-        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 51, height: 34 })
+        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 48, height: 32 })
         const beeSource = art?.children?.[0]?.props.source
         expect(typeof beeSource).toBe('string')
         expect(beeSource as string).toContain(`class="bee-body" fill="${card.props.borderColor}"`)
@@ -227,7 +227,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         await ui.redraw({ ...PANE.props, bodyColumns })
         const bees = (await ui.findAll({ type: 'Svg' })).filter(svg => String(svg.props.alt).startsWith('Bee for '))
         expect(bees).toHaveLength(cards.length)
-        expect(bees.every(bee => bee.props.width === 51 && bee.props.height === 34)).toBe(true)
+        expect(bees.every(bee => bee.props.width === 48 && bee.props.height === 32)).toBe(true)
         expect((await parserBee())?.props.source).toBe(wideBee?.props.source)
         expect(await ui.find({ key: 'feed-parser' })).toBeDefined()
       }

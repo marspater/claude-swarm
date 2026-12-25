@@ -2132,7 +2132,7 @@ test('/swarm:swarm --native-teams answers with the removal notice', async ($, on
   expect(out.text).toContain('removed --native-teams in 0.5.5')
 })
 
-test('pane visual consistency: uniform member card structure across coordinator and workers, unified pill controls, and 51x34 bees on resize', async ($, on) => {
+test('pane visual consistency: uniform member card structure across coordinator and workers, unified pill controls, and 48x32 bees on resize', async ($, on) => {
   const closedDir = '/project/.swarm/closed-20261206-190000'
   const roster = JSON.stringify({
     title: 'Closed hotfix run',
@@ -2209,7 +2209,7 @@ test('pane visual consistency: uniform member card structure across coordinator 
       expect((bodyBox?.children ?? [])).toHaveLength(2)
       expect(footer?.props?.justifyContent).toBe('space-between')
       const beeSvg = header?.children?.[1]?.children?.[0]
-      expect(beeSvg?.props).toMatchObject({ width: 51, height: 34 })
+      expect(beeSvg?.props).toMatchObject({ width: 48, height: 32 })
     }
     // Group-wide stackIdentity keeps every card's header line count identical at every window width.
     expect(headerRowCounts.size).toBe(1)
@@ -2621,22 +2621,22 @@ test('Resume run is offered only where the board resumes the run; elsewhere it i
   }
   const { clock } = await drivenRun($, on, { roster: () => roster, report: () => ({ items: [paused], members: {} }) })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  const steps = async () => ({ resume: Boolean(await ui.find({ key: 'run-pause' })), off: Boolean(await ui.find({ key: 'off-run-pause' })), raise: Boolean(await ui.find({ key: 'run-budget' })) })
-  expect(['boundary', await steps()]).toEqual(['boundary', { resume: false, off: true, raise: false }])
+  const steps = async () => ({ resume: Boolean(await ui.find({ key: 'run-pause' })), off: Boolean(await ui.find({ key: 'off-run-pause' })), raise: Boolean(await ui.find({ key: 'run-budget' })), banner: (await ui.find({ key: 'needs-you-resume' }))?.text })
+  expect(['boundary', await steps()]).toEqual(['boundary', { resume: false, off: true, raise: false, banner: undefined }])
   expect(['boundary line', Boolean(await ui.find({ type: 'Text', text: /^Milestone m1 landed\. Ask the coordinator to start milestone m2, or type \/swarm:swarm resume in a new session\.$/ }))]).toEqual(['boundary line', true])
   await ui.press({ key: 'tab-attention' })
   expect(['boundary item disabled', Boolean(await ui.find({ key: 'off-attention-resume-run-paused-coordinator-0' }))]).toEqual(['boundary item disabled', true])
   expect(['boundary item enabled', Boolean(await ui.find({ key: 'attention-resume-run-paused-coordinator-0' }))]).toEqual(['boundary item enabled', false])
   roster = { ...ROSTER_STATE, paused: 'milestone m1 budget spent', paused_by: 'milestone-budget', usage: { tokens: { coordinator: 150 } }, milestones: [{ name: 'm1', scope: 'a', stage: 'started', budget: 100, spent_at_start: 0 }] }
   await clock.advance(2000)
-  expect(['milestone budget', await steps()]).toEqual(['milestone budget', { resume: false, off: true, raise: false }])
+  expect(['milestone budget', await steps()]).toEqual(['milestone budget', { resume: false, off: true, raise: false, banner: undefined }])
   expect(['milestone line', Boolean(await ui.find({ type: 'Text', text: /^Milestone m1 spent its token budget\. Type a new budget for it in the chat; the coordinator raises it and resumes\.$/ }))]).toEqual(['milestone line', true])
   roster = { ...ROSTER_STATE, paused: 'token budget of 100 spent', paused_by: 'budget', limits: { budget: '100' }, usage: { tokens: { coordinator: 150 } } }
   await clock.advance(2000)
-  expect(['run budget', await steps()]).toEqual(['run budget', { resume: false, off: false, raise: true }])
+  expect(['run budget', await steps()]).toEqual(['run budget', { resume: false, off: false, raise: true, banner: '+500k & resume' }])
   roster = { ...ROSTER_STATE, paused: 'the user paused it from the pane', paused_by: 'pause' }
   await clock.advance(2000)
-  expect(['plain pause', await steps()]).toEqual(['plain pause', { resume: true, off: false, raise: false }])
+  expect(['plain pause', await steps()]).toEqual(['plain pause', { resume: true, off: false, raise: false, banner: 'Resume run' }])
   await ui.unmount()
 })
 

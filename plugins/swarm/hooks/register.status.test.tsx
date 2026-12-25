@@ -256,6 +256,21 @@ test('a run with nothing to land ends as finished, though the board holds it pau
   await pane.unmount()
 })
 
+test('the banner of a spent budget holds the button that lifts it, and that of an approval owed holds none', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1'; run.report.policy = { ...run.state.policy, accept: 'user' } })
+  expect(await textAt(pane, 'needs-you')).toContain('/swarm-approve accept')
+  // An approval is typed on purpose: no press stands for one.
+  expect((await pane.find({ key: 'needs-you' }))?.children?.some(child => JSON.stringify(child).includes('"Button"'))).toBe(false)
+  await run.next(() => { run.report.ready_to_accept = null; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget', limits: { budget: '2900000' } }) })
+  expect((await pane.find({ key: 'needs-you-resume' }))?.text).toBe('+500k & resume')
+  await pane.press({ key: 'needs-you-resume' })
+  expect(run.seen.commands.filter(command => /^(limit|resume)\b/.test(command))).toEqual(['limit --raise budget=+500000', 'resume --budget'])
+  await pane.unmount()
+})
+
 test('a goal is a card whose subtasks and uncovered parts open on a press', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)

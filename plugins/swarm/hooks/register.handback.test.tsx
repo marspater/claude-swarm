@@ -2436,7 +2436,7 @@ test('the Members tab renders a coordinator and 12 visible working members withi
   expect(bees.map(bee => bee.props.alt).sort()).toEqual(['Bee for coordinator', ...workers.map(name => `Bee for ${name}`)].sort())
   let totalBytes = 0
   for (const bee of bees) {
-    expect(bee.props).toMatchObject({ width: 51, height: 34 })
+    expect(bee.props).toMatchObject({ width: 48, height: 32 })
     expect(typeof bee.props.source).toBe('string')
     const source = bee.props.source as string
     totalBytes += new TextEncoder().encode(source).length

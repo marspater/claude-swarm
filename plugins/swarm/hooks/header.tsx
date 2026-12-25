@@ -32,19 +32,22 @@ export interface WaitBannerProps {
   readonly isDriven: boolean
   /** Why a paused run stays paused and what moves it on, where the pane has more to say of the pause than its own step. */
   readonly pause?: string
+  /** The button that moves a paused run on, where one does. */
+  readonly pauseStep?: Drawing | false
   readonly onOpenPost: (seq: number) => Promise<void>
 }
 /**
  * What waits on the person, above everything else on the pane: the first thing large, any other in a line of its own. A
  * run that is over and waits for nothing but its close is told by the header's own first lines.
  */
-export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, onOpenPost }: WaitBannerProps): Drawing {
+export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, pauseStep, onOpenPost }: WaitBannerProps): Drawing {
   const waits = userWaits(shown)
   const [first, ...others] = waits.filter(wait => wait.kind !== 'close')
   if (!first) return null
   const rest = [...others, ...waits.filter(wait => wait.kind === 'close')]
   const { Box, Text } = $.ui.resolve(e)
   const isPause = first.key.startsWith(PAUSE_KEY)
+  const step = isPause && isDriven && pauseStep
   const heading = isDriven ? 'NEEDS YOU' : 'WAITS FOR THE USER'
   return (
     <Box key="needs-you" flexDirection="column" gap="xs" borderStyle="round" borderColor="warning" paddingX="sm" paddingY="xs" marginBottom="sm" minWidth={0}>
@@ -56,6 +59,7 @@ export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDri
       {first.detail !== '' && <Text wrap="wrap">{first.detail}</Text>}
       {isDriven && <Text weight="medium" color="warning" wrap="wrap">{(isPause && pause) || `Next: ${first.step}`}</Text>}
       {rest.map(wait => <Text key={`also-${wait.key}`} size="caption" wrap="wrap">{[`Also: ${wait.what}`, isDriven && wait.step].filter(Boolean).join(' · ')}</Text>)}
+      {step && <Box {...STEP_ROW}>{step}</Box>}
       {first.seq > 0 && <Box {...STEP_ROW}>{pillButton($, e, { key: 'needs-you-post', label: `Open post #${first.seq}`, onPress: () => onOpenPost(first.seq) })}</Box>}
     </Box>
   )

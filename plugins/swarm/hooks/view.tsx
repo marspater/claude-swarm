@@ -357,7 +357,6 @@ export function GraphPostCard(
       borderStyle="round"
       borderColor={postKind?.color ?? 'subtle'}
       borderDimColor
-      hover={{ borderDimColor: false }}
       paddingX="sm"
       paddingY="xs"
       minWidth={0}
@@ -582,7 +581,6 @@ export function GraphControls(
       borderStyle="round"
       borderColor="subtle"
       borderDimColor
-      hover={{ borderDimColor: false }}
       paddingX="sm"
       paddingY="xs"
       minWidth={0}
