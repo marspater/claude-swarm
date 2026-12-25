@@ -4588,6 +4588,26 @@ test('a coordinator past its restart size is not replaced in a run at rest', asy
   expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
 })
 
+const LAST_LANDING = { candidate: 'c-1', commit: 'abc', at: 1, final: true }
+for (const [name, report] of [['landed', { landed: LAST_LANDING }], ['finished', { landed: null, finished: { at: 1 } }], ['ended', { landed: null, ended: 2 }]] as const) {
+  test(`closing words to the leader start no successor in a run that has ${name}`, async ($, on) => {
+    const started = successors(on)
+    const led = await ledRun($, on, HEAVY)
+    // The post ends `resting`; the run's own standing outlasts it.
+    Object.assign(led.report, { resting: false, ...report })
+    led.agents.slice(1).forEach(one => { one.status = 'completed' })
+    led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead The parser landed.', ask: false })
+    await restRole($, led)
+    for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+    expect([rolesOf(led), started]).toEqual([[], []])
+    // A long active run is still handed over: more work was asked for.
+    Object.assign(led.report, { landed: { ...LAST_LANDING, final: false }, finished: null, ended: null })
+    led.list.push({ agent: 'coordinator', to: ['lexer'], text: '@lexer One more table.', ask: false })
+    for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+    expect(rolesOf(led)).toEqual(['handing c1'])
+  })
+}
+
 test('a changed limit rides on the coordinator\'s next wake, once, and wakes nobody by itself', async ($, on) => {
   const led = await ledRun($, on)
   await restRole($, led)

@@ -1206,10 +1206,12 @@ async function loseRole($: EngineInterface, dir: string, holder: string, why: st
 }
 /**
  * Whether the board's report allows a fresh coordinator now: none while a candidate is about to land, none on a board
- * that did not answer, and none for a run at rest, where a successor would start only to wait for the user (seen
- * 2026-12-24: a handover, a failed start and a new coordinator, all after the last piece of work).
+ * that did not answer, and none for a run at rest, finished or waiting for its close, where a successor would start only
+ * to wait for the user (seen 2026-12-24: a handover, a failed start and a new coordinator, all after the last piece of
+ * work). `resting` alone ends with any post, the coordinator's own closing words to the leader included.
  */
-const mayReplaceRole = (dir: string): boolean => lastReport?.dir === dir && !lastReport.report.landing && !lastReport.report.resting
+const mayReplaceRole = (full: Swarm): boolean => lastReport?.dir === full.dir && !lastReport.report.landing && !lastReport.report.resting &&
+  !lastReport.report.ended && !awaitsClose(full)
 /** Whether the agent that coordinates is given nothing more in this poll: a wake of its is under way or sent again now, or it lost the role. */
 async function roleWaits($: EngineInterface, dir: string, holder: string, entry: Roster[string] | undefined, now: number, through: number, mayRestart: boolean): Promise<boolean> {
   if (entry?.handing) {
@@ -3320,7 +3322,7 @@ async function refresh($: EngineInterface): Promise<void> {
     if (holder !== undefined && limitsTold?.holder !== holder) limitsChanged(holder, state.limits)
     // Read as a wake is sent, whatever its cause, so the news rides on the first one and makes none itself.
     const limitNews = (): readonly string[] => holder === undefined ? [] : [limitsChanged(holder, state.limits)].filter(Boolean)
-    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent && mayReplaceRole(dir))
+    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent && mayReplaceRole(full))
     if (holder !== undefined && role?.handing && isFresh() && isRoleBusy(agents, holder) && isHandoffOver(true, role, now) && await loseRole($, dir, holder, ROLLOVER)) {
       await retireLateSpawn($, holder)
     }
