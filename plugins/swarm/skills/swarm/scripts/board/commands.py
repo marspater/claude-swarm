@@ -3324,6 +3324,7 @@ def main(argv):
             owed = []
             if passed:  # the run's pass waits for each verifier's own: the ones left are told, and the acceptor reads why
                 import verify  # late: verify.py imports this module
+                verdict["reviewed"] = tied(members[sender])  # what this pass speaks for, whatever the roster says later
                 owed = verify.owed_passes(members, posts + [{"seq": len(posts) + 1, "agent": sender, **verdict}], passed, policy_of(state))
                 if owed:
                     text += "\n\nNot the run's pass yet: %s." % verify.owed_note(owed)

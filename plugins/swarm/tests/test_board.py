@@ -13150,6 +13150,21 @@ class TaskGoals(unittest.TestCase):
         enroll(d, "late role=verifier id=l-1")
         assert self._goals(d)["tests"][1], "one enrolled after the acceptance owes this candidate nothing"
 
+    def test_a_goal_given_after_a_pass_is_reviewed_by_none_until_its_verifier_passes_again(self):
+        """Seen in review 2026-12-25: a goal added to the roster entry of a verifier that had passed went to its successor
+        as reviewed; and a goal its verifier then did review was never credited, so it stayed at work."""
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "pass", candidate=cand)
+        run(d, "goals", "fast=It is fast")
+        run(d, "member", "sec", "goals=safe,fast")
+        assert [self._goals(d)[one][0] for one in ("safe", "fast")] == ["verified", "work"]
+        run(d, "replace", "sec", "sec-2", "id=s-2")
+        assert self._to_accept(d) is None, "nobody reviewed the goal it took over"
+        verdict(d, "sec-2", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+        assert [self._goals(d)[one][0] for one in ("safe", "fast")] == ["verified", "verified"]
+
     def test_each_verifier_holds_green_detached_checks_and_a_preapproved_landing(self):
         d, cand = self._two_verifiers("accept=preapproved", run_checks=False)
         put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})

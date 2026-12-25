@@ -1616,18 +1616,26 @@ def is_guarded(post, policy):
     return policy.get("require_guarded") != "on" or post.get("unguarded") == []
 
 
+def goals_reviewed(post, candidate):
+    """The goals its verifier had when it gave the pass POST files (`reviewed`), or, of one posted before that field, when
+    the checks passed. Never what the roster says now: a goal given since was not reviewed."""
+    kept, named = post.get("reviewed"), candidate.get("verifiers")
+    if isinstance(kept, list):
+        return {goal for goal in kept if isinstance(goal, str)}
+    return set(tied({"goals": named.get(post["agent"])})) if isinstance(named, dict) else set()
+
+
 def own_passes(members, posts, candidate, policy):
-    """Who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now: a successor given
-    a goal the giver did not have has a review of its own to make."""
-    cutoff, own = verdict_cutoff(posts, candidate), set()
+    """{who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now: the goals those
+    passes reviewed}. A successor with a goal none of them did has a review of its own to make."""
+    cutoff, own, givers = verdict_cutoff(posts, candidate), {}, set()
     for post in posts:
         giver = post["agent"]
         if post["seq"] > cutoff and files_pass(post, giver, candidate) and is_guarded(post, policy):
-            holder = successor(giver, members)
-            goals = [set(tied(members.get(name) or {})) for name in (holder, giver)]
-            if holder == giver or goals[0] <= goals[1]:
-                own.add(holder)
-    return own
+            givers.add(giver)
+            own.setdefault(successor(giver, members), set()).update(goals_reviewed(post, candidate))
+    return {holder: goals for holder, goals in own.items()
+            if holder in givers or set(tied(members.get(holder) or {})) <= goals}
 
 
 def owed_passes(members, posts, candidate, policy):
@@ -1638,7 +1646,7 @@ def owed_passes(members, posts, candidate, policy):
         return []
     owing = {name for name, member in members.items() if member.get("id")}
     owing |= {successor(name, members) for name in candidate.get("verifiers") or ()}
-    owing -= own_passes(members, posts, candidate, policy)
+    owing.difference_update(own_passes(members, posts, candidate, policy))
     return sorted(name for name in owing if name in members and members[name].get("role") == "verifier"
                   and not members[name].get("killed"))
 
