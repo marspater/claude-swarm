@@ -163,6 +163,23 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
 export const workerPrompt = (name: string, title: string, scripts: string, dir: string): string =>
   `You are @${name} in the swarm "${title}".\nYour brief is on the board. Start with: python3 ${shellQuote(`${scripts}/board.py`)} ${shellQuote(dir)} read ${name}`
 
+/** What a list of agents says of one, as far as a start of the hooks' own reads it. */
+interface ListedAgent { readonly id: string; readonly description: string; readonly type: string; readonly spawnedBy?: string; readonly model?: string }
+/**
+ * Which agents a start of the hooks' own made, and whether it is the one asked for: a single agent, on the very model.
+ * ANSWER's id names it; without one it is what LISTED holds that BEFORE did not, by who spawned it, its type and name.
+ */
+export function startedWorker(answer: { readonly model: string; readonly agentId?: string }, listed: readonly ListedAgent[], before: ReadonlySet<string>,
+  want: { readonly name: string; readonly type: string; readonly plugin: string; readonly model: string }): { readonly ids: readonly string[]; readonly model: string; readonly isRight: boolean } {
+  const isMine = (agent: ListedAgent): boolean => answer.agentId ? agent.id === answer.agentId
+    : !before.has(agent.id) && agent.spawnedBy === want.plugin && agent.type === want.type && agent.description.startsWith(`@${want.name}: `)
+  const mine = listed.filter(isMine)
+  const ids = answer.agentId ? [answer.agentId] : mine.map(agent => agent.id)
+  const model = mine[0]?.model ?? answer.model
+  // A host may set a prefix or a suffix around the id: "us.anthropic.claude-sonnet-5-6-v1".
+  return { ids, model, isRight: ids.length === 1 && Boolean(want.model) && model.toLowerCase().includes(want.model.toLowerCase()) }
+}
+
 /** The first message of a coordinator the hooks start in another's place: the lines the leader's own start gives, the leader's words, and the RECORD's path if one was filed. */
 export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string; readonly limits?: Readonly<Record<string, string>> }, posts: readonly Post[], record: string): string {
   const said = posts.filter(post => post.agent === LEAD)
