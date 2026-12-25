@@ -3,7 +3,7 @@
 import type { Finish, GoalState, Goals, Landing, Policy, Post, ReturnReason, Swarm } from '../types'
 import { COORDINATOR, LEAD, isTeamWorking, openAsks } from './lease'
 import { acceptPolicy, ageOf, isChecking, isGating, tokensUsed } from './roster'
-import { clip, compact, counted } from './text'
+import { TOASTS, clip, compact, counted } from './text'
 
 export type RunTone = 'calm' | 'good' | 'waiting' | 'bad'
 /** What only the person can move on. `question` goes to the leader first, so it is shown and never notified of. */
@@ -69,12 +69,6 @@ export function elapsedText(shown: Pick<Swarm, 'startedAt' | 'landed' | 'finishe
   return minutesOf(Math.max(0, (endedAt || now) - shown.startedAt) / MS_PER_SECOND)
 }
 
-/** The toast each return to the leader shows, once; a planned handover shows none. */
-const RETURN_TOASTS = {
-  unreachable: 'Swarm: the coordinator could not be reached, so this conversation has the run again.',
-  replaced: 'Swarm: the coordinator was replaced and no new one has started, so this conversation has the run again.',
-  unknown: 'Swarm: the coordinator no longer has the run, and no reason was recorded. This conversation has it again.',
-} as const satisfies Record<ReturnReason, string>
 const RETURNED_WHAT = {
   unreachable: 'the coordinator could not be reached',
   replaced: 'the coordinator was replaced and no new one has started',
@@ -208,7 +202,7 @@ export const runLine = (shown: Swarm, now: number, isDriven = true, age: typeof 
 export const runFigures = (shown: Swarm, now: number): string =>
   [goalText(shown.goals), budgetText(shown), elapsedText(shown, now)].filter(Boolean).join(' · ')
 
-const capitalised = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`
+export const capitalised = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 /** The header's own lines. LINE is the run's in as few words as hold it; NEXT is the step an ended run waits for, with NOTE for what its end leaves out. */
 export interface HeadLines { readonly line: string; readonly tone: RunTone; readonly next: string; readonly note: string }
 
@@ -263,8 +257,8 @@ export function bandLine(shown: Swarm, now: number): string {
 export function noticeOf(wait: UserWait, shown: Swarm): string | undefined {
   if (wait.kind === 'question') return undefined
   const standing = shown.lead?.state
-  if (wait.kind === 'returned' && standing?.kind === 'returned') return RETURN_TOASTS[standing.why]
+  if (wait.kind === 'returned' && standing?.kind === 'returned') return TOASTS.returned[standing.why]
   // The step before the detail: a terminal's toast is cut after a few lines.
   const said = [wait.what, `Next: ${wait.step}`, wait.detail].filter(Boolean).join('. ')
-  return `Swarm: ${said}.`
+  return TOASTS.said(`${said}.`)
 }

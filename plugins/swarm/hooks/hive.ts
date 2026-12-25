@@ -474,8 +474,6 @@ const paused = sharing(2200, () => ({
     '<rect class="bee-fx stasis-bar b1" x="39" y="4" width="2" height="6"/>' +
     '<rect class="bee-fx stasis-bar b2" x="43" y="4" width="2" height="6"/>',
 }))
-const closed = sharing(2400, () => ({ backFx: CRADLE_CLOSED, frontFx: BADGE_COMB_SEAL }))
-const killed = sharing(2400, ctx => ({ extraStyle: retiredStyle(ctx.hasCrown), frontFx: BADGE_RETIRED }))
 const stopped = sharing(1800, () => ({ frontFx: '<rect class="bee-fx stop-badge" x="39" y="4" width="6" height="6" fill="var(--stop)"/>' }))
 const ERR_MARK = '<path class="bee-fx err-mark" fill="var(--err)" d="M41 3h2v4h-2zM41 9h2v2h-2z"/>'
 const failed = sharing(1500, () => ({ frontFx: ERR_MARK }))
@@ -730,67 +728,9 @@ const BEE_VARIANTS = {
         '@keyframes p-sheen{0%,72%,100%{opacity:0;transform:translateX(0)}22%{opacity:.9;transform:translateX(8px)}52%{opacity:.85;transform:translateX(20px)}}',
     })),
   ],
-  closed: [
-    closed((ctx, dur) => ({
-      sheenFx: '<path class="bee-fx comb-luster" fill="var(--spark)" fill-opacity=".58" d="M10 12h4v4h-4zM8 16h4v4H8zM6 20h4v6H6z"/>',
-      motionStyle:
-        `.bee-hover{animation:cl-bob ${dur}ms ${easeInOut} ${ctx.delay(dur, 'hv')} infinite}` +
-        `.comb-luster{animation:cl-sweep ${dur}ms ${easeInOut} ${ctx.delay(dur, 'sw')} infinite}` +
-        '@keyframes cl-bob{0%,100%{transform:translateY(1px)}50%{transform:translateY(-1px)}}' +
-        '@keyframes cl-sweep{0%,72%,100%{opacity:0;transform:translateX(0)}24%{opacity:.92;transform:translateX(8px)}56%{opacity:.82;transform:translateX(20px)}}',
-    })),
-    closed((ctx, dur) => {
-      const wingDelay = ctx.delay(dur, 'wg')
-      return {
-        motionStyle:
-          `.bee-hover{animation:cl-rest ${dur}ms ${easeInOut} ${ctx.delay(dur, 'hv')} infinite}` +
-          `.wing-l{animation:cl-wl ${dur}ms ${easeInOut} ${wingDelay} infinite}` +
-          `.wing-r{animation:cl-wr ${dur}ms ${easeInOut} ${wingDelay} infinite}` +
-          '@keyframes cl-rest{0%,100%{transform:translateY(1px)}50%{transform:translateY(-1px)}}' +
-          '@keyframes cl-wl{0%,100%{transform:translateY(0)}50%{transform:translateY(-1px)}}' +
-          '@keyframes cl-wr{0%,100%{transform:translateY(0)}50%{transform:translateY(-1px)}}',
-      }
-    }),
-    closed((ctx, dur) => ({
-      frontFx: BADGE_COMB_SEAL + '<rect class="bee-fx nectar-gem" x="40" y="4" width="4" height="4" fill="var(--spark)"/>',
-      motionStyle:
-        `.bee-hover{animation:cl-bob2 ${dur}ms ${easeInOut} ${ctx.delay(dur, 'hv')} infinite}` +
-        `.nectar-gem{animation:cl-gem ${dur}ms ${easeInOut} ${ctx.delay(dur, 'gm')} infinite}` +
-        '@keyframes cl-bob2{0%,100%{transform:translateY(1px)}50%{transform:translateY(-1px)}}' +
-        '@keyframes cl-gem{0%,100%{opacity:.35}50%{opacity:1}}',
-    })),
-  ],
-  killed: [
-    killed((ctx, dur) => ({
-      motionStyle:
-        `.bee-hover{animation:k-drift ${dur}ms ${easeInOut} ${ctx.delay(dur, 'dr')} infinite}` +
-        '@keyframes k-drift{0%,100%{transform:translateY(1px)}50%{transform:translateY(-1px)}}',
-    })),
-    killed((ctx, dur) => ({
-      frontFx:
-        BADGE_RETIRED +
-        '<rect class="bee-fx ash-mote am1" x="40" y="19" width="2" height="2" fill="var(--retired-honey)"/>' +
-        '<rect class="bee-fx ash-mote am2" x="4" y="17" width="2" height="2" fill="var(--retired-body)"/>',
-      motionStyle:
-        `.bee-hover{animation:k-bob ${dur}ms ${easeInOut} ${ctx.delay(dur, 'hv')} infinite}` +
-        `.am1{animation:k-ash ${dur}ms ${easeInOut} ${ctx.delay(dur, 'am')} infinite}` +
-        `.am2{animation:k-ash ${dur}ms ${easeInOut} ${ctx.delay(dur, 'am', 900)} infinite}` +
-        '@keyframes k-bob{0%,100%{transform:translateY(1px)}50%{transform:translateY(0)}}' +
-        '@keyframes k-ash{0%{opacity:0;transform:translate(0,2px)}24%{opacity:.9;transform:translate(0,0)}58%{opacity:.65;transform:translate(1px,-3px)}88%,100%{opacity:0;transform:translate(2px,-5px)}}',
-    })),
-    killed((ctx, dur) => {
-      const wingDelay = ctx.delay(dur, 'wg')
-      return {
-        motionStyle:
-          `.bee-hover{animation:k-bob2 ${dur}ms ${easeInOut} ${ctx.delay(dur, 'hv')} infinite}` +
-          `.wing-l{animation:k-wl ${dur}ms ${easeInOut} ${wingDelay} infinite}` +
-          `.wing-r{animation:k-wr ${dur}ms ${easeInOut} ${wingDelay} infinite}` +
-          '@keyframes k-bob2{0%,100%{transform:translateY(1px)}50%{transform:translateY(0)}}' +
-          '@keyframes k-wl{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}' +
-          '@keyframes k-wr{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}',
-      }
-    }),
-  ],
+  // Finished: one drawing each, at rest. A loop is for a member still at work or one that needs the person.
+  closed: [() => ({ backFx: CRADLE_CLOSED, frontFx: BADGE_COMB_SEAL })],
+  killed: [ctx => ({ extraStyle: retiredStyle(ctx.hasCrown), frontFx: BADGE_RETIRED })],
   stopped: [
     stopped((ctx, dur) => {
       const wingDelay = ctx.delay(dur, 'wg')
@@ -916,7 +856,8 @@ const REDUCED_MOTION =
 /**
  * Side-profile 48x32 pixel-art member bee across all 10 lifecycle states, uniform in size and colored by `accent`.
  * Only the coordinator wears the royal crown (`isCoordinator` or `status === 'coordinating'`).
- * Deterministically picks one of 3–4 pixel-stepped motion variants per status from `seed` and honors reduced motion.
+ * Deterministically picks one of a status's 3–4 pixel-stepped motion variants from `seed` (a finished status has one, at rest)
+ * and honors reduced motion.
  */
 export function memberBee(accent: `#${string}`, status: string, elapsed = 0, seed = '', isPaused = false, isCoordinator = false): string {
   const known: BeeStatus = isBeeStatus(status) ? status : 'waiting'

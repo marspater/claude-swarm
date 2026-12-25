@@ -12,9 +12,9 @@ import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSha
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
-import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
+import { STATUS_LOOP_MS, elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { shortcutBadge } from './view'
+import { runStanding, shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
 import { TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
@@ -22,7 +22,7 @@ import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
+import { TOASTS, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
@@ -1745,7 +1745,7 @@ test('member bees keep their wings, antennae, and striped body across statuses a
     expect(resting).not.toContain('retired-hex')
     expect(resting).toContain('@media(prefers-reduced-motion:reduce)')
     expect(resting).toContain('svg[data-mode=dark]')
-    expect(resting).toContain('@keyframes ')
+    expect([status, resting.includes('@keyframes ')]).toEqual([status, !FINISHED.includes(status)])
   }
   // one family with the hive bees: the same wing and honey in both themes
   for (const shared of ['--wing-back:#4b8f91', '--wing-back:#99c8c8', '--honey:#e8a848']) expect(active).toContain(shared)
@@ -1910,13 +1910,25 @@ test('motion helpers guard zero/NaN/negative inputs and produce deterministic se
   expect(seededPhase('worker-a', 'fl', 2800)).not.toBe(seededPhase('worker-a', 'hv', 2800))
 })
 
+// The statuses a member ends in: drawn at rest, whatever the clock says.
+const FINISHED: readonly string[] = ['closed', 'killed']
+test('a finished member rests: its dot and its bee are one still drawing at any time, and every other status moves', () => {
+  for (const status of [...Object.keys(STATUS_LOOP_MS), ...FINISHED]) {
+    for (const draw of [(at: number): string => statusDot(status, at, 'w1'), (at: number): string => memberBee('#628fd2', status, at, 'w1')]) {
+      expect([status, draw(0).includes('infinite'), draw(0) === draw(1234)]).toEqual([status, !FINISHED.includes(status), FINISHED.includes(status)])
+    }
+  }
+  // Nor is a finished bee picked from several: the seed chose a motion, and there is none.
+  for (const status of FINISHED) expect(new Set(Array.from({ length: 20 }, (_, i) => memberBee('#628fd2', status, 0, `w${i}`))).size).toBe(1)
+})
+
 test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, and an explicit progressBar viewBox', () => {
   const allStatuses = ['coordinating', 'working', 'waiting', 'paused', 'not started', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
   const dots = new Map<string, string>()
   for (const status of allStatuses) {
     const svg = statusDot(status, 350, 'worker-1')
     expect(svg).toContain('viewBox="0 0 12 12"')
-    expect(svg).toContain('prefers-reduced-motion:reduce')
+    expect([status, svg.includes('prefers-reduced-motion:reduce')]).toEqual([status, !FINISHED.includes(status)])
     expect(svg).toContain('svg[data-mode=dark]')
     expect(svg).not.toMatch(/NaN|Infinity|--\d/)
     dots.set(status, svg)
@@ -1973,10 +1985,10 @@ test('hiveArt paused/attention/unknown and deterministic memberBee animation var
   expect(attentionArt).not.toBe(sleepArt)
   expect(hiveArt('unknown-mood' as never, 300)).toBe(sleepArt)
 
-  // Every status exhibits deterministic multi-variant animation variety across distinct seeds
+  // Every status that moves exhibits deterministic multi-variant animation variety across distinct seeds
   const expectedVariants: Record<string, number> = {
     working: 4, coordinating: 3, waiting: 4, 'not started': 3, paused: 3,
-    closed: 3, killed: 3, stopped: 3, failed: 3, unreachable: 3,
+    stopped: 3, failed: 3, unreachable: 3,
   }
   const seeds = Array.from({ length: 40 }, (_, i) => `member-seed-${i}`)
   for (const [status, count] of Object.entries(expectedVariants)) {
@@ -3045,6 +3057,31 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r status')).toBe(false)
 })
 
+test('every toast speaks in one voice, and a milestone that could not start is told in one sentence', () => {
+  const fixed = Object.values(TOASTS).flatMap(entry => typeof entry === 'string' ? [entry] : [])
+  const said = [...fixed, ...Object.values(TOASTS.returned), TOASTS.said('x'), TOASTS.noConversation('w', 'it ended'), TOASTS.pausedUntold('a member'), TOASTS.diffFailed('abc', ''),
+    TOASTS.exported('/r/summary.md'), TOASTS.exportFailed(''), TOASTS.postUnread(3), TOASTS.postFailed('')]
+  expect(said.filter(text => !text.startsWith('Swarm: ') || text.includes('unable to'))).toEqual([])
+  expect(TOASTS.coordinatorUntold).toBe('Swarm: could not notify the coordinator. Check the board for pending work.')
+  expect(TOASTS.checksRunning('')).toBe('Swarm: the candidate\'s checks are running. The run goes on by itself when they end.')
+  expect(TOASTS.checksRunning('3m')).toBe(`${TOASTS.checksRunning('')} The last run took 3m.`)
+  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Swarm: milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
+})
+
+test('the minimised pane and the band take where a run stands from one order, and only the words for whose it is differ', () => {
+  // Cast: a standing reads only these fields of a run's snapshot.
+  const of = (fields: object): Swarm => ({ dir: '/p/.swarm/r', isClosed: false, isPaused: false, members: [], attention: [], posts: [], ...fields }) as unknown as Swarm
+  const asks = { lead: { state: { kind: 'held' } }, posts: [{ seq: 4, agent: 'coordinator', to: ['lead'], ask: true }] }
+  // A pause outranks the question, on both.
+  expect(runStanding(of({ ...asks, isPaused: true }))).toEqual({ text: 'paused', color: 'warning' })
+  expect(shortcutBadge(of({ ...asks, isPaused: true, attention: [{}] })).text).toBe('paused · 1 needs attention')
+  expect([runStanding(of(asks))?.text, runStanding(of(asks), false)?.text]).toEqual(['needs you', 'waits for the user'])
+  // Running checks are said in the caller's own words, with their age; an open gate has none.
+  expect(runStanding(of({ check: { candidate: 'c1', token: 't1', state: 'running' } }), true, 'checks running 42s')?.text).toBe('checks running 42s')
+  expect(runStanding(of({ gates: [{ member: 'w', seq: 1 }] }), true, 'checks green')?.text).toBe('checks running')
+  expect(runStanding(of({}))).toBeUndefined()
+})
+
 // A run whose members all stopped while its candidate's checks run is working: with no word for it the shortcut went
 // blank and the emblem idle, and the run read as finished (seen 2026-12-23).
 for (const [name, fields, text, emblem] of [
@@ -3944,10 +3981,10 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
 
   // Calm and active bees glide with cubic-bezier easing while keeping stepped pixel wing flaps.
   const workingBee = memberBee('#628fd2', 'working', 200, 'worker-a')
-  const closedBee = memberBee('#c26952', 'closed', 200, 'coordinator', false, true)
+  const pausedBee = memberBee('#c26952', 'paused', 200, 'coordinator', false, true)
   expect(workingBee).toContain('cubic-bezier(.4,0,.6,1)')
   expect(workingBee).toContain('steps(1,end)')
-  expect(closedBee).toContain('cubic-bezier(.4,0,.6,1)')
+  expect(pausedBee).toContain('cubic-bezier(.4,0,.6,1)')
 
   // Sleeping hive breathes smoothly and active hive keeps crisp integer orbits.
   const sleepHive = hiveArt('sleep', 250)

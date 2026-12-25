@@ -1,4 +1,4 @@
-import { easeInOut, easeOut, loopDelay, seededPhase } from './motion'
+import { STATUS_LOOP_MS, easeInOut, easeOut, loopDelay, seededPhase } from './motion'
 import type { Swarm } from '../types'
 
 // The card border and its SVG use the same accent in both themes. The host's theme tokens are resolved outside the SVG.
@@ -248,8 +248,10 @@ const DOT_HEX_OUTER = 'M6 1.5L9.9 3.75V8.25L6 10.5L2.1 8.25V3.75Z'
 export function statusDot(status: string, elapsed = 0, seed = ''): string {
   const key = statusKey(status)
   const color = `var(--status-${key})`
-  const phaseOf = (duration: number) => (seed ? seededPhase(seed, 'status-dot', duration) : 0)
-  const delayOf = (duration: number) => loopDelay(elapsed, duration, phaseOf(duration))
+  const loop = (state: keyof typeof STATUS_LOOP_MS, easing: string): string => {
+    const duration = STATUS_LOOP_MS[state]
+    return `${duration}ms ${easing} ${loopDelay(elapsed, duration, seed ? seededPhase(seed, 'status-dot', duration) : 0)} infinite`
+  }
 
   let extraCss = ''
   let animCss = ''
@@ -260,8 +262,8 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
     extraCss = '.pulse{opacity:0}'
     animTarget = '.pulse,.core-dot'
     animCss =
-      `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse 2.6s ${easeOut} ${delayOf(2600)} infinite}` +
-      `.core-dot{transform-box:fill-box;transform-origin:center;animation:sw-core 2.6s ${easeInOut} ${delayOf(2600)} infinite}` +
+      `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse ${loop('working', easeOut)}}` +
+      `.core-dot{transform-box:fill-box;transform-origin:center;animation:sw-core ${loop('working', easeInOut)}}` +
       '@keyframes sw-pulse{0%{transform:scale(.96);opacity:0}18%{opacity:.52}82%,100%{transform:scale(1.34);opacity:0}}' +
       '@keyframes sw-core{0%,100%{transform:scale(1)}45%{transform:scale(1.06)}}'
     glyph =
@@ -272,8 +274,8 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
     extraCss = '.aura{opacity:0}'
     animTarget = '.aura,.coord-core'
     animCss =
-      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura 3.2s ${easeOut} ${delayOf(3200)} infinite}` +
-      `.coord-core{transform-box:fill-box;transform-origin:center;animation:sw-ccore 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura ${loop('coordinating', easeOut)}}` +
+      `.coord-core{transform-box:fill-box;transform-origin:center;animation:sw-ccore ${loop('coordinating', easeInOut)}}` +
       '@keyframes sw-aura{0%{transform:scale(.95);opacity:0}20%{opacity:.52}82%,100%{transform:scale(1.18);opacity:0}}' +
       '@keyframes sw-ccore{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}'
     glyph =
@@ -284,7 +286,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'waiting') {
     animTarget = '.breathe'
     animCss =
-      `.breathe{transform-box:fill-box;transform-origin:center;animation:sw-wait 3.6s ${easeInOut} ${delayOf(3600)} infinite}` +
+      `.breathe{transform-box:fill-box;transform-origin:center;animation:sw-wait ${loop('waiting', easeInOut)}}` +
       '@keyframes sw-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.76);opacity:.52}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
@@ -292,7 +294,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'paused') {
     animTarget = '.pause-bar'
     animCss =
-      `.pause-bar{animation:sw-pause 4.2s ${easeInOut} ${delayOf(4200)} infinite}` +
+      `.pause-bar{animation:sw-pause ${loop('paused', easeInOut)}}` +
       '@keyframes sw-pause{0%,100%{opacity:1}50%{opacity:.55}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round"/>` +
@@ -301,30 +303,22 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'not started') {
     animTarget = '.queued'
     animCss =
-      `.queued{animation:sw-queue 4.4s ${easeInOut} ${delayOf(4400)} infinite}` +
+      `.queued{animation:sw-queue ${loop('not started', easeInOut)}}` +
       '@keyframes sw-queue{0%,100%{opacity:.85}50%{opacity:.5}}'
     glyph = `<path class="queued" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"/>`
   } else if (status === 'closed') {
     extraCss = themeVars([['cap', beehivePalette.honeyCore]])
-    animTarget = '.cap'
-    animCss =
-      `.cap{animation:sw-cap 5.4s ${easeInOut} ${delayOf(5400)} infinite}` +
-      '@keyframes sw-cap{0%,100%{fill-opacity:.14}50%{fill-opacity:.24}}'
     glyph =
-      `<path class="cap" d="${DOT_HEX_OUTER}" fill="var(--cap)" fill-opacity=".14" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
+      `<path d="${DOT_HEX_OUTER}" fill="var(--cap)" fill-opacity=".14" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
       `<circle cx="6" cy="6" r="1.3" fill="${color}"/>`
   } else if (status === 'killed') {
-    animTarget = '.retired'
-    animCss =
-      `.retired{animation:sw-retire 4.8s ${easeInOut} ${delayOf(4800)} infinite}` +
-      '@keyframes sw-retire{0%,100%{opacity:1}50%{opacity:.68}}'
     glyph =
-      `<path class="retired" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.45" stroke-linejoin="round"/>` +
+      `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.45" stroke-linejoin="round"/>` +
       `<path d="M3.6 8.4L8.4 3.6" fill="none" stroke="${color}" stroke-width="1.45" stroke-linecap="round"/>`
   } else if (status === 'stopped') {
     animTarget = '.halt'
     animCss =
-      `.halt{animation:sw-halt 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      `.halt{animation:sw-halt ${loop('stopped', easeInOut)}}` +
       '@keyframes sw-halt{0%,100%{opacity:1}50%{opacity:.52}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round"/>` +
@@ -332,7 +326,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'failed') {
     animTarget = '.alert'
     animCss =
-      `.alert{animation:sw-alert 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      `.alert{animation:sw-alert ${loop('failed', easeInOut)}}` +
       '@keyframes sw-alert{0%,100%{opacity:.08}50%{opacity:.2}}'
     glyph =
       `<path class="alert" d="${DOT_HEX_OUTER}" fill="${color}" opacity=".14"/>` +
@@ -340,7 +334,7 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   } else if (status === 'unreachable') {
     animTarget = '.sig'
     animCss =
-      `.sig{animation:sw-sig 2.8s ${easeInOut} ${delayOf(2800)} infinite}` +
+      `.sig{animation:sw-sig ${loop('unreachable', easeInOut)}}` +
       '@keyframes sw-sig{0%,100%{opacity:1}50%{opacity:.28}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.35" stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"/>` +

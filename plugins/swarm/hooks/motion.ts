@@ -1,5 +1,9 @@
 export const easeInOut = 'cubic-bezier(.4,0,.6,1)'
 export const easeOut = 'cubic-bezier(.22,1,.36,1)'
+/** One loop length per member status, for its dot and its graph node alike; a finished status (closed, killed) has none and rests. */
+export const STATUS_LOOP_MS = Object.freeze({
+  working: 2600, coordinating: 3200, waiting: 3600, paused: 4200, 'not started': 4400, stopped: 3200, failed: 3200, unreachable: 2800,
+} as const)
 
 // easeInOut's control points on the time axis; its other two are 0 and 1.
 const IN_OUT_X1 = 0.4

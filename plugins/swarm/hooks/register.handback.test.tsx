@@ -3543,6 +3543,7 @@ test('a notice the host drops is asked for again once the pause is over, with no
   await clock.advance(2000)
   await clock.advance(12_000)
   expect(['dropped', notices().length]).toEqual(['dropped', 1])
+  expect(seen.toasts).toContain('Swarm: could not notify the coordinator. Check the board for pending work.')
   // Nothing new is posted: only the mark the drop restores can carry the same posts again, and not at once.
   for (let i = 0; i < 5; i++) await clock.advance(5000)
   expect(['paused', notices().length]).toEqual(['paused', 1])

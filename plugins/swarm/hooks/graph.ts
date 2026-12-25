@@ -1,5 +1,5 @@
 import { statusCss } from './palette'
-import { easeOut, elapsedMs, hashSeed, loopDelay } from './motion'
+import { STATUS_LOOP_MS, easeInOut, easeOut, elapsedMs, hashSeed, loopDelay } from './motion'
 import { byteLength, head as clipHead, mentions, statusLabel } from './text'
 import type { Post, Swarm } from '../types'
 
@@ -60,7 +60,8 @@ const ROUTE_LOOP_MS = 2600
 const TRAVEL_MS = 840
 const TAIL_DELAY_MS = 62
 const TRAVEL_EASE = '.37 0 .3 1'
-const FADE_EASE = '.4 0 .6 1'
+// `easeInOut` as SMIL spells a curve: its four numbers, apart by spaces.
+const FADE_EASE = easeInOut.slice('cubic-bezier('.length, -1).replaceAll(',', ' ')
 const LINEAR = '0 0 1 1'
 const keyTimes = (duration: number, ...marks: number[]) =>
   marks.map(mark => String(Math.round(mark / duration * 10_000) / 10_000)).join(';')
@@ -745,26 +746,26 @@ export function drawGraph(
   }
   const statusGlyph = (status: string, px: number, animateNode: boolean, seed: number): string => {
     if (status === '') return ''
-    const dly = (dur: number) => animateNode ? ` style="animation-delay:${loopDelay(ms, dur, seed % dur)}"` : ''
+    const dly = (state: keyof typeof STATUS_LOOP_MS): string => animateNode ? ` style="animation-delay:${loopDelay(ms, STATUS_LOOP_MS[state], seed % STATUS_LOOP_MS[state])}"` : ''
     const x = n1(px)
     switch (status) {
       case 'coordinating': {
         const d = hexPath(px, 0, 4)
-        return (animateNode && liveMotion ? `<path class="motion p-ping coordinating" d="${d}"${dly(3400)}/>` : '') +
+        return (animateNode && liveMotion ? `<path class="motion p-ping coordinating" d="${d}"${dly('coordinating')}/>` : '') +
           `<path class="presence coordinating" d="${d}"/>`
       }
       case 'working': {
         const d = hexPath(px, 0, 3.8)
-        return (animateNode && liveMotion ? `<path class="motion p-ping working" d="${d}"${dly(2800)}/>` : '') +
+        return (animateNode && liveMotion ? `<path class="motion p-ping working" d="${d}"${dly('working')}/>` : '') +
           `<path class="presence working" d="${d}"/>`
       }
       case 'waiting':
         return `<path class="presence-ring waiting" d="${hexPath(px, 0, 3.7)}"/>` +
-          `<circle class="presence waiting${animateNode && liveMotion ? ' p-wait' : ''}" cx="${x}" r="1.4"${liveMotion ? dly(3600) : ''}/>`
+          `<circle class="presence waiting${animateNode && liveMotion ? ' p-wait' : ''}" cx="${x}" r="1.4"${liveMotion ? dly('waiting') : ''}/>`
       case 'not started':
-        return `<path class="presence not-started${animateNode && liveMotion ? ' p-queue' : ''}" d="${hexPath(px, 0, 3.6)}"${liveMotion ? dly(4400) : ''}/>`
+        return `<path class="presence not-started${animateNode && liveMotion ? ' p-queue' : ''}" d="${hexPath(px, 0, 3.6)}"${liveMotion ? dly('not started') : ''}/>`
       case 'paused':
-        return `<path class="presence-ring paused${animateNode && pausedMotion ? ' p-pause' : ''}" d="${hexPath(px, 0, 3.9)}"${pausedMotion ? dly(4800) : ''}/>` +
+        return `<path class="presence-ring paused${animateNode && pausedMotion ? ' p-pause' : ''}" d="${hexPath(px, 0, 3.9)}"${pausedMotion ? dly('paused') : ''}/>` +
           `<path class="presence paused" d="M${n1(px - 1.2)} -1.8V1.8M${n1(px + 1.2)} -1.8V1.8"/>`
       case 'closed':
         return `<path class="presence closed" d="${hexPath(px, 0, 3.4)}"/>` +
@@ -774,13 +775,13 @@ export function drawGraph(
           `<path class="presence-slash killed" d="M${n1(px - 2.3)} 2.3L${n1(px + 2.3)} -2.3"/>`
       case 'stopped':
         return `<path class="presence stopped" d="${hexPath(px, 0, 3.8)}"/>` +
-          `<rect class="presence-core stopped${animateNode && liveMotion ? ' p-stop' : ''}" x="${n1(px - 1.4)}" y="-1.4" width="2.8" height="2.8" rx=".4"${liveMotion ? dly(3600) : ''}/>`
+          `<rect class="presence-core stopped${animateNode && liveMotion ? ' p-stop' : ''}" x="${n1(px - 1.4)}" y="-1.4" width="2.8" height="2.8" rx=".4"${liveMotion ? dly('stopped') : ''}/>`
       case 'failed':
-        return (animateNode && liveMotion ? `<path class="motion p-alert failed" d="${hexPath(px, 0, 4.6)}"${dly(2800)}/>` : '') +
+        return (animateNode && liveMotion ? `<path class="motion p-alert failed" d="${hexPath(px, 0, 4.6)}"${dly('failed')}/>` : '') +
           `<path class="presence-x failed" d="M${n1(px - 2.5)} -2.5L${n1(px + 2.5)} 2.5M${n1(px + 2.5)} -2.5L${n1(px - 2.5)} 2.5"/>`
       case 'unreachable':
         return `<path class="presence unreachable" d="${hexPath(px, 0, 3.8)}"/>` +
-          `<path class="presence-sig unreachable${animateNode && liveMotion ? ' p-sig' : ''}" d="M${n1(px - 1.5)} -0.6A1.9 1.9 0 0 1 ${n1(px + 1.5)} -0.6"${liveMotion ? dly(3200) : ''}/>` +
+          `<path class="presence-sig unreachable${animateNode && liveMotion ? ' p-sig' : ''}" d="M${n1(px - 1.5)} -0.6A1.9 1.9 0 0 1 ${n1(px + 1.5)} -0.6"${liveMotion ? dly('unreachable') : ''}/>` +
           `<circle class="presence-core unreachable" cx="${x}" cy="1.3" r=".9"/>`
       default:
         return `<path class="presence ${esc(status.replace(/\s+/g, '-'))}" d="${hexPath(px, 0, 3.3)}"/>`
@@ -917,24 +918,24 @@ export function drawGraph(
   const statusAnimCss = liveMotion
     ? `.p-ping,.p-wait{transform-box:fill-box;transform-origin:center}` +
       `.p-ping{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke}` +
-      `.p-ping.working{stroke:var(--status-working);animation:gp-ring 2.8s ${easeOut} infinite}` +
-      `.p-ping.coordinating{stroke:var(--status-coordinating);animation:gp-hex 3.4s ${easeOut} infinite}` +
-      `.p-wait{animation:gp-wait 3.6s ease-in-out infinite}` +
-      `.p-queue{animation:gp-queue 4.4s ease-in-out infinite}` +
-      `.p-pause{animation:gp-pause 4.8s ease-in-out infinite}` +
-      `.p-stop{animation:gp-stop 3.6s ease-in-out infinite}` +
-      `.p-alert{fill:var(--status-failed);animation:gp-alert 2.8s ease-in-out infinite}` +
-      `.p-sig{animation:gp-sig 3.2s ease-in-out infinite}` +
+      `.p-ping.working{stroke:var(--status-working);animation:gp-ring ${STATUS_LOOP_MS.working}ms ${easeOut} infinite}` +
+      `.p-ping.coordinating{stroke:var(--status-coordinating);animation:gp-hex ${STATUS_LOOP_MS.coordinating}ms ${easeOut} infinite}` +
+      `.p-wait{animation:gp-wait ${STATUS_LOOP_MS.waiting}ms ${easeInOut} infinite}` +
+      `.p-queue{animation:gp-queue ${STATUS_LOOP_MS['not started']}ms ${easeInOut} infinite}` +
+      `.p-pause{animation:gp-pause ${STATUS_LOOP_MS.paused}ms ${easeInOut} infinite}` +
+      `.p-stop{animation:gp-stop ${STATUS_LOOP_MS.stopped}ms ${easeInOut} infinite}` +
+      `.p-alert{fill:var(--status-failed);animation:gp-alert ${STATUS_LOOP_MS.failed}ms ${easeInOut} infinite}` +
+      `.p-sig{animation:gp-sig ${STATUS_LOOP_MS.unreachable}ms ${easeInOut} infinite}` +
       `@keyframes gp-ring{0%{transform:scale(.9);opacity:0}16%{opacity:.48}80%,100%{transform:scale(1.85);opacity:0}}` +
       `@keyframes gp-hex{0%{transform:scale(.95);opacity:0}18%{opacity:.48}82%,100%{transform:scale(1.85);opacity:0}}` +
       `@keyframes gp-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.78);opacity:.5}}` +
-      `@keyframes gp-queue{0%,100%{opacity:.42}50%{opacity:.85}}` +
+      `@keyframes gp-queue{0%,100%{opacity:.85}50%{opacity:.42}}` +
       `@keyframes gp-pause{0%,100%{opacity:1}50%{opacity:.48}}` +
       `@keyframes gp-stop{0%,100%{opacity:1}50%{opacity:.42}}` +
       `@keyframes gp-alert{0%,100%{opacity:.12}50%{opacity:.28}}` +
       `@keyframes gp-sig{0%,60%,100%{opacity:1}25%,40%{opacity:.25}}`
     : pausedMotion
-      ? `.p-pause{animation:gp-pause 4.8s ease-in-out infinite}@keyframes gp-pause{0%,100%{opacity:1}50%{opacity:.48}}`
+      ? `.p-pause{animation:gp-pause ${STATUS_LOOP_MS.paused}ms ${easeInOut} infinite}@keyframes gp-pause{0%,100%{opacity:1}50%{opacity:.48}}`
       : ''
   const open =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height + legendHeight}" width="100%" height="100%" font-family="system-ui, sans-serif">` +
@@ -952,20 +953,20 @@ export function drawGraph(
     '@media(prefers-color-scheme:dark){svg:not([data-mode=light]){--edge:color(display-p3 .647 .608 .553);--pill:color(display-p3 .153 .141 .125);--border:color(display-p3 .478 .439 .384);--ink:color(display-p3 .953 .937 .910);--accent:color(display-p3 .9166 .7493 .4652);--tint:color(display-p3 .216 .176 .122);--failed-tint:color(display-p3 .220 .125 .135);--status-closed:color(display-p3 .659 .608 .525);--status-killed:color(display-p3 .6169 .6044 .5792)}}}' +
     '.edge,.route,.route-base,.coord-hex-outer,.arrival,.ripple,.origin-pulse,.presence,.presence-ring,.presence-x,.presence-slash,.presence-sig{fill:none}' +
     '.edge,.route,.route-base,.presence.paused,.presence-slash,.presence-x,.presence-sig{stroke-linecap:round}' +
-    '.history-edge{opacity:.64;transition:opacity .18s ease}.history-edge:hover{opacity:1}.history-edge:hover .edge{stroke:var(--accent)}.history-edge:hover .tip{fill:var(--accent)}' +
-    '.edge{stroke:var(--edge);transition:stroke .18s ease}.tip{fill:var(--edge);transition:fill .18s ease}' +
+    `.history-edge{opacity:.64;transition:opacity .18s ${easeOut}}.history-edge:hover{opacity:1}.history-edge:hover .edge{stroke:var(--accent)}.history-edge:hover .tip{fill:var(--accent)}` +
+    `.edge{stroke:var(--edge);transition:stroke .18s ${easeOut}}.tip{fill:var(--edge);transition:fill .18s ${easeOut}}` +
     '.via-all{stroke-dasharray:6 5;stroke-linecap:butt}' +
     (loopRoutes
-      ? `.route-base{stroke:var(--accent);opacity:.15;animation:gr ${ROUTE_LOOP_MS}ms ease-in-out ${loopDelay(ms, ROUTE_LOOP_MS)} infinite}@keyframes gr{0%,55%,100%{opacity:.13}24%{opacity:.26}}`
+      ? `.route-base{stroke:var(--accent);opacity:.15;animation:gr ${ROUTE_LOOP_MS}ms ${easeInOut} ${loopDelay(ms, ROUTE_LOOP_MS)} infinite}@keyframes gr{0%,55%,100%{opacity:.13}24%{opacity:.26}}`
       : '.route-base{stroke:var(--accent);opacity:.15}') +
     '.route{stroke:var(--accent)}.motion-route{stroke-dasharray:102 102}.tip-current{fill:var(--accent)}' +
     '.packet-trail,.packet-tail{fill:var(--accent)}.packet-halo{fill:var(--packet)}.packet{fill:var(--packet);stroke:var(--accent);stroke-width:1.4;stroke-linejoin:round}' +
-    '.pill{fill:var(--pill);stroke:var(--border);filter:url(#sh);transition:stroke .16s ease,fill .16s ease,stroke-width .16s ease}' +
+    `.pill{fill:var(--pill);stroke:var(--border);filter:url(#sh);transition:stroke .16s ${easeOut},fill .16s ${easeOut},stroke-width .16s ${easeOut}}` +
     '.node:hover>.pill{stroke:var(--accent)}.node:hover>.pill{stroke-width:1.6}' +
     '.hive-grid,.coord-hex-outer,.coord-hex,.coord-crown,.node-hex-socket{stroke-linejoin:round}' +
     '.hive-grid{fill:var(--tint);fill-opacity:.18;stroke:var(--accent);stroke-opacity:.14;stroke-width:1}' +
     (liveMotion
-      ? `.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1;animation:coord-breath 4.2s ease-in-out ${loopDelay(ms, 4200)} infinite}@keyframes coord-breath{0%,100%{stroke-opacity:.22}50%{stroke-opacity:.52}}`
+      ? `.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1;animation:coord-breath 4.2s ${easeInOut} ${loopDelay(ms, 4200)} infinite}@keyframes coord-breath{0%,100%{stroke-opacity:.22}50%{stroke-opacity:.52}}`
       : '.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1}') +
     '.coord-hex{fill:var(--tint);fill-opacity:.35;stroke:var(--status-coordinating);stroke-opacity:.78;stroke-width:1.75}' +
     '.coord-crown{fill:var(--status-coordinating);fill-opacity:.18;stroke:var(--status-coordinating);stroke-opacity:.68;stroke-width:1.15}' +
