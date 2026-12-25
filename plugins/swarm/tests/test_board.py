@@ -13109,6 +13109,8 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "uncovered" not in last_post(d, agent=name), name
         assert self._ready(d, "w", "--uncovered=[]").returncode == 0
         assert last_post(d, agent="w")["uncovered"] == []
+        flag_first = self._ready(d, "--uncovered=[]", "ui")  # seen 2026-12-25: refused as an unknown member
+        assert flag_first.returncode == 0, flag_first.stderr
 
     def test_uncovered_is_read_as_the_board_tool_reads_it(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:

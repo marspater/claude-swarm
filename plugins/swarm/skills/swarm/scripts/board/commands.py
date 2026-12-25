@@ -3309,6 +3309,8 @@ def main(argv):
                 sys.exit("--brief marks the coordinator's brief, and only post takes it. Nothing was posted")
             if not args:
                 sys.exit("%s takes the worker's name" % cmd)
+            if cmd == "ready":  # its flags go anywhere too: a writer always sends one, often before its name
+                args = sorted(args, key=lambda arg: arg.startswith("--"))
             sender = known(args[0])
             member = members[sender]
             if state.get("closed") or member.get("role") != "worker" or member.get("killed"):
