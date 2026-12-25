@@ -33,12 +33,13 @@ export type BoardInput = {
   paths?: string
   needs?: unknown
   dead_ends?: unknown
+  slice?: unknown
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'unguarded', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'unguarded', 'handback', 'brief', 'paths', 'needs', 'dead_ends', 'slice'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
   outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', unread: 'verdict', unguarded: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
-  handback: 'post', needs: 'post', dead_ends: 'handover', base: 'diff',
+  handback: 'post', needs: 'post', dead_ends: 'handover', base: 'diff', slice: 'post',
 } as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post' | 'handover' | 'diff'>>
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
 const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
@@ -101,9 +102,24 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
-  post: [['text', 'ask'], ['re', 'brief']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
+  post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
+}
+
+/**
+ * The `--slice=` flags of a brief, or why they are refused. A document outside the project is refused here alone: this
+ * tool reads it with nobody asked, where the same command typed in Bash goes through the person's permissions.
+ */
+export function sliceArgs(slice: unknown): string[] | { deny: string } {
+  if (slice === undefined) return []
+  if (!Array.isArray(slice) || !slice.length || !slice.every((one): one is string => typeof one === 'string' && !!one.trim())) {
+    return { deny: 'slice is a list of a document and what the member needs of it, such as ["AUDIT.md:B7,B10", "docs/spec.md:L40-95"].' }
+  }
+  const outside = slice.find(one => one.trim().startsWith('/') || one.split(':')[0]!.split('/').includes('..'))
+  return outside === undefined
+    ? slice.map(one => `--slice=${one.trim()}`)
+    : { deny: `${outside} is no path inside the project, which is all this tool reads. For a document elsewhere, type the post in Bash with --slice=, from its absolute path.` }
 }
 
 // The longest text the board tool takes for a post, a report or a reason.

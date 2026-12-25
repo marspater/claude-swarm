@@ -3,7 +3,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, hasOutputRedirect, heldBoardNames, isOverlong, makesCommit, NAMES_COMMIT, type ParsedBoardCall, PRINTERS, printersMayRun, QUOTED_CHAR, RUNNERS, runsHeldInitStatement, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, suCommand, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
-import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, literalWord, mayRebind, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldTmpPaths, withoutRtk } from './shell'
+import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, literalAssignment, literalWord, mayRebind, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
 
 /**
  * True when a shared writer's command may make a commit in the shared checkout: `git commit` and the other commands
@@ -1506,6 +1506,7 @@ function cdFolder(from: string | undefined, to: string): string | undefined {
  * '' when unset, as Bash expands it).
  * `trees`, when any: the targets written as a whole folder (`rm -r`, `mv`, `chmod -R`, `find -delete`, `git rm`), whose claimed files inside are written too.
  * `folders`, when any: the targets that are only where a copy lands (`cp a dest`): one that is a folder is not written, the file in it is.
+ * `strays`, when any: the targets of a statement that also runs where the `cd` before it failed (`cd /tmp/x && a; b > c`), read from the folder it then stays in.
  * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
  * Neither holds a target the command also writes in any other way.
  * `byGit`: a git command writes some of the targets, so a Git variable the shell inherits would move them.
@@ -1520,10 +1521,11 @@ function cdFolder(from: string | undefined, to: string): string | undefined {
  * statement of the line named and readable. The exception excuses that invocation alone, never a neighbour.
  */
 export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
-  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true; heldInit?: true } {
+  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; strays?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true; heldInit?: true } {
   const scripts = scriptsRun(command)
   const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
-  const top = withHeldTmpPaths(scanShell(command), nested, scripts.includes(UNREAD))
+  const isUnread = scripts.includes(UNREAD) || setsInHeredoc(command)
+  const top = withHeldTmpPaths(withHeldLiterals(scanShell(command), nested, isUnread, hidesCommand), nested, isUnread)
   const held = heldBoardNames(command)
   const isHeldInit = (stmt: Statement): boolean => held.length > 0 && runsHeldInitStatement(stmt, held)
   // The statement the init runs in, and a statement that is nothing else than the substitution holding it (`R=$(… init …)`).
@@ -1538,8 +1540,14 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
     pieces.push({ written, init: isHeldInit(stmt), holds: holdsInit(stmt) })
   }
   let dirs = led.dirs
+  const strays = new Set<string>()
   for (const stmt of rest) {
-    addPiece(stmt, statementWrites(stmt, isLost ? NOWHERE : dirs, tmpDir))
+    const written = statementWrites(stmt, isLost ? NOWHERE : dirs, tmpDir)
+    addPiece(stmt, written)
+    if (!isLost && dirs.size > 1) {
+      const meant = new Set(statementWrites(stmt, led.meant, tmpDir).targets)
+      written.targets.filter(target => !meant.has(target)).forEach(target => strays.add(target))
+    }
     if (stmt.next !== '&&' && stmt.next !== '|') dirs = capped(new Set([...dirs, ...led.failed]))
   }
   nested.forEach(stmt => addPiece(stmt, statementWrites(stmt, isLost ? NOWHERE : led.everywhere, tmpDir)))
@@ -1575,7 +1583,7 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
     !pieces.some(piece => !piece.init && !piece.holds && (piece.written.unreadable || piece.written.unnamed))
   return {
     targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}),
-    ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}), ...(hidesWrites ? { hiddenWrite: true as const } : {}),
+    ...(strays.size ? { strays: [...strays] } : {}), ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}), ...(hidesWrites ? { hiddenWrite: true as const } : {}),
     ...(heldInit ? { heldInit: true as const } : {}),
   }
 }
@@ -1620,6 +1628,13 @@ function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, dec
 
 const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true, byGit: false }
 const UNNAMED: Readonly<Record<UnnamedCommand, Written>> = { expanded: { ...NOTHING_READ, unnamed: 'expanded' }, defined: { ...NOTHING_READ, unnamed: 'defined' } }
+
+/** Whether STMT names the command it runs in something only the shell expands (`$T commit`, `bash -c "$X"`). */
+function hidesCommand(stmt: Statement): boolean {
+  const { words, fed } = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
+  const rtk = withoutRtk(words)
+  return rtk.unknown || runsUnnamed(stmt, [...rtk.words], fed)
+}
 
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
@@ -1698,14 +1713,26 @@ function trapWrites(script: string, tmpDir: string): Written {
   }
 }
 
+const MKDIR = 'mkdir'
+/** Whether STMT may stand among the `cd`s that lead a line: a plain `mkdir`, or a name given a literal path. Neither moves the shell. */
+function staysPut(stmt: Statement): boolean {
+  if (literalAssignment(stmt)) return true
+  return CHAINS.has(stmt.next) && !stmt.inner?.length && !stmt.unread && stmt.text.startsWith(MKDIR) &&
+    withoutRedirects(shellWords(stmt.text, true)).words[0] === MKDIR
+}
+// What may stand after such a statement for the next one to run in this shell, once it ended.
+const CHAINS: ReadonlySet<Statement['next']> = new Set(['&&', '||', ';', ''])
+
 /**
- * The `cd <literal>` statements that lead TOP, followed: LEAD of them, the folders the shell may be in after them
+ * The `cd <literal>` statements that lead TOP, followed, with the `mkdir`s and literal assignments among them: LEAD of them, the folders the shell may be in after them
  * (DIRS), those it is still in where a `cd … &&` failed (FAILED: what runs after the chain ends runs there), every
- * folder met on the way (EVERYWHERE, with the unknown one past MAX_FOLDERS), and what their redirections write.
+ * folder met on the way (EVERYWHERE, with the unknown one past MAX_FOLDERS), the one it is in when every `cd` worked
+ * (MEANT), and what these statements write.
  */
 function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
-  { lead: number; dirs: Folders; failed: Folders; everywhere: Folders; found: Written[] } {
+  { lead: number; dirs: Folders; failed: Folders; everywhere: Folders; meant: Folders; found: Written[] } {
   let dirs: Folders = new Set([cwd || undefined])
+  let meant = cwd || undefined
   let failed: Folders = new Set()
   const everywhere = new Set(dirs)
   const found: Written[] = []
@@ -1713,12 +1740,16 @@ function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
   for (; lead < top.length; lead++) {
     const stmt = top[lead]!
     const to = plainCd(stmt, tmpDir)
-    if (to === undefined) break
-    const redir = scanRedirectTargets(stmt.text)
-    const redirWords = wordsWrite(redir.targets, dirs, tmpDir)
-    found.push(redir.unreadable ? { ...redirWords, unreadable: true } : redirWords)
+    if (to === undefined && !staysPut(stmt)) break
+    if (to === undefined) found.push(statementWrites(stmt, dirs, tmpDir))
+    else {
+      const redir = scanRedirectTargets(stmt.text)
+      const redirWords = wordsWrite(redir.targets, dirs, tmpDir)
+      found.push(redir.unreadable ? { ...redirWords, unreadable: true } : redirWords)
+    }
     // A `cd` after `||` is skipped when the one before it worked: the shell may still be where it was.
-    const moved = new Set([...[...dirs].map(d => cdFolder(d, to)), ...(top[lead - 1]?.next === '||' ? dirs : [])])
+    const moved = new Set(to === undefined ? dirs : [...[...dirs].map(d => cdFolder(d, to)), ...(top[lead - 1]?.next === '||' ? dirs : [])])
+    if (to !== undefined) meant = cdFolder(meant, to)
     if (stmt.next === '&&') {
       failed = capped(new Set([...failed, ...dirs]))
       dirs = capped(moved)
@@ -1730,5 +1761,5 @@ function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
     moved.forEach(d => everywhere.add(d))
   }
   if (capped(everywhere) !== everywhere) everywhere.add(undefined)
-  return { lead, dirs, failed, everywhere, found }
+  return { lead, dirs, failed, everywhere, meant: new Set([meant]), found }
 }

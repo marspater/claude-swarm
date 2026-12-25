@@ -177,6 +177,9 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `events.jsonl` | debug log, source of `stats` | both, plus the hooks through `board.py event` |
 | `handovers/` | handover records, named to a successor by path | `write_handover`; `close_record` adds a coordinator's closing words |
 | `handbacks/` | members' closing words | hooks |
+| `context/` | members' reports as `<name>.md`, and parts of a document a brief names as `slice-<digest>.md` | `board.py` |
+| `notes/` | a member's own notes, named in its successor's brief | `board.py note` |
+| `outputs/` | members' command outputs past 12,000 characters, whole | hooks |
 
 Two locks matter: the board lock for the run, and `<git dir>/.verification.lock` for the checkout. Detached waiters hold a lock while they live, so a lock and not a process id says one is running.
 

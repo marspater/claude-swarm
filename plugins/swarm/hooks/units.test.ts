@@ -6,6 +6,7 @@ import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { clipToFile } from './diet'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -16,7 +17,7 @@ import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator,
 import { shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
-import { questionArgs, uncoveredFault } from './board-tool'
+import { questionArgs, sliceArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -3420,7 +3421,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
 function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees' | 'heldInit'> {
-  const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, ...rest } = bashWriteTargets(...args)
+  const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, strays: _strays, ...rest } = bashWriteTargets(...args)
   return rest
 }
 
@@ -3618,6 +3619,108 @@ test('bashWriteTargets: the folder `mktemp -d` makes is a temporary one, down th
     // Its depth is unknown, so what `..` reaches from it is too.
     'd=$(mktemp -d) && echo x > "$d/../../project/a"', 'd=$(mktemp -d) && cd "$d" && echo x > ../a', 'd=$(mktemp -d /tmp/../project/x.XXXXXX) && echo x > "$d/a"',
     'd=$(mktemp -d) && d=/project && echo x > "$d/a"', 'd=$(mktemp -d) && read d < f && echo x > "$d/a"',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+// The eight "cannot name" refusals of the reference run (2026-12-24), their paths and bodies shortened.
+const SCRATCH = '/tmp/T/scratchpad'
+test('sliceArgs takes documents inside the project alone', () => {
+  expect(sliceArgs(undefined)).toEqual([])
+  expect(sliceArgs(['AUDIT.md:B7,B10', ' docs/a..b.md:L4-9 '])).toEqual(['--slice=AUDIT.md:B7,B10', '--slice=docs/a..b.md:L4-9'])
+  for (const outside of ['/etc/hosts:L1-2', '../x.md:B1', 'docs/../../x.md:B1']) {
+    expect(sliceArgs(['AUDIT.md:B7', outside]), outside).toEqual({ deny: expect.stringContaining(`${outside} is no path inside the project`) })
+  }
+  for (const wrong of [[], [''], 'AUDIT.md:B7', [7]]) expect(sliceArgs(wrong)).toEqual({ deny: expect.stringContaining('slice is a list') })
+})
+
+test('clipToFile names the lines it leaves out, and cuts one long line where it must', () => {
+  const lines = Array.from({ length: 100 }, (_, at) => `l${at + 1}`)
+  const listing = lines.join('\n')
+  expect(clipToFile(listing, '/r/o.txt', listing.length)).toBe(listing)
+  const clipped = clipToFile(listing, '/r/o.txt', 60).split('\n')
+  const note = clipped.findIndex(line => line.startsWith('[Swarm:'))
+  // The note's range. Matches "lines 11-90 of 100" -> ("11", "90"); rejects "lines 11-90 of 99".
+  // https://regex101.com/?flavor=javascript&regex=lines%20%28%5Cd%2B%29-%28%5Cd%2B%29%20of%20100&flags=gm&testString=lines%2011-90%20of%20100%0Alines%2011-90%20of%2099
+  const [, from, to] = /lines (\d+)-(\d+) of 100/.exec(clipped[note]!)!
+  expect(clipped.slice(0, note)).toEqual(lines.slice(0, Number(from) - 1))
+  expect(clipped.slice(note + 1)).toEqual(lines.slice(Number(to)))
+  const wide = clipToFile('x'.repeat(100), '/r/o.txt', 60)
+  expect(wide).toContain('lines 1-1 of 1 are left out')
+  expect(wide.startsWith(`${'x'.repeat(30)}\n`)).toBe(true)
+})
+
+test('bashWriteTargets: a mkdir may stand before the cd it makes the folder for', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, targets] of [
+    ['mkdir -p "$TMPDIR/h" && cd "$TMPDIR/h" && printf \'import Foundation\\n\' > a.swift && swift a.swift; echo "exit $?"', ['/tmp/T/h', '/tmp/T/h/a.swift']],
+    [`mkdir -p ${SCRATCH}/h && cd ${SCRATCH}/h && printf 'x\\n' > a.swift && swift a.swift; echo "exit $?"`, [`${SCRATCH}/h`, `${SCRATCH}/h/a.swift`]],
+    [`mkdir -p ${SCRATCH}/p && cd ${SCRATCH}/p && cat > a.swift <<'EOF'\nlet c = JSContext()!\nEOF\nxcrun swiftc a.swift -o a && ./a; ls '/project/a b'; grep -n -i websocket /project/docs/PLUGINS.md`, [`${SCRATCH}/p`, `${SCRATCH}/p/a.swift`]],
+    ['cd src && mkdir gen && cd gen && touch a.ts', ['/project/src/gen', '/project/src/gen/a.ts']],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [...targets], unreadable: false }])
+  // What the mkdir itself makes is a write like any other, and so is one its own words hide.
+  expect(read('mkdir -p lib && cd lib && touch a').targets).toEqual(['/project/lib', '/project/lib/a'])
+  expect(read('mkdir -p "$X" && cd /tmp/T && touch a').unreadable).toBe(true)
+})
+
+test('bashWriteTargets: a relative write that also runs where the cd failed is read there too, and said to stray', () => {
+  // Two of the eight: `cat > p.swift` is on a line of its own, so a failed mkdir or cd leaves it in the project.
+  for (const folder of ['"$TMPDIR/probe"', `${SCRATCH}/probe`]) {
+    const command = `mkdir -p ${folder} && cd ${folder} && ffmpeg -y late.ts && ffprobe late.ts | head -14\ncat > p.swift <<'EOF'\nimport Cocoa\nEOF\nxcrun swiftc -o p p.swift && ./p`
+    const read = bashWriteTargets(command, '/project', '/tmp/T')
+    expect(read.unreadable).toBe(false)
+    expect(read.targets).toContain('/project/p.swift')
+    expect(read.strays).toEqual(['/project/p.swift'])
+  }
+  // A failed mkdir skips the cd as a failed cd does.
+  expect(bashWriteTargets('mkdir -p /tmp/T/a && cd /tmp/T/a; touch b', '/project', '/tmp/T').targets).toEqual(['/tmp/T/a', '/project/b', '/tmp/T/a/b'])
+  // Joined by `&&` it runs in the new folder alone.
+  expect(bashWriteTargets('mkdir -p /tmp/T/a && cd /tmp/T/a && touch b', '/project', '/tmp/T').strays).toBeUndefined()
+})
+
+test('bashWriteTargets: a cd is followed past nothing but a mkdir or a literal name', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    // One of the eight: the cd comes after another command, and `mkdir -p wl` runs where it failed.
+    `mkdir -p ${SCRATCH}/m && cat > ${SCRATCH}/m/t.c <<'EOF'\nint main;\nEOF\ncd ${SCRATCH}/m && D="/project/a b/deps" && clang -I"$D/include" t.c -o t | head -5; mkdir -p wl && ./t ${SCRATCH}/m/wl | head`,
+    // In a pipeline or the background the cd, or the mkdir before it, is not this shell's.
+    'mkdir -p /tmp/T/a | cd /tmp/T/a && touch b', 'mkdir -p /tmp/T/a & cd /tmp/T/a && touch b',
+    '(mkdir -p /tmp/T/a && cd /tmp/T/a) && touch b', 'mkdir -p $(cd /tmp && pwd) && cd /tmp/T && touch b', 'CDPATH=/project mkdir -p /tmp/T/a && cd /tmp/T/a && touch b',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+test('bashWriteTargets: a name its own line gave a literal path is that path', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, targets] of [
+    [`cd "/project"; O=${SCRATCH}/rv; mkdir -p $O; git -C app diff HEAD -- iina ':!iina/*.lproj' > $O/src.diff; git -C deps diff HEAD > $O/deps.diff; wc $O/*; grep -n skip .swarm/r/checks/a.log | head`,
+      [`${SCRATCH}/rv`, `${SCRATCH}/rv/src.diff`, `${SCRATCH}/rv/deps.diff`]],
+    [`cd "/project/app" && python3 - <<'EOF'\np = "a.js"\ns = open(p).read().replace(".filter((a) => a)", "")\nEOF\nnode test/a.js 2>&1 | grep '^  [0-9]\\.'; old=${SCRATCH}/old; rm -rf "$old"; mkdir -p "$old/app" "$old/deps"; git -C "/project/app" archive HEAD -o "$old/app.tar"; tar -xf "$old/app.tar" -C "$old/app"; echo "--- OLD"; TOOLING_ROOT="$old/app" node test/a.js 2>&1 | grep PASS; ls /tmp | grep -c x`,
+      [`${SCRATCH}/old`, `${SCRATCH}/old/app`, `${SCRATCH}/old/deps`]],
+    ['O=/tmp/T/a && P=/tmp/T/b && cp x "$O" && cp x ${P}/', ['/tmp/T/a', '/tmp/T/a/x', '/tmp/T/b/', '/tmp/T/b/x']],
+    ['O=/tmp/T/a; mkdir -p $O && cd $O && touch b', ['/tmp/T/a', '/tmp/T/a/b']],
+    // Spelled like any other path: one in the project is refused by its claim, not by its spelling.
+    ['f=/project/src/a; echo x > $f', ['/project/src/a']],
+  ] as const) expect([command, read(command).targets, read(command).unreadable]).toEqual([command, [...targets], false])
+})
+
+test('bashWriteTargets: a literal name that may not hold, or not here, stays unread', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    // Not surely run, or run in another shell.
+    'true && O=/tmp/T; echo x > $O/a', 'false || O=/tmp/T; echo x > $O/a', 'O=/tmp/T & echo x > $O/a', 'O=/tmp/T | cat; echo x > $O/a', 'sleep 1 & O=/tmp/T; echo x > $O/a',
+    '(ls; O=/tmp/T; ls); echo x > $O/a', 'if false; then ls; O=/tmp/T; fi; echo x > $O/a', 'for i in; do ls; O=/tmp/T; done; echo x > $O/a', 'repeat 0 { ls; O=/tmp/T; }; echo x > $O/a',
+    'time (ls; O=/tmp/T; ls); echo x > $O/a', 'f() { ls; O=/tmp/T; }; echo x > $O/a', 'case a in b) ls; O=/tmp/T;; esac; echo x > $O/a', 'O=/tmp/T ls; echo x > $O/a',
+    // Another value, set before (read-only) or after it.
+    'readonly O=/project; O=/tmp/T; echo x > $O/a', 'O=/tmp/T; O=/project; echo x > $O/a', 'O=/tmp/T; read O < f; echo x > $O/a', 'O=/tmp/T; ((O++)); echo x > $O/a',
+    'O=/tmp/T; : <<E; echo x > $O/a\n$((O=5))\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n$((O++))\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n$[O=5]\nE',
+    'O=/tmp/T; : <<E; echo x > $O/a\n${O::=x}\nE', 'O=$TMPDIR/b; : <<E; echo x > $O/a\n$((O++))\nE',
+    'O=/tmp/T; : <<E; echo x > $O/a\n${a[O=5]}\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n${x:O=5}\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n${x:${y}O=5}\nE',
+    'O=/tmp/T; eval "O=/project"; echo x > $O/a',
+    // The command itself: the guards that read the line without its value would miss what it runs.
+    'T=/usr/bin/git; env $T commit -am x', 'T=/bin/rm; find . -exec $T src/a \\;', 'T=/bin/rm; echo a | xargs $T',
+    'T=/usr/bin/git; $T commit -am x', 'T=/bin/rm; $T src/a', 'T=/tmp/T/x.sh; bash -c "$T"',
+    // A later line, a nested script, a name the shell keeps, and a value no reader spells.
+    'O=/tmp/T\necho x > $O/a', 'O=/tmp/T; bash -c \'echo x > $O/a\'', 'HOME=/tmp/T; echo x > $HOME/a', 'path=/tmp/T; echo x > $path/a',
+    'O=/tmp/T/../../project; echo x > $O/a', 'O=/tmp/$X; echo x > $O/a', 'O="/tmp/T a"; echo x > $O/a', 'O=tmp; echo x > $O/a', 'O=/tmp/T; echo x > $O:h',
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
 })
 

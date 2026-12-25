@@ -23,6 +23,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
     - `text.ts`: fencing/quoting, `@mentions`, post kinds, verdicts, and clipping.
     - `board-tool.ts`: the board tool's field tables (which action takes which field, including `grant` `paths`/`re`, `post` `needs`, `milestone` `name`/`options`, and `handover` `dead_ends`/`name`) and its argument builders.
     - `runs.ts`: board commands, git and run-folder reads through `$`; the event log writer.
+    - `diet.ts`: what a command's output puts into a member's context (past a page the middle goes to a file in the run folder), and the Reads refused because a smaller file holds what is needed.
     - `handback.ts`: hand-back types, framing, and the closing-words file writer.
     - `view.tsx`: pane pieces drawn from props (including the `handover` record link, never reading `handovers/`, and `MilestoneLine`) and the band shortcut; holds no atom.
     - `models.ts`: agent types, `LATEST` model table, effort sizing, and advisor restrictions.

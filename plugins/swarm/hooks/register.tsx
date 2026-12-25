@@ -14,7 +14,8 @@ import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, secti
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt, workerPrompt } from './lease'
-import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, uncoveredFault, type BoardInput } from './board-tool'
+import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
+import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
@@ -634,7 +635,7 @@ function spendNotes(agentId: string): string[] {
   const member = memberOfAgent(agentId)
   if (held >= CONTEXT_EARLY && !postTold.has(agentId) && SPECIALISTS.includes(member?.[1].profile ?? '')) {
     postTold.add(agentId)
-    notes.push('Swarm: post each finding to the board as soon as its evidence stands, and each branch you have ruled out, with the board\'s post action; do not hold them for one final report. What is on the board survives a pause and the context ceiling. Close with ready when your piece is done.')
+    notes.push('Swarm: post each finding to the board as soon as its evidence stands, and each branch you have ruled out, with the board\'s post action; do not hold them for one final report. What is on the board survives a pause and the context ceiling. Put the detail behind them (files and lines read, what is left to check) in the board\'s note action: it goes to a file your successor is given, and into nobody\'s context. Close with ready when your piece is done.')
   }
   const policy = ownedRoster ? currentPolicy(ownedRoster.dir) : undefined
   const kind = member?.[1].profile || member?.[1].role || 'worker'
@@ -2192,7 +2193,7 @@ async function invoke($: EngineInterface): Promise<void> {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks', 'goals'] },
+          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'note', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks', 'goals'] },
           member: { type: 'string', description: 'show: member filter.' },
           seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
           text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
@@ -2212,11 +2213,12 @@ async function invoke($: EngineInterface): Promise<void> {
           unguarded: { type: 'array', items: { type: 'string' } },
           handback: { type: 'boolean' },
           brief: { type: 'string', description: 'post: member(s) it briefs: a,b' },
-          title: { type: 'string', description: 'init: run title.' },
+          slice: { type: 'array', items: { type: 'string' }, description: 'post: DOC:KEY,KEY' },
+          title: { type: 'string', description: 'init: title' },
           name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
           newName: { type: 'string', description: 'replace: successor name.' },
-          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace/confirm/goals: key=value opts.' },
-          out: { type: 'string', description: 'export: output path (default: summary.md).' },
+          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace/confirm/goals: key=value' },
+          out: { type: 'string', description: 'export: path (default summary.md).' },
           paths: { type: 'string', description: 'grant: paths' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
           dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
@@ -2362,7 +2364,7 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
 }
 
 // The board actions open to every member, and each role's own reports: a verdict is a verifier's, readiness a worker's.
-const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post', 'handover', 'diff']
+const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post', 'handover', 'diff', 'note']
 type ReportingRole = 'verifier' | 'worker'
 // Typed wide: matched against the action a member's tool call named, a string nothing has checked yet.
 const ROLE_REPORTS: Readonly<Record<ReportingRole, readonly string[]>> = { verifier: ['verdict'], worker: ['ready', 'revise'] }
@@ -2523,7 +2525,7 @@ interface Writer {
   readonly root: string
 }
 /** One file a member writes: RAW as the call names it, VIA_BASH for a target read off a Bash command, IS_TREE for a whole folder, IS_NAME for a name that is removed. */
-interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean }
+interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean; readonly isStray?: boolean }
 /** The session's folder as given and resolved, and the target resolved. */
 interface Place { readonly normCwd: string; readonly realCwd: string; readonly realTarget: string }
 /** A target inside the repository: REL from the checkout (from the repository's root when IS_OUTSIDE the project, which lies at IN_PROJECT). */
@@ -2702,7 +2704,9 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
   const readOnly = isCache ? undefined : readOnlyAs(member)
   if (readOnly) return `@${name} is read-only (${readOnly}), so it cannot edit files in the repository.`
   if (foreign) return foreign
-  const askHint = viaBash ? ` Ask for the file with \`BOARD post ${name} --ask --needs=${rel}\`.` : ''
+  // No file the member means: asking for it would only widen its claim over a file that was meant for another folder.
+  const strayHint = ' The command also runs where the `cd` before it failed, and then writes here: name the file by its full path, or join it to the `cd` with `&&`.'
+  const askHint = target.isStray ? strayHint : viaBash ? ` Ask for the file with \`BOARD post ${name} --ask --needs=${rel}\`.` : ''
   const taken = isOutside ? undefined : claimedBy(who, rel, Boolean(target.isTree))
   if (taken) return `Path "${rel}" is claimed by @${taken.owner} (paths=${taken.claimed}), so @${name} cannot edit it.${askHint}`
   const ownPaths = parsePaths(member.paths)
@@ -2738,13 +2742,13 @@ async function resolveWritten($: EngineInterface, abs: string, isName: boolean, 
 const FOLDER_KIND = 'dir'
 /** What the roster refuses of the targets a Bash command WRITES, or nothing. */
 async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<{ deny?: string }> {
-  const { targets, trees = [], folders = [], names = [] } = writes
+  const { targets, trees = [], folders = [], names = [], strays = [] } = writes
   for (const raw of targets) {
     // A copy's destination that is a folder is not written itself: the file that lands in it is a target of its own.
     // A missing one, a file, or an answer that fails is checked as written.
     const kind = folders.includes(raw) ? (await $.fs.stat(raw).catch(() => undefined))?.kind : undefined
     if (kind === FOLDER_KIND) continue
-    const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw) })
+    const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw), isStray: strays.includes(raw) })
     if (checked.deny) return checked
   }
   return {}
@@ -2835,7 +2839,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   // Every reason at once: seen live, a command refused for its variable path would have been refused again for its
   // inline program once retyped, and each refusal is a whole step at the run's largest context.
   const reasons = [
-    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it or, before `&&`, to `$(mktemp -d)`), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
+    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it, to a literal absolute path or, before `&&`, to `$(mktemp -d)`), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
     // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
     ...when(runsCommit(command), 'the coordinator does not commit while a run is open: a shared candidate lands through `verify.py commit`.'),
     ...when(runsInlineProgram(command), 'the coordinator does not run an interpreter\'s inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command.'),
@@ -6518,7 +6522,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   // https://regex101.com/?flavor=javascript&regex=%5E%40&flags=gm&testString=%40parser%0Aparser%0Aa%40b
   if (typeof e.name === 'string' && e.name.trim().replace(/^@/, '') === name) e = { ...e, name: undefined }
   const { action } = e
-  const setup = (['title', 'name', 'newName', 'options', 'out', 'brief'] as const).filter(field => e[field] !== undefined)
+  const setup = (['title', 'name', 'newName', 'options', 'out', 'brief', 'slice'] as const).filter(field => e[field] !== undefined)
   if (setup.length > 0) return { deny: `${setup.join(', ')} ${setup.length === 1 ? 'belongs' : 'belong'} to the coordinator's actions: a member acts as itself, on its own posts.` }
   const shown = showArgs(e)
   if ('deny' in shown) return shown
@@ -6541,6 +6545,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   if (writesPost && (closed || !text || text.length > TEXT_LIMIT)) {
     return { deny: 'Use a nonempty report of at most 12,000 characters on an open run.' }
   }
+  if (action === 'note' && (closed || !text || text.length > TEXT_LIMIT)) return { deny: 'note takes a nonempty text of at most 12,000 characters, on an open run.' }
   if (action === 'verdict' && (closed || text.length > TEXT_LIMIT)) return { deny: `A verdict's note is at most ${TEXT_LIMIT.toLocaleString('en-US')} characters, on an open run.` }
   const args = action === 'show' ? shown : action === 'status' ? [action] : [action, name, ...asked]
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
@@ -6578,6 +6583,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   const STDIN_OF: Readonly<Record<string, () => string>> = {
     verdict: () => JSON.stringify({ ...Object.fromEntries(VERDICT_FIELDS.filter(field => e[field] !== undefined).map(field => [field, e[field]])), ...(text && { note: text }) }),
     post: () => text,
+    note: () => text,
     ready: () => text,
     handover: () => JSON.stringify(deadEnds ?? {}),
   }
@@ -6712,6 +6718,9 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   if (action === 'grant' && (!e.paths?.trim() || /[\n\r\0\\]/.test(e.paths))) {
     return { deny: 'grant takes paths as a nonempty comma-separated list of relative paths.' }
   }
+  const slices = action === 'post' ? sliceArgs(e.slice) : []
+  if ('deny' in slices) return slices
+  if (slices.length && !briefed) return { deny: 'slice goes with brief: it says what the briefed member reads.' }
   const grantAsked = action === 'grant' ? questionArgs(e) : []
   if ('deny' in grantAsked) return grantAsked
   const deadEnds = action === 'handover' && e.dead_ends !== undefined ? deadEndsOf(e.dead_ends) : undefined
@@ -6727,7 +6736,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'milestone': return isMilestoneNext ? [action, '--next'] : [action, name, ...when(needsRaise, '--raise'), ...options]
       case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked]
       // The charter comes before its reader: a brief for the coordinator is the leader's, whoever holds the role yet.
-      case 'post': return [action, isLeader || (e.agentId === undefined && briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`)]
+      case 'post': return [action, isLeader || (e.agentId === undefined && briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`), ...slices]
       case 'read': return [action, 'coordinator', `--max-bytes=${page}`, '--attention', ...options]
       case 'show': return shown
       case 'confirm': return [action, ...when(name, name), String(e.seq), ...options]
@@ -7099,6 +7108,8 @@ export const register: Register = on => {
         return READ_UNCHECKED
       })
       if (ceiling) return { deny: ceiling }
+      const whole = memberId !== undefined && e.tool === 'Read' && ownedRoster ? wholeOutputRead(e, ownedRoster.dir) ?? await slicedRead($, e, memberOfAgent(memberId)?.[1].sliced) : undefined
+      if (whole) return { deny: whole }
       const lookup = actsAsCoordinator(e)
         ? await coordinatorRead($, e.tool, String((e as { file_path?: unknown; path?: unknown }).file_path ?? (e as { path?: unknown }).path ?? ''))
         : {}
@@ -7397,6 +7408,9 @@ export const register: Register = on => {
       // After the board commands took effect: a new run's bind leaves nothing of the old one's owed, and a resume or
       // replace drops the pause notices it settled.
       if (memberId === undefined && e.tool === 'SendMessage' && raw.deny === undefined) forgetWrites(String(e.to))
+      // A command that holds a board call prints the board's own pages, which are sized already.
+      const printer = memberId !== undefined && e.tool === 'Bash' && !calls.length && ownedRoster?.closed === false ? memberOfAgent(memberId)?.[0] : undefined
+      if (printer && ownedRoster) result = await clippedForMember($, result, ownedRoster.dir, printer, e.tool_use_id)
       if (!actsAsCoordinator(e)) return result
       if (e.agentId !== undefined && e.tool === 'Bash') result = clippedOutput(result)
       return coordinatorNotes($, calls, isWakeRelay(e), raw, result)
