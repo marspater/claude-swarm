@@ -375,7 +375,7 @@ def account(d, args):
             member.update(stop)
             result["member_paused"] = name
     # One that only ran and read for too long is asked where it stands, then held for the coordinator.
-    if worked is not None and not worked.get("paused") and not state.get("paused"):
+    if worked is not None and not worked.get("killed") and not worked.get("paused") and not state.get("paused"):
         if edited:
             showed(state, worked)
         stage, quiet_steps = stalled(state, worked)

@@ -2559,7 +2559,11 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "w", "--no-ask", "the lexer is the slow part")
         said = [step().get("member_asked") for _ in range(20)]
         assert said == [None] * 19 + [20], said  # from the post, not from the resume
+        run(d, "member", "w", "killed=1")
+        assert not any({"member_asked", "member_paused"} & set(step()) for _ in range(20))  # retired, its agent still running
         run(d, "limit", "stall_steps=off")
+        enroll(d, "x id=agent-x paths=lib")
+        key = hashlib.sha256(b"swarm-agent:agent-x").hexdigest()
         assert not any({"member_asked", "member_paused"} & set(step()) for _ in range(45))
         found = json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["loop_guards"]
         assert (found["nothing-shown ask"], found["nothing-shown held"], found["idle-turns"]) == (2, 1, 0), found
