@@ -844,6 +844,9 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
     return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
   }
+  // Read before the host is asked: a background start's tool call can end first, and its entry goes with it.
+  const hasIsolation = spawnIsolations.has(e.tool_use_id)
+  const isIsolated = spawnIsolations.get(e.tool_use_id) === 'worktree'
   const epoch = sessionEpoch
   let requestedUnder = generation
   const named = parseDescribedName(e.description)
@@ -935,6 +938,14 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       return { deny: 'This project has an open Swarm run. Register the member with the board\'s member command, then start it with a description that begins "@<its name>: ".' }
     }
     return { deny: NO_RUN_AGENT }
+  }
+  const unseen = e.resume || !named ? undefined : unseenStarts.get(named)
+  if (named && unseen) {
+    const agents = await $.agent.list().catch(() => undefined)
+    if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
+    const { ids } = startedWorker({ model: '' }, agents, unseen, { name: named, type: WORKER_TYPE, plugin: $.plugin.name, model: '' })
+    await Promise.all(ids.map(id => retireLateSpawn($, id)))
+    unseenStarts.delete(named)
   }
   const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
   if (!e.resume && requestedUnder !== generation) {
@@ -1051,9 +1062,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       }
     }
     if (isUnrecorded && named && again.agentId) {
-      const hasIsolation = spawnIsolations.has(e.tool_use_id)
       const iso = resumed?.isolated === '1' || isolatedAgents.has(again.agentId) || (e.resume && isolatedAgents.has(e.resume.agentId)) ||
-        (hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree')
+        isIsolated
         ? '1'
         : resumed?.isolated === '0' || sharedAgents.has(again.agentId) || (e.resume && sharedAgents.has(e.resume.agentId)) ||
           hasIsolation
@@ -1239,8 +1249,6 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
         await stopHeld(started.agentId)
         return { model: started.model }
       }
-      const hasIsolation = spawnIsolations.has(e.tool_use_id)
-      const isIsolated = hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree'
       const address = started.teammateId ?? started.agentId
       const startedArgs = ['started', named, address, member.id ?? '']
       if (hasIsolation) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
@@ -1272,8 +1280,13 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
 const WORKER_TYPE = 'swarm:worker'
+// The hooks' own starts whose agent no list showed, by member name, with the agents listed before each: one may be at
+// work outside the roster, so the next start of that name stops it first.
+const unseenStarts = new Map<string, ReadonlySet<string>>()
 // The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
 const PIECE_CHARS = 60
+// How long a start of the hooks' own waits before it asks again for a list of agents that failed.
+const RELIST_MS = 1000
 /**
  * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
@@ -1285,10 +1298,15 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   const { prompt, description, subagentType, parentAgentId } = start
   const launched = await $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
   if (launched.deny !== undefined) return launched
-  // The agent is at work by now: a list that fails must not lose the id it answered with.
-  const listed = await $.agent.list().catch(() => [])
-  const { ids, model, isRight } = startedWorker(launched, listed, before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
+  // The agent is at work by now. A list that fails is asked once more, since an answer with no id leaves nothing else to
+  // know the agent by; one that fails again must not lose the id the host did answer with.
+  const listed = await $.agent.list().catch(async () => {
+    await $.clock.sleep(RELIST_MS)
+    return $.agent.list().catch(() => undefined)
+  })
+  const { ids, model, isRight } = startedWorker(launched, listed ?? [], before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
+  if (!ids.length) unseenStarts.set(name, before)
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
@@ -2041,6 +2059,7 @@ function resetMonitoring(): void {
   specialistWakes = []
   startupReads.clear()
   ownStarts.clear()
+  unseenStarts.clear()
   mentionHolds.clear()
   relayRun = relayHinted = relayPrompted = ''
   roleWake = roleTaken = undefined
