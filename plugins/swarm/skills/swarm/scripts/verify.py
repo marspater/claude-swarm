@@ -4725,12 +4725,13 @@ def hidden_edits(root):
 def run_flips(run, project, folder):
     """The tracked files of the held repository FOLDER whose executable bit differs from Git's otherwise than `init`
     recorded (`mode_drift_in`), where core.filemode is false and Git status shows no such change: {path: the mode Git
-    records}. None of a run begun before that record was kept, or on a volume that keeps no bit."""
+    records}. Every differing bit of a run begun before that record was kept, as where `init` could not read them:
+    with no baseline none can be told from the run's own. None on a volume that keeps no bit."""
     now = mode_drift(project / folder)
-    recorded = load_state(run).get("mode_drift_in")
-    if not now or not isinstance(recorded, dict):
+    if not now:
         return {}
-    before = recorded.get(folder, {})
+    recorded = load_state(run).get("mode_drift_in")
+    before = recorded.get(folder, {}) if isinstance(recorded, dict) else "unknown"
     flips = {path: mode for path, mode in now.items() if not isinstance(before, dict) or before.get(path) != mode}
     return flips if flips and keeps_modes(project / folder) else {}
 
@@ -5040,6 +5041,13 @@ def note_landing(run, candidate, revision, within=None, base=""):
     return True
 
 
+def recover_command(run, project, candidate):
+    """The `recover-index` command for CANDIDATE, as a line to print: its id is the one the run's own record holds,
+    never the word the caller typed."""
+    return shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project), "recover-index",
+                       str(candidate["candidate"])])
+
+
 def commit_home(project, candidate, within):
     """(what `repository` returns, what the fingerprint leaves out of it) for the commit of CANDIDATE: the project's
     own repository, or the one named WITHIN among those a project that is none itself holds."""
@@ -5200,16 +5208,12 @@ def commit(run, project, identifier, message, within=None):
             except ValueError as error:
                 if not recovery.is_file():
                     raise
-                command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
-                                      "recover-index", identifier])
-                raise ValueError(f"{error}\nRecover the index with: {command}") from error
+                raise ValueError(f"{error}\nRecover the index with: {recover_command(run, project, candidate)}") from error
             try:
                 landed = note_landing(run, candidate, revision, within, parent)
             except (OSError, ValueError) as error:  # only a held repository's commit raises here
-                command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
-                                      "recover-index", identifier])
                 raise ValueError(f"commit {revision} landed in {shown(within)}, but the run could not record it ({error}). "
-                                 f"Record it with: {command}") from error
+                                 f"Record it with: {recover_command(run, project, candidate)}") from error
             if within is not None:
                 recovery.unlink(missing_ok=True)
         print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)

@@ -2220,9 +2220,14 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
   // A claim the engine granted as one file (`files`, `file_claims` in roster.py) covers that file alone: made a folder,
   // it would cover everything under its name, past the grant's own checks.
   const singleFiles = parsePaths(member.files)
-  const isOwn = !isOutside && ownPaths.some(p => pathCovers(p, rel) && (!singleFiles.includes(p) || pathCovers(rel, p)))
+  // A command that takes a whole folder (`rm -r`) reaches what lies under the name too: never by such a claim.
+  const isOwn = !isOutside && ownPaths.some(p => pathCovers(p, rel) && (!singleFiles.includes(p) || (pathCovers(rel, p) && !target.isTree)))
   const under = isOutside ? undefined : singleFiles.find(p => ownPaths.includes(p) && pathCovers(p, rel))
-  if (!isCache && !isOwn && under) return `"${under}" was granted to @${name} as one file, so it may not edit "${rel}" under it.${askHint}`
+  if (!isCache && !isOwn && under) {
+    return pathCovers(rel, under)
+      ? `"${under}" was granted to @${name} as one file, so no command that takes a whole folder may name it: remove or copy the file alone.`
+      : `"${under}" was granted to @${name} as one file, so it may not edit "${rel}" under it.${askHint}`
+  }
   if (!isCache && ownPaths.length && !isOwn) return `@${name} may only edit its claimed paths (${ownPaths.join(', ')}), not "${rel}".${askHint}`
   return undefined
 }

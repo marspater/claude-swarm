@@ -2022,6 +2022,10 @@ test('member write guard: a claim the engine granted as one file covers nothing 
   expect(await bash('echo x > src/new')).toBeUndefined()
   expect(await bash('echo x > src/mine/deep.ts')).toBeUndefined()
   expect(await bash('mkdir src/new && echo x > src/new/deep.ts')).toContain('"src/new" was granted to @p as one file')
+  // Seen in review 2026-12-25: made a folder, the name still let `rm -rf` take everything under it.
+  expect(await bash('rm -rf src/new')).toContain('no command that takes a whole folder may name it')
+  expect(await bash('rm src/new')).toBeUndefined()
+  expect(await bash('rm -rf src/mine')).toBeUndefined()
 })
 
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {

@@ -7368,6 +7368,14 @@ class HeldRepositories(Folders):
         refused = attempt(*gate, "accept", cand)
         assert refused.returncode != 0, refused
         assert "deps holds a change no commit would take: the executable bit of file.txt" in refused.stderr, refused
+        # A run begun before `init` kept that record has no baseline: the bit is refused all the same.
+        members = Path(gate[2]) / "members.json"
+        state = json.loads(members.read_text())
+        del state["mode_drift_in"]
+        members.write_text(json.dumps(state))
+        resumed = attempt(*gate, "accept", cand)
+        assert resumed.returncode != 0, resumed
+        assert "the executable bit of file.txt" in resumed.stderr, resumed
         gits["deps"]("add", "--chmod=+x", "--", "file.txt")
         accepted = run(*gate, "accept", cand)
         assert accepted.count("Commit with:") == 2, accepted
