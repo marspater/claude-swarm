@@ -2949,7 +2949,9 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
       members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', ...parser, last_read_seq: 1 } },
     }),
   })
-  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve() }
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve(),
+    // What the host adds to its totals while a step runs.
+    billing: (): void => undefined }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
   // Whether each advisor charge was marked as no step.
@@ -2968,6 +2970,7 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
   })
   idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
+    now.billing()
     await now.answering
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: Array.from({ length: now.beside }, () => ({ id: 'r', name: 'Read', input: { file_path: '/project/a.ts' } })), stopReason: now.stop,
       serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, ...(!now.isOpen && { endedAt: 1000 }) }] : [], usage: spent(now.model, 4, now.read) } as never
@@ -3054,56 +3057,89 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
 })
 
-test('an advisor on the member\'s own model is charged what the member\'s steps leave of the host\'s total, once these hooks saw them all', async ($, on) => {
-  const total = spent('claude-opus-5-6', 4)
-  const { now, advisorLines, details, clock, step } = consulting($, on, [total], {})
+/** Starts @parser through the plugin's own hook, so its steps are known whole from the first. */
+const startParser = ($: Engine, on: On) => {
   on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
-  await settle(clock, $)
-  expect((await $.agent.spawn({
-    tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
-  })).deny).toBeUndefined()
-  await step(0)
-  now.consulted = true
-  total.input_tokens = 708
-  await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1 }])
-  const charges = () => details.filter(one => one.startsWith('advisor:'))
-  expect(charges()).toEqual(['advisor:700,0,0,0'])
-  // the member's next step is its own, and is not charged as the advisor's
-  now.consulted = false
-  total.input_tokens = 712
-  await step(2)
-  expect(charges()).toEqual(['advisor:700,0,0,0'])
-})
-
-test('a step the host has counted and these hooks have not is never charged as the advisor\'s, however late the charge runs', async ($, on) => {
-  const total = spent('claude-opus-5-6', 4)
-  const { now, details, clock, step } = consulting($, on, [total], {})
-  on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
-  await settle(clock, $)
-  await $.agent.spawn({
+  return () => $.agent.spawn({
     tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
     provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
   })
+}
+const advisorCharges = (details: readonly string[]) => details.filter(one => one.startsWith('advisor:'))
+
+test('an advisor on the member\'s own model is charged what the member\'s steps leave of the host\'s total, once these hooks saw them all', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, advisorLines, details, clock, step } = consulting($, on, [total], {})
+  const start = startParser($, on)
+  await settle(clock, $)
+  expect((await start()).deny).toBeUndefined()
+  now.billing = () => { total.input_tokens += 4 }
+  await step(0)
+  now.consulted = true
+  now.billing = () => { total.input_tokens += 704 }
+  await step(1)
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1 }])
+  expect(advisorCharges(details)).toEqual(['advisor:700,0,0,0'])
+  // the member's next step is its own, and is not charged as the advisor's
+  now.consulted = false
+  now.billing = () => { total.input_tokens += 4 }
+  await step(2)
+  expect(advisorCharges(details)).toEqual(['advisor:700,0,0,0'])
+})
+
+// Seen live (2026-12-24): one Opus advisor call of an Opus verifier read 262,627 tokens and was charged 589,574. The
+// rest was auto mode's checks of its tool calls, which the host counts for the agent on the same model id.
+test('what the host bills a member between its steps is never charged as its advisor\'s', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, details, clock, step } = consulting($, on, [total], {})
+  const start = startParser($, on)
+  await settle(clock, $)
+  await start()
+  now.billing = () => { total.input_tokens += 4 }
+  await step(0)
+  // The checks of that step's calls, before the member ever consulted.
+  total.cache_read_input_tokens += 2_354_087
+  now.consulted = true
+  now.billing = () => { total.input_tokens += 262_631 }
+  await step(1)
+  expect(advisorCharges(details)).toEqual(['advisor:262627,0,0,0'])
+  // Those of the calls beside the consult, and of the last step before the turn ends.
+  total.cache_read_input_tokens += 529_172
+  now.consulted = false
+  now.billing = () => { total.input_tokens += 4 }
+  await step(2)
+  total.cache_read_input_tokens += 264_586
+  await $.turn.complete({ turnId: 'member-turn', agentId: 'a1', answer: '', durationMs: 1, isAborted: false, reason: 'answer', usage: spent('claude-opus-5-6', 12) } as never)
+  await clock.advance(1)
+  expect(advisorCharges(details)).toEqual(['advisor:262627,0,0,0'])
+})
+
+test('a step the host has counted and these hooks have not is never charged as the advisor\'s, however late the charge runs', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, details, clock, step } = consulting($, on, [total], {})
+  const start = startParser($, on)
+  await settle(clock, $)
+  await start()
+  now.billing = () => { total.input_tokens += 4 }
   await step(0)
   // The first call's charge is held, so the second's waits in the queue behind it.
   let release = (): void => undefined
   now.charging = new Promise(resolve => { release = resolve })
   now.consulted = true
-  total.input_tokens = 708
+  now.billing = () => { total.input_tokens += 704 }
   await step(1)
-  total.input_tokens = 1412
   await step(2)
   // The next step is in the host's total before it ends here.
   now.consulted = false
   let answer = (): void => undefined
   now.answering = new Promise(resolve => { answer = resolve })
+  now.billing = () => { total.input_tokens += 8000 }
   const third = step(3)
-  total.input_tokens = 9412
+  await clock.advance(1)
+  expect(total.input_tokens).toBe(9412)
   release()
   await clock.advance(1)
-  const charges = details.filter(one => one.startsWith('advisor:'))
+  const charges = advisorCharges(details)
   answer()
   await third
   expect(charges).toEqual(['advisor:700,0,0,0', 'advisor:700,0,0,0'])

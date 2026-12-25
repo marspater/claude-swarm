@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DE
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -4983,6 +4983,30 @@ async function readUsage($: EngineInterface, agentId: string): Promise<UsageRead
   const own = ownSpentOf(agentId)
   return { agent, perModel, ownSpent: own && new Map(own) }
 }
+/** The host's total for each agent as its last step ended, before any tool of that step ran. */
+const stepEnds = new Map<string, Promise<UsageReading>>()
+/**
+ * Adds to an agent's own spending what the host billed it since its last step ended. An advisor answers inside a step, so
+ * none of that is one's: it is auto mode's check of each tool call, or a compaction, on the member's own model. Seen live:
+ * one call of 280k was charged 590k, 2.9M cached tokens of such checks with it. The budget holds them for no member.
+ * A total that could not be read leaves the sum short for good, as a step with no usage does.
+ */
+async function noteBetween($: EngineInterface, agentId: string): Promise<void> {
+  const ended = stepEnds.get(agentId)
+  if (!ended || !ownSpentOf(agentId)) return
+  stepEnds.delete(agentId)  // taken before the first await: two callers would each add the same growth
+  const [{ perModel: before }, now] = await Promise.all([ended, readUsage($, agentId)])
+  if (!before || !now.perModel) {
+    stepsMissed.add(agentId)
+    return
+  }
+  const byModel = ownSteps.get(agentId)
+  for (const entry of now.perModel) {
+    const own = byModel?.get(entry.model)
+    if (own) byModel?.set(entry.model, addSpent(own, grownSince(entry, before.find(one => one.model === entry.model))))
+  }
+  stepEnds.set(agentId, Promise.resolve(now))
+}
 function noteOwnModel(agentId: string, model: string): Set<string> {
   const seen = advisorOwnModels.get(agentId) ?? new Set<string>()
   if (model) seen.add(model)
@@ -6405,6 +6429,7 @@ export const register: Register = on => {
     advisorTaken.clear()
     advisorOwnModels.clear()
     ownSteps.clear()
+    stepEnds.clear()
     startsSeen.clear()
     stepsMissed.clear()
     agentModels.clear()
@@ -7583,6 +7608,7 @@ export const register: Register = on => {
         if (owner !== undefined) rememberTurnRun(e.turnId, owner)
       }
     }
+    if (e.agentId !== undefined) await noteBetween($, e.agentId)
     // This step's usage counts the reads made before it, not one it makes while it still streams.
     const readsBefore = readsBy.get(e.agentId ?? '') ?? 0
     let isAnswered = false
@@ -7598,6 +7624,7 @@ export const register: Register = on => {
       if (sEpoch !== sessionEpoch || isEnding) return response
       const spent = response.usage
       if (e.agentId !== undefined) noteOwnStep(e.agentId, spent)
+      if (e.agentId !== undefined && ownSpentOf(e.agentId)) stepEnds.set(e.agentId, readUsage($, e.agentId))
       const now = await $.clock.now()
       if (sEpoch !== sessionEpoch || isEnding) return response
       const consults = (response.serverToolUses ?? []).filter(use => use.name === 'advisor')
@@ -7666,7 +7693,7 @@ export const register: Register = on => {
         const paused = response.stopReason === 'pause_turn' ? 'paused' : undefined
         const open: Consult['open'] = response.toolUses.length ? 'tool' : paused
         const asked = consults.map((use): Consult => ({ ...use, open, stopReason: response.stopReason }))
-        const reading = readUsage($, agentId)
+        const reading = stepEnds.get(agentId) ?? readUsage($, agentId)
         // One at a time: two steps that read the same total would each charge the same tokens.
         advising = advising.then(() => advised($, e.turnId, e.index, agentId, asked, spent?.model ?? '', owner ?? rGen, sEpoch, reading)).catch(() => undefined)
       }
@@ -7714,9 +7741,10 @@ export const register: Register = on => {
         if (e.agentId !== undefined && advisorUsers.has(e.agentId) && sEpoch === sessionEpoch && !isEnding) {
           const agentId = e.agentId
           const ownModel = e.usage?.model ?? [...(advisorOwnModels.get(agentId) ?? [])].at(-1) ?? ''
-          const finalAdvised = advising.then(() =>
-            advised($, e.turnId, 'end', agentId, [], ownModel, at, sEpoch, readUsage($, agentId)),
-          ).catch(() => undefined)
+          const finalAdvised = advising.then(async () => {
+            await noteBetween($, agentId)
+            await advised($, e.turnId, 'end', agentId, [], ownModel, at, sEpoch, readUsage($, agentId))
+          }).catch(() => undefined)
           advising = finalAdvised
           await finalAdvised
           if (sEpoch !== sessionEpoch || isEnding) return next(e)
@@ -7907,6 +7935,7 @@ export const register: Register = on => {
     advisorTaken.clear()
     advisorOwnModels.clear()
     ownSteps.clear()
+    stepEnds.clear()
     startsSeen.clear()
     stepsMissed.clear()
     agentModels.clear()

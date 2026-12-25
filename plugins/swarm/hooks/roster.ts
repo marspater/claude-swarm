@@ -585,8 +585,8 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
  * entry, and charging it as the advisor's would bill its own tokens twice.
  * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
  * With OWN_SPENT, all the member's own steps spent by model, an entry both share is the advisor's less that.
- * shortcut: the host's total also holds the member's compactions and retries on that model, which count as the advisor's
- * here; split them if a member is ever seen to compact.
+ * OWN_SPENT also holds what the host billed the member between its steps (`noteBetween`), such as auto mode's checks of its
+ * tool calls. shortcut: a retry inside the step that consulted still counts as the advisor's; the host tells none apart.
  */
 export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string, ownSpent?: ReadonlyMap<string, Spent>): Spent & { model: string } {
   const total = { ...none(), model: '' }
@@ -620,6 +620,12 @@ export function addSpent(a: Spent | undefined, b: Partial<Spent>): Spent {
   const sum = none()
   for (const kind of KINDS) sum[kind] = (a?.[kind] ?? 0) + positive(b[kind])
   return sum
+}
+/** What a total grew by since BEFORE, by kind. */
+export function grownSince(now: Partial<Spent>, before: Partial<Spent> | undefined): Spent {
+  const rest = none()
+  for (const kind of KINDS) rest[kind] = Math.max(0, positive(now[kind]) - positive(before?.[kind]))
+  return rest
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {
