@@ -14383,6 +14383,18 @@ class MemberReading(unittest.TestCase):
         self.assertEqual(files.split(", ")[0], "./ f05 6")
         self.assertEqual(len(files.split(", ")), MAP_FILES)
 
+    def test_a_claim_that_leaves_the_project_is_not_listed(self):
+        project, outside = os.path.realpath(engine.folder(self)), os.path.realpath(engine.folder(self))
+        subprocess.run(["git", "init", "-q", outside], check=True)
+        write(os.path.join(outside, "own.py"), "1\n2\n")
+        os.symlink(outside, os.path.join(project, "out"))
+        for claim in ("out", "out/own.py", os.path.relpath(outside, project), outside):
+            with self.subTest(claim=claim):
+                self.assertEqual(file_map(project, [claim]), "")
+        # A folder git listed may have become a link since: each file is looked at again before it is opened.
+        with mock.patch.object(slices, "files_under", return_value=["out/own.py"]):
+            self.assertEqual(file_map(project, ["src"]), "")
+
     def test_no_repository_and_a_git_that_hangs_leave_the_brief_without_a_list(self):
         project, d = self._run()
         os.makedirs(os.path.join(project, "src"))
