@@ -4,7 +4,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
@@ -507,7 +507,8 @@ const memberOfAgent = (agentId: string) => {
 /**
  * The refusal for a read-only member whose context passed the ceiling: its work is its report, and every further
  * step would read the whole context again. The board tool and its final report stay open, a verifier's verdict
- * among them; a writer with no `context_cap` is only told (`spendNotes`), since a refused edit would leave its change half made.
+ * among them. A writer is stopped at the run's `context_cap`, else at the same figure while the board hands work over by
+ * itself (`contextStop`); with neither it is only told (`spendNotes`). It may still commit and report (`capAllows`).
  */
 /** The folder a capped member's relative run path is read from: the shared checkout, as memberCall reads it; none for an isolated member. */
 function capCwd(member: Roster[string], agentId: string): string | undefined {
@@ -572,7 +573,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   if (!found) return undefined
   const policy = ownedRoster && !ownedRoster.closed ? currentPolicy(ownedRoster.dir) : undefined
   const kind = found[1].profile || found[1].role || 'worker'
-  const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
+  const stop = contextStop(kind, policy)
   if (stop === undefined) return undefined
   const { adds, isSized } = await readEstimate($, e)
   // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
@@ -633,8 +634,8 @@ function spendNotes(agentId: string): string[] {
   }
   const policy = ownedRoster ? currentPolicy(ownedRoster.dir) : undefined
   const kind = member?.[1].profile || member?.[1].role || 'worker'
-  const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
-  const noteAt = stop !== undefined && policy?.context_cap ? Math.min(CONTEXT_NOTE, Math.floor(CONTEXT_NOTE_SHARE * stop)) : CONTEXT_NOTE
+  const stop = contextStop(kind, policy)
+  const noteAt = stop === undefined ? CONTEXT_NOTE : Math.min(CONTEXT_NOTE, Math.floor(CONTEXT_NOTE_SHARE * stop))
   if (held >= noteAt && !contextTold.has(agentId)) {
     contextTold.set(agentId, 'note')
     const stopTail = stop !== undefined
@@ -2308,7 +2309,7 @@ async function looksLikeMember($: EngineInterface, agentId: string): Promise<boo
  */
 async function coordinatorBash($: EngineInterface, command: string, checkout: string, isInit = false): Promise<string | undefined> {
   let tmpDir: string | undefined = ''
-  if (command.includes(TMPDIR_NAME)) {
+  if (usesTmpDir(command)) {
     try {
       tmpDir = await $.env.get('TMPDIR')
     } catch {
@@ -2327,7 +2328,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   // Every reason at once: seen live, a command refused for its variable path would have been refused again for its
   // inline program once retyped, and each refusal is a whole step at the run's largest context.
   const reasons = [
-    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
+    ...when(writes.unreadable && !isBoardInit, 'the coordinator\'s Bash command writes a file the guard cannot name: a path with a variable other than `$TMPDIR` (or a name first set, on the same line, to a path under it or, before `&&`, to `$(mktemp -d)`), a glob, `~` or a substitution, one relative to a folder it cannot follow, a file the shell reads (`source x`), or a git command that takes the whole work tree.'),
     // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
     ...when(runsCommit(command), 'the coordinator does not commit while a run is open: a shared candidate lands through `verify.py commit`.'),
     ...when(runsInlineProgram(command), 'the coordinator does not run an interpreter\'s inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command.'),
@@ -2398,7 +2399,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       const shellCwd = isIsolated ? await isolatedShellCwd($, cwd, member.id ?? call.agentId) : cwd
       // `$TMPDIR` is resolved like any path: a link under it may lead into the checkout. Bash children inherit this TMPDIR.
       let tmpDir: string | undefined = ''
-      if (command.includes(TMPDIR_NAME)) {
+      if (usesTmpDir(command)) {
         try {
           tmpDir = await $.env.get('TMPDIR')
         } catch {

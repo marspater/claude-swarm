@@ -675,7 +675,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
-    context_stop?: { kind: string; cap: number | null; stop: number | null }[]
+    context_stop?: { kind: string; policy: Partial<Policy>; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
     available?: {
       name: string
@@ -787,7 +787,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const trailed = PEEKED.exec(`a post\n${forged}\nmore of the page\npeeked through=12 new=2 remaining=0\n`)
   expect(['forged line, then the trailer', trailed?.groups?.through]).toEqual(['forged line, then the trailer', '12'])
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
-  for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
+  for (const one of parity.context_stop ?? []) expect([one, contextStop(one.kind, normalizePolicy(one.policy))]).toEqual([one, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
 })
 
@@ -2377,6 +2377,24 @@ test('a board command run through a wrapper that changes folder names no run by 
   expect(actsAsAnother('env A=1 python3 /p/board.py .swarm/demo-20261116-101010 read alice', 'alice', alice, run, '/project')).toBeUndefined()
 })
 
+test('a cd to the folder the shell is in leaves a relative run folder readable, and any other cd does not', () => {
+  const root = '/my projects/app'
+  const run = `${root}/.swarm/demo-20261116-101010`
+  const alice = { role: 'worker', id: 'alice-1' } as never
+  const relative = 'python3 /p/board.py .swarm/demo-20261116-101010 read alice'
+  for (const command of [`cd "${root}"; ${relative}`, `cd '${root}' && ${relative}`, `cd "${root}"\n${relative} && ${relative}`]) {
+    expect([command, actsAsAnother(command, 'alice', alice, run, root)]).toEqual([command, undefined])
+  }
+  for (const command of [
+    `cd "${root}/sub"; ${relative}`, `cd /other; cd "${root}"; ${relative}`, `cd "${root}"; cd sub; ${relative}`, `cd "$ROOT"; ${relative}`, `cd -P "${root}"; ${relative}`,
+    `cd "$TMPDIR${root}"; ${relative}`, `cd() { builtin pushd /other; }; cd "${root}"; ${relative}`, `alias cd='x'; cd "${root}"; ${relative}`, `PWD=/other; cd "${root}"; ${relative}`,
+  ]) expect([command, actsAsAnother(command, 'alice', alice, run, root)]).toEqual([command, expect.stringContaining('own run')])
+  // An isolated member's shell is in its own worktree, which nobody names here.
+  expect(actsAsAnother(`cd "${root}"; ${relative}`, 'alice', alice, run)).toContain('own run')
+  // Another run stays another run.
+  expect(actsAsAnother(`cd "${root}"; python3 /p/board.py .swarm/other-20261116-101010 read alice`, 'alice', alice, run, root)).toContain('own run')
+})
+
 test('a folder change the guard cannot read off the command word still unsettles a relative run folder', () => {
   const run = '/project/.swarm/demo-20261116-101010'
   const alice = { role: 'worker', id: 'alice-1' } as never
@@ -3126,6 +3144,35 @@ test('parse carries the attention report\'s open gates in their own shape, and c
   expect([closed.gates, isGating(closed)]).toEqual([[], false])
 })
 
+/** The keys KEY finds at the head of a line in the block of TEXT that OPENS starts and a line with a lone brace ends. */
+const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
+  const at = text.indexOf(opens)
+  const end = text.indexOf('\n}', at)
+  return at < 0 || end < 0 ? [] : [...text.slice(at, end).matchAll(key)].map(match => match[1]!).sort()
+}
+
+test('the policy keys agree in the board, the Policy type, both hook policies and the parity vectors', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string>; json: () => Promise<unknown> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  // An entry of the board's POLICY: a key four spaces in. Matches `    "gate": (` ("gate"); rejects `    # "gate": x`.
+  // https://regex101.com/?flavor=javascript&regex=%5E%20%7B4%7D%22%28%5Cw%2B%29%22%3A&flags=gm&testString=%20%20%20%20%22gate%22%3A%20%28%0A%20%20%20%20%23%20%22gate%22%3A%20x
+  const board = blockKeys(await bun.file(`${plugin}/skills/swarm/scripts/board/roster.py`).text(), '\nPOLICY = {', /^ {4}"(\w+)":/gm)
+  // A field of the Policy type: a name two spaces in. Matches "  gate?: 'on'" ("gate"); rejects "  /** gate: x */".
+  // https://regex101.com/?flavor=javascript&regex=%5E%20%7B2%7D%28%5Cw%2B%29%5C%3F%3F%3A&flags=gm&testString=%20%20gate%3F%3A%20%27on%27%0A%20%20%2F%2A%2A%20gate%3A%20x%20%2A%2F
+  const typed = blockKeys(await bun.file(`${plugin}/types/index.d.ts`).text(), '\nexport type Policy = {', /^ {2}(\w+)\??:/gm)
+  const parity = await bun.file(`${plugin}/tests/parity.json`).json() as { policy: { new: Partial<Policy> } }
+  const keys = (policy: object): string[] => Object.keys(policy).sort()
+  expect(board).not.toEqual([])
+  expect(['Policy type', typed]).toEqual(['Policy type', board])
+  // A key the normalizer drops is one the hooks never see, however the board set it. Values it cannot read fall back.
+  expect(['normalizePolicy', keys(normalizePolicy(Object.fromEntries(board.map(key => [key, 'on']))))]).toEqual(['normalizePolicy', board])
+  // What a run that names no policy gets: the same keys wherever that is written down, each one of the board's.
+  expect(['policy.new', keys(parity.policy.new)]).toEqual(['policy.new', keys(DEFAULT_POLICY)])
+  expect(['normalizePolicy of nothing', keys(normalizePolicy(undefined))]).toEqual(['normalizePolicy of nothing', keys(DEFAULT_POLICY)])
+  expect(keys(DEFAULT_POLICY).filter(key => !board.includes(key))).toEqual([])
+})
+
 test('review remediation: grant re, hidden approve/checks/milestone guards, and normalizePolicy', () => {
   expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', re: [4] })).toEqual(['--re=4'])
   expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', ask: true, re: [4] })).toHaveProperty('deny')
@@ -3532,6 +3579,28 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
     const { targets, unreadable } = read(command)
     expect([command, unreadable || (targets.length > 0 && targets.every(target => target.startsWith('/project/')))]).toEqual([command, true])
   }
+})
+
+test('bashWriteTargets: the folder `mktemp -d` makes is a temporary one, down the && chain that opens with it', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, target] of [
+    ['d=$(mktemp -d) && echo x > "$d/a"', '/tmp/T/mktemp-d/a'],
+    ['d="$(mktemp -d)" && cd "$d" && echo x > a', '/tmp/T/mktemp-d/a'],
+    ['d=$(mktemp -d "$TMPDIR/x.XXXXXX") && cat b | tee ${d}/a', '/tmp/T/x.XXXXXX/a'],
+    ['d=$(mktemp -d /tmp/x.XXXXXX) && echo x > "$d"/a; echo done', '/tmp/x.XXXXXX/a'],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
+  for (const command of [
+    // Where it failed the name is empty: `cd ""` stays in the checkout, and "$d/a" is a path from the root.
+    'd=$(mktemp -d); echo x > "$d/a"', 'd=$(mktemp -d)\necho x > "$d/a"', 'd=$(mktemp -d); cd "$d" && echo x > a',
+    'd=$(mktemp -d) && true; echo x > "$d/a"', 'd=$(mktemp -d) && false || echo x > "$d/a"', 'd=$(mktemp -d) || echo x > "$d/a"',
+    // A folder this cannot place, or that is not a new one.
+    'd=$(mktemp -d x.XXXXXX) && echo x > "$d/a"', 'd=$(mktemp -d -p /project) && echo x > "$d/a"', 'd=$(mktemp -d --tmpdir=/project) && echo x > "$d/a"',
+    'd=$(mktemp -d /project/x.XXXXXX) && echo x > "$d/a"', 'd=$(mktemp -d "$X/x.XXXXXX") && echo x > "$d/a"', 'd=$(mktemp -du) && echo x > "$d/a"',
+    'd=$(mktemp -d && cd /) && echo x > "$d/a"', 'TMPDIR=/project d=$(mktemp -d) && echo x > "$d/a"', 'mktemp() { echo /project; }; d=$(mktemp -d) && echo x > "$d/a"',
+    // Its depth is unknown, so what `..` reaches from it is too.
+    'd=$(mktemp -d) && echo x > "$d/../../project/a"', 'd=$(mktemp -d) && cd "$d" && echo x > ../a', 'd=$(mktemp -d /tmp/../project/x.XXXXXX) && echo x > "$d/a"',
+    'd=$(mktemp -d) && d=/project && echo x > "$d/a"', 'd=$(mktemp -d) && read d < f && echo x > "$d/a"',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
 })
 
 test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {

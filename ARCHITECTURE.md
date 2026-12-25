@@ -46,7 +46,7 @@ flowchart TB
 
 | Layer | Owns | Does not |
 |---|---|---|
-| Coordinator | scope, briefs, starting agents, disputes, budget questions | edit project files while its run is open (`coordinatorEdit`, `coordinatorBashWrite` in `hooks/guard.ts`) |
+| Coordinator | scope, briefs, starting agents, disputes, budget questions | edit project files while its run is open (`coordinatorEdit`, `coordinatorBashWrite` in `hooks/guard/writes.ts`) |
 | Members | the work in their `paths=`, their reports | run in the background unseen: every report is a post |
 | Hooks | tool guards, wake delivery, pane, token accounting calls, the coordinator agent's own replacement (`askRecord`, `succeed`) | decide or start a member's handover |
 | Engine | all persisted state and every rule on it | start agents |
@@ -120,8 +120,9 @@ Verifiers are handed over on a cold wake only.
 | 100,000 | a cold wake becomes a handover, with `auto_handover=on` | `HANDOVER_COLD_HELD` |
 | 125,000 | a READY that leaves work over becomes a handover, with `auto_handover=on` | `HANDOVER_READY_HELD` |
 | 200,000 | a read-only member may only report | `CONTEXT_STOP` |
+| 200,000 | a writer may only commit and report, with `handover=on` and `auto_handover=on` and no `context_cap` | `CONTEXT_STOP` |
 | 300,000 | a verifier may only file its verdicts | `VERIFIER_STOP` |
-| user's figure | any member but a verifier may only commit and report | policy `context_cap` |
+| user's figure | a writer may only commit and report: it replaces the 200,000, higher or lower, and `context_cap=off` leaves a writer no stop. It can only lower a read-only member's | policy `context_cap` |
 
 A cache counts as cold 300 seconds after the member's last step (`CACHE_TTL_SECONDS`, `cold_wake`). A member at its stop is not woken again once its report is on the board (`heavy`).
 
@@ -150,7 +151,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `close` | user | who closes the run |
 | `handover` | on | write a handover record on replacement |
 | `auto_handover` | on | the engine replaces members by itself |
-| `context_cap` | unset | a context limit for non-verifiers, on the user's word |
+| `context_cap` | unset | a context limit for non-verifiers in place of a writer's default, or `off` for none, on the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
@@ -185,7 +186,7 @@ Check these first when assessing a change.
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
 | Only `replace_member` changes who holds a piece | `replace_member`, `hand_over` |
 | Neither engine nor hooks start a member; the coordinator does | the one `$.agent.spawn(` call in `hooks/register.tsx` is `succeed`, which starts a coordinator's successor |
-| Guards refuse when they cannot read a command | `hooks/guard.ts`, `fallbackBashDenial` |
+| Guards refuse when they cannot read a command | `hooks/guard/`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |
 | A member's commit changes only files in its `paths=` | `ready` in `board/commands.py`, `path_covers` in `common.py` |
 | Rules held in both languages have a shared vector | `tests/parity.json` |

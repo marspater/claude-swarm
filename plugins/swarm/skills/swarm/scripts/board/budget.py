@@ -5,7 +5,7 @@ import re
 from .journal import COORDINATOR, LEAD
 from .roster import (
     ALLOWANCE, AUTO_MAX, COORDINATOR_BASE, COORDINATOR_PER_MEMBER, DEFAULTS, EFFORT_COST, EFFORT_LEVELS, MEMBER_CAP,
-    RESERVE, ROOM_SHARE, SIZES, assigned, cap, context_stop, kind_of, own_report, team_of,
+    RESERVE, ROOM_SHARE, SIZES, assigned, context_stop, kind_of, own_report, policy_of, team_of,
 )
 
 SPEND_FLOOR = 200_000  # a share of less says nothing about the run
@@ -252,11 +252,11 @@ def read_whole(held: int, read: int, wrote: int) -> bool:
     return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
 
 
-def heavy(name, member, posts, cap_val=None):
-    """Whether waking NAME would only pay for its context again: a member past its context stop whose report is
+def heavy(name, member, posts, policy):
+    """Whether, under POLICY (`policy_of`), waking NAME would only pay for its context again: a member past its context stop whose report is
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost.
     A verifier's report is the verdict that ended its pass past the stop (`reason`), never a fail: more may follow it."""
-    stop = context_stop(kind_of(member), cap_val)
+    stop = context_stop(kind_of(member), policy)
     if stop is None or member.get("killed") or int(member.get("held", 0)) < stop:
         return False
     mine = assigned(member, posts)
@@ -343,7 +343,7 @@ def room_left(state: dict, member: dict) -> "str | None":
     if (kind_of(member) != "investigator" or member.get("room_told") or member.get("ceiling") or state.get("paused")
             or member.get("paused") or type(member.get("held")) is not int):
         return None
-    stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
+    stop, own, used = context_stop("investigator", policy_of(state)), member_budget(state, member), used_by(state, member)
     run_budget, total = budget_bound(state), budget_usage(state)[1]
     if (stop is None or member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
             or (run_budget != 0 and total >= ROOM_SHARE * run_budget)):

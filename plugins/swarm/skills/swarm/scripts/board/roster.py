@@ -176,6 +176,7 @@ POLICY = {
     "coordinator": (("session", "agent"), "session"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
+CAP_OFF = "off"  # `context_cap=off`, stored as the word: no cap, and no default stop for a writer either
 # The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
 TOKEN_POLICY = ("context_cap", "compact_at")
 # The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
@@ -211,8 +212,11 @@ def below_compact_floor(key, val):
 
 
 def token_policy_value(command, key, val):
-    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), a
+    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), save
+    for `context_cap`, which keeps the word: a run that names none has a writer's default stop, and `off` removes that. A
     count out of range or under the key's floor is refused by name, and only `compact_at` keeps a floor."""
+    if val == "off" and key == "context_cap":
+        return CAP_OFF
     if val == "off":
         return "" if command == "init" else None
     if not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
@@ -224,7 +228,8 @@ def token_policy_value(command, key, val):
 def policy_value(key, allowed, default, val):
     """Stored VAL for policy KEY when valid, else DEFAULT."""
     if key in TOKEN_POLICY:
-        valid = isinstance(val, str) and bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
+        valid = isinstance(val, str) and (bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
+                                          or key == "context_cap" and val == CAP_OFF)
     elif allowed is None:
         valid = isinstance(val, str)
     else:
@@ -233,8 +238,13 @@ def policy_value(key, allowed, default, val):
 
 
 def cap(state):
-    """Configured context_cap as int, or None when unset or handover is off."""
-    val = policy_of(state).get("context_cap", "")
+    """Configured context_cap as int, or None when unset, `off` or handover is off."""
+    return cap_in(policy_of(state))
+
+
+def cap_in(policy):
+    """The context_cap figure POLICY, as `policy_of` resolves it, names, or None."""
+    val = policy.get("context_cap", "")
     return int(val) if CONTEXT_CAP.fullmatch(val) else None
 
 
@@ -262,16 +272,20 @@ def landed_commit(candidate):
     return isinstance(candidate, dict) and candidate.get("accepted") and (candidate.get("landed") or candidate.get("commit"))
 
 
-def context_stop(kind, cap_val=None):
-    """Token ceiling for KIND under optional integer CAP_VAL, or None. Mirrors hooks/roster.ts contextStop."""
+def context_stop(kind, policy):
+    """Token ceiling for KIND under POLICY, as `policy_of` resolves it, or None. Mirrors hooks/roster.ts contextStop.
+
+    A cap can only lower a read-only member's stop. For a writer it replaces the default, which holds only where the
+    engine hands the rest to a successor: with `auto_handover` off a writer would stop and nobody take it on. Seen
+    2026-12-24: two writers spent 1.42M tokens in the steps they took at 200k or more."""
     if kind == "verifier":
         return VERIFIER_STOP  # no context_cap lowers it
-    stops = []
+    named = cap_in(policy)
     if kind in READ_ONLY:
-        stops.append(CONTEXT_STOP)
-    if isinstance(cap_val, int) and not isinstance(cap_val, bool):
-        stops.append(cap_val)
-    return min(stops) if stops else None
+        return CONTEXT_STOP if named is None else min(CONTEXT_STOP, named)
+    if named is not None or policy.get("context_cap") == CAP_OFF:
+        return named
+    return CONTEXT_STOP if policy.get("handover") == "on" and policy.get("auto_handover") == "on" else None
 
 
 def clean_protected(raw):
@@ -765,7 +779,8 @@ def member_generation(member):
 
 # A read-only member's context past this is read again whole at every wake, and written again whole, at full price,
 # once its cache has gone cold. Seen live: three investigators resumed at 290k cost about 0.9M before one tool call.
-# The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there.
+# The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there. It is a writer's default too,
+# while the run hands work over by itself (`context_stop`).
 CONTEXT_STOP = 200_000
 # A verifier's own stop. Four verifiers of one run (n=4) peaked at 68k, 115k, 213k and 268k: this is above every one.
 VERIFIER_STOP = 300_000

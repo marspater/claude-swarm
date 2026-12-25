@@ -133,7 +133,7 @@ from .posts import (
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
-    ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, INHERITED, INIT_ONLY_POLICY,
+    ACCEPT_ORDER, AGENT_STATE, CAP_OFF, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, INHERITED, INIT_ONLY_POLICY,
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, grant_fault,
@@ -309,18 +309,19 @@ def account(d, args):
             if detail[6] and actor == COORDINATOR and lease.get("id"):
                 lease["held"] = int(detail[6])
             elif detail[6]:  # kept on the roster, so it outlasts the hooks' own memory of it across a restart
-                run_cap = cap(state)
-                pol_handover = policy_of(state)["handover"] == "on"
+                policy = policy_of(state)
                 for m_name, member in state["members"].items():
                     if member.get("id") and usage_key(member) == actor:
                         member["held"] = int(detail[6])
-                        stop = context_stop(kind_of(member), run_cap)
+                        stop = context_stop(kind_of(member), policy)
                         if stop is not None and member["held"] >= stop and not member.get("ceiling"):
                             # The assignment's, not the agent's: it outlasts retirement and passes to no successor.
                             member["ceiling"] = "1"
-                            if pol_handover:
+                            if policy["handover"] == "on":
                                 _, acc_posts = load(d, repair=False)
-                                reason = "ceiling" if member["held"] >= (context_stop(kind_of(member)) or math.inf) else "cap"
+                                # The user's figure stopped it, unless it is past its kind's own stop as well.
+                                own_stop = context_stop(kind_of(member), {}) or math.inf
+                                reason = "cap" if cap(state) is not None and member["held"] < own_stop else "ceiling"
                                 write_handover(d, state, acc_posts, m_name, reason, swallow_error=True)
         if model:
             # What each actor really ran on, counted in reports: the roster names a family, and the coordinator none.
@@ -586,7 +587,7 @@ def init_args(args):
     if policy.get("handover") != "on" and "auto_handover" not in found:
         policy["auto_handover"] = "off"  # its default follows the records it needs: only one asked for by name is refused
     if found.get("context_cap"):
-        if policy.get("handover") != "on":
+        if policy.get("handover") != "on" and found["context_cap"] != CAP_OFF:
             sys.exit("context_cap needs handover=on")
         policy["context_cap"] = found["context_cap"]
     if policy.get("auto_handover") == "on" and policy.get("handover") != "on":
@@ -1191,7 +1192,7 @@ def main(argv):
             """Whether MEMBER may be woken. One that is `heavy` is not: every path that wakes goes through here."""
             return (not state.get("closed") and not state.get("paused") and not over_budget and not member.get("killed")
                     and not member.get("paused")
-                    and not heavy(next(n for n, m in members.items() if m is member), member, posts, cap(state)))
+                    and not heavy(next(n for n, m in members.items() if m is member), member, posts, policy_of(state)))
 
         def checkout_head(why, tail):
             """This checkout's HEAD commit, refused while it has edits HEAD does not hold: WHY says what they would spoil."""
@@ -1240,6 +1241,7 @@ def main(argv):
             plan = planned(d)
             if not plan:
                 return None
+            import verify  # late: verify.py imports this module
             try:
                 with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     standing_table = json.load(f)
@@ -1249,7 +1251,6 @@ def main(argv):
                 # The accepted record stays on the table after its commit, so it holds the plan back only while it still
                 # describes the reports and the files: a later READY or edit is new work. Seen in a test: after the
                 # commit, no candidate of the run's was ever prepared again.
-                import verify  # late: verify.py imports this module
                 held_in = standing_table.get("inputs") if isinstance(standing_table.get("inputs"), dict) else {}
                 # `stands` reads the accepted candidate's own workers alone: a worker registered since, or a
                 # report or withdrawal posted since, is new work it does not see.
@@ -1279,6 +1280,25 @@ def main(argv):
                 print("the planned candidate waits for the gate of " + ", ".join("@" + name for name in waiting_gates))
                 return None
             plan_args = [arg for arg in plan if not arg.startswith(GATE_FLAG)]
+
+            def is_held(why):
+                """Whether WHY is an unready team, which is no failure: the coordinator's own `dispatch` is told."""
+                if not any(said in why for said in ("waiting for READY from", "worker readiness changed", "there are no active workers")):
+                    return False
+                if author == COORDINATOR and cmd == "dispatch" and not waiter:
+                    print("planned: the step that completes the team prepares this candidate and posts its test command "
+                          "to the verifier. Nothing is prepared yet (%s)" % why.replace("verification: ", ""))
+                return True
+
+            # Asked of the board in memory first, by prepare's own rules: a held candidate starts no process.
+            try:
+                verify.inputs_in(state, posts, plan_args[0])
+                verify.refuse_unsettled(state, posts)
+            except Exception as error:  # what is no unready team is prepare's to report, as before this check
+                if is_held(str(error)):
+                    if superseded_checks(d, table_of(d)):
+                        stop_checks(d, "superseded")
+                    return None
             fcntl.flock(lock, fcntl.LOCK_UN)
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
@@ -1382,10 +1402,7 @@ def main(argv):
                     made["candidate"], " and its test command posted to the verifier" if verifiers
                     else ". No verifier is registered: its test command is\n%s <verifier>" % command))
                 return "done"
-            if "waiting for READY from" in why or "worker readiness changed" in why or "there are no active workers" in why:
-                if author == COORDINATOR and cmd == "dispatch" and not waiter:
-                    print("planned: the step that completes the team prepares this candidate and posts its test command "
-                          "to the verifier. Nothing is prepared yet (%s)" % why.replace("verification: ", ""))
+            if is_held(why):
                 return None
             failure["why"] = why
             if author == COORDINATOR:
@@ -1551,7 +1568,7 @@ def main(argv):
             owner, why, files = route_of(d, table, failing, posts)
             owner = owner and successor(owner, members)
             if owner and owner in members and not members[owner].get("killed"):
-                if heavy(owner, members[owner], posts, cap(state)):
+                if heavy(owner, members[owner], posts, policy_of(state)):
                     why = "owner-stopped"
                 else:
                     return owner_post(table, mark, failing, owner, files)
@@ -1680,7 +1697,7 @@ def main(argv):
                 state["paused"], state["paused_by"] = stuck, "gate"
                 fields["paused_run"] = stuck
             to = [name]
-            if heavy(name, members[name], posts, cap(state)):
+            if heavy(name, members[name], posts, policy_of(state)):
                 # As route_post: a worker past its context stop is not woken, so the coordinator hears of it too.
                 to.append(COORDINATOR)
                 text = "@coordinator @%s is stopped at its context ceiling (%s): give this to a successor or settle it.\n%s" % (
@@ -2404,7 +2421,7 @@ def main(argv):
                 cur_pol = policy_of(state)
                 eff_handover = next((v for k, v in reversed(policy) if k == "handover"), cur_pol["handover"])
                 eff_cap = next((v for k, v in reversed(policy) if k == "context_cap"), cur_pol.get("context_cap") or None)
-                if eff_cap and eff_handover != "on":
+                if eff_cap and eff_cap != CAP_OFF and eff_handover != "on":
                     sys.exit("context_cap needs handover=on")
                 asked_auto = next((v for k, v in reversed(policy) if k == "auto_handover"), None)
                 if asked_auto == "on" and eff_handover != "on":

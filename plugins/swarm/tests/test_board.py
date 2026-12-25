@@ -5242,7 +5242,7 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["budget_bound"]:  # what the run may spend before its budget pauses it, an envelope counted
             assert board.budget_bound({"limits": case["limits"]}) == case["expect"], case
         for case in vectors["context_stop"]:
-            assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
+            assert board.context_stop(case["kind"], board.policy_of({"policy": case["policy"]})) == case["stop"], case
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
         for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, never itself
@@ -8738,7 +8738,7 @@ class DetachedChecks(unittest.TestCase):
         commit = self._commit(git, project, "w", ["a.py"], "round 1")
         run(d, "ready", "w", commit, stdin="done")
         run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,130000")
-        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), 120000)  # past its stop, report made
+        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), board.policy_of(saved(d)))  # past its stop, report made
         seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         put_table(d, {"candidate": "c1", "project": project, "path": project, "digest": "d1",
                       "mode": "isolated", "inputs": {"w": [seq, commit]}, "checks": ["pytest"]})
@@ -9547,7 +9547,7 @@ class GateBoardTests(unittest.TestCase):
         c1 = self._commit(git, project, "a.py", "r1")
         run(d, "ready", "w", c1, stdin="r1")
         run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,130000")
-        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), 120000)
+        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), board.policy_of(saved(d)))
         seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         put_plan(d, ["isolated", "--check=true", "--gate=compile:true"])
         self._queue_gate(d, "w", seq, c1, "tok")
@@ -11258,7 +11258,47 @@ class M3BoardTests(unittest.TestCase):
         assert not any(i["kind"] == "heavy" and i["member"] == "w" for i in attn2["items"])
         assert saved(d)["members"]["w"].get("ceiling") == "1"
         run(d, "limit", "context_cap=off")
-        assert "context_cap" not in saved(d)["policy"]
+        assert saved(d)["policy"]["context_cap"] == "off"  # kept as the word: unset would bring a writer's default back
+
+    def test_a_writer_with_no_cap_stops_at_200k_only_while_the_board_hands_work_over(self):
+        """Seen 2026-12-24: two writers spent 1.42M tokens in the steps they took holding 200k or more."""
+        w_key = hashlib.sha256(b"swarm-agent:w1").hexdigest()
+
+        def stopped(held, *policy):
+            """What stopped a writer that held HELD under POLICY, as its handover record says, or None."""
+            d = self._init("detached_checks=off", *policy)
+            enroll(d, "w id=w1")
+            run(d, "account", "1" * 64, w_key, "100", "mention:10,20,30,40,%d" % held)
+            if not saved(d)["members"]["w"].get("ceiling"):
+                return None
+            with open(os.path.join(d, "handovers", "w-1.json"), encoding="utf-8") as f:
+                return json.load(f)["reason"]
+        assert stopped(199_999) is None
+        assert stopped(200_000) == "ceiling"
+        # nobody would take the rest: no default stop
+        assert stopped(260_000, "handover=off") is None
+        assert stopped(260_000, "auto_handover=off") is None
+        # the user's figure replaces the default, in either direction, and `off` removes it
+        assert stopped(130_000, "context_cap=120000") == "cap"
+        assert stopped(260_000, "context_cap=350000") is None
+        assert stopped(350_000, "context_cap=350000") == "cap"
+        assert stopped(260_000, "context_cap=off") is None
+
+    def test_a_writer_stopped_by_default_reports_what_it_left_and_is_succeeded(self):
+        d = self._init("detached_checks=off")
+        enroll(d, "w id=w1")
+        run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,205000")
+        code, _, err = engine.board(d, "ready", "w", stdin="half of it")
+        assert code and "--uncovered" in err, err
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="half of it")
+        assert saved(d)["members"]["w"]["replaced_by"] == "w-2", saved(d)["members"]
+
+    def test_context_cap_off_needs_no_handover(self):
+        d = self._init("detached_checks=off", "handover=off", "context_cap=off")
+        run(d, "limit", "context_cap=off")
+        run(d, "limit", "handover=on")
+        assert saved(d)["policy"]["context_cap"] == "off"
+        run(d, "limit", "handover=off")
 
     def test_ready_from_a_ceiling_member_wakes_the_coordinator(self):
         d = self._init("detached_checks=off")
@@ -11884,7 +11924,7 @@ class M4BoardTests(unittest.TestCase):
 
         # 7. init_args accepts context_cap=off
         d_off = run(os.path.join(self.swarm, "cap-off"), "init", "cap-off", "context_cap=off").strip()
-        assert saved(d_off)["policy"].get("context_cap", "") == ""
+        assert saved(d_off)["policy"]["context_cap"] == "off"
 
     def _land_shared(self, d, worker, n):
         write(os.path.join(self.project, "a.py"), "land %d\n" % n)
@@ -12365,6 +12405,32 @@ class TaskGoals(unittest.TestCase):
         assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "parser.rss", "push"]
         run(d, "goals", "parser=")
         assert [goal["id"] for goal in saved(d)["goals"]] == ["push"], "a goal takes its parts with it"
+
+    def test_a_held_candidate_starts_no_process(self):
+        """The planned prepare started verify.py at each READY only to be told that the team is not ready."""
+        d = self._run()
+        enroll(d, "wa paths=a.py", "wb paths=b.py", "v role=verifier")
+        verified(d, self.project, "prepare", "shared", "--check", "true", "--when-ready")
+        started = []
+        real = subprocess.run
+
+        def spied(command, *args, **options):
+            if "prepare" in command:
+                started.append(command)
+            return real(command, *args, **options)
+
+        def ready(name, uncovered=()):
+            with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+                run(d, "ready", name, "--uncovered=" + json.dumps(list(uncovered)), stdin="done")
+        ready("wa", ["the call in b.py"])
+        assert not started, "@wb has not reported: %s" % started
+        ready("wb")
+        assert not started, "nobody holds what @wa left: %s" % started
+        with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+            said = run(d, "dispatch")
+        assert not started and "Nothing is prepared yet (waiting for READY from the member that takes what @wa" in said, said
+        ready("wa")
+        assert len(started) == 1, started  # the control: the step that completes the team prepares, once
 
     def test_what_a_reader_leaves_out_is_noted_and_what_a_writer_leaves_is_undone(self):
         """No command settles the list of a member's own READY. A finished audit read as 0 of 3 goals (seen 2026-12-24)."""

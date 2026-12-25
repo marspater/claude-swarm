@@ -124,10 +124,14 @@ const TOKEN_MIN = 10_000
 const tokenPolicy = (val: unknown, floor = TOKEN_MIN): string =>
   typeof val === 'string' && POLICY_TOKENS.test(val) && Number(val) >= floor ? val : ''
 
+// `context_cap=off`, stored as the word: no cap, and no default stop for a writer either (board.py CAP_OFF).
+const CAP_OFF = 'off'
+const contextCap = (val: unknown): string => val === CAP_OFF ? CAP_OFF : tokenPolicy(val)
+
 /** Fill missing or invalid policy keys with the defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const handover = onOff(raw?.handover, DEFAULT_POLICY.handover ?? 'off')
-  const cap = handover === 'on' ? tokenPolicy(raw?.context_cap) : DEFAULT_POLICY.context_cap ?? ''
+  const cap = handover === 'on' ? contextCap(raw?.context_cap) : DEFAULT_POLICY.context_cap ?? ''
   const result: Policy = {
     wake_on_ready: onOff(raw?.wake_on_ready, DEFAULT_POLICY.wake_on_ready),
     wake_on_turn_end: onOff(raw?.wake_on_turn_end, DEFAULT_POLICY.wake_on_turn_end),
@@ -190,13 +194,17 @@ export function pauseCause(state: BudgetState & { readonly paused?: unknown; rea
   return budget && tokensUsed(state.usage?.tokens) >= budget ? 'budget' : 'other'
 }
 
-/** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
-export function contextStop(kind: string, cap?: number): number | undefined {
+/**
+ * Token ceiling for KIND under POLICY, as `normalizePolicy` resolves it, or undefined. Mirrors board.py context_stop. A cap
+ * can only lower a read-only member's stop. For a writer it replaces the default, which holds only where the engine
+ * hands the rest to a successor (`auto_handover`).
+ */
+export function contextStop(kind: string, policy?: Partial<Policy>): number | undefined {
   if (kind === 'verifier') return VERIFIER_STOP  // no context_cap lowers it
-  const stops: number[] = []
-  if (READ_ONLY_KINDS.has(kind)) stops.push(CONTEXT_STOP)
-  if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) stops.push(cap)
-  return stops.length > 0 ? Math.min(...stops) : undefined
+  const cap = Number(tokenPolicy(policy?.context_cap)) || undefined
+  if (READ_ONLY_KINDS.has(kind)) return Math.min(CONTEXT_STOP, cap ?? CONTEXT_STOP)
+  if (cap || policy?.context_cap === CAP_OFF) return cap
+  return policy?.handover === 'on' && policy.auto_handover === 'on' ? CONTEXT_STOP : undefined
 }
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
