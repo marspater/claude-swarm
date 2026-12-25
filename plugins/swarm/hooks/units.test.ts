@@ -3124,6 +3124,35 @@ test('parse carries the attention report\'s open gates in their own shape, and c
   expect([closed.gates, isGating(closed)]).toEqual([[], false])
 })
 
+/** The keys KEY finds at the head of a line in the block of TEXT that OPENS starts and a line with a lone brace ends. */
+const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
+  const at = text.indexOf(opens)
+  const end = text.indexOf('\n}', at)
+  return at < 0 || end < 0 ? [] : [...text.slice(at, end).matchAll(key)].map(match => match[1]!).sort()
+}
+
+test('the policy keys agree in the board, the Policy type, both hook policies and the parity vectors', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string>; json: () => Promise<unknown> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  // An entry of the board's POLICY: a key four spaces in. Matches `    "gate": (` ("gate"); rejects `    # "gate": x`.
+  // https://regex101.com/?flavor=javascript&regex=%5E%20%7B4%7D%22%28%5Cw%2B%29%22%3A&flags=gm&testString=%20%20%20%20%22gate%22%3A%20%28%0A%20%20%20%20%23%20%22gate%22%3A%20x
+  const board = blockKeys(await bun.file(`${plugin}/skills/swarm/scripts/board/roster.py`).text(), '\nPOLICY = {', /^ {4}"(\w+)":/gm)
+  // A field of the Policy type: a name two spaces in. Matches "  gate?: 'on'" ("gate"); rejects "  /** gate: x */".
+  // https://regex101.com/?flavor=javascript&regex=%5E%20%7B2%7D%28%5Cw%2B%29%5C%3F%3F%3A&flags=gm&testString=%20%20gate%3F%3A%20%27on%27%0A%20%20%2F%2A%2A%20gate%3A%20x%20%2A%2F
+  const typed = blockKeys(await bun.file(`${plugin}/types/index.d.ts`).text(), '\nexport type Policy = {', /^ {2}(\w+)\??:/gm)
+  const parity = await bun.file(`${plugin}/tests/parity.json`).json() as { policy: { new: Partial<Policy> } }
+  const keys = (policy: object): string[] => Object.keys(policy).sort()
+  expect(board).not.toEqual([])
+  expect(['Policy type', typed]).toEqual(['Policy type', board])
+  // A key the normalizer drops is one the hooks never see, however the board set it. Values it cannot read fall back.
+  expect(['normalizePolicy', keys(normalizePolicy(Object.fromEntries(board.map(key => [key, 'on']))))]).toEqual(['normalizePolicy', board])
+  // What a run that names no policy gets: the same keys wherever that is written down, each one of the board's.
+  expect(['policy.new', keys(parity.policy.new)]).toEqual(['policy.new', keys(DEFAULT_POLICY)])
+  expect(['normalizePolicy of nothing', keys(normalizePolicy(undefined))]).toEqual(['normalizePolicy of nothing', keys(DEFAULT_POLICY)])
+  expect(keys(DEFAULT_POLICY).filter(key => !board.includes(key))).toEqual([])
+})
+
 test('review remediation: grant re, hidden approve/checks/milestone guards, and normalizePolicy', () => {
   expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', re: [4] })).toEqual(['--re=4'])
   expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', ask: true, re: [4] })).toHaveProperty('deny')

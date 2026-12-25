@@ -47,6 +47,7 @@ RULES = (
     (r"tests/test_board\.py$", ("board",)),
     (r"tests/test_verify\.py$", ("verify",)),
     (r"tests/parity\.json$", ("parity", "units")),
+    (r"skills/swarm/scripts/board/roster\.py$", ("board", "verify", "units")),  # its POLICY keys are the hooks' too
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
     (r"hooks/(?:units|advisor|phases|handback)\.test\.ts$|hooks/graph\.test\.tsx$", ("types", "units")),
     (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
@@ -617,6 +618,7 @@ def selector():
         "tests/engine.py": ("board", "verify"),
         "tests/test_board.py": ("board",),
         "skills/swarm/scripts/verify.py": ("board", "verify"),
+        "skills/swarm/scripts/board/roster.py": ("board", "verify", "units"),
         "hooks/graph.test.tsx": ("types", "units"),
         "hooks/advisor.test.ts": ("types", "units"),
         "hooks/phases.test.ts": ("types", "units"),
