@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -8770,7 +8771,7 @@ class DetachedChecks(unittest.TestCase):
         flags = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, flags, True)
         once = os.path.join(flags, "flaky.flag")
-        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
+        flaky = "test -f %s || { touch %s; exit 3; }" % (shlex.quote(once), shlex.quote(once))
         self._prepare(d, project, "shared", "--check", flaky)
         self._check(d, "queued")
         self._waiter(d)
@@ -8783,7 +8784,7 @@ class DetachedChecks(unittest.TestCase):
         assert len(green) == 1, board_posts(d)
         # Twice is the coordinator's to hear, once, and the post says it.
         twice = os.path.join(flags, "twice.flag")
-        broken = "sh -c 'touch %s; exit 3'" % twice
+        broken = "touch %s; exit 3" % shlex.quote(twice)
         self._prepare(d, project, "shared", "--check", broken)
         self._check(d, "queued")
         self._waiter(d)
@@ -8802,14 +8803,14 @@ class DetachedChecks(unittest.TestCase):
         flags = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, flags, True)
         once, count = os.path.join(flags, "once"), os.path.join(flags, "count")
-        steady = "echo ran >> " + count
-        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
-        cand = self._prepare(d, project, "shared", "--check", steady, "--check", "unit:" + flaky, "--check", steady + "2")
+        steady, other = ("echo ran >> " + shlex.quote(path) for path in (count, count + "2"))
+        flaky = "test -f %s || { touch %s; exit 3; }" % (shlex.quote(once), shlex.quote(once))
+        cand = self._prepare(d, project, "shared", "--check", steady, "--check", "unit:" + flaky, "--check", other)
         self._check(d, "queued")
         self._waiter(d)
         done = table(d)["check"]
         assert (done["state"], done["tries"]) == ("green", 2), done
-        assert [one["command"] for one in done["results"]] == [steady, flaky, steady + "2"], done
+        assert [one["command"] for one in done["results"]] == [steady, flaky, other], done
         assert "kept" not in done, done
         for path in (count, count + "2"):
             with open(path, encoding="utf-8") as f:
@@ -8824,6 +8825,26 @@ class DetachedChecks(unittest.TestCase):
         assert said["unsteady"] == [flaky], said
         assert "coordinator" in said["to"], said
         assert "Failed, then passed when run again on the same files: `%s`" % flaky in said["text"], said["text"]
+
+    def test_a_check_run_again_finds_what_an_earlier_one_left_in_the_output_folder(self):
+        """Seen in review 2026-12-25: the rerun has an output folder of its own, and the check that fills it had passed and
+        was not run again, so the one that reads it failed for good."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once, count = (shlex.quote(os.path.join(flags, name)) for name in ("once", "count"))
+        steady = "echo ran >> " + count
+        makes = 'echo built > "$SWARM_VERIFY_OUTPUT_DIR/token"'
+        reads = 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token" && { test -f %s || { touch %s; exit 3; }; }' % (once, once)
+        self._prepare(d, project, "shared", "--check", steady, "--check", makes, "--check", reads)
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        with open(os.path.join(flags, "count"), encoding="utf-8") as f:
+            assert f.read() == "ran\n", "a check that left nothing for a later one ran again"
 
     def test_a_failure_the_coordinator_has_run_again_stays_on_record_and_everything_runs(self):
         table_was = {"check": {"state": "code-failure", "results": [

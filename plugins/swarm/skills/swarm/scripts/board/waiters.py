@@ -49,12 +49,15 @@ def end_gate(d, state, name, reason, persist=True):
 def new_check(table, tries=1, reason=None):
     """The queued check of the candidate TABLE. What failed in the run before it stays on record (`failed_before`): the
     files are the same, so a pass now says the check comes and goes, not that it is right. The engine's own rerun
-    (REASON "rerun") keeps the results that passed (`kept`, by place) and runs only the others."""
+    (REASON "rerun") keeps the results that passed (`kept`, by place) and runs only the others, and before them each that
+    wrote in the output folder (`output`): the rerun has a new one, and a check still to run may read what it left."""
     last = table.get("check") or {}
     results = last.get("results") or []
     failed = [*(last.get("failed_before") or []),
               *(one for one in results if last.get("state") == "code-failure" and one.get("reason") in FAILING)]
-    kept = [one if one.get("reason") is None else None for one in results] if reason == "rerun" else []
+    last_bad = max((at for at, one in enumerate(results) if one.get("reason") is not None), default=-1)
+    kept = [one if one.get("reason") is None and not (one.get("output") and at < last_bad) else None
+            for at, one in enumerate(results)] if reason == "rerun" else []
     return {**({"failed_before": failed} if failed else {}), **({"kept": kept} if any(kept) else {}), "state": "queued", "token": uuid.uuid4().hex, "digest": table.get("digest"), "exact": table.get("exact"),
             "queued": time.time(), "started": None, "finished": None, "tries": tries, "reason": reason, "results": []}
 

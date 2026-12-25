@@ -6344,7 +6344,7 @@ class GateChecks(Folders):
             ran.mkdir()
             # A gate ends once as many as there are slots have started: with fewer at once it runs into its time limit.
             proj, board = self._project("touch %s/$$; until [ $(ls %s | wc -l) -ge %d ]; do sleep 0.1; done; sleep 1"
-                                        % (ran, ran, slots), name="slots%d" % slots)
+                                        % (shlex.quote(str(ran)), shlex.quote(str(ran)), slots), name="slots%d" % slots)
             for command in ("limit", "gate_slots=%d" % slots), ("member", "w3"):
                 run(sys.executable, str(SCRIPTS / "board.py"), str(board), *command)
             for number, name in enumerate(("w3", "w1", "w2")):
@@ -6361,7 +6361,7 @@ class GateChecks(Folders):
 
     def test_a_gate_whose_waiter_waits_for_a_slot_runs_when_the_one_before_it_ends(self):
         go = self.root / "go"
-        proj, board = self._project("until [ -e %s ]; do sleep 0.1; done" % go)
+        proj, board = self._project("until [ -e %s ]; do sleep 0.1; done" % shlex.quote(str(go)))
         script = [sys.executable, str(SCRIPTS / "board.py"), str(board)]
         run(*script, "limit", "gate_slots=1", "gate=on")
         commit = self._commit(proj, "a.py", "a = 1\n")

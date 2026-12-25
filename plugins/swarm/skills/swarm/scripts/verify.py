@@ -3940,13 +3940,29 @@ def skipped_checks(commands, classes):
             for command, cls in zip(commands, classes)]
 
 
+def files_in(folder):
+    """(name, size, last change) of everything under FOLDER: two of them differ once something was written there."""
+    found = set()
+    for home, folders, files in os.walk(folder):
+        for name in (*folders, *files):
+            path = os.path.join(home, name)
+            try:
+                info = os.lstat(path)
+            except OSError:  # gone since it was listed
+                continue
+            found.add((path, info.st_size, info.st_ctime_ns))
+    return found
+
+
 def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None, kept=()):
     """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
-    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
+    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    `output` when the check wrote in OUTPUT_DIR, which a later one may read and no other run has. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one.
     KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
     results, aborted = [], {}
     commands, classes = candidate["checks"], candidate["classes"]
+    held = set()  # the output folder is new to this run
     for index, command in enumerate(commands):
         if index < len(kept) and kept[index]:
             results.append(kept[index])
@@ -3972,6 +3988,8 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
             show_check(log, returncode, note, elapsed)
         results.append({"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
                         "log": str(log) if log.exists() else None, "reason": reason})
+        if detached and (now := files_in(output_dir)) != held:
+            results[-1]["output"], held = True, now
     return results, aborted
 
 
