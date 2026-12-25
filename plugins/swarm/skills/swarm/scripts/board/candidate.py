@@ -557,6 +557,13 @@ def checks_item(d, state):
     return {"kind": "checks", "member": COORDINATOR, "seq": 0, "text": text}
 
 
+def came_and_went(table):
+    """The checks of the candidate TABLE that failed and then passed on the same files, once each: its result that failed."""
+    check = (table or {}).get("check") or {}
+    passed = {one.get("command") for one in check.get("results") or [] if one.get("reason") is None}
+    return list({one["command"]: one for one in check.get("failed_before") or [] if one.get("command") in passed}.values())
+
+
 def verified_pass(d, verifier, named):
     """The current candidate when NAMED is its id and this verifier's pass of it holds; else False. With detached
     checks, a pass of a candidate whose checks are green, for this digest, is this verifier's from here on: the caller

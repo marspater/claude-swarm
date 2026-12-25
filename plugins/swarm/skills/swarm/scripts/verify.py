@@ -3927,13 +3927,17 @@ def skipped_checks(commands, classes):
             for command, cls in zip(commands, classes)]
 
 
-def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None):
+def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None, kept=()):
     """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
     check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
-    with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one."""
+    with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one.
+    KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
     results, aborted = [], {}
     commands, classes = candidate["checks"], candidate["classes"]
     for index, command in enumerate(commands):
+        if index < len(kept) and kept[index]:
+            results.append(kept[index])
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             results.extend(skipped_checks(commands[index:], classes[index:]))
@@ -4206,6 +4210,7 @@ def conclude(run, candidate, state, reason, results, **found):
         check.update(state="queued", tries=2, token=uuid.uuid4().hex, results=[], reason=reason, started=None, finished=None)
     else:
         check.update(state=state, reason=reason, results=results, finished=time.time())
+        check.pop("kept", None)  # part of the results now
     save_candidate(run, candidate)
     check_event(run, candidate)
     print(json.dumps({"candidate": candidate["candidate"], "token": check["token"], "state": check["state"],
@@ -4451,7 +4456,8 @@ def detached_checks(run, project, identifier, token):
         nonlocal step
         step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
 
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step)
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step,
+                            kept=candidate["check"].get("kept") or ())
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)

@@ -33,7 +33,8 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import triage  # noqa: E402
+from board import triage, waiters  # noqa: E402
+from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
 from board.slices import NOTE_LIMIT, extract  # noqa: E402
 
@@ -8547,7 +8548,8 @@ class DetachedChecks(unittest.TestCase):
         # 216k tokens for a turn that only had to say "run it again".
         assert (done["state"], done["tries"]) == ("green", 2), done
         assert not [p for p in board_posts(d) if p.get("route")], board_posts(d)
-        assert [p for p in board_posts(d) if p.get("check") and p["check"]["state"] == "green"], board_posts(d)
+        green = [p for p in board_posts(d) if p.get("check") and p["check"]["state"] == "green"]
+        assert len(green) == 1, board_posts(d)
         # Twice is the coordinator's to hear, once, and the post says it.
         twice = os.path.join(flags, "twice.flag")
         broken = "sh -c 'touch %s; exit 3'" % twice
@@ -8559,6 +8561,49 @@ class DetachedChecks(unittest.TestCase):
         assert routed[0]["route"] == "no-owner", routed
         assert table(d)["check"]["tries"] == 2, table(d)["check"]
         assert "failed twice" in routed[0]["text"], routed[0]
+
+    def test_a_failure_that_passed_when_run_again_is_told_and_only_it_ran_again(self):
+        """Seen in a run of 2026-12-25: 4 failed tests, then four checks run anew for 19 minutes, two of which had
+        passed. They came back green, and nothing on the board said a check had failed."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="done")
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once, count = os.path.join(flags, "once"), os.path.join(flags, "count")
+        steady = "echo ran >> " + count
+        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
+        cand = self._prepare(d, project, "shared", "--check", steady, "--check", "unit:" + flaky, "--check", steady + "2")
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        assert [one["command"] for one in done["results"]] == [steady, flaky, steady + "2"], done
+        assert "kept" not in done, done
+        for path in (count, count + "2"):
+            with open(path, encoding="utf-8") as f:
+                assert f.read() == "ran\n", "a check that had passed ran again"
+        assert [(one["command"], one["exit"]) for one in done["failed_before"]] == [(flaky, 3)], done
+        green = [p for p in board_posts(d) if p.get("check")][-1]
+        assert "failed first and passed when run again" in green["text"], green["text"]
+        assert done["failed_before"][0]["log"] in green["text"], green["text"]
+        assert green["to"] == ["v"], "the coordinator is not woken for it"
+        verdict(d, "v", "pass", candidate=cand)
+        said = last_post(d, outcome="pass")
+        assert said["unsteady"] == [flaky], said
+        assert "coordinator" in said["to"], said
+        assert "Failed, then passed when run again on the same files: `%s`" % flaky in said["text"], said["text"]
+
+    def test_a_failure_the_coordinator_has_run_again_stays_on_record_and_everything_runs(self):
+        table_was = {"check": {"state": "code-failure", "results": [
+            {"command": "a", "class": "unit", "reason": None}, {"command": "b", "class": "unit", "reason": "exit"}]}}
+        again = waiters.new_check(table_was)
+        assert "kept" not in again, "what it put right may bear on any of them"
+        assert [one["command"] for one in again["failed_before"]] == ["b"], again
+        green = {**again, "state": "green", "results": [{"command": "a", "reason": None}, {"command": "b", "reason": None}]}
+        assert [one["command"] for one in came_and_went({"check": green})] == ["b"]
+        assert came_and_went({"check": {**green, "results": [{"command": "b", "reason": "exit"}]}}) == []
+        assert "failed_before" not in waiters.new_check({"check": {**table_was["check"], "state": "infrastructure"}})
 
     def _waiter(self, d):
         """Serve this run's queued checks as its waiter does, to the end."""

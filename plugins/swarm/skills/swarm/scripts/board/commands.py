@@ -105,7 +105,7 @@ from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
-    changed_tests, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
+    came_and_went, changed_tests, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
     stale_candidate_refusal, tree_note,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
@@ -1560,6 +1560,12 @@ def main(argv):
                          if recipients is None else recipients)
             to = verifiers + ([COORDINATOR] if not verifiers or any(not members[n].get("id") for n in verifiers) else [])
             lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
+            unsteady = came_and_went(table)
+            if unsteady:
+                lines += ("\nThese failed first and passed when run again on the same files:\n%s\nSuch a check is flaky, or "
+                          "depends on order, or shows a race in the work. Read what failed in its log, and raise it as a finding "
+                          "unless you can name a cause outside the work." % "\n".join(
+                              result_line(one) + failure_note(one) for one in unsteady))
             return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
                                 "passed: run nothing. Review the diff and the READY reports, then post your verdict." % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
@@ -3242,6 +3248,11 @@ def main(argv):
                     verdict["findings"] = new
             if given:
                 verdict["raised"] = given["raised"]
+                table = table_of(d) or {}
+                if table.get("candidate") == (answer or given["candidate"]):  # the coordinator hears it with the verdict
+                    given["unsteady"] = [one["command"] for one in came_and_went(table)]
+                if given.get("unsteady"):
+                    verdict["unsteady"] = given["unsteady"]
                 text = verdict_text(given, answer or given["candidate"],
                                     passed and (passed.get("commit") or passed.get("digest")) or "")
             if word == NOT_PASSED and verdict.get("rejects"):
