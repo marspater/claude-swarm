@@ -3,7 +3,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { ansiQuoteEnd, closesAfter, guardedQuoteEnd, QUOTED_CHAR, QUOTED_LITERALS, RTK_FILTERS, RTK_OWN, RUNNERS, scanShell, scriptsRun, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
-import { pathCovers } from '../roster'
+import { pathCovers, type Roster } from '../roster'
 
 export function normalizePath(p: string): string {
   const isAbs = p.startsWith('/')
@@ -750,4 +750,26 @@ function spellHeld(text: string, held: ReadonlyMap<string, string>, onlyQuoted: 
     return value === undefined || modifier ? done : { said: done.said + text.slice(done.from, at) + value, from: at + whole.length }
   }, { said: '', from: 0 })
   return said + text.slice(from)
+}
+
+type HandlerState = 'retired' | 'context spent' | 'on call' | 'active'
+/** What the roster alone says of a member that handled a file (board.py `handler_state`). */
+function handlerState(member: Roster[string]): HandlerState {
+  if (member.killed) return 'retired'
+  if (member.ceiling) return 'context spent'
+  return member.on_call === '1' ? 'on call' : 'active'
+}
+
+/**
+ * Each worker whose agent handled PATH, a file or a folder, with its state: by its paths=, what it was granted and what
+ * landed as its own, never by a post's words (board.py `handlers`, kept equal by tests/parity.json `handlers`).
+ */
+export function handlers(members: Roster, path: string): [name: string, state: HandlerState][] {
+  const did = (member: Roster[string]): boolean => {
+    const landed = member.handled ?? []
+    return ownClaim(member, path) !== undefined || landed.some(one => pathCovers(one, path)) || [...parsePaths(member.paths), ...landed].some(one => pathCovers(path, one))
+  }
+  return Object.entries(members)
+    .filter(([name, member]) => name !== 'coordinator' && member.role === 'worker' && member.consult !== '1' && Boolean(member.id) && did(member))
+    .map(([name, member]) => [name, handlerState(member)])
 }

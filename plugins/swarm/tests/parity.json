@@ -1832,7 +1832,7 @@
    "expect": "VERIFIED"
   }
  ],
- "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "goals", "grant", "handing", "handover", "init", "kill", "ledger", "limit", "locate", "member", "milestone", "note", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "start-failed", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
+ "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "goals", "grant", "handing", "handover", "init", "kill", "ledger", "limit", "locate", "member", "milestone", "note", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "start-failed", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "who", "woke"],
  "effort": [["worker", "", "medium"], ["worker", "s", "low"], ["worker", "l", "high"], ["investigator", "s", "low"], ["investigator", "l", "high"], ["architect", "s", "medium"], ["architect", "l", "high"], ["explorer", "s", "low"], ["verifier", "m", "medium"]],
  "defaults": {"worker": ["sonnet", "medium"], "verifier": ["sonnet", "medium"], "explorer": ["haiku", "medium"], "investigator": ["opus", "medium"], "architect": ["opus", "high"], "designer": ["opus", "high"]},
  "edges": [
@@ -1851,6 +1851,27 @@
  "kinds": {"ready": "READY", "revise": "REVISE", "finding": "FINDING"},
  "rulings": ["resolved", "open"],
  "answers": ["fixed", "disputed"],
+ "handlers": [
+  {"name": "each_state", "path": "src/a.py", "members": {
+    "coordinator": {"role": "coordinator", "id": "c", "paths": "src"},
+    "gone": {"role": "worker", "id": "1", "paths": "src", "killed": "1", "on_call": "1"},
+    "full": {"role": "worker", "id": "2", "paths": "src/a.py", "ceiling": "1", "on_call": "1"},
+    "rests": {"role": "worker", "id": "3", "paths": "SRC", "on_call": "1"},
+    "works": {"role": "worker", "id": "4", "paths": "lib,src/a.py", "files": "src/a.py"}},
+   "expect": [["gone", "retired"], ["full", "context spent"], ["rests", "on call"], ["works", "active"]]},
+  {"name": "by_what_landed", "path": "src/a.py", "members": {
+    "moved": {"role": "worker", "id": "1", "paths": "lib", "handled": ["src/a.py"]},
+    "other": {"role": "worker", "id": "2", "paths": "lib", "handled": ["src/b.py"]}}, "expect": [["moved", "active"]]},
+  {"name": "a_landed_folder_covers_its_files", "path": "src/a.py", "members": {
+    "moved": {"role": "worker", "id": "1", "paths": "lib", "handled": ["src"]}}, "expect": [["moved", "active"]]},
+  {"name": "a_folder_asks_for_its_files", "path": "src", "members": {
+    "a": {"role": "worker", "id": "1", "paths": "src/a.py"}, "b": {"role": "worker", "id": "2", "paths": "srcs"}}, "expect": [["a", "active"]]},
+  {"name": "a_file_grant_holds_nothing_under_its_name", "path": "new/deep.py", "members": {
+    "a": {"role": "worker", "id": "1", "paths": "new", "files": "new"}}, "expect": []},
+  {"name": "never_started_a_verifier_or_a_consultant", "path": "a.py", "members": {
+    "todo": {"role": "worker", "paths": "a.py"}, "v": {"role": "verifier", "id": "1", "paths": "a.py"},
+    "adviser": {"role": "worker", "id": "2", "paths": "a.py", "consult": "1"}}, "expect": []}
+ ],
  "covers": [
   {"claim": "src", "path": "src/a.ts", "covers": true},
   {"claim": "src", "path": "src", "covers": true},
@@ -2125,6 +2146,7 @@
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"depends": "u"}}, "startable": ["w2"], "expect": true},
   {"name": "w", "members": {"w": {"killed": "1"}, "w2": {"id": "w2-1"}}, "expect": false},
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "milestone_held": "1"}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "milestone_held": "1", "on_call": "1"}}, "expect": true},
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "wake_claim": {"seq": 1, "attempts": 3, "until": 0}}}, "expect": false},
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "wake_claim": {"seq": 1, "attempts": 2, "until": 0}}}, "expect": true},
   {"name": "w", "members": {"w": {"id": "w-1", "paused": "budget spent"}}, "expect": false},

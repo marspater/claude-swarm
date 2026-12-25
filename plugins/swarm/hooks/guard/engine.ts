@@ -434,7 +434,7 @@ export function waitsOnLooseMatch(command: string): boolean {
 
 // The board commands a member may type in Bash: reading, and its own posts and reports, as the board tool takes
 // them. Those that name a member name itself.
-const MEMBER_READS = new Set(['show', 'status', 'plan', 'attention', 'tail'])
+const MEMBER_READS = new Set(['show', 'who', 'status', 'plan', 'attention', 'tail'])
 const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync', 'handover', 'note'])
 // A verifier's own board writes, its posts and its verdicts, and the one of them no other member gives: readiness is
 // a worker's, a verdict a verifier's alone.

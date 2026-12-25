@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import sys
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from common import path_covers
 
@@ -528,17 +528,22 @@ def assignment_scope(member):
             member.get("owns", ""), set(claims(member)), set(dependencies(member)))
 
 
+def is_writer(entry):
+    """Whether ENTRY is registered to write, retired, on call or not."""
+    return (entry.get("role") == "worker" and entry.get("writes") != "0" and entry.get("consult") != "1"
+            and kind_of(entry) not in READ_ONLY)
+
+
 def writes(entry):
     """Whether ENTRY is an active writer, whose paths= keep every other member out: the members the hooks' Edit guard
-    holds a claim against."""
-    return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
-            and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
+    holds a claim against. One on call holds none: its paths= are the record of what it handled."""
+    return is_writer(entry) and not entry.get("killed") and entry.get("on_call") != "1"
 
 
 def may_have_written(member: dict) -> bool:
     """Whether MEMBER, retired since or not, may have written files: anyone but a member that only reads and always did
     (`wrote`). The paths= of one that only reads are what it reads."""
-    return member.get("wrote") == "1" or writes({**member, "killed": None}) or (bool(claims(member)) and not only_reads(member))
+    return member.get("wrote") == "1" or is_writer(member) or (bool(claims(member)) and not only_reads(member))
 
 
 def only_reads(member: dict) -> bool:
@@ -572,6 +577,68 @@ def reading_size(home: str, paths: "list[str]") -> int:
             status = os.lstat(name)
             sizes[name] = status.st_size if stat.S_ISREG(status.st_mode) else 0
     return int(sum(sizes.values()) / SCOPE_BYTES_PER_TOKEN)
+
+
+def put_on_call(member: dict, changed: "Iterable[str]" = ()) -> None:
+    """MEMBER's work landed: it keeps its agent and answers questions, claims nothing and writes nothing until it is
+    given work again (`back_to_work`). CHANGED are files that landed as its own, for one that claims no paths=."""
+    member["on_call"] = "1"
+    keep_handled(member, changed)
+
+
+def keep_handled(member: dict, paths: "Iterable[str]") -> None:
+    """Add PATHS to what MEMBER handled besides its paths= (`handled`).
+    shortcut: the newest HANDLED_MAX paths, as every hook reads the roster; raise it when a run hits it."""
+    handled = [path for path in dict.fromkeys([*member.get("handled", []), *paths]) if path not in claims(member)]
+    if handled:
+        member["handled"] = handled[-HANDLED_MAX:]
+
+
+HANDLED_MAX = 200
+
+
+def handler_state(member: dict) -> str:
+    """What the roster alone says of a member that handled a file: `seen_as` tells work from rest off the board."""
+    if member.get("killed"):
+        return "retired"
+    if member.get("ceiling"):
+        return "context spent"
+    return "on call" if member.get("on_call") == "1" else "active"
+
+
+def handlers(members: dict, path: str) -> "list[tuple[str, str]]":
+    """(name, `handler_state`) of each worker whose agent handled PATH, a file or a folder: by its paths=, what it was
+    granted, and what landed as its own (`handled`). Never by a post's words, and never a verifier, which owns no file.
+    The twin of the hooks' `handlers` (tests/parity.json `handlers`)."""
+    def did(member: dict) -> bool:
+        return own_claim(member, path) is not None or any(path_covers(one, path) for one in member.get("handled", [])) or any(
+            path_covers(path, one) for one in [*claims(member), *member.get("handled", [])])
+
+    return [(name, handler_state(member)) for name, member in members.items()
+            if name != COORDINATOR and member.get("role") == "worker" and member.get("consult") != "1" and member.get("id") and did(member)]
+
+
+def back_to_work(state: dict, name: str) -> "str | None":
+    """Take NAME off call, its claims its own again, or return why it cannot be. One whose milestone landed goes on in
+    the started one, else in the next planned one, else in none."""
+    member, members = state["members"][name], state["members"]
+    before_counts, before_family = roster_counts(state), set(family_limit_errors(state))
+    del member["on_call"]
+    member.pop("stood", None)
+    clash = claimed_twice(name, member, members)
+    if clash:
+        return ("@%s is on call, and @%s holds %s now: have @%s ask it, or give @%s other work with member %s paths=<P>"
+                % (name, clash[0], clash[1], clash[0], name, name))
+    if keeps_accepted_milestone(member, state):
+        ahead = [m for m in state["milestones"] if isinstance(m, dict) and m.get("stage") in ("started", "planned")]
+        ahead.sort(key=lambda m: m["stage"] != "started")
+        if ahead:
+            member["milestone"] = ahead[0]["name"]
+        else:
+            del member["milestone"]
+    hold_milestones(state)
+    errors = added_limit_errors(state, before_counts, before_family)
+    return "over the run's limits: " + "; ".join(errors) if errors else None
 
 
 def off_claims(name, member, members, files):
@@ -752,7 +819,8 @@ def team_of(members):
 
 
 def roster_counts(state):
-    team = team_of(state["members"])
+    # One on call is given no work, so it takes no place from a member that is.
+    team = {n: m for n, m in team_of(state["members"]).items() if m.get("on_call") != "1"}
     workers = sum(1 for m in team.values() if m.get("role") != "verifier")
     return workers, len(team)
 

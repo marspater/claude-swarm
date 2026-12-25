@@ -220,7 +220,8 @@ def can_receive_turn(member, name=None, startable=()):
     FAIL keeps it awake while nobody can."""
     if not isinstance(member, dict):
         return False
-    if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
+    # One on call answers whatever milestone runs: its own has landed.
+    if (member.get("milestone_held") == "1" and member.get("on_call") != "1") or member.get("killed") or member.get("ceiling") or member.get("paused"):
         return False
     if "id" not in member and (name is None or name not in startable):
         return False

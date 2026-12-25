@@ -28,7 +28,8 @@ import uuid
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
 from board.goals import tied
-from board.roster import own_claim
+from board.handover import landed_ready
+from board.roster import briefed, own_claim, put_on_call
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
@@ -5530,13 +5531,24 @@ def commit(run, project, identifier, message, within=None):
             print(held_landing(run, project, identifier, candidate))
 
 
-def mark_accepted(state: dict, posts: list, candidate: dict) -> None:
+def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> None:
     """Record on roster STATE that CANDIDATE is accepted: where the board counts failed verification cycles from again,
-    and on each member it holds the READY of its that landed (`landed_ready`)."""
+    and on each member it holds the READY of its that landed (`landed_ready`). A writer with nothing more to do goes on
+    call: its agent and what it knows stay, its claims go."""
     state["accepted_seq"] = len(posts)
-    for name, value in candidate["inputs"].items():
-        if name in state["members"]:
-            state["members"][name]["last_landed_seq"] = input_seq(value)
+    members, ready = state["members"], readiness(state["members"], posts)
+    held = [name for name in candidate["inputs"] if name in members]
+    claimed = [claim for name in held for claim in claims(members[name])]
+    for name in held:
+        member = members[name]
+        member["last_landed_seq"] = input_seq(candidate["inputs"][name])
+        if (not writes(member) or not member.get("id") or name not in ready or not landed_ready(state, posts, name)
+                or any(post["seq"] > member["last_landed_seq"] and name in briefed(post) for post in posts)):
+            continue
+        # A writer that claims no path handled what landed under nobody else's claim.
+        own = [] if claims(member) else [path for path in changed_names(project, candidate)
+                                         if not any(path_covers(claim, path) for claim in claimed)]
+        put_on_call(member, own)
 
 
 def _accept_locked(run, project, identifier):
@@ -5556,7 +5568,7 @@ def _accept_locked(run, project, identifier):
         check_current(run, candidate)
         state, posts = load(run)
         if "accepted_seq" not in state:
-            mark_accepted(state, posts, candidate)
+            mark_accepted(state, posts, candidate, project)
             save(run, state)
         # The index may have changed since the first acceptance, and the fingerprint leaves run data out: the
         # commit this retry prints the command for is guarded as the first one was.
@@ -5647,7 +5659,7 @@ def _accept_locked(run, project, identifier):
     if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
                          f"they approve it by typing /swarm-approve accept")
-    mark_accepted(state, posts, candidate)
+    mark_accepted(state, posts, candidate, project)
     # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
     landed = candidate["commit"] if candidate["mode"] == "isolated" else (
         candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())

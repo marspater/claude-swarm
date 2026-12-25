@@ -5267,7 +5267,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds", "held_names"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds", "held_names", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5333,6 +5333,8 @@ class BoardRegressions(unittest.TestCase):
             assert word == case["expect"], case
         for case in vectors["own_claim"]:
             assert roster.own_claim(case, case["path"]) == case["claim"], case
+        for case in vectors["handlers"]:
+            assert [list(one) for one in roster.handlers(case["members"], case["path"])] == case["expect"], case
         for case in vectors["covers"]:  # `ready` holds a commit to the claims as the Edit guard (pathCovers) does
             assert board.path_covers(case["claim"], case["path"]) == case["covers"], case
         assert vectors["kinds"] == board.KIND_WORDS  # and the pane labels a report post by its kind (noteReport)
@@ -14953,6 +14955,129 @@ class RunLedger(unittest.TestCase):
         self.assertEqual(line["sent_back"], {"w-2": 2})
         self.assertEqual(line["causes"], {"unit": 1})
         self.assertEqual(line["failed_verdicts"], 2)
+
+
+class OnCallTests(unittest.TestCase):
+    """A member whose work landed stays, on call: it answers whoever takes its files over, and writes nothing."""
+    project = swarm = ""
+    setUp, _git_init, _verify = M4BoardTests.setUp, M4BoardTests._git_init, M4BoardTests._verify
+
+    def _landed(self, *members):
+        """A run whose writers all have an agent, reported and landed, each on a file of its own."""
+        d, _ = self._git_init("detached_checks=off close=user")
+        enroll(d, *members, "v role=verifier")
+        for name, entry in saved(d)["members"].items():
+            if entry["role"] == "worker":
+                write(os.path.join(self.project, name + ".py"), "one\n")
+                run(d, "ready", name, "--uncovered=[]", stdin="done")
+        self._land(d)
+        return d
+
+    def _land(self, d):
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        verdict(d, "v", "pass", candidate=cand)
+        self._verify(d, "accept", cand)
+        self._verify(d, "commit", cand, "-m", "land")
+
+    def test_a_landed_writer_goes_on_call_and_comes_back_only_by_a_brief(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        members = saved(d)["members"]
+        assert [members[n].get("on_call") for n in ("wa", "wb", "v")] == ["1", "1", None], members
+        assert members["wa"]["paths"] == "wa.py", members["wa"]  # the record of what it handled
+        run(d, "post", "coordinator", "--ask", "@wa why is it one?")
+        assert "@wa" in woken(d)
+        assert saved(d)["members"]["wa"]["on_call"] == "1"
+        assert "wa" in board.readiness(saved(d)["members"], board_posts(d)), "a question takes back nothing that landed"
+        for refused in (("ready", "wa", "--uncovered=[]", "x"), ("grant", "wa", "paths=c.py"),
+                        ("post", "coordinator", "--no-ask", "--brief=wa", "@wa more")):
+            code, _, err = engine.board(d, *refused)
+            assert code, refused
+            assert "is on call" in err, err
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa also the empty case")
+        assert "on_call" not in saved(d)["members"]["wa"]
+        assert "wa" not in board.readiness(saved(d)["members"], board_posts(d))
+        run(d, "ready", "wa", "--uncovered=[]", stdin="handled")
+        self._land(d)
+        assert saved(d)["members"]["wa"]["on_call"] == "1"
+
+    def test_a_file_of_a_member_on_call_goes_to_another_and_the_coordinator_is_told_who_knows_it(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        run(d, "limit", "max_workers=3")
+        said = run(d, "member", "core", "id=c-1", "paths=wa.py")  # its place in the team is free too
+        assert "@wa handled wa.py and is on call: give it the work (post --brief=wa --ask) or have @core ask it" in said, said
+        said = run(d, "grant", "core", "paths=wb.py")
+        assert "@wb handled wb.py and is on call" in said, said
+        said = run(d, "post", "core", "--ask", "--needs=wc.py", "@coordinator the counter too")  # the engine's own grant
+        assert "note: wc.py: @wc (on call), @core (at work). Ask there" in said, said
+        code, _, err = engine.board(d, "post", "coordinator", "--ask", "--brief=wa", "@wa once more")
+        assert code, err
+        assert "@core holds wa.py now" in err, err
+        assert saved(d)["members"]["wa"]["on_call"] == "1"
+
+    def test_who_and_a_writers_brief_name_the_members_that_handled_a_file(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "wa", "paths=other.py")  # given other work: what it had handled stays on its record
+        assert "on_call" not in saved(d)["members"]["wa"]
+        run(d, "member", "core", "id=c-1", "paths=c.py")
+        assert run(d, "who", "wa.py,wb.py", "nobody.py").splitlines() == [
+            "wa.py: @wa (at work)", "wb.py: @wb (on call)", "nobody.py: no member handled it"]
+        run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core the reader")
+        brief = board_posts(d)[-1]["text"]
+        assert "- @wb (on call): wb.py" in brief, brief
+        assert "- @wa (at work): other.py, wa.py" in brief, brief
+        run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core and the writer")
+        assert "@wb" not in board_posts(d)[-1]["text"], "said once while nothing about it changed"
+
+    def test_a_writer_with_no_paths_handled_what_landed(self):
+        d = self._landed("solo id=s-1")
+        assert run(d, "who", "solo.py").strip() == "solo.py: @solo (on call)"
+
+    def test_an_answer_reaches_the_member_that_asked_and_wakes_no_coordinator(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py")
+        run(d, "read", "coordinator")
+        run(d, "post", "core", "--ask", "@wa why is it one?")
+        asked = board_posts(d)[-1]
+        assert asked["to"] == ["wa"], asked
+        assert woken(d) == ["@wa"], woken(d)
+        run(d, "read", "wa")
+        run(d, "post", "wa", "--no-ask", "--re=%d" % asked["seq"], "the parser counts from it")
+        assert board_posts(d)[-1]["to"] == ["core"], board_posts(d)[-1]
+        assert woken(d) == ["@core"], woken(d)
+        assert "has not answered" not in run(d, "attention")
+
+    def test_a_question_to_a_member_whose_context_is_spent_gets_its_record(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py")
+        state = saved(d)
+        state["members"]["wa"].update(held=900_000, ceiling="1", handover=1)
+        put_saved(d, state)
+        before = len(board_posts(d))
+        code, _, err = engine.board(d, "post", "core", "--ask", "@wa why?")
+        assert code, err
+        assert "handovers/wa-1.json and show --post=" in err, err
+        assert len(board_posts(d)) == before
+        assert "@wa can answer nothing more" in run(d, "post", "core", "--ask", "@wa @wb why?")
+        assert board_posts(d)[-1]["to"] == ["wb"], board_posts(d)[-1]
+        assert "@wa (context spent; its record: handovers/wa-1.json" in run(d, "who", "wa.py")
+
+    def test_a_milestones_writers_stay_on_call_past_it(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=phase a")
+        run(d, "milestone", "b", "scope=phase b")
+        enroll(d, "wa id=a-1 paths=wa.py milestone=a", "never paths=n.py milestone=b", "v role=verifier")
+        write(os.path.join(self.project, "wa.py"), "one\n")
+        run(d, "ready", "wa", "--uncovered=[]", stdin="done")
+        self._land(d)
+        entry = saved(d)["members"]["wa"]
+        assert (entry.get("killed"), entry.get("on_call"), entry.get("milestone_held")) == (None, "1", "1"), entry
+        assert board.can_receive_turn(entry, "wa")
+        assert "wa" not in board.readiness(saved(d)["members"], board_posts(d))  # the next candidate is made without it
+        run(d, "milestone", "--next")
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa phase b needs it too")
+        entry = saved(d)["members"]["wa"]
+        assert (entry["milestone"], entry.get("milestone_held"), entry.get("on_call")) == ("b", None, None), entry
 
 
 if __name__ == "__main__":

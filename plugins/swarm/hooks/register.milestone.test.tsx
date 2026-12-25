@@ -2053,6 +2053,27 @@ test('member write guard: a claim the engine granted as one file covers nothing 
   expect(await bash('echo x > src/mine/other.ts', 'q1')).toContain('is claimed by @p')
 })
 
+test('member write guard: a member on call edits nothing, not even what it handled, and holds it back from nobody', async ($, on) => {
+  const state = { title: 'T', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    p: { role: 'worker', id: 'p1', last_read_seq: 1, paths: 'src/a.ts', on_call: '1' },
+    q: { role: 'worker', id: 'q1', last_read_seq: 1, paths: 'src/q.ts,src/a.ts' },
+    r: { role: 'worker', id: 'r1', last_read_seq: 1, paths: 'src/r.ts' },
+  } }
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
+  idleHost(on, agent('p1', 'p'), agent('q1', 'q'), agent('r1', 'r'))
+  on('fs.stat', () => ({ deny: 'unavailable' }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const edit = async (agentId: string) => (await toolCall($, { tool: 'Edit', agentId, file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny
+  expect(await edit('p1')).toContain('on call: its work landed')
+  expect((await toolCall($, { tool: 'Bash', agentId: 'p1', command: 'echo x > src/a.ts' })).deny).toContain('on call: its work landed')
+  expect(await edit('q1')).toBeUndefined()
+  state.members.q.paths = 'src/q.ts'
+  await clock.advance(4000)
+  expect(await edit('r1')).toContain('@p handled it: ask there')
+})
+
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {
   const state = { title: 'T', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },

@@ -11,7 +11,7 @@ from typing import Any, Container, Iterable, Tuple
 
 from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
 from .posts import latest_reports, verdict_word
-from .roster import assigned, briefed, landed_commit, own_report, policy_of, successor, writes
+from .roster import assigned, briefed, is_writer, landed_commit, own_report, policy_of, successor
 from .text import plain
 from .wakes import can_receive_turn, unwoken_of
 
@@ -77,7 +77,7 @@ def left_items(member: dict[str, Any], report: dict[str, Any], members: dict[str
     kept, found = member.get("leftover"), report.get("uncovered")
     if isinstance(kept, dict) and kept.get("seq") == report.get("seq") and isinstance(kept.get("items"), list):
         return [{**item, "n": number} for number, item in enumerate(kept["items"], 1) if isinstance(item, dict) and not is_taken(item)]
-    fate = "open" if writes({**member, "killed": None}) else "accepted"
+    fate = "open" if is_writer(member) else "accepted"
     return [{"text": text, "status": fate, "n": number} for number, text in enumerate(found if isinstance(found, list) else (), 1)]
 
 
@@ -85,7 +85,7 @@ def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, 
     """The texts of `left_items`, and those of them that hold a goal open: the ones not accepted, and for a writer the
     accepted ones too. What a writer left is work undone: accepting it lets the candidate go ahead without it, and the
     goal says so until a member does it."""
-    items, is_undone = left_items(member, report, members, posts), writes({**member, "killed": None})
+    items, is_undone = left_items(member, report, members, posts), is_writer(member)
     return [str(item.get("text")) for item in items], [str(item.get("text")) for item in items if is_undone or item.get("status") != "accepted"]
 
 
@@ -97,7 +97,7 @@ def unsettled(members: dict[str, Any], posts: list[dict[str, Any]], ready: dict[
     found = []
     for name, counted in ready.items():
         member = members.get(name)
-        if not isinstance(member, dict) or not writes(member) or counted.get("kind") != "ready":
+        if not isinstance(member, dict) or member.get("killed") or not is_writer(member) or counted.get("kind") != "ready":
             continue
         report = own_report(name, assigned(member, posts))
         if not report:
@@ -257,7 +257,7 @@ class Board:
         if report is None:
             if member.get("killed"):
                 return "open", 0, "@%s was retired%s" % (name, ": " + str(member["why"]) if member.get("why") else "")
-            if own and (own.get("kind") == "finding" or (own.get("handback") is True and not writes(member))):
+            if own and (own.get("kind") == "finding" or (own.get("handback") is True and not is_writer(member))):
                 return "reported", own["seq"], ""
             return ("work" if member.get("id") else "todo"), 0, ""
         # A report the coordinator confirmed names what it left out in the member's own words, not the confirmation's.
@@ -267,7 +267,7 @@ class Board:
             return "open", seq, "not covered: " + in_short(undecided)
         if own and is_part_awaited(member, own, self.members, self.posts):
             return "work", 0, ""
-        if not writes({**member, "killed": None}):
+        if not is_writer(member):
             return "done", seq, ""  # nothing of its to land: the report the coordinator took is the result
         in_candidate = self.inputs.get(name) == report["seq"]
         if member.get("last_landed_seq") == report["seq"] != self.unlanded.get(name):
@@ -361,7 +361,7 @@ def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through
         report, owed = latest.get(name), set(unwoken_of(name, members, posts))
         has_brief = any(name in briefed(post) for post in posts if post["seq"] in owed)
         return (can_receive_turn(member, name, startable if has_brief else ()) and not asked.isdisjoint(owed)) or bool(
-            report and report["seq"] > through and (report["kind"] != "ready" or writes(member)))
+            report and report["seq"] > through and (report["kind"] != "ready" or is_writer(member)))
 
     return any(is_due(name, member) for name, member in members.items()
                if name != COORDINATOR and isinstance(member, dict) and not member.get("killed"))
