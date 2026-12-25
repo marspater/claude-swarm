@@ -5286,6 +5286,72 @@ class DetachedChecks(Folders):
         self._queue(board)
         return board, post
 
+    def _held_run(self, *lines):
+        """A run in a folder that is no repository and holds app and libs/core, whose one check is a script of LINES
+        (`_scripted`'s words), @w's work in app: (board, the board command, `git` in app)."""
+        self.proj = self.root / "held"
+        for folder in ("app", "libs/core"):
+            (self.proj / folder).mkdir(parents=True)
+            engine.repository(self.proj / folder)
+        board, post, self.gate = team(self.proj, "Held")
+        run(*post, "member", "w", "id=id-w")
+        script = self.root / "held.sh"
+        command = " ".join(shlex.quote(str(part)) for part in post)
+        script.write_text("\n".join(line.replace("BOARD", command).replace("STEP", self._step(board)) for line in lines) + "\n")
+        (self.proj / "app" / "file.txt").write_text("the work\n")
+        run(*post, "ready", "w", text="done")
+        run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(script)))
+        self._queue(board)
+        run(*post, "checks", "--owed")
+        return board, post, engine.git_in(self.proj / "app")
+
+    HELD_WRITES = ("echo a > app/shot.png", "echo b > libs/core/log.txt", "echo c > report.xml")
+
+    def test_what_checks_write_in_a_folder_of_repositories_is_set_aside_in_each(self):
+        """Such a file ended the checks `dirty`, and the candidate prepared anew took it as the work and committed it."""
+        board, _, app = self._held_run("STEP", "BOARD rearm 900 id-w", "sleep 0.1", *self.HELD_WRITES)
+        wrote = ["app/shot.png", "libs/core/log.txt", "report.xml"]
+        check = self._check(board)
+        assert check["state"] == "green", check
+        assert check["output"] == {"paths": wrote, "count": 3}, check
+        digest = json.loads((board / "verification.json").read_text())["digest"]
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "held.sh"))))
+        assert again["digest"] == digest, again
+        self._queue(board)
+        run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")  # they may write the same output anew
+        assert self._check(board)["state"] == "green", self._check(board)
+        assert self._check(board)["output"]["count"] == 3, self._check(board)
+        cand = again["candidate"]
+        run(sys.executable, SCRIPTS / "board.py", board, "verdict", "v", text=passing("VERIFIED %s %s" % (cand, digest)))
+        told = run(*self.gate, "accept", cand)
+        assert told.count("Commit with:") == 1, told  # libs/core holds a check's output and no work
+        assert "--in=app" in told, told
+        assert "report.xml" not in told, told
+        assert "COMMITTED" in run(*self.gate, "commit", cand, "--in=app", "-m", "land")
+        assert app("ls-files").split() == ["file.txt"]
+        assert (self.proj / "app" / "shot.png").is_file()
+
+    def test_a_writers_file_in_a_folder_of_repositories_is_never_check_output(self):
+        for name in ("app/new.py", "libs/core/new.py", "new.py"):
+            with self.subTest(name):
+                self.root = self._folder()
+                board, _, _ = self._held_run("STEP", "echo work > " + name, "BOARD rearm 900 id-w", "sleep 0.1", "touch " + name)
+                check = self._check(board)
+                assert check["reason"] == "dirty", check
+                assert "before a writer's last turn had ended" in check["changed"]["why"], check
+                assert name in check["changed"]["paths"], check
+
+    def test_output_in_a_held_repository_is_recorded_under_its_own_lock(self):
+        """A run in that repository itself reads and writes the same record."""
+        board, post, _ = self._held_run("true")
+        run(*self.gate, "prepare", "shared", "--check", "echo a > app/shot.png")
+        self._queue(board)
+        with verify.verification_lock(self.proj / "app" / ".git"):
+            run(*post, "checks", "--owed")
+        check = self._check(board)
+        assert check["reason"] == "dirty", check
+        assert "another verification action is already running" in check["changed"]["why"], check
+
     def _set_aside(self, board):
         return sorted(verify.read_leftovers(self.proj, board)["output"])
 
@@ -7436,6 +7502,89 @@ class HeldRepositories(Folders):
         assert "app/file.txt" in entries, entries
         assert "notes.md" in entries, entries
         assert not [name for name in entries if "build" in name], entries
+
+    def test_a_repository_nested_deeper_takes_a_commit_of_its_own(self):
+        """Only the folders directly in the project counted: one deeper was fingerprinted file by file, its ignored
+        build output too, and its work was called landed with no commit."""
+        proj = self._folder()
+        (proj / "libs" / "core").mkdir(parents=True)
+        core = engine.repository(proj / "libs" / "core", {".gitignore": "build/\n", "file.txt": "v1"})
+        (proj / "libs" / "README").write_text("in no repository")
+        _, post, gate = started(proj, "Nested")
+        run(*post, "member", "w", "paths=libs")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "libs" / "core" / "file.txt").write_text("v2")
+        cand = passed(post, gate, "mkdir -p libs/core/build && date > libs/core/build/out.o")
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 1, accepted
+        assert "--in=libs/core" in accepted, accepted
+        assert "tell the user" not in accepted, accepted  # nothing outside it changed
+        assert self._attention(post)["commit_owed"] == cand
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=libs/core", "-m", "land core")
+        assert core("show", "HEAD:file.txt") == "v2"
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_a_repository_inside_a_held_one_is_that_ones_own(self):
+        proj = self._folder()
+        for folder in ("app", "app/vendor/lib", "deep/er/tool", ".swarm/run"):
+            (proj / folder).mkdir(parents=True)
+            engine.repository(proj / folder)
+        (proj / "link").symlink_to(proj / "deep" / "er", target_is_directory=True)
+        (proj / "broken" / ".git").mkdir(parents=True)  # no repository Git can open
+        assert verify.held_repositories(proj) == ["app", "deep/er/tool"]
+
+    def test_an_isolated_plan_is_refused_before_it_is_recorded(self):
+        """Such a plan was recorded, and could never make a candidate: the refusal came at the READY that completed the
+        team, with the work done."""
+        proj, _, post, gate = self._held("Isolated")
+        plan = Path(gate[2]) / "verification-plan.json"
+        run(*gate, "prepare", "shared", "--when-ready", "--check=true")
+        before = plan.read_bytes()
+        for flags in ([], ["--baseline-diff"], ["--gate=compile:true"], ["--base=HEAD"], ["--symlink=app"]):
+            refused = attempt(*gate, "prepare", "isolated", "--when-ready", "--check=true", *flags)
+            assert refused.returncode != 0, (flags, refused)
+            assert "the project folder is none and holds several (app, deps)" in refused.stderr, (flags, refused)
+            assert "Prepare a shared one instead" in refused.stderr, (flags, refused)
+            assert plan.read_bytes() == before, flags
+
+    def test_an_isolated_candidate_prepared_by_hand_is_refused_once_the_team_is_ready(self):
+        proj, _, post, gate = self._held("By hand")
+        waiting = attempt(*gate, "prepare", "isolated", "--check=true")
+        assert "waiting for READY from @w" in waiting.stderr, waiting  # what `run_plan` reads as nothing to prepare yet
+        run(*post, "ready", "w", text="done")
+        head = engine.git_in(proj / "app")("rev-parse", "HEAD").strip()
+        with mock.patch.object(verify, "inputs", lambda *args, **options: {"w": [1, head]}):
+            code, out, err = engine.verify(*map(str, gate[2:]), "prepare", "isolated", "--check=true")
+        assert code != 0, (out, err)
+        assert "Prepare a shared one instead" in out + err, (out, err)
+
+    def test_no_check_is_measured_at_the_start_and_the_plan_says_what_to_do(self):
+        proj, _, post, gate = self._held("Start")
+        said = run(*gate, "prepare", "shared", "--when-ready", "--quick-check=date > app/new.txt")
+        assert "START CHECK not run: `date > app/new.txt`: the project folder is no Git repository" in said, said
+        assert "Run it in the folder yourself before the team starts" in said, said
+        assert not (proj / "app" / "new.txt").exists()
+        with self.assertRaisesRegex(ValueError, "has no one commit to run the check on"):
+            verify.base_checkout(proj, {"path": str(proj), "mode": "shared"})
+
+    def test_what_changed_outside_every_repository_is_named_whoever_claimed_it(self):
+        """Only the claimed paths were named: a file nobody claimed changed there, and the candidate landed in silence."""
+        proj = self._folder()
+        (proj / "app").mkdir()
+        engine.repository(proj / "app")
+        for name in ("kept.md", "edited.md", "removed.md"):
+            (proj / name).write_text("before")
+        _, post, gate = started(proj, "Unclaimed")
+        run(*post, "member", "w", "paths=app")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "edited.md").write_text("changed")
+        (proj / "removed.md").unlink()
+        (proj / "docs").mkdir()
+        (proj / "docs" / "new.md").write_text("new")
+        cand = passed(post, gate, "true")
+        accepted = run(*gate, "accept", cand)
+        assert "tell the user of docs/new.md, edited.md, removed.md" in accepted, accepted
+        assert "kept.md" not in accepted, accepted
 
 
 if __name__ == "__main__":

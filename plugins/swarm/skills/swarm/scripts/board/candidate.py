@@ -215,7 +215,7 @@ def gate_item(d, state, posts):
 
 
 TURN_FILES = ".turn-files.json"  # {"at_ns", "names"}: `note_turn_files`' record of the last writer's turn end
-TURN_FILES_TIMEOUT = 10  # seconds for each of its Git calls
+TURN_FILES_TIMEOUT = 10  # seconds for its Git calls together
 
 
 def table_of(d):
@@ -237,10 +237,8 @@ def note_turn_files(d: str, at_ns: int) -> None:
         return
     import verify  # late
     with contextlib.suppress(OSError, ValueError):
-        root = os.fsdecode(git(table["path"], "rev-parse", "--show-toplevel", timeout=TURN_FILES_TIMEOUT) or b"").rstrip("\n")
-        listed = git(root, "ls-files", "-z", "--others", "--exclude-standard", timeout=TURN_FILES_TIMEOUT) or b""
-        found = {name for name in listed.split(b"\0") if name}
-        names = sorted(map(os.fsdecode, found - verify.set_aside(root, sorted(found))))
+        found = verify.untracked_sources(verify.Path(table["path"]), deadline=time.monotonic() + TURN_FILES_TIMEOUT)
+        names = sorted(map(os.fsdecode, found))
         atomic_write(os.path.join(d, TURN_FILES), json.dumps({"at_ns": at_ns, "names": names}))
 
 

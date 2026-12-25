@@ -13402,9 +13402,10 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "Change app" in f.read()
         with open(run(d, "diff", "probe", "deps:HEAD~1..HEAD").split(": ")[0], encoding="utf-8") as f:
             assert "Change deps" in f.read()
-        for wrong in ("HEAD~1", "link:HEAD~1", "docs:HEAD~1", "docs/deep:HEAD", "./app:HEAD~1", "..:HEAD", ":HEAD~1", "nowhere:HEAD"):
+        assert "0 commit(s) and 0 file(s) changed since docs/deep:HEAD" in run(d, "diff", "probe", "docs/deep:HEAD")
+        for wrong in ("HEAD~1", "link:HEAD~1", "docs:HEAD~1", "./app:HEAD~1", "..:HEAD", ":HEAD~1", "nowhere:HEAD"):
             err = engine.board(d, "diff", "probe", wrong)[2]
-            assert "such as app:HEAD~1. They are: app, deps" in err, (wrong, err)
+            assert "such as app:HEAD~1. They are: app, deps, docs/deep" in err, (wrong, err)
         for wrong in ("app:--output=x", "app:", "app:HEAD~1...HEAD", "app:deps:HEAD"):
             assert "base is one branch" in engine.board(d, "diff", "probe", wrong)[2], wrong
 

@@ -111,7 +111,7 @@ from .candidate import (
 )
 from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
-    lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart, write_diff,
+    lineage_commits, own_range, predecessor_work, project_base, project_is_repo, repeats_work, run_start, work_apart, write_diff,
 )
 from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
@@ -675,9 +675,12 @@ def init(d, title, policy=None, envelope=0):
             drift = "unknown"  # no baseline: the commit then holds every differing bit to the checks
         if drift is not None:
             state["mode_drift"] = drift
-        else:  # no repository itself: the same of each one it holds, which `accept` holds the run's own bits against
+        elif not project_is_repo(d):  # the same of each one it holds, which `accept` holds the run's own bits against
             state["mode_drift_in"] = {}
-            for folder in verify.held_repositories(os.path.dirname(parent)):
+            held = verify.held_repositories(os.path.dirname(parent))
+            if held:
+                verify.note_outside(verify.Path(d), verify.Path(os.path.dirname(parent)), held)
+            for folder in held:
                 try:
                     held_drift = verify.mode_drift(verify.Path(os.path.dirname(parent), folder))
                 except (OSError, ValueError):
