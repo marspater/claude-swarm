@@ -2389,7 +2389,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     }
     if (isShared && await commitsInSharedCheckout($, command, checkout)) {
       // Named from the list the guard refuses, so the two never differ.
-      return { deny: `Shared-checkout writers must not commit or move the shared branch (\`git ${COMMITTING.join('`, `')}\`): leave your edits in the working tree and report via \`BOARD ready ${memberName} --no-ask\`.` }
+      return { deny: `Shared-checkout writers must not commit or move the shared branch (\`git ${COMMITTING.join('`, `')}\`): leave your edits in the working tree and report via \`BOARD ready ${memberName} --uncovered='[]'\`.` }
     }
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
     if (cwd) {

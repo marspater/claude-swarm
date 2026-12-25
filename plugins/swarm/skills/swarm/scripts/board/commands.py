@@ -2268,9 +2268,9 @@ def main(argv):
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
                 if (tied(member) and latest_reports(posts).get(name, {}).get("kind") != "ready"
-                        and not any(post["agent"] == name and post.get("outcome") for post in posts)):  # a verifier's report
-                    print("note: @%s never reported, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
-                          % (name, ", ".join(tied(member)), name))
+                        and not any(post["agent"] == name and post.get("outcome") == "pass" for post in posts)):
+                    print("note: @%s never %s, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
+                          % (name, "passed a candidate" if member.get("role") == "verifier" else "reported", ", ".join(tied(member)), name))
                 # Whoever only came after the retired member, and waits for nobody else, starts now: no READY will say so.
                 through = readiness(members, posts)
                 freed = [n for n, entry in team_of(members).items()
@@ -3030,7 +3030,8 @@ def main(argv):
                 if members[sender].get("role") != "worker":
                     sys.exit("%s is a worker's report and records nothing from a verifier, whose verdict is VERIFIED, "
                              "NOT PASSED or NOT VERIFIED. Start the post with another word" % word)
-                how = "ready %s (report on stdin)" % sender if word in {"READY", "FINDING"} else "revise %s <reason>" % sender
+                field = " --uncovered='[]'" if owes_uncovered(sender, members) else ""
+                how = "ready %s%s (report on stdin)" % (sender, field) if word in {"READY", "FINDING"} else "revise %s <reason>" % sender
                 sys.exit("this is a plain post, so it records no readiness. Use: board.py DIR %s" % how)
             # A pass counts only for the candidate verify.py tested and recorded as this verifier's pass.
             if word == "VERIFIED" and not given:
@@ -3436,7 +3437,7 @@ def main(argv):
                         sys.exit("the board cannot tell which files commit %s changes: neither the run nor @%s's checkout "
                                  "records the commit its work started from, so its paths cannot be checked against the "
                                  "claims. Name that commit with a branch made at it, from the checkout: git switch -c "
-                                 "<branch> <the commit the work started from>, git merge --ff-only %s, then ready %s HEAD. "
+                                 "<branch> <the commit the work started from>, git merge --ff-only %s, then ready %s --uncovered='[]' HEAD. "
                                  "Or report READY without a commit. Nothing was posted" % (revision[:12], sender, revision, sender))
                     # A Bash write slips past the hooks' Edit guard: the commit is held to the claims here instead.
                     changed = changed_files(home, revision, base, exclude)
@@ -3714,7 +3715,7 @@ def main(argv):
                 print("note: %s changed while sync ran, so HEAD may not hold the READY commit now on the board: "
                       "sync again" % ", ".join("@" + dep for dep in moved))
             print("in sync: HEAD contains every dependency's READY commit" if not pieces else
-                  "synced: check the merged work, then report with ready %s HEAD" % name)
+                  "synced: check the merged work, then report with ready %s --uncovered='[]' HEAD" % name)
 
         elif cmd == "diff":
             name = known(args[0])

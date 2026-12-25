@@ -241,7 +241,7 @@ def question_flags(cmd, args, posts):
         name = next((arg for arg in args if not arg.startswith("--")), "NAME")
         sys.exit("%s takes --ask when it asks its recipients something, or --no-ask when it does not: exactly one of the "
                  "two, as in %s %s --no-ask %s. Nothing was posted"
-                 % (cmd, cmd, name, {"post": "<text>", "ready": "[COMMIT|HEAD]", "revise": "<reason>"}[cmd]))
+                 % (cmd, cmd, name, {"post": "<text>", "ready": "--uncovered='[]' [COMMIT|HEAD]", "revise": "<reason>"}[cmd]))
     replies, rest = replies_in(args, posts)
     return "--ask" in said, replies, [arg for arg in rest if arg not in ("--ask", "--no-ask")]
 

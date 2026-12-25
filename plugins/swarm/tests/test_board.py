@@ -2387,7 +2387,7 @@ class BoardRegressions(unittest.TestCase):
             assert refused.returncode != 0 and "board.py DIR" not in refused.stderr and "NOT PASSED" in refused.stderr, refused.stderr
         run(d, "member", "x")
         refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "x", "READY done"], capture_output=True, text=True)
-        assert "Use: board.py DIR ready x (report on stdin)" in refused.stderr, refused.stderr
+        assert "Use: board.py DIR ready x --uncovered='[]' (report on stdin)" in refused.stderr, refused.stderr
 
     def test_low_limits_pause_and_a_pending_post_are_validated(self):
         d = self.init_run()
@@ -4684,7 +4684,7 @@ class BoardRegressions(unittest.TestCase):
         code, err = ready("w", on_main)
         assert code == 1 and "cannot tell which files" in err and "Nothing was posted" in err, err
         # the way the refusal names gets the commit checked
-        assert "git switch -c <branch> <the commit the work started from>, git merge --ff-only %s, then ready w HEAD" % on_main in err, err
+        assert "git switch -c <branch> <the commit the work started from>, git merge --ff-only %s, then ready w --uncovered='[]' HEAD" % on_main in err, err
         git("switch", "-q", "-c", "named", start)
         git("merge", "-q", "--ff-only", on_main)
         code, err = ready("w", "HEAD", cwd=project)
@@ -4817,7 +4817,7 @@ class BoardRegressions(unittest.TestCase):
         r = subprocess.run([sys.executable, BOARD, d, "post", "w", "@x hello"], capture_output=True, text=True)
         assert "post w --no-ask <text>" in r.stderr and r.stderr.count("\n") == 1, r.stderr
         r = subprocess.run([sys.executable, BOARD, d, "ready", "w", "--ask", "--no-ask", "HEAD"], input="done", capture_output=True, text=True)
-        assert "ready w --no-ask [COMMIT|HEAD]" in r.stderr, r.stderr
+        assert "ready w --no-ask --uncovered='[]' [COMMIT|HEAD]" in r.stderr, r.stderr
 
     def test_a_revise_asking_a_mentioned_member_reaches_it_and_stays_open_until_cited(self):
         d = self.init_run()
@@ -7708,7 +7708,7 @@ class EngineRegressions(unittest.TestCase):
         both = cli("ready", "w", "--ask", "--no-ask")
         assert both.returncode, both
         assert "exactly one of the two" in both.stderr, both
-        assert "ready w --no-ask" in both.stderr, both
+        assert "ready w --no-ask --uncovered='[]'" in both.stderr, both
         # a post and a revise still say which: nothing in the action tells whether a reply is owed
         for bare in (cli("post", "w"), cli("revise", "w")):
             assert bare.returncode, bare
@@ -12271,7 +12271,7 @@ class TaskGoals(unittest.TestCase):
         verified(d, self.project, "prepare", "shared", "--check", "true")
         assert self._goals(d)["checked"][0] == "todo", "the next candidate is for the successor, which has not started, to pass"
         said = run(d, "member", "v-2", "killed=1", "why=not needed")
-        assert "@v-2 never reported" in said, said
+        assert "@v-2 never passed a candidate" in said, said
         assert self._goals(d)["checked"] == ("open", 0)
 
     def test_only_a_goal_nobody_owns_is_settled_by_a_command_and_a_post_settles_none(self):
