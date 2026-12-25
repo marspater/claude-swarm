@@ -18,7 +18,7 @@ import { runStanding, shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
 import { TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
-import { countRender, forgetRenders, invalidateRender } from './render-log'
+import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
@@ -4677,6 +4677,20 @@ test('a settle fallback is owed for a frame and its statuses, and a pair armed f
   expect(owesSettleArm(undefined, key)).toBe(true)
   expect(owesSettleArm(key, key)).toBe(false)
   expect(owesSettleArm(key, settlePairKey('post 6/loop', held))).toBe(true)
+})
+
+test("a render line carries the longest wait of a pressed tab for its first draw", () => {
+  forgetRenders()
+  const at = 5000
+  expect(countRender(at)).toBeUndefined()
+  notePressToDraw(140.4)
+  notePressToDraw(60)
+  notePressToDraw(NaN)
+  expect(countRender(at + 1000)?.pressMs).toBe(140)
+  // A second with no tab pressed says nothing of it.
+  countRender(at + 1001)
+  expect(countRender(at + 2001)).toEqual({ renders: 2, causes: { other: 2 } })
+  forgetRenders()
 })
 
 test('a draw a site asked for carries its name, and the name costs no draw of its own', async () => {

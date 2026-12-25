@@ -22,7 +22,7 @@ import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardComman
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
 import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
-import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
+import { countRender, forgetRenders, invalidateRender, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
@@ -4266,6 +4266,8 @@ function pinStatus($: EngineInterface, line: string): void {
 // its own row and counts it as company: it then lays no ground, and stood on the app's gray card (seen 2026-12-25).
 // So the pin is held back for as long as the pane shows the line, and pinned again when the pane goes.
 let isStatusHeld = false
+// The tab a press asked for and when, until that tab is drawn.
+let tabPress: { readonly name: Tab; readonly at: Promise<number> } | undefined
 function holdStatus($: EngineInterface, isHeld: boolean): void {
   if (isHeld === isStatusHeld) return
   isStatusHeld = isHeld
@@ -8611,6 +8613,11 @@ export const register: Register = on => {
     // The run row's ends are read as the pane opens, so they are drawn as no control from the first look on.
     if (runEdge.dir !== shown.dir || runEdge.older === undefined || runEdge.newer === undefined) void learnEdges($, shown.dir)
     const current = await read($, tab)
+    if (tabPress?.name === current) {
+      // The first draw of the tab that was pressed: how long the press waited for it goes on the next render line.
+      notePressToDraw(now - await tabPress.at)
+      tabPress = undefined
+    }
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
@@ -10002,18 +10009,24 @@ export const register: Register = on => {
             const onTabPress = async () => {
               closeTalk($)
               if (name !== current) {
-                await stop($)
-                await stopLive($)
-                // A post opened from another tab belongs to that visit: it is not kept selected behind the next tab.
-                if ((await read($, inspected)) !== null) await update($, inspected, () => null)
-                if ((await read($, expanded)) !== 0) await update($, expanded, () => 0)
-                // A diff or an older page still loading from this visit is dropped too: it would open on a tab the
-                // user left. A page that loaded before stays.
+                noteRenderCause('press')
+                tabPress = { name, at: $.clock.now().catch(() => 0) }
+                // A diff or an older page still loading from this visit is dropped: it would open on a tab the user
+                // left. A page that loaded before stays.
                 diffAsked++
                 loadingDiffSeq = 0
                 boardNavigation++
-                if ((await read($, diff)).seq !== 0) await update($, diff, () => NO_DIFF)
-                await update($, tab, () => name)
+                // The tab first, and what the visit leaves behind beside it, not before it: asked one after another,
+                // the tab waited for up to a dozen answers from the app, each one a draw of the tab being left.
+                await Promise.all([
+                  update($, tab, () => name),
+                  stop($),
+                  stopLive($),
+                  // A post opened from another tab belongs to that visit: it is not kept selected behind the next tab.
+                  (async () => { if ((await read($, inspected)) !== null) await update($, inspected, () => null) })(),
+                  (async () => { if ((await read($, expanded)) !== 0) await update($, expanded, () => 0) })(),
+                  (async () => { if ((await read($, diff)).seq !== 0) await update($, diff, () => NO_DIFF) })(),
+                ])
               }
               void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined)
             }

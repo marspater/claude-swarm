@@ -627,6 +627,29 @@ test('the Swarm board and kill commands register as immediate, and the board com
   expect(result.context).toBeUndefined()
 })
 
+// Seen in a run on 0.10.0: a pressed tab took long to show. The press asked the app up to a dozen things one after
+// another, each a draw of the tab being left, and changed the tab last.
+test('a pressed tab is changed first, and what the visit left behind is cleared beside it', async ($, on) => {
+  demoPane(on, () => BOARD, () => ROSTER)
+  on('agent.list', () => ({ value: [] as never }))
+  const sets: string[] = []
+  on('state.set', (_, e, next) => { sets.push(String(e.key)); return next(e) })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-graph' })
+  await ui.press({ key: 'replay-first' })
+  await ui.press({ key: 'replay-play' })
+  sets.length = 0
+  await ui.press({ key: 'tab-members' })
+  // The replay left playing is stopped by the same press, after the tab is asked for.
+  expect(sets[0]).toBe('tab')
+  expect(sets).toContain('isPlaying')
+  expect(await ui.find({ key: 'tab-members' })).toMatchObject({ props: { variant: 'primary' } })
+  await ui.unmount()
+})
+
 // A session started in a subfolder finds the project's `.swarm` under its root, as the restore after /clear does.
 test('a session started in a subfolder restores its run under the project\'s root', async ($, on) => {
   const { answer } = owning(on, {
