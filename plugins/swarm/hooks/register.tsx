@@ -1310,8 +1310,8 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
-/** Starts NAME's worker for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
-async function startWorker($: EngineInterface, dir: string, title: string, name: string, member: Roster[string], key: string): Promise<void> {
+/** Starts the worker an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
+async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, member: Roster[string], key: string): Promise<void> {
   ownStarts.set(key, 'starting')
   const epoch = generation
   const id = `auto:${key}`
@@ -1338,7 +1338,11 @@ async function startWorker($: EngineInterface, dir: string, title: string, name:
   ownStarts.set(key, answer.agentId ? 'started' : 'failed')
   logEvent($, dir, 'auto-spawn', answer.agentId ? { member: name, started: true }
     : { member: name, started: false, why: clipPlain(answer.deny ?? 'The run changed while it started, so it was stopped.', WHY_CHARS) })
-  if (!answer.agentId) $.clock.after(0, () => void refresh($))
+  if (answer.agentId) return
+  // On the roster too: the board's report then gives the start to the coordinator, as the wake does, and hooks loaded
+  // again do not try once more. Lost, the wake still asks, from `ownStarts`.
+  await boardCommand($, dir, ['start-failed', name, String(seq)]).catch(() => undefined)
+  $.clock.after(0, () => void refresh($))
 }
 const actorTools = new Map<string, Map<string, [number, number]>>()
 const stepTools = new Map<string, string>()
@@ -4097,12 +4101,12 @@ async function refresh($: EngineInterface): Promise<void> {
     const ownKey = (item: AttentionItem): string => `${dir}/${item.member}#${item.seq}`
     // Whose start it is: the hooks' own only where the run's policy and the board's item both say so.
     const startOf = (item: AttentionItem): { start?: 'hooks' | 'failed' } => {
-      if (policy.auto_spawn !== 'on' || item.start !== 'hooks') return {}
-      return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : 'hooks' }
+      if (policy.auto_spawn !== 'on' || !item.start) return {}
+      return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : item.start }
     }
     for (const item of canStart) {
       const member = memberNamed(state.members, item.member)
-      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item.member, member, ownKey(item))
+      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, member, ownKey(item))
     }
     const unstartedItems = canStart.filter(item => wakesCoordinator({ on: 'unstarted', ...startOf(item), policy }) === 'spawn')
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')

@@ -41,6 +41,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py .swarm locate KEY NAME [HINT]      find the one open run that has member NAME without binding it
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
+       board.py DIR start-failed NAME SEQ         mark that the hooks could not start NAME's agent for its brief #SEQ: their own, with auto_spawn=on
        board.py DIR handing ID                    mark that the coordinator's agent ID was asked for its handoff record: the hooks' own, with coordinator=agent
        board.py DIR revoke ID WHY [REFUSAL]       take the coordinator's role from agent ID (unreachable, rollover or start-failed, with what refused the successor's start): the hooks' own, with coordinator=agent
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
@@ -163,7 +164,7 @@ NOTHING_CHANGED = "; nothing was changed"
 
 ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
-    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
+    "agent-run": (2, 3), "started": (3, 4), "start-failed": (2, 2), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
@@ -921,7 +922,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and (cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"} or (cmd == "goals" and args)):
+        if state.get("closed") and (cmd in {"member", "started", "start-failed", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"} or (cmd == "goals" and args)):
             sys.exit(RUN_CLOSED)
 
         def unread(name):
@@ -2143,6 +2144,7 @@ def main(argv):
                 member.pop(key, None)
             readdressed(state, member)
             member["id"] = address
+            member.pop("start_failed", None)
             started_as(member)
             cap_advisor(state, member)
             if isolated is not None:
@@ -2158,6 +2160,14 @@ def main(argv):
                 event(d, "transition", what="coordinator-revoked", why=args[1], **refusal)
             if args[1] == ROLLOVER:  # the handoff record its successor is started on, asked again after a reload too
                 print(close_record(d, state))
+
+        elif cmd == "start-failed":  # the hooks' own: their one try is spent, so the start is the coordinator's
+            if re.fullmatch(r"[0-9]{1,15}", args[1]) is None:
+                sys.exit("start-failed takes the number of the brief the start was for")
+            member = members[known(args[0])]
+            if not member.get("id") and not member.get("killed"):
+                member["start_failed"] = int(args[1])
+                save(d, state)
 
         elif cmd == "handing":  # the hooks' own: the coordinator's agent is asked for its record, once
             if ask_record(state, args[0]):

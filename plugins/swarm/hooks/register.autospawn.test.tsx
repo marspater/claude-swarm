@@ -96,6 +96,17 @@ test('auto_spawn on: a start the host refuses is tried once, and the coordinator
   expect(spawnWakes(led)).toBe(1)
   expect(recorded(led)).toEqual([])
   expect(outcomes(led)).toEqual([{ member: 'ui', started: false, why: 'Concurrent subagent limit reached' }])
+  // On the roster, for the board's own report: until then it said "nothing needs you" beside this wake.
+  expect(led.board().filter(command => command.startsWith('start-failed '))).toEqual(['start-failed ui 2'])
+})
+
+test('auto_spawn on: a start the board records as failed is the coordinator\'s, and hooks loaded since do not try it again', async ($, on) => {
+  let led!: Led
+  const asked = starts(on, () => led)
+  led = await owedRun($, on, { auto_spawn: 'on' }, { ...ITEM, start: 'failed' })
+  await poll(led)
+  expect(asked).toEqual([])
+  expect(spawnWakes(led)).toBe(1)
 })
 
 test('auto_spawn on: a member the host starts on an older model is stopped, never recorded, and left to the coordinator', async ($, on) => {

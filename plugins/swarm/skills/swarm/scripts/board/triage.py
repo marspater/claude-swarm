@@ -170,12 +170,15 @@ def attention(state, posts, d=None):
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
             startable.add(name)
             by_hooks = hooks_start(state, name)
+            # The hooks try once for a brief. A try that failed leaves the start to the coordinator until a new one comes.
+            failed = by_hooks and member.get("start_failed") == owed[0]
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
                           "text": "@%s has a brief and no agent. The hooks start it (auto_spawn=on): start it with Agent "
-                                  "only when a wake asks you to" % name if by_hooks else
-                                  "@%s has a brief and no agent. Start it once with Agent; the hooks record its id "
-                                  "(run member %s id=<agent id> only if status still shows none)" % (name, name),
-                          **({"start": "hooks"} if by_hooks else {})})
+                                  "only when a wake asks you to" % name if by_hooks and not failed else
+                                  "@%s has a brief and no agent%s. Start it once with Agent; the hooks record its id "
+                                  "(run member %s id=<agent id> only if status still shows none)" % (
+                                      name, ", and the hooks could not start it" if failed else "", name),
+                          **({"start": "failed" if failed else "hooks"} if by_hooks else {})})
     awake = [name for name, member in team.items() if not member.get("paused")]  # a paused member is woken by nobody
     for name in awake:
         if unreachable(name, members, posts):

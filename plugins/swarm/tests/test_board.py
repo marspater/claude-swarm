@@ -6799,6 +6799,30 @@ class PieceHandover(unittest.TestCase):
             assert ("The hooks start it" in item["text"]) is bool(expect), (name, item)
             assert (report["next_action"]["kind"] == "none") is bool(expect), (name, report["next_action"])
 
+    def test_a_start_the_hooks_could_not_make_is_the_coordinators_until_a_new_brief(self):
+        d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
+        run(d, "member", "n", "paths=docs")
+        run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+        def told():
+            report = json.loads(run(d, "attention", "--json"))
+            item = next(one for one in report["items"] if one["kind"] == "unstarted")
+            return item["seq"], item.get("start"), item["text"], report["next_action"]["kind"]
+        seq, start, _, kind = told()
+        assert start == "hooks", start
+        assert kind == "none", kind
+        run(d, "start-failed", "n", "x", ok=False)
+        run(d, "start-failed", "n", str(seq + 1))
+        assert told()[1] == "hooks", "a failure for another brief leaves this one the hooks'"
+        run(d, "start-failed", "n", str(seq))
+        _, start, text, kind = told()
+        assert start == "failed", start
+        assert "Start it once with Agent" in text, text
+        assert kind == "unstarted", kind
+        run(d, "started", "n", "n1", "", "isolated=0")
+        assert "start_failed" not in saved(d)["members"]["n"], "the start that came through settles it"
+        run(d, "start-failed", "n", str(seq))
+        assert saved(d)["members"]["n"].get("start_failed") is None, "a member with an agent has no failed start"
+
     def test_auto_spawn_starts_the_successor_of_a_piece_that_changed_hands(self):
         d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
         run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
@@ -10961,7 +10985,7 @@ class M3BoardTests(unittest.TestCase):
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
         read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
-        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "start-failed", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
