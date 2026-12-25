@@ -172,6 +172,9 @@ POLICY = {
     # The hooks start a plain worker that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
     # 124,840 tokens in the run of 2026-12-24. Off until a live run has shown it.
     "auto_spawn": (("on", "off"), "off"),
+    # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
+    # pause for a defect that comes back (triage.py REWORK_PAUSE), which so fires first.
+    "rework_cap": (("2", "3", "4", "5", "6", "7", "8", "9"), "4"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),

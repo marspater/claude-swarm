@@ -1,4 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
+import { FINDING_FIELDS } from './board-tool'
 import { wakeMessage } from './command'
 import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
@@ -639,7 +640,7 @@ test('#13: retired member (including general-purpose stand-in) of closed run is 
 })
 
 test('token-economy #1 & #2: auto-injects roster model on spawn and registers compressed board schema', async ($, on) => {
-  let boardSpec: { description: string; isDeferred?: boolean; inputSchema: { properties: Record<string, { description?: string; enum?: string[] }> } } | undefined
+  let boardSpec: { description: string; isDeferred?: boolean; inputSchema: { properties: Record<string, { description?: string; enum?: string[]; items?: { properties: object } }> } } | undefined
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => {
     if (spec.name === 'board') boardSpec = spec as unknown as typeof boardSpec
@@ -673,6 +674,8 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(27)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
+  // the board refuses a field its FINDING_FIELDS do not name, and the schema drops one it does not list (parity `finding_fields`)
+  expect(Object.keys(boardSpec!.inputSchema.properties.findings!.items!.properties)).toEqual([...FINDING_FIELDS])
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
   const totalDescLen = boardSpec!.description.length + Object.values(boardSpec!.inputSchema.properties).reduce((n, p) => n + (p.description?.length ?? 0), 0)
   // 0.4.12 added what ask, re and uncovered mean (about 160 characters): a post's question is a field, never its words

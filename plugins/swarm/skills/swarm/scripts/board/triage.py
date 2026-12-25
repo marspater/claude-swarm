@@ -16,7 +16,7 @@ from .goals import finished_view, goals_view, landed_view, unowned_goals, unsett
 from .handover import handover_path
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
-    SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
+    SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, rework, runnable,
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
@@ -40,7 +40,23 @@ def leftover_list(left):
 
 
 FAILED_IN_A_ROW = "@%s failed verification %d times in a row"
+FAILED_SINCE_PASS = "@%s failed verification %d times since its last pass"
 REWORK_WARNING, REWORK_PAUSE = 2, 3  # failed verification cycles in a row
+
+
+def rework_pause(state, posts):
+    """(why the fail POSTS end with pauses the run or "", the worker it met `rework_cap` for or None). First the defect
+    that came back (`repeated`); then the fails since the last pass whatever they name (`rework`): a verdict that closes
+    each earlier defect and raises a new one starts only the first count again."""
+    seq = posts[-1]["seq"]
+    for name, seqs in repeated(state, posts).items():
+        if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE:
+            return FAILED_IN_A_ROW % (name, len(seqs)), None
+    limit = int(policy_of(state)["rework_cap"])
+    for name, seqs in rework(state, posts).items():
+        if seqs[-1] == seq and len(seqs) >= limit:
+            return FAILED_SINCE_PASS % (name, len(seqs)) + " (rework_cap=%d)" % limit, name
+    return "", None
 
 
 def attention(state, posts, d=None):
@@ -68,6 +84,7 @@ def attention(state, posts, d=None):
                 items.append({"kind": "review", "member": name, "seq": post["seq"],
                               "text": "@%s's finding needs the coordinator to review the evidence" % name})
     found = ledger(state, posts)
+    since_pass, rework_cap = rework(state, posts), int(policy_of(state)["rework_cap"])
     for name, failed in repeated(state, posts, found).items():
         # A replacement that has not failed yet carries its predecessor's count and nothing to act on.
         own = any(p["seq"] == failed[-1] and name in rejected(p) for p in posts)
@@ -80,6 +97,10 @@ def attention(state, posts, d=None):
                               "successor. The count carries over, so the successor's next NOT PASSED pauses the run"
                               % (step.capitalize(), name, step)
                               if step else "Stop the rework and ask the user how to go on")})
+        elif name in team and own and len(since_pass[name]) >= rework_cap:
+            items.append({"kind": "rework", "member": name, "seq": failed[-1],
+                          "text": (FAILED_SINCE_PASS + ", each time on something new. Stop the rework and ask the user how "
+                                   "to go on") % (name, len(since_pass[name]))})
     for finding in disputes(found):
         owners = [name for name in disputers(finding) if name in team]
         if owners:

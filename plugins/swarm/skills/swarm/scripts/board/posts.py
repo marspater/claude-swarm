@@ -375,6 +375,28 @@ def rework(state, posts):
     return failed
 
 
+def last_judged(state, posts):
+    """{worker: the commit the verdict before its newest READY judged its work at} (`judged`, on the post), for each
+    whose piece a verifier failed since its last pass: what a new finding of the next fail is placed against. A check's
+    or a gate's failure is no review of the piece, and a second verdict on the same work is the same review."""
+    members, latest, before = state["members"], {}, {}
+    for post in posts:
+        if post["seq"] <= state.get("accepted_seq", 0):
+            continue
+        word = verdict_word(post)
+        if post.get("kind") == "ready":
+            name = successor(post.get("subject", post["agent"]), members)
+            before.update({name: latest[name]} if name in latest else {})
+        elif word == "VERIFIED":
+            for name in [successor(one, members) for one in post.get("members", [])] if post.get("partial") else [*latest]:
+                latest.pop(name, None)
+                before.pop(name, None)
+        elif word == NOT_PASSED and not post.get("check") and not post.get("gate"):
+            judged = post.get("judged", {})
+            latest.update({successor(name, members): judged.get(name) for name in rejected(post)})
+    return {name: commit for name, commit in before.items() if commit}
+
+
 def repeated(state, posts, found=None):
     """rework(), each worker's failures counted from the oldest defect still open against it: a verdict that closes
     every earlier defect and raises a new one starts the count again, since nothing has failed twice. A verifier that
@@ -439,6 +461,8 @@ CAUSES = ("compile", "unit", "integration", "seam", "hygiene", "spec-miss", "des
 # infra failure is nobody's change at all: those wake the coordinator whatever they reject.
 OWN_WORK_CAUSES = ("compile", "unit", "hygiene", "review")
 ID = re.compile(r"F[1-9]\d*")
+# What one entry of a verdict's `findings` may hold (tests/parity.json `finding_fields`; the board tool's schema).
+FINDING_FIELDS = ("id", "revision", "status", "evidence", "cause", "path", "missed")
 
 
 def verdict_word(post):
@@ -449,7 +473,7 @@ def verdict_word(post):
 
 # A verdict's or a READY's text fields are kept twice, in its text and its fields: bounded, so one record stays a
 # small part of what `tail` returns, and a defect's evidence points to a log rather than holding it.
-EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX = 4_000, 12_000, 40
+EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX, PATH_MAX = 4_000, 12_000, 40, 1_000
 
 
 def evidence(value, what):
@@ -477,14 +501,31 @@ def verdict_rejects(given, outcome):
     return rejects
 
 
+def finding_place(entry, what):
+    """Where a new finding is, {"path", "missed"} as given: the file from the project folder, and whether the last review
+    of the piece could have found it."""
+    path, missed = entry.get("path"), entry.get("missed")
+    if missed not in (None, True, False):
+        raise ValueError("%s's missed is true or false" % what)
+    if (path is not None or missed) and entry.get("id") is not None:
+        raise ValueError("%s is raised again, and only a new finding takes path and missed" % what)
+    if path is None:
+        return {"missed": True} if missed else {}
+    if not isinstance(path, str) or not path.strip() or path.startswith("/") or ".." in path.split("/"):
+        raise ValueError("%s's path is one file from the project folder, such as src/a.py" % what)
+    path = os.path.normpath(plain(path.strip(), what + "'s path", PATH_MAX))
+    return {"path": path, **({"missed": True} if missed else {})}
+
+
 def finding_record(entry, what):
     """One entry of a verdict's findings, WHAT by its place, checked for shape: (its status, {"evidence", "id" when
-    given, "revision" and "cause" when given}). A resolved one names the id it closes."""
-    extra = set(entry) - {"id", "revision", "status", "evidence", "cause"}
+    given, "revision", "cause", "path" and "missed" when given}). A resolved one names the id it closes."""
+    extra = set(entry) - set(FINDING_FIELDS)
     if extra:
-        raise ValueError("%s takes id, revision, status, evidence and cause, not %s" % (what, ", ".join(sorted(extra))))
+        raise ValueError("%s takes %s and %s, not %s" % (what, ", ".join(FINDING_FIELDS[:-1]), FINDING_FIELDS[-1],
+                                                         ", ".join(sorted(extra))))
     status = one_of(entry.get("status", "open"), RULINGS, what + "'s status")
-    record = {"evidence": evidence(entry.get("evidence"), what)}
+    record = {"evidence": evidence(entry.get("evidence"), what), **finding_place(entry, what)}
     if entry.get("id") is not None:
         record["id"] = finding_id(entry["id"], what + "'s id")
     revision = entry.get("revision")
@@ -521,7 +562,8 @@ def verdict_findings(given, outcome):
     {id: (ruling, why)}). Only a fail raises one, and a pass keeps none open."""
     findings, rulings = given.get("findings", []), given.get("rulings", {})
     if not isinstance(findings, list) or not all(isinstance(entry, dict) for entry in findings):
-        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence, cause")
+        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence, cause, "
+                         "path, missed")
     if len(findings) > FINDINGS_MAX:
         raise ValueError("a verdict holds at most %d findings: name the rest in one that points to a file" % FINDINGS_MAX)
     if not isinstance(rulings, dict):
@@ -623,8 +665,10 @@ def verdict_text(given, candidate, line=""):
         lines.append("Not confirmed guarded by a test: %s" % "; ".join(given["unguarded"]))
     for entry in given["raised"]:
         body = entry["evidence"].replace("\n", "\n  ")
-        lines.append("- %s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
-                                   " (at %s)" % entry["revision"][:12] if "revision" in entry else ""))
+        lines.append("- %s%s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
+                                     " (at %s)" % entry["revision"][:12] if "revision" in entry else "",
+                                     " [%s: not changed since the last review, which missed it]" % entry["path"]
+                                     if entry.get("missed") and "path" in entry else ""))
     lines += ["%s: %s%s" % (name, ruling, " — " + why.replace("\n", " ") if why else "")
               for name, (ruling, why) in given["ruled"].items()]
     return "\n".join(lines + (["", given["note"]] if given["note"] else []))

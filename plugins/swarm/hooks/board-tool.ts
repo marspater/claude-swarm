@@ -1,4 +1,5 @@
 // The board tool's fields, the actions each caller may take and the checks that need no run: pure, read by register.tsx.
+import type { VerdictFinding } from '../types'
 
 // What one board tool answer may hold: the `read` page, and the cut `show` gets.
 export const PAGE = 48000
@@ -73,6 +74,8 @@ export function uncoveredFault(given: unknown, isOwed: boolean): string | undefi
 function isPostList(re: unknown): boolean {
   return re === undefined || (Array.isArray(re) && re.every((seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1))
 }
+/** What one entry of a verdict's `findings` may hold (board.py FINDING_FIELDS, parity `finding_fields`). */
+export const FINDING_FIELDS = ['id', 'revision', 'status', 'evidence', 'cause', 'path', 'missed'] as const satisfies readonly (keyof VerdictFinding)[]
 type ActionField = keyof typeof FIELD_ACTION
 // Object.keys types its keys as string[]; these are FIELD_ACTION's own, so they are its key type.
 export const ACTION_FIELDS = Object.keys(FIELD_ACTION) as ActionField[]

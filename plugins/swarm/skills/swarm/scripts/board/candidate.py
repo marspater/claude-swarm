@@ -11,7 +11,7 @@ from common import atomic_write, git
 from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
 from .posts import readiness
-from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned
+from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, successor
 from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
@@ -358,6 +358,45 @@ def mentioned_paths(table, failing):
             text = f.read().decode("utf-8", "replace")
         found.update(filter(None, (relative_word(word, roots) for word in PATH_WORD.findall(text))))
     return found
+
+
+def judged_commits(d, answer, rejects, members, posts):
+    """{worker: the commit a verdict on candidate ANSWER judges its work at} for each of REJECTS: the candidate's own, or,
+    with no candidate, the worker's newest READY's. {} for a shared candidate, whose files are in no commit."""
+    if answer:
+        table = table_of(d) or {}
+        known = [table, *(one for one in table.get("superseded") or [] if isinstance(one, dict))]
+        commit = next((one.get("commit") for one in known if one.get("candidate") == answer), None)
+        return {successor(name, members): commit for name in rejects} if commit else {}
+    ready = {successor(post.get("subject", post["agent"]), members): post.get("revision")
+             for post in posts if post.get("kind") == "ready"}
+    return {name: ready[name] for name in (successor(one, members) for one in rejects) if ready.get(name)}
+
+
+def place_findings(d, raised, pairs):
+    """Hold each new finding of RAISED to the work done since the last review of the piece, and drop a `missed` that says
+    nothing. PAIRS is, for each worker rejected, (the commit the verdict before judged, the one this one does): with either
+    unknown, or both the same, nothing is compared. ValueError names a finding with no `path`, or one in a file no such
+    pair's diff holds that is not `missed`. A diff Git cannot read holds no file."""
+    fresh = [entry for entry in raised if "id" not in entry]
+    if any(not old or not new or old == new for old, new in pairs):
+        for entry in fresh:
+            entry.pop("missed", None)
+        return
+    home, changed = os.path.dirname(os.path.dirname(os.path.abspath(d))), set()
+    for old, new in pairs if any("path" in entry for entry in fresh) else ():
+        changed.update(path for _, path in changed_files(home, new, old, (), dots="..") or () if path is not None)
+    for number, entry in enumerate(fresh, 1):
+        if "path" not in entry:
+            raise ValueError("new finding %d names no file: this is not the first verdict on the piece, so each new finding "
+                             "gives its file in path" % number)
+        if entry["path"] in changed:
+            entry.pop("missed", None)
+        elif not entry.get("missed"):
+            raise ValueError("%s is not among the files changed since %s, which the last verdict on the piece judged. If that "
+                             "review missed the defect, give the finding missed: true (the coordinator then decides on it); "
+                             "a remark that fails nothing goes in the note"
+                             % (entry["path"], " and ".join(sorted(old[:12] for old, _ in pairs))))
 
 
 def changes_by_worker(d, table, posts):

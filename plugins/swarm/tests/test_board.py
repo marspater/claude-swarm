@@ -33,6 +33,8 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
+from board import triage  # noqa: E402
+from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
 from board.slices import NOTE_LIMIT, extract  # noqa: E402
 
 if typing.TYPE_CHECKING:
@@ -5250,7 +5252,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5293,6 +5295,7 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["peeked"]:
             assert board.peeked_line(case["through"], case["new"], case["remaining"]) == case["line"], case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
+        assert FINDING_FIELDS == tuple(vectors["finding_fields"]), vectors["finding_fields"]
         # the board actions the hooks sort a coordinator turn by are this board's own commands
         self.assertEqual(NOTE_LIMIT, vectors["limits"]["note"])
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
@@ -5926,6 +5929,177 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "w", "@v @coordinator build still running, nothing to test yet")
         items = json.loads(run(d, "attention", "--json"))["items"]
         assert "v" not in [i["member"] for i in items if i["kind"] == "unstarted"], items
+
+
+class ReviewRounds(unittest.TestCase):
+    """How often one piece may fail, and what a later review may still raise."""
+
+    def _run(self, *policy):
+        self.project = os.path.realpath(engine.folder(self))
+        self.git = engine.repository(self.project, {"a.py": "0\n", "b.py": "0\n"})
+        d = run(os.path.join(self.project, ".swarm", "r"), "init", "Rounds", "detached_checks=off", *policy).strip()
+        enroll(d, "w paths=a.py,b.py id=w1", "v role=verifier id=v1")
+        self.tree = os.path.join(self.project, ".claude", "worktrees", "agent-w1")
+        self.git("worktree", "add", "-q", "-b", "w1", self.tree)
+        self.owed = []
+        return d
+
+    def _ready(self, d, name="a.py"):
+        """@w's next READY: NAME changed and committed, each finding still owed answered fixed."""
+        with open(os.path.join(self.tree, name), "a", encoding="utf-8") as f:
+            f.write("more\n")
+        for args in (("add", "-A"), ("commit", "-qm", name)):
+            self.git(*args, cwd=self.tree)
+        commit = self.git("rev-parse", "HEAD", cwd=self.tree)
+        run(d, "ready", "w", commit, "--uncovered=[]", *([answers(**{one: ("fixed", name) for one in self.owed})] if self.owed else []), stdin="done")
+        return commit
+
+    def _prepare(self, d):
+        return json.loads(verified(d, self.project, "prepare", "isolated", "--check", "true"))["candidate"]
+
+    def _fail(self, d, ok=True, rulings=None, candidate=None, **finding):
+        code, out, err = engine.board(d, "verdict", "v", stdin=json.dumps({
+            "outcome": "fail", "rejects": ["w"], **({"candidate": candidate} if candidate else {}), "rulings": rulings or {},
+            "findings": [{"evidence": "it breaks", "cause": "review", **finding}]}))
+        assert (code == 0) == ok, (out, err)
+        if ok:
+            kept = [one for one in self.owed if (rulings or {}).get(one) != "resolved"]
+            self.owed = kept + last_post(d, outcome="fail").get("findings", [])
+        return out + err
+
+    def _transitions(self, d):
+        return json.loads(run(os.path.join(self.project, ".swarm"), "stats", "--json"))["runs"][0]["transitions"]
+
+    def test_a_new_finding_each_round_still_pauses_the_run_at_the_cap(self):
+        """The count began at the oldest open finding, so a verdict that closed the old ones and raised a new one never paused a run."""
+        for policy, cap in (((), 4), (("rework_cap=2",), 2)):
+            d = self._run(*policy)
+            for turn in range(1, cap + 1):
+                assert "paused" not in saved(d), (cap, turn)
+                self._ready(d)
+                self._fail(d, path="a.py", rulings={one: "resolved" for one in self.owed})
+            why = "@w failed verification %d times since its last pass (rework_cap=%d)" % (cap, cap)
+            assert saved(d)["paused"] == why, saved(d)
+            assert saved(d)["paused_by"] == "verdict"
+            assert last_post(d, outcome="fail")["paused_run"] == why
+            assert self._transitions(d)["rework-cap"] == 1
+            items = [one["text"] for one in json.loads(run(d, "attention", "--json"))["items"] if one["kind"] == "rework"]
+            assert "each time on something new" in items[0], items
+
+    def test_the_cap_is_one_number_and_limit_changes_it(self):
+        d = self._run()
+        assert "rework_cap takes 2/3" in engine.board(d, "limit", "rework_cap=1")[2]
+        run(d, "limit", "rework_cap=9")
+        assert board.policy_of(saved(d))["rework_cap"] == "9"
+
+    def test_a_replacement_carries_the_rounds_and_a_pass_ends_them(self):
+        d = self._run("rework_cap=2")
+        self._ready(d)
+        self._fail(d)
+        state, posts = saved(d), board_posts(d)
+        failed = {**posts[-1], "seq": posts[-1]["seq"] + 1, "rulings": {"F1": "resolved"}}
+        assert "2 times since its last pass" in triage.rework_pause(state, [*posts, failed])[0]
+        passed = {"seq": failed["seq"], "agent": "v", "to": ["coordinator"], "outcome": "pass", "text": ""}
+        assert triage.rework_pause(state, [*posts, passed, {**failed, "seq": failed["seq"] + 1}]) == ("", None)
+        run(d, "replace", "w", "w2")
+        assert "@w2 failed verification 2 times since" in triage.rework_pause(saved(d), [*board_posts(d), {
+            **failed, "seq": len(board_posts(d)) + 1, "rejects": ["w2"]}])[0]
+
+    def test_from_the_second_verdict_a_new_finding_is_placed_in_what_changed_since_the_last(self):
+        d = self._run()
+        first = self._ready(d)
+        self._fail(d)  # nothing was judged before: no file is asked for
+        assert last_post(d, outcome="fail")["judged"] == {"w": first}
+        self._ready(d)
+        assert "names no file" in self._fail(d, ok=False)
+        outside = self._fail(d, ok=False, path="b.py")
+        assert "b.py is not among the files changed since %s" % first[:12] in outside, outside
+        assert "missed: true" in outside, outside
+        assert len([post for post in board_posts(d) if post.get("outcome")]) == 1
+        self._fail(d, path="./a.py", missed=True, rulings={"F1": "resolved"})
+        post = last_post(d, outcome="fail")
+        assert post["raised"][0]["path"] == "a.py"
+        assert "missed" not in post["raised"][0], "the file did change, so no review missed it"
+        assert post["to"] == ["w"], post
+        # A second verdict on the same work is the same review: it is placed against the round before, not against itself.
+        self._fail(d, path="a.py")
+        assert "not among the files changed since %s" % first[:12] in self._fail(d, ok=False, path="b.py")
+
+    def test_what_an_earlier_review_missed_counts_and_goes_to_the_coordinator_alone(self):
+        d = self._run("rework_cap=2")
+        self._ready(d)
+        self._fail(d)
+        self._ready(d)
+        said = self._fail(d, path="b.py", missed=True, rulings={"F1": "resolved"})
+        assert "@w is not woken" in said, said
+        post = last_post(d, outcome="fail")
+        assert post["to"] == ["coordinator"], post
+        assert post["rejects"] == ["w"], post
+        assert "2 times since its last pass" in saved(d)["paused"], "it counts"
+        assert "[b.py: not changed since the last review, which missed it]" in post["text"], post
+
+    def test_a_missed_finding_beside_the_workers_own_wakes_both(self):
+        for own in ({"findings": [{"id": "F1", "evidence": "still"}]}, {"rulings": {"F1": "open"}}):
+            d = self._run()
+            self._ready(d)
+            self._fail(d)
+            self._ready(d)
+            missed = {"evidence": "old", "cause": "review", "path": "b.py", "missed": True}
+            verdict(d, "v", "fail", rejects=["w"], **{**own, "findings": [missed, *own.get("findings", [])]})
+            assert sorted(last_post(d, outcome="fail")["to"]) == ["coordinator", "w"], own
+
+    def test_a_candidate_is_placed_by_its_commit_and_a_shared_one_by_nothing(self):
+        d = self._run()
+        self._ready(d)
+        first = self._prepare(d)
+        self._fail(d, candidate=first)
+        built = (board.table_of(d) or {})["commit"]
+        assert last_post(d, outcome="fail")["judged"] == {"w": built}
+        self._ready(d)
+        self._fail(d, candidate=first)  # late, on the same candidate: nothing changed in it to place a finding in
+        self._ready(d)
+        second = self._prepare(d)
+        assert "changed since %s" % built[:12] in self._fail(d, ok=False, candidate=second, path="b.py")
+        self._fail(d, candidate=second, path="a.py")
+        shared = self._run()
+        for turn in range(2):
+            write(os.path.join(self.project, "a.py"), "%d\n" % turn)
+            run(shared, "ready", "w", "--uncovered=[]", *([answers(F1=("fixed", "a.py"))] if turn else []), stdin="done")
+            cand = json.loads(verified(shared, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+            self._fail(shared, candidate=cand, missed=True)
+            assert "judged" not in last_post(shared, outcome="fail")
+            assert last_post(shared, outcome="fail")["to"] == ["w"], "with nothing to compare, nothing was missed"
+
+    def test_a_diff_git_cannot_read_places_nothing(self):
+        d = self._run()
+        self._ready(d)
+        self._fail(d)
+        path = os.path.join(d, "board.jsonl")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        write(path, text.replace(last_post(d, outcome="fail")["judged"]["w"], "f" * 40))
+        self._ready(d)
+        assert "a.py is not among" in self._fail(d, ok=False, path="a.py")
+        self._fail(d, path="a.py", missed=True)
+
+    def test_a_check_that_failed_is_no_review_to_place_a_finding_against(self):
+        state = {"members": {"w": {"role": "worker"}, "v": {"role": "verifier"}}}
+        failed = {"agent": "v", "outcome": "fail", "rejects": ["w"], "judged": {"w": "a" * 40}}
+        ready = {"seq": 2, "agent": "w", "kind": "ready"}
+        assert last_judged(state, [{"seq": 1, **failed}, ready]) == {"w": "a" * 40}
+        assert last_judged(state, [{"seq": 1, **failed}]) == {}, "no newer READY: the same review goes on"
+        for mark in ("check", "gate"):
+            assert last_judged(state, [{"seq": 1, **failed, mark: {"token": "t"}}, ready]) == {}
+        assert last_judged({**state, "accepted_seq": 1}, [{"seq": 1, **failed}, ready]) == {}
+        for passed in ({}, {"partial": True, "members": ["w"]}):
+            assert last_judged(state, [{"seq": 1, **failed}, ready, {"seq": 3, "agent": "v", "outcome": "pass", **passed}]) == {}
+
+    def test_path_and_missed_are_checked_for_shape(self):
+        for wrong, said in (({"path": "/etc/hosts"}, "path is one file"), ({"path": "../x"}, "path is one file"), ({"path": " "}, "path is one file"),
+                            ({"path": 3}, "path is one file"), ({"missed": "yes"}, "missed is true or false"),
+                            ({"id": "F1", "path": "a.py"}, "only a new finding"), ({"id": "F1", "missed": True}, "only a new finding")):
+            with self.assertRaisesRegex(ValueError, said):
+                verdict_fields(json.dumps({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x", "cause": "unit", **wrong}]}))
 
 
 class FindingLedger(unittest.TestCase):

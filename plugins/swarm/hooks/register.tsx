@@ -2199,7 +2199,7 @@ async function invoke($: EngineInterface): Promise<void> {
           outcome: { enum: Object.keys(OUTCOME_WORDS) },
           candidate: { type: 'string' },
           rejects: { type: 'array', items: { type: 'string' } },
-          findings: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, revision: { type: 'string' }, status: { enum: [...RULINGS] }, evidence: { type: 'string' }, cause: { enum: [...CAUSES], description: 'A new finding of a fail: what it came from (design: render/redline off the spec; review: found reading the diff).' } }, required: ['evidence'] } },
+          findings: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, revision: { type: 'string' }, status: { enum: [...RULINGS] }, evidence: { type: 'string' }, cause: { enum: [...CAUSES], description: 'A new finding of a fail: what it came from (design: render/redline off the spec; review: found reading the diff).' }, path: { type: 'string' }, missed: { type: 'boolean' } }, required: ['evidence'] } },
           rulings: { type: 'object', additionalProperties: { enum: [...RULINGS] } },
           answers: { type: 'object', additionalProperties: { type: 'object', additionalProperties: false, properties: { status: { enum: [...ANSWER_STATUSES] }, evidence: { type: 'string' } }, required: ['status', 'evidence'] } },
           declares: { type: 'array', items: { type: 'string' } },

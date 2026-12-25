@@ -3482,6 +3482,13 @@ class DiffHygiene(Folders):
         assert declared.returncode == 0, declared
         assert g("status", "--porcelain")  # nothing here was committed
 
+    def test_the_owner_of_a_deleted_test_file_is_found_from_a_project_below_its_repository(self):
+        root = self._folder()
+        engine.repository(root, {"app/tests/test_a.py": "a\n", "tests/test_a.py": "a\n"})
+        members, reports = {"a": {"paths": "tests"}, "b": {}}, {"a": {}, "b": {}}
+        said = verify.deletion_issues(["app/tests/test_a.py", "tests/test_a.py"], root / "app", members, reports, [])
+        self.assertRegex(said[0], "^@a app/tests/test_a.py is a test file")
+
     def test_a_test_file_nobody_claims_may_be_declared_deleted_by_any_worker_whose_work_is_in(self):
         files: "dict[str, str | None]" = {"tests/logo.png": "\0a", "a.py": "x\n"}
         changes: "dict[str, str | None]" = {"tests/logo.png": None}

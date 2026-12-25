@@ -19,8 +19,8 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR read coordinator --peek       print what the read would print and mark nothing, then a last line "peeked through=N new=E remaining=R": the post that read would mark read through, the new posts it showed, those left for the next page
        board.py DIR read coordinator --through=N [--holder=ID]  the read of the posts up to #N alone, never paged (--max-bytes is ignored): a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts); refused when the agent ID that was shown it holds the role no more
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
-       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "unread": [WHAT...], "unguarded": [FIX...], "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
-       board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a writer, and of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
+       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause", "path", "missed"}], "rulings": {"F1": "resolved"|"open"}, "unread": [WHAT...], "unguarded": [FIX...], "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own), and, from the second verdict on a piece, its file in path, with missed: true when that file did not change since the last one
+       board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path>, deleted:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a writer, and of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ [assign=N[,N]:MEMBER ...] [accept=N[,N]:REASON ...]  accept an investigator finding and release its dependents. What the finding left uncovered stays open, in attention, until each item, by its number in the report, is given to a member or accepted uncovered with a reason: with the confirm or by the same command later
        board.py DIR diff NAME BASE                 for a read-only member, which has no shell: write what the project's HEAD changed since it parted from BASE, or what A..B changed, to a file in DIR/diffs, and print where each file is in it. A project folder that only holds repositories takes FOLDER:BASE
@@ -71,8 +71,8 @@ released onto for as long as it stands. "rotating" is the number of the fail or 
 roster is to be succeeded for, there only while the command that posted it runs or was cut short. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run,
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
-"rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
-[[id,owner]], the ids its owner answered fixed that it keeps open, and "paused_run" when it paused the run. A READY records
+"rejects", "raised" [{id,evidence,revision,cause,path,missed}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
+[[id,owner]], the ids its owner answered fixed that it keeps open, "judged" {worker: the commit judged}, and "paused_run" when it paused the run. A READY records
 "answers" {id: {status, evidence}} and "declares" ["KIND: target"]; one with a commit records "revision",
 and "base" and "except": the files the reporter's own work changes are those `git diff BASE...REVISION` names that
 REVISION also holds otherwise than each of EXCEPT. BASE is never before the run's "start", the project's HEAD at `init`.
@@ -104,7 +104,7 @@ from .budget import (
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
-    gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
+    gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
     changed_tests, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
     stale_candidate_refusal, tree_note,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
@@ -129,8 +129,8 @@ from .metrics import (
 from .posts import (
     NOT_PASSED,
     ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
-    disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, latest_reports, ledger,
-    question_flags, readiness, rejected, repeated, replies_in, report_label, rulings_in, runnable, show, unanswered,
+    disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, last_judged, latest_reports, ledger,
+    question_flags, readiness, rejected, replies_in, report_label, rulings_in, runnable, show, unanswered,
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
@@ -149,7 +149,7 @@ from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
-from .triage import FAILED_IN_A_ROW, LEFTOVER_HOW, REWORK_PAUSE, attention, attention_text
+from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause
 from .waiters import (
     VERIFY_SCRIPT, check_event, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, stop_checks, stop_gate, stop_gates,
@@ -1615,9 +1615,22 @@ def main(argv):
                   token=mark["token"])
             return post
 
+        def pause_rework(to, text, fields, by, author):
+            """Pause the run when the fail AUTHOR is about to post, FIELDS with TEXT, is one too many for its worker, and
+            return why, or "". Kept on the post too (`paused_run`): `resume` and `close` clear the state's."""
+            if state.get("paused"):
+                return ""
+            stuck, capped = rework_pause(state, posts + [{"seq": len(posts) + 1, "agent": author, "text": text, "to": to, **fields}])
+            if stuck:
+                state["paused"], state["paused_by"] = stuck, by
+                fields["paused_run"] = stuck
+            if capped:
+                event(d, "transition", what="rework-cap", member=capped)  # `stats` counts it
+            return stuck
+
         def owner_post(table, mark, failing, owner, files):
             """The engine's NOT PASSED of OWNER: a finding the board numbers, as a verdict's, with the check's class as
-            its cause, and the verdict's pause once the worker has failed REWORK_PAUSE times in a row."""
+            its cause, and the verdict's pause (`rework_pause`)."""
             first = failing[0]
             number = 1 + max((int(name[1:]) for entry in posts for name in entry.get("findings", [])), default=0)
             raised = {"id": "F%d" % number, "cause": first.get("class") if first.get("class") in CAUSES else "integration",
@@ -1631,15 +1644,7 @@ def main(argv):
             text = verdict_text(given, mark["candidate"])
             fields = {"outcome": "fail", "rejects": [owner], "findings": [raised["id"]], "raised": [raised], "rulings": {},
                       "candidate": mark["candidate"], "digest": table.get("digest"), "check": mark, "route": "one-owner"}
-            stuck = ""
-            if not state.get("paused"):  # the verdict's pause, as `verdict` counts it
-                seq = len(posts) + 1
-                failed = repeated(state, posts + [{"seq": seq, "agent": COORDINATOR, "text": text, "to": [owner], **fields}])
-                stuck = next((FAILED_IN_A_ROW % (name, len(seqs)) for name, seqs in failed.items()
-                              if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
-            if stuck:
-                state["paused"], state["paused_by"] = stuck, "check"
-                fields["paused_run"] = stuck
+            stuck = pause_rework([owner], text, fields, "check", COORDINATOR)  # the verdict's pause, as `verdict` counts it
             post = post_message(COORDINATOR, text, [owner], save_roster=bool(stuck), told=False, **fields)
             event(d, "route", candidate=mark["candidate"], finding=raised["id"], to=owner, why="one-owner", token=mark["token"])
             return post
@@ -1703,15 +1708,7 @@ def main(argv):
                          "token": gate_rec.get("token"), "state": gate_rec.get("state")}
             fields = {"outcome": "fail", "rejects": [name], "findings": fids, "raised": raised,
                       "rulings": {}, "gate": gate_mark}
-            stuck = ""
-            if not state.get("paused"):
-                seq = len(posts) + 1
-                failed = repeated(state, posts + [{"seq": seq, "agent": COORDINATOR, "text": text, "to": [name], **fields}])
-                stuck = next((FAILED_IN_A_ROW % (who, len(seqs)) for who, seqs in failed.items()
-                              if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
-            if stuck:
-                state["paused"], state["paused_by"] = stuck, "gate"
-                fields["paused_run"] = stuck
+            stuck = pause_rework([name], text, fields, "gate", COORDINATOR)
             to = [name]
             if heavy(name, members[name], posts, policy_of(state)):
                 # As route_post: a worker past its context stop is not woken, so the coordinator hears of it too.
@@ -3183,7 +3180,7 @@ def main(argv):
                         return standing is not None and (standing == was or (not sure and standing <= seen))
 
                     verdict["rejects"] = [name for name in verdict["rejects"] if answers(name)]
-            spared = []
+            spared, unmoved = [], []
             if verdict.get("rejects"):
                 # A worker the verdict only mentions, its own report standing, has nothing to act on: it reads the
                 # post at its next wake. Seen live: "@core: both fixes pass" in a NOT PASSED for another worker woke
@@ -3193,6 +3190,21 @@ def main(argv):
                 spared = [name for name in recipients if name not in verdict["rejects"] and name in standing
                           and members[name].get("role") == "worker" and members[name].get("consult") != "1"]
                 recipients = [name for name in recipients if name not in spared]
+                judged, earlier = judged_commits(d, answer, verdict["rejects"], members, posts), last_judged(state, posts)
+                try:
+                    place_findings(d, given["raised"], {(earlier.get(name), judged.get(name)) for name in (
+                        successor(one, members) for one in verdict["rejects"])})
+                except ValueError as error:
+                    sys.exit("%s. Nothing was posted" % error)
+                if judged:  # what the next verdict's new findings are placed against
+                    verdict["judged"] = judged
+                if given["raised"] and all(entry.get("missed") for entry in given["raised"]) and "open" not in verdict["rulings"].values():
+                    # Nothing its worker changed is wrong, and nothing else here is its to fix: whether the piece grows by
+                    # what an earlier review missed is the coordinator's to say.
+                    unmoved = [name for name in recipients if name in verdict["rejects"]]
+                    recipients = [name for name in recipients if name not in unmoved]
+                if any(entry.get("missed") for entry in given["raised"]) and COORDINATOR not in recipients:
+                    recipients.append(COORDINATOR)
             # The verifier's verdict on the candidate it was testing: a later verdict naming none no longer answers it.
             done = members[sender].get("tested") if members[sender].get("role") == "verifier" else None
             done = bool(done) and done in (answer, passed and passed.get("candidate"))
@@ -3240,9 +3252,7 @@ def main(argv):
                 # board will count it once posted: a second verdict on one candidate is no new failure.
                 seq = len(posts) + 1
                 after = posts + [{"seq": seq, "agent": sender, "text": text, "to": recipients, **verdict}]
-                failed = repeated(state, after)
-                stuck = next((FAILED_IN_A_ROW % (name, len(seqs)) for name, seqs in failed.items()
-                              if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
+                stuck = pause_rework(recipients, text, verdict, "verdict", sender)
                 # A worker that disputed a finding and a verifier that keeps it open will not settle it between them:
                 # another round of rework only repeats the two positions.
                 kept = [finding for finding in disputes(ledger(state, after)) if seq in finding["judged"].values()]
@@ -3250,9 +3260,8 @@ def main(argv):
                     stuck = "@%s disputes %s and @%s keeps it open" % (
                         ", @".join(sorted({owner for finding in kept for owner in disputers(finding)})),
                         ", ".join(finding["id"] for finding in kept), sender)
-                if stuck:
                     state["paused"], state["paused_by"] = stuck, "verdict"
-                    verdict["paused_run"] = stuck  # on the post too: `resume` and `close` clear the state's
+                    verdict["paused_run"] = stuck
             if passed and (table_of(d) or {}).get("verified_by") != sender:
                 write_table(d, passed)  # a pass of green detached checks, recorded once nothing above refused it
             grant_added = []
@@ -3318,6 +3327,9 @@ def main(argv):
                       "stands, post to it apart from the verdict" % (
                           " and ".join("@" + name for name in spared) + (" is" if len(spared) == 1 else " are"),
                           ", ".join("@" + name for name in verdict["rejects"])))
+            if unmoved:
+                print("note: %s not woken: every defect here is one an earlier review missed, so the coordinator decides on it"
+                      % (" and ".join("@" + name for name in unmoved) + (" is" if len(unmoved) == 1 else " are")))
             if new:
                 print("recorded: %s. The worker answers each id in its next READY; a verdict's rulings close one, "
                       "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))

@@ -8,8 +8,12 @@ export type Ruling = 'resolved' | 'open'
 export interface FindingAnswer { status: 'fixed' | 'disputed'; evidence: string }
 /** What a failure came from, one of a closed set (tests/parity.json `causes`): a design is a render or redline off the spec, a review a defect found by reading the diff. */
 export type Cause = 'compile' | 'unit' | 'integration' | 'seam' | 'hygiene' | 'spec-miss' | 'design' | 'review' | 'infra'
-/** One defect a verdict raises (no id: a new one, which the board numbers) or resolves; a new one of a fail names its cause. */
-export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string; cause?: Cause }
+/**
+ * One defect a verdict raises (no id: a new one, which the board numbers) or resolves; a new one of a fail names its cause.
+ * From the second verdict on a piece a new one names its file in `path`; `missed` says that file did not change since the
+ * last verdict, so that review missed the defect.
+ */
+export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string; cause?: Cause; path?: string; missed?: boolean }
 /** Where a candidate's detached checks stand (the board's `check.state`): waiting or running, then one terminal state. */
 export type CheckState = 'queued' | 'running' | 'green' | 'code-failure' | 'timeout' | 'infrastructure'
 /** The detached checks of the current unaccepted candidate, as `attention --json` reports them. Times are epoch seconds. */
@@ -71,6 +75,8 @@ export type Policy = {
   require_guarded?: 'on' | 'off'
   /** The hooks start a plain worker that can act (board.py `hooks_start`) instead of waking the coordinator to. */
   auto_spawn?: 'on' | 'off'
+  /** The fails a piece may get since its last pass, whatever they name, before the run pauses. */
+  rework_cap?: '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
   /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
   coordinator?: 'session' | 'agent'
 }
@@ -128,7 +134,7 @@ export type Post = {
   kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
-  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause'> & { id: string })[]
+  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause' | 'path' | 'missed'> & { id: string })[]
   /** A `raised` list holding an entry no record could be read from: kept as evidence, since the board refuses the
    * whole list once one entry is unreadable and the wake must not be suppressed on what is left. */
   raisedUnreadable?: true

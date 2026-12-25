@@ -103,11 +103,15 @@ export const DEFAULT_POLICY: Policy = {
   fresh_verifier: 'off',
   require_guarded: 'off',
   auto_spawn: 'off',
+  rework_cap: '4',
   coordinator: 'session',
 }
 
 const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
   val === 'on' || val === 'off' ? val : fallback
+
+// The fails a piece may get since its last pass before the run pauses (board.py POLICY `rework_cap`).
+const REWORK_CAPS = ['2', '3', '4', '5', '6', '7', '8', '9'] as const satisfies readonly NonNullable<Policy['rework_cap']>[]
 
 const approvalMode = (val: unknown, fallback: Policy['accept']): Policy['accept'] =>
   val === 'user' || val === 'coordinator' || val === 'preapproved' ? val : fallback
@@ -149,6 +153,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
     auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
+    rework_cap: REWORK_CAPS.find(cap => cap === raw?.rework_cap) ?? DEFAULT_POLICY.rework_cap,
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
@@ -310,7 +315,8 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined,
   // spec miss is not one worker's to settle (board.py OWN_WORK_CAUSES).
   // An entry that is no record is no owned finding either (board.py fail_owned's `isinstance`), and reading its
   // `cause` would throw where the board wakes.
-  if (!raised.every(entry => isRecord(entry) && isOwnWorkCause(entry.cause))) return false
+  // One an earlier review missed is no fault of the rework: whether the piece grows by it is a decision.
+  if (!raised.every(entry => isRecord(entry) && !entry.missed && isOwnWorkCause(entry.cause))) return false
   // A verdict nobody can act on is no wake: waking the rejected worker is the whole of its arrival only when that
   // worker can take a turn (board.py fail_owned).
   if (rejectsReady !== true) return false
@@ -1110,7 +1116,8 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
     if (raised.some(one => !isRecord(one))) kept.raisedUnreadable = true
     kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
       ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }),
-        ...(isOwnWorkCause(one.cause) && { cause: one.cause }) }] : [])
+        ...(isOwnWorkCause(one.cause) && { cause: one.cause }), ...(typeof one.path === 'string' && { path: clean(one.path) }),
+        ...(!!one.missed && { missed: true }) }] : [])
   }
   if (isMode(mode)) kept.mode = mode
   if (isRecord(rulings)) {

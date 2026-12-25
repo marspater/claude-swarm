@@ -133,7 +133,8 @@ def fail_owned(post, plan, rejects_ready):
     # suppressed wake would leave the rework to nobody at all.
     if not rejects_ready:
         return False
-    if any(not isinstance(entry, dict) or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
+    # One an earlier review missed (`missed`) is no fault of the rework: whether the piece grows by it is a decision.
+    if any(not isinstance(entry, dict) or entry.get("missed") or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
         return False
     rulings = post.get("rulings")
     if rulings is None:  # a verdict that named no ruling has none open

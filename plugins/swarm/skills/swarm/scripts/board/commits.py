@@ -282,16 +282,16 @@ def write_diff(d, name, base):
             *(["Read the ranges you need with offset and limit, never the whole file at once."] if starts else [])]
 
 
-def changed_files(home, revision, base, exclude):
+def changed_files(home, revision, base, exclude, dots="..."):
     """[(name, path)] for each file REVISION changes from BASE, its work's start, and still holds otherwise than each
     of EXCLUDE (`own_range`'s), so a file a dependency's merged commit brought in unchanged is not the member's. The net
     diff, merges included: an edit made inside a merge commit is the member's, a file committed and removed again is
     not. NAME as Git names it from the repository's root, PATH from the project folder, or None for a file outside it.
-    None when Git could not list them."""
+    None when Git could not list them. DOTS ".." compares the two commits themselves, with no work's start between."""
     import verify  # late: verify.py imports this module
     names = None
     for point in (base, *exclude):
-        listed = verify.git(home, "diff", "--no-renames", "--name-only", "-z", "%s...%s" % (point, revision), optional=True)
+        listed = verify.git(home, "diff", "--no-renames", "--name-only", "-z", point + dots + revision, optional=True)
         if listed is None:
             return None
         found = {os.fsdecode(name) for name in listed.split(b"\0") if name}
