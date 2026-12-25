@@ -14,7 +14,7 @@ import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseRefe
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { shortcutBadge } from './view'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
 import { questionArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
@@ -710,6 +710,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
+  for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
   for (const one of parity.available ?? []) {
     const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))

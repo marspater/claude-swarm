@@ -1,15 +1,60 @@
 // Claude Code declares its server-side advisor before each Messages send. A deferred tool can also
 // be introduced or referenced later in the transcript. Only edit structured tool controls.
-import { advisorPreference, familyOf, LATEST } from './models'
+import { COORDINATOR, COORDINATOR_TYPE } from './lease'
+import { advisorPreference, familyOf, LATEST, ranksAtLeast, sizedEffort } from './models'
+import { coldWake, type Roster } from './roster'
 
 type Tool = { name?: string; type?: string; model?: string; max_uses?: number; definition?: Tool }
-type Block = { type: string; tool?: Tool; tool_name?: string; content?: string | Block[] }
+type Block = { type: string; name?: string; tool?: Tool; tool_name?: string; content?: string | Block | Block[] }
 type Message = { role: string; content: string | Block[] }
 
 const isAdvisor = (tool?: Tool) => tool?.name === 'advisor' || tool?.type?.startsWith('advisor_') === true
 
-export function filterAdvisor(body: string, barred: readonly string[], preferred?: string, memberModel?: string, maxEffort?: string, onAdvisor?: (model: string) => void, maxUses?: number): string {
-  if (!barred.length && !preferred && !memberModel && !maxEffort && !maxUses) return body
+/** What a member's requests carry of the advisor beyond the run's limits. The coordinator has none of it. */
+export interface MemberRules {
+  /** A small or low-effort piece as its first request found it, or one whose advisor went since (`onDropped`): it carries none. */
+  readonly isSpared: boolean
+  /** Its context is large and its cache is gone: the advisor goes now if nothing in the conversation holds on to it. */
+  readonly isCold: boolean
+  readonly maxUses: number
+}
+/** The advisor calls a member may make in one turn where the run names no limit: past it the API answers with an error block and the turn goes on. */
+const MEMBER_CALLS = 1
+/** The context a member may hold and still be given back its advisor on a cold request: each call reads all of it again. */
+export const ADVISOR_HELD = 110_000
+
+/**
+ * The rules for the request of the agent known as NAME on the roster (its entry MEMBER) and as TYPE to the host.
+ * Undefined for the coordinator, whoever holds the role, and for an agent neither names: it may be a coordinator being
+ * started. ISSPARED is what its earlier requests had: a size changed since says nothing, for an edit to the tools of a
+ * conversation under way rewrites its cache and voids its thinking.
+ */
+export function memberRules(caller: {
+  readonly name: string; readonly type?: string; readonly member?: Roster[string]; readonly limits?: Readonly<Record<string, string>>
+  readonly held: number; readonly now: number; readonly isSpared?: boolean; readonly hasLongCache: boolean
+}): MemberRules | undefined {
+  const { name, type, member, limits, held, now, isSpared, hasLongCache } = caller
+  if (name === COORDINATOR || type === COORDINATOR_TYPE || !(member ?? type)) return undefined
+  const effort = member && (member.effort || sizedEffort(member.profile || member.role || 'worker', member.size))
+  return {
+    isSpared: isSpared ?? (member?.size === 's' || effort === 'low'),
+    isCold: held > ADVISOR_HELD && !hasLongCache && member !== undefined && coldWake(member, now),
+    maxUses: advisorCap(member, limits) ?? MEMBER_CALLS,
+  }
+}
+
+const DECLARATIONS: ReadonlySet<string> = new Set(['tool_addition', 'tool_removal'])
+const THINKING: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking'])
+/** Whether a block anywhere in CONTENT, nested ones included, answers to IS; a declaration of a tool is no use of it. */
+function someBlock(content: Block['content'], is: (block: Block) => boolean): boolean {
+  if (typeof content !== 'object' || content === null) return false
+  return (Array.isArray(content) ? content : [content]).some(block => !DECLARATIONS.has(block.type) && (is(block) || someBlock(block.content, is)))
+}
+/** A call of the advisor or its answer: without the tool, a call still open has the API refuse the request. */
+const isAdvice = (block: Block): boolean => isAdvisor(block) || block.type === 'advisor'
+
+export function filterAdvisor(body: string, barred: readonly string[], preferred?: string, memberModel?: string, maxEffort?: string, onAdvisor?: (model: string) => void, maxUses?: number, rules?: MemberRules, onDropped?: () => void): string {
+  if (!barred.length && !preferred && !memberModel && !maxEffort && !maxUses && !rules) return body
   const request = JSON.parse(body) as { model?: string; output_config?: { effort?: string | number }; tools?: Tool[]; messages?: Message[]; tool_choice?: Tool }
   if (!Array.isArray(request.messages)) return body
   const forbidden = (tool: Tool) => {
@@ -52,12 +97,21 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
     tool.max_uses = maxUses
     changed = true
   }
+  const holds = (is: (block: Block) => boolean): boolean => request.messages!.some(message => someBlock(message.content, is))
+  const isFree = rules !== undefined && !holds(isAdvice)
+  // An edit to the tools voids the thinking written under them, which the API then refuses: a drop midway waits for a
+  // conversation with none. https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+  const isDropped = isFree && rules.isCold && !rules.isSpared && !holds(block => block.tool_name === 'advisor' || THINKING.has(block.type))
+  // Once true it stays: no later declaration brings back an advisor this request goes without.
+  let isWithout = isFree && (rules.isSpared || isDropped)
+  const goesWithout = (tool: Tool): boolean => isWithout ||= isFree && ranksAtLeast(request.model ?? '', tool.model ?? '')
+  if (isDropped) onDropped?.()
   const declaration = request.tools?.find(isAdvisor)
   if (declaration) {
     select(declaration)
     limitUses(declaration)
   }
-  let blocked = declaration === undefined || forbidden(declaration)
+  let blocked = declaration === undefined || goesWithout(declaration) || forbidden(declaration)
   if (declaration?.model && !blocked) onAdvisor?.(declaration.model)
   if (declaration && blocked) {
     request.tools = request.tools!.filter(tool => !isAdvisor(tool))
@@ -87,7 +141,8 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
           select(tool)
           limitUses(tool)
         }
-        blocked = block.tool?.type === 'tool_definition' ? forbidden(tool) : !declaration || forbidden(declaration)
+        const declared = block.tool?.type === 'tool_definition' ? tool : declaration
+        blocked = !declared || goesWithout(declared) || forbidden(declared)
       }
       if (!blocked && block.type === 'tool_addition' && tool.model) onAdvisor?.(tool.model)
       return !blocked

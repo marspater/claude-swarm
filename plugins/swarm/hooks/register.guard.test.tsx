@@ -1934,6 +1934,37 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
 })
 
+test('a board command is held to a time by what it does, and one that outlives it is refused in words', async ($, on) => {
+  const limits = new Map<string, number | undefined>()
+  // How long the board takes over each action: the host ends a command that is still running at its limit.
+  const takes: Record<string, number> = { 'agent-run': 6000 }
+  const HOST_MS = 30_000
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'Guard swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } } }) })
+  on('process.run', (_, e) => {
+    const action = e.argv[3] ?? ''
+    if (!e.argv[1]?.endsWith('/board.py')) return answer('')
+    limits.set(action, e.init?.timeoutMs)
+    if ((takes[action] ?? 0) > (e.init?.timeoutMs ?? HOST_MS)) throw new Error(`timed out: ${action}`)
+    return answer(action === 'attention' ? JSON.stringify({ items: [], members: {} }) : action === 'agent-run' ? OWNED : board(e))
+  })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const report = async () => (await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'Done.', uncovered: [], agentId: 'alice-1' })).deny
+  // A `ready` that prepares a candidate takes longer than the host's 30 s.
+  takes.ready = 45_000
+  expect(await report()).toBeUndefined()
+  takes.ready = 61_000
+  expect(await report()).toContain('The board tool failed')
+  // The guard asks which run an agent belongs to: no answer in time is no leave to run the command.
+  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
+  // `attention` reads every source file while a pass stands, so it keeps the host's own limit, as the writes do.
+  expect([limits.get('agent-run'), limits.get('ready'), limits.get('attention'), limits.get('bind')]).toEqual([5000, 60_000, undefined, undefined])
+})
+
 test('guard: a resume forgets no run driven before, a teammate is known by its address, and the coordinator is never a member', async ($, on) => {
   const NEXT = '/project/.swarm/next-20261122-100000'
   const stateA = { title: 'First swarm', members: {
@@ -4591,6 +4622,26 @@ test('a coordinator past its restart size is not replaced in a run at rest', asy
   for (let i = 0; i < 3; i++) await led.clock.advance(2000)
   expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
 })
+
+const LAST_LANDING = { candidate: 'c-1', commit: 'abc', at: 1, final: true }
+for (const [name, report] of [['landed', { landed: LAST_LANDING }], ['finished', { landed: null, finished: { at: 1 } }], ['ended', { landed: null, ended: 2 }]] as const) {
+  test(`closing words to the leader start no successor in a run that has ${name}`, async ($, on) => {
+    const started = successors(on)
+    const led = await ledRun($, on, HEAVY)
+    // The post ends `resting`; the run's own standing outlasts it.
+    Object.assign(led.report, { resting: false, ...report })
+    led.agents.slice(1).forEach(one => { one.status = 'completed' })
+    led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead The parser landed.', ask: false })
+    await restRole($, led)
+    for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+    expect([rolesOf(led), started]).toEqual([[], []])
+    // A long active run is still handed over: more work was asked for.
+    Object.assign(led.report, { landed: { ...LAST_LANDING, final: false }, finished: null, ended: null })
+    led.list.push({ agent: 'coordinator', to: ['lexer'], text: '@lexer One more table.', ask: false })
+    for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+    expect(rolesOf(led)).toEqual(['handing c1'])
+  })
+}
 
 test('a changed limit rides on the coordinator\'s next wake, once, and wakes nobody by itself', async ($, on) => {
   const led = await ledRun($, on)

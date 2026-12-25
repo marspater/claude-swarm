@@ -277,8 +277,10 @@ def account(d, args):
             usage.setdefault("turns_apart", {})[turn] = apart
         turns[turn] = int(count)
         tokens[actor] = tokens.get(actor, 0) + turns[turn]
+        # An `end=1` charge bills what no step reported and is no step itself, whatever phase it falls under.
+        counted = 0 if end else 1
         steps = book.setdefault("steps", {})
-        steps[actor] = steps.get(actor, 0) + 1
+        steps[actor] = steps.get(actor, 0) + counted
         # The member's own clock, read by `stats` to tell a wake that found its prompt cache warm from one that did not.
         stepped = state["members"].get(charged_member(state, actor))
         now = int(time.time())
@@ -304,7 +306,7 @@ def account(d, args):
             # What the budget took for the row, as it took it: the raw counts weigh to it only within rounding.
             took = book.setdefault("charged", {}).setdefault(actor, {})
             took[detail[1]] = took.get(detail[1], 0) + turns[turn]
-            row[:] = [had + more for had, more in zip(row, [1, *map(int, detail.groups()[1:5])])]
+            row[:] = [had + more for had, more in zip(row, [counted, *map(int, detail.groups()[1:5])])]
             lease = state["members"][COORDINATOR]
             if detail[6] and actor == COORDINATOR and lease.get("id"):
                 lease["held"] = int(detail[6])

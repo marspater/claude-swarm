@@ -2952,12 +2952,14 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
   const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve() }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
+  // Whether each advisor charge was marked as no step.
+  const ends: boolean[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'started') parser.id = e.argv[5]
     if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
     if (e.argv[3] !== 'account') return answer(board(e))
     details.push(String(e.argv[7]))
-
+    if (e.argv[7]?.startsWith('advisor:')) ends.push(e.argv.at(-1) === 'end=1')
     return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }))
   })
   on('settings.read', async () => {
@@ -2976,7 +2978,7 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
     await clock.advance(1)
   }
 
-  return { now, advisorLines, details, clock, step }
+  return { now, advisorLines, details, ends, clock, step }
 }
 const spent = (model: string, input: number, read = 0) =>
   ({ model, input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read })
@@ -2996,6 +2998,42 @@ test('an advisor call left open says why: beside another tool, in a paused respo
   expect(advisorLines.map(({ unanswered, error, seconds }) => unanswered ?? error ?? seconds)).toEqual([
     'tool', 'paused', 'the response ended (max_tokens) before the advisor answered',
   ])
+})
+
+test('a member that called the advisor beside another tool is told once to call it alone', async ($, on) => {
+  const { now, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
+  await settle(clock, $)
+  const told = async (): Promise<boolean> =>
+    String((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'a1' })).context ?? '').includes('Call the advisor alone')
+  now.model = 'claude-sonnet-5-6'
+  // Paused alone, the call goes on in the next response: nothing to correct.
+  Object.assign(now, { consulted: true, isOpen: true, beside: 0, stop: 'pause_turn' })
+  await step(0)
+  expect(await told()).toBe(false)
+  Object.assign(now, { beside: 1, stop: 'tool_use' })
+  await step(1)
+  expect([await told(), await told()]).toEqual([true, false])
+  await step(2)
+  expect(await told()).toBe(false)
+})
+
+test('only what the host billed after an answered advisor call counts as one', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, ends, clock, step } = consulting($, on, [total])
+  await settle(clock, $)
+  now.model = 'claude-sonnet-5-6'
+  // Its figure comes with a later step: that charge is the call's.
+  now.consulted = true
+  await step(0)
+  now.consulted = false
+  total.input_tokens = 100
+  await step(1)
+  total.input_tokens = 130
+  await step(2)
+  // A call past `max_uses` that no advisor ran for bills nothing, so it pauses nobody.
+  now.consulted = true
+  await step(3)
+  expect(ends).toEqual([false, true])
 })
 
 test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {

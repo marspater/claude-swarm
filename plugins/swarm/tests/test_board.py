@@ -3365,6 +3365,25 @@ class BoardRegressions(unittest.TestCase):
                      "- The advisor: 100 of 400 tokens (25%), for 1 answered call(s)."):
             assert part in report, (part, report)
 
+    def test_a_turns_end_charge_bills_its_tokens_and_is_no_step(self):
+        d = self.init_run()
+        run(d, "limit", "advisor_calls=1")
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "300", "start:300,0,0,0", "m")
+        run(d, "account", "%064x" % 2, key, "40", "start:40,0,0,0", "m", "end=1")
+        run(d, "account", "%064x" % 3, key, "100", "advisor:100,0,0,0", "opus-x")
+        told = json.loads(run(d, "account", "%064x" % 4, key, "20", "advisor:20,0,0,0", "opus-x", "end=1"))
+        # One answer and what was billed late for it: within a limit of one call.
+        assert "member_paused" not in told, told
+        usage = saved(d)["usage"]
+        self.assertEqual(usage["detail"][key], {"start": [1, 340, 0, 0, 0], "advisor": [1, 120, 0, 0, 0]})
+        self.assertEqual(usage["steps"][key], 2)
+        self.assertEqual(usage["tokens"][key], 460)
+        report = exported(d)
+        assert "| @w | worker | %s | 1 | 340 | 0 | 0 | 0 | 340 | - |" % board.commands.wake_label("w", "start") in report, report
+        assert "| @w | worker | %s | 1 | 120 | 0 | 0 | 0 | 120 | - |" % board.commands.wake_label("w", "advisor") in report, report
+
     def test_a_member_past_its_advisor_calls_is_paused_and_a_raise_frees_it(self):
         d = self.init_run()
         for wrong in ("0", "two", "-1"):

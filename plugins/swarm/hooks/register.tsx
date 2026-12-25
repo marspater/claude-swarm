@@ -5,7 +5,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
@@ -624,6 +624,10 @@ function spendNotes(agentId: string): string[] {
     mention.told = mention.seq
     notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, it costs the coordinator a turn to pass on.`)
   }
+  if (aloneTold.get(agentId) === 'owed') {
+    aloneTold.set(agentId, 'told')
+    notes.push('Swarm: you called the advisor in the same response as another tool, so it gave no answer there. Call the advisor alone in its response.')
+  }
   const held = heldBy.get(agentId) ?? 0
   // A read-only member is told early to post as it goes: what is on the board outlives a pause and the ceiling, and
   // costs no wake of its whole context to recover.
@@ -1207,10 +1211,12 @@ async function loseRole($: EngineInterface, dir: string, holder: string, why: st
 }
 /**
  * Whether the board's report allows a fresh coordinator now: none while a candidate is about to land, none on a board
- * that did not answer, and none for a run at rest, where a successor would start only to wait for the user (seen
- * 2026-12-24: a handover, a failed start and a new coordinator, all after the last piece of work).
+ * that did not answer, and none for a run at rest, finished or waiting for its close, where a successor would start only
+ * to wait for the user (seen 2026-12-24: a handover, a failed start and a new coordinator, all after the last piece of
+ * work). `resting` alone ends with any post, the coordinator's own closing words to the leader included.
  */
-const mayReplaceRole = (dir: string): boolean => lastReport?.dir === dir && !lastReport.report.landing && !lastReport.report.resting
+const mayReplaceRole = (full: Swarm): boolean => lastReport?.dir === full.dir && !lastReport.report.landing && !lastReport.report.resting &&
+  !lastReport.report.ended && !awaitsClose(full)
 /** Whether the agent that coordinates is given nothing more in this poll: a wake of its is under way or sent again now, or it lost the role. */
 async function roleWaits($: EngineInterface, dir: string, holder: string, entry: Roster[string] | undefined, now: number, through: number, mayRestart: boolean): Promise<boolean> {
   if (entry?.handing) {
@@ -2287,6 +2293,8 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
   return inRepository ? `${worktree}/${inRepository}` : worktree
 }
 
+const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.'
+
 /**
  * Whether AGENT_ID belongs to a Swarm run by any identity this can read without that run's roster: a run kept for it
  * here, a member address saved for it, or its own `swarm:` profile. An agent list that failed answers from what this
@@ -3321,7 +3329,7 @@ async function refresh($: EngineInterface): Promise<void> {
     if (holder !== undefined && limitsTold?.holder !== holder) limitsChanged(holder, state.limits)
     // Read as a wake is sent, whatever its cause, so the news rides on the first one and makes none itself.
     const limitNews = (): readonly string[] => holder === undefined ? [] : [limitsChanged(holder, state.limits)].filter(Boolean)
-    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent && mayReplaceRole(dir))
+    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent && mayReplaceRole(full))
     if (holder !== undefined && role?.handing && isFresh() && isRoleBusy(agents, holder) && isHandoffOver(true, role, now) && await loseRole($, dir, holder, ROLLOVER)) {
       await retireLateSpawn($, holder)
     }
@@ -4910,6 +4918,13 @@ const memberMessages = new Set<string>()
 const advisorFamilies = new Map<string, Set<string>>()
 const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
+/** Whether each member's requests go without an advisor, as its first one settled it or a later one dropped it.
+ *  shortcut: a reload of these hooks forgets it; keep it on the roster if members come to be reloaded mid-run often. */
+const advisorSpared = new Map<string, boolean>()
+/** The members with an answered call whose tokens the board has not taken yet: the next charge is that call's, and counts. */
+const advisorAnswered = new Set<string>()
+/** The members told once to call the advisor alone, `owed` until a tool result carries it. */
+const aloneTold = new Map<string, 'owed' | 'told'>()
 const advisorTaken = new Map<string, ReturnType<typeof advisorSpent>>()
 /**
  * Every model id an agent has been seen to run on itself, as its steps' usage named them. The host keeps one usage
@@ -4998,6 +5013,7 @@ async function advised(
       ...(gap !== undefined && { reason: gap.reason }),
     })
   }
+  if (consults.some(use => use.endedAt !== undefined)) advisorAnswered.add(agentId)
   const families = advisorFamilies.get(agentId) ?? new Set<string>()
   if (model) families.add(familyOf(model))
   advisorFamilies.set(agentId, families)
@@ -5017,11 +5033,13 @@ async function advised(
   const spent = advisorSpent(perModel, families, own, familyOf, ownSpent)
   const owed = owedOf(spent, advisorTaken.get(agentId))
   if (owed.amount <= 0) return
-  const taken = await account($, turnId, `${turnId}:${index}:advisor`, agentId, owed.amount, owner, expectedEpoch, owed.detail, spent.model, 'advisor', [...families].filter(family => Object.hasOwn(LATEST, family)))
+  const taken = await account($, turnId, `${turnId}:${index}:advisor`, agentId, owed.amount, owner, expectedEpoch, owed.detail, spent.model, 'advisor', [...families].filter(family => Object.hasOwn(LATEST, family)), '', advisorAnswered.has(agentId) ? '' : END_MARK)
   // Unconfirmed, the board may still have saved it: the roster is asked again before the next charge, as after a
   // reload. Charged from memory, a lost response had the same tokens taken twice, under the next step's report.
-  if (typeof taken === 'number') advisorTaken.set(agentId, spent)
-  else advisorTaken.delete(agentId)
+  if (typeof taken === 'number') {
+    advisorTaken.set(agentId, spent)
+    advisorAnswered.delete(agentId)
+  } else advisorTaken.delete(agentId)
 }
 
 /**
@@ -6363,6 +6381,9 @@ export const register: Register = on => {
     advisorFamilies.clear()
     advisorWireModels.clear()
     advisorUsers.clear()
+    advisorSpared.clear()
+    advisorAnswered.clear()
+    aloneTold.clear()
     advisorTaken.clear()
     advisorOwnModels.clear()
     ownSteps.clear()
@@ -6643,7 +6664,7 @@ export const register: Register = on => {
           // to report.
           const rosterReadable = Boolean(activeDir) && ownedRoster?.dir === activeDir && Boolean(ownedRoster.members)
           if (isMemberGuard && memberId !== undefined && !rosterReadable && await looksLikeMember($, memberId)) {
-            return { deny: 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.' }
+            return { deny: ROSTER_UNREAD }
           }
           if (activeDir && ownedRoster && ownedRoster.dir === activeDir && (memberId !== undefined || !ownedRoster.closed)) {
             if (memberId === undefined) {
@@ -6672,7 +6693,14 @@ export const register: Register = on => {
               // A member started since the roster was cached (its `started` is on disk, the poll that reads it is not
               // yet run) is no stranger: read the roster again before the guard decides it names nobody. Read once per
               // change of the roster file: an agent it still does not name is not read for again on every call.
-              if (!found && (agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed)) === activeDir) {
+              const placed = found ? '' : agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed).catch(async (error: unknown) => {
+                if (await looksLikeMember($, memberId)) return undefined
+                throw error
+              })
+              // A Swarm agent whose run could not be looked up (a board past its time) is unchecked, not a stranger: thrown
+              // on, the fallback would let its command through.
+              if (placed === undefined) return { deny: ROSTER_UNREAD }
+              if (!found && placed === activeDir) {
                 const stamp = await $.fs.stat(`${activeDir}/members.json`).then(st => `${st.size}:${st.mtimeMs}`, () => '')
                 const isKnownMiss = stamp !== '' && rosterMiss?.dir === activeDir && rosterMiss.stamp === stamp && rosterMiss.ids.has(memberId)
                 if (!isKnownMiss) {
@@ -6930,6 +6958,7 @@ export const register: Register = on => {
     const dir: string = (id && agentRuns.get(id)) || ownedPath
     if (!dir) return withBody(pinned())
     const epoch = sessionEpoch
+    const at = await $.clock.now()
     // Resolve the optional host identity before reading the policy used for this send.
     const live = id && !memberOfAgent(id) ? findAgent(await $.agent.list(), id) : undefined
     const state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as BudgetState & { members: Roster; closed?: boolean }
@@ -6940,22 +6969,25 @@ export const register: Register = on => {
     let name = 'coordinator'
     let kind = 'coordinator'
     let caller: Roster[string] | undefined
+    let type: string | undefined
     if (id) {
       const memberById = (address?: string) => Object.entries(state.members).find(([, member]) =>
         member.id && (member.id === id || member.id === address))
       let member = memberById(teammates.get(id))
       if (!member) {
         member = memberById(live?.teammateId)
-        if (!member && live && !SWARM_AGENTS.has(live.type)) return next(e)
+        // A stand-in of any type is its member from its first request on: the tools of a later one must not differ.
         const starting = parseDescribedName(live?.description)
         if (!member && starting && pendingStarts.has(`${dir}/${starting}`) && state.members[starting]) {
           member = [starting, state.members[starting]!]
         }
+        if (!member && live && !SWARM_AGENTS.has(live.type)) return next(e)
         if (!member && !live && !agentRuns.has(id) && !pendingStarts.size) return next(e)
       }
       // Before the host publishes an address, use no name or type exception.
       if (member) memberMessages.add(JSON.stringify([dir, id]))
       caller = member?.[1]
+      type = live?.type
       name = member?.[0] ?? ''
       kind = member ? member[1].profile || member[1].role || 'worker' : ''
     }
@@ -6970,6 +7002,11 @@ export const register: Register = on => {
     if (requestedModel && barred.includes(pinSonnet ? 'sonnet' : familyOf(requestedModel))) {
       return { deny: 'This member request would use a model family barred by the run.' }
     }
+    const rules = id === undefined ? undefined : memberRules({
+      name, type, member: caller, limits: state.limits, held: Math.max(heldBy.get(id) ?? 0, Number(caller?.held) || 0),
+      now: at / MS_PER_SECOND, isSpared: advisorSpared.get(id), hasLongCache: cacheLifetimes.get(`${dir}\n${name}`) === '1h',
+    })
+    if (id !== undefined && rules) advisorSpared.set(id, rules.isSpared)
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
       carriedAdvisor(requestAdvisor(id, turnAdvisor), state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
@@ -6978,7 +7015,7 @@ export const register: Register = on => {
         const families = advisorFamilies.get(id) ?? new Set<string>()
         families.add(familyOf(model))
         advisorFamilies.set(id, families)
-      }, id ? advisorCap(caller, state.limits) : undefined))
+      }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, () => { if (id) advisorSpared.set(id, true) }))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 
   // A refused start is in the run's debug log, as a refused tool call is.
@@ -7591,6 +7628,8 @@ export const register: Register = on => {
       if (e.agentId !== undefined && (consults.length > 0 || advisorUsers.has(e.agentId))) {
         const agentId = e.agentId
         advisorUsers.add(agentId)
+        // Noted here, not with the charge: the result of the tool called beside it carries the line.
+        if (response.toolUses.length && consults.some(use => use.endedAt === undefined) && !aloneTold.has(agentId)) aloneTold.set(agentId, 'owed')
         // A call with no answer: the response ended for a tool beside it, or was paused, and no advisor ran in it.
         const paused = response.stopReason === 'pause_turn' ? 'paused' : undefined
         const open: Consult['open'] = response.toolUses.length ? 'tool' : paused
@@ -7830,6 +7869,9 @@ export const register: Register = on => {
     advisorFamilies.clear()
     advisorWireModels.clear()
     advisorUsers.clear()
+    advisorSpared.clear()
+    advisorAnswered.clear()
+    aloneTold.clear()
     advisorTaken.clear()
     advisorOwnModels.clear()
     ownSteps.clear()
