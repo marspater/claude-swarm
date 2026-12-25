@@ -28,6 +28,7 @@ import uuid
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
 from board.goals import tied
+from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.roster import own_claim
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
@@ -2902,13 +2903,12 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not unattributed(run, candidate, failing):
         return
-    positions = [index for index, result in enumerate(results) if result.get("reason") != "deadline"]
-    verdicts = same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
-    for at, index in enumerate(positions):
-        result = results[index]
+    verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
+                                            on_start=on_start))
+    for index, result in enumerate(results):
         if result.get("reason") not in ("exit", "signal", "cannot-run"):
             continue
-        same, why = verdicts.get(at, (False, ""))
+        same, why = verdicts.get(index, (False, ""))
         if same and result.get("log"):
             result["reason"], result["start_log"] = "failing-before", str(base_log_of(Path(result["log"])))
             result["start_same"] = True
@@ -3871,14 +3871,27 @@ def held_skip(home: Path, *, deadline: "float | None" = None) -> "list[list[byte
     return linked_worktrees(home, deadline=deadline)
 
 
-def check_timeouts(timeout_arg=None):
-    """(seconds one check may take, seconds the whole attempt may take)."""
-    timeout = (positive_timeout(timeout_arg, "--timeout") if timeout_arg is not None else positive_timeout(
-        os.environ.get("SWARM_VERIFY_TIMEOUT", "").strip() or str(DEFAULT_CHECK_TIMEOUT), "SWARM_VERIFY_TIMEOUT"))
-    attempt_timeout = positive_timeout(
-        os.environ.get("SWARM_VERIFY_ATTEMPT_TIMEOUT", "").strip() or str(max(DEFAULT_ATTEMPT_TIMEOUT, timeout)),
-        "SWARM_VERIFY_ATTEMPT_TIMEOUT")
-    return timeout, attempt_timeout
+def check_limits(run: Path, commands: "list[str]", timeout_arg: "str | None" = None) -> "tuple[list[tuple[float, str]], float]":
+    """([(seconds the command may take, where that figure is from) for each of COMMANDS], seconds the whole attempt may
+    take). The user's own figure wins: the flag, the run's policy, the environment; then what the command took before
+    (`limit_of`). The attempt has at least the limits' sum, so that a check is ended at its own limit and not at its
+    neighbours' expense."""
+    given = next(((raw, name) for raw, name in (
+        (timeout_arg, "--timeout"), (policy_of(load_state(run))["check_timeout"] or None, "check_timeout"),
+        (os.environ.get("SWARM_VERIFY_TIMEOUT", "").strip() or None, "SWARM_VERIFY_TIMEOUT")) if raw is not None), None)
+    if given:
+        limits = [(positive_timeout(*given), given[1])] * len(commands)
+    else:
+        known = known_checks(str(run))
+        limits = [limit_of(command, known, DEFAULT_CHECK_TIMEOUT) for command in commands]
+    whole = os.environ.get("SWARM_VERIFY_ATTEMPT_TIMEOUT", "").strip()
+    return limits, (positive_timeout(whole, "SWARM_VERIFY_ATTEMPT_TIMEOUT") if whole
+                    else max(DEFAULT_ATTEMPT_TIMEOUT, sum(seconds for seconds, _ in limits)))
+
+
+def longest(limits: "list[tuple[float, str]]") -> float:
+    """What a replay of the checks on another commit may take for each."""
+    return max((seconds for seconds, _ in limits), default=DEFAULT_CHECK_TIMEOUT)
 
 
 def attempt_logs(run, candidate):
@@ -3956,10 +3969,14 @@ def show_check(log, returncode, note, elapsed):
               flush=True)
 
 
-def skipped_checks(commands, classes):
-    """The results of checks never run, the attempt's deadline having passed."""
-    return [{"command": command, "class": cls, "exit": None, "seconds": 0, "log": None, "reason": "deadline"}
-            for command, cls in zip(commands, classes)]
+NOT_RUN = ("deadline", "skipped")  # the reasons of a check that never ran, and so has no log and no exit
+STOPS = (*FAILING, "timeout")  # the reasons after which nothing still to run can pass the candidate
+
+
+def placed(results: "list[dict]", verdicts: "dict[int, tuple]") -> "dict[int, tuple]":
+    """VERDICTS, which `same_on_base` gives by place among the checks that ran (`ran_of`), by place in RESULTS."""
+    ran = [index for index, result in enumerate(results) if result["reason"] not in NOT_RUN]
+    return {ran[at]: verdict for at, verdict in verdicts.items()}
 
 
 def files_in(folder):
@@ -3976,29 +3993,34 @@ def files_in(folder):
     return found
 
 
-def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None, kept=()):
-    """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
-    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
+def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=None, *, detached=False, on_step=None,
+               on_result=None, kept=(), order=None, stop=False):
+    """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
+    candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
+    check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
     `output` when the check wrote in OUTPUT_DIR, which a later one may read and no other run has. ON_START is called
-    with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one.
+    with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
     KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
-    results, aborted = [], {}
+    aborted, stopped = {}, False
     commands, classes = candidate["checks"], candidate["classes"]
+    results: "list[dict[str, Any]]" = [{} for _ in commands]  # each is filled in its turn
     held = set()  # the output folder is new to this run
-    for index, command in enumerate(commands):
+    for turn, index in enumerate(range(len(commands)) if order is None else order, 1):
+        command, (timeout, limit_from) = commands[index], limits[index]
         if index < len(kept) and kept[index]:
-            results.append(kept[index])
+            results[index] = kept[index]
             continue
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            results.extend(skipped_checks(commands[index:], classes[index:]))
-            break
+        if stopped or remaining <= 0:
+            results[index] = {"command": command, "class": classes[index], "exit": None, "seconds": 0, "log": None,
+                              "reason": "deadline" if remaining <= 0 else "skipped"}
+            continue
         if not detached:
             print(f"$ {command}", flush=True)
         log = logs / log_name(candidate["candidate"], number, index + 1)
         started = time.monotonic()
         if on_step is not None:
-            on_step(index)
+            on_step(index, turn)
         returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
         elapsed = time.monotonic() - started
         if on_start is not None:
@@ -4008,28 +4030,40 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
             aborted[index] = note
         if not detached:
             show_check(log, returncode, note, elapsed)
-        results.append({"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
-                        "log": str(log) if log.exists() else None, "reason": reason})
+        result = results[index] = {"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
+                                   "log": str(log) if log.exists() else None, "reason": reason}
+        if reason == "timeout" and timeout <= remaining:  # at its own limit, not at the attempt's end
+            result.update(limit=round(timeout, 3), limit_from=limit_from)
         if detached and (now := files_in(output_dir)) != held:
-            results[-1]["output"], held = True, now
+            result["output"], held = True, now
+        if on_result is not None:
+            on_result(result)
+        stopped = stop and reason in STOPS
     return results, aborted
 
 
 def ran_of(results):
     """(command, exit code, log) of each check that ran, as the baseline comparison reads them."""
-    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] != "deadline"]
+    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] not in NOT_RUN]
 
+
+def note_result(run: Path, candidate: "dict[str, Any]", result: "dict[str, Any]") -> None:
+    """The `check-result` event of one check of CANDIDATE that ran, which its next limit and order are read from.
+    `recovered`: it failed before on these same files, and passed."""
+    before = {one.get("command") for one in (candidate.get("check") or {}).get("failed_before") or ()}
+    event(run, "check-result", candidate=candidate["candidate"], recovered=result["reason"] is None and result["command"] in before,
+          **{key: result.get(key) for key in ("command", "class", "exit", "seconds", "reason", "output", "limit", "limit_from")})
 
 def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     verifier = verifier.lstrip("@").lower()
-    timeout, attempt_timeout = check_timeouts(timeout_arg)
-    deadline = time.monotonic() + attempt_timeout
-    timing = os.environ.get("SWARM_VERIFY_TIMINGS") == "1"
     started_attempt = time.monotonic()
+    timing = os.environ.get("SWARM_VERIFY_TIMINGS") == "1"
 
     attempt = uuid.uuid4().hex
     with board_lock(run):
         candidate = candidate_for(run, project, identifier)
+        limits, attempt_timeout = check_limits(run, candidate["checks"], timeout_arg)
+        deadline = started_attempt + attempt_timeout
         if "check" in candidate:
             raise ValueError("candidate %s's checks run detached (state %s): review it and post your verdict; test runs "
                              "nothing here" % (identifier, (candidate["check"] or {}).get("state")))
@@ -4095,12 +4129,13 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     if timing:
         print(f"Verification setup and source validation: {started_checks - started_attempt:.2f}s")
     logs, number, output_dir = attempt_logs(run, candidate)
-    results, aborted = run_checks(candidate, logs, number, output_dir, timeout, deadline)
+    results, aborted = run_checks(candidate, logs, number, output_dir, limits, deadline,
+                                  on_result=functools.partial(note_result, run, candidate))
     failed = [f"{result['command']} (not run: attempt deadline reached)" for result in results if result["reason"] == "deadline"]
     waived, ran = [], ran_of(results)
     # The base is asked only once every check has run here: its replay of the earlier checks may write what a later
     # check reads outside the checkout. Once for the attempt, however many checks failed.
-    verdicts = (same_on_base(run, project, candidate, ran, timeout, deadline, output_dir)
+    verdicts = (same_on_base(run, project, candidate, ran, longest(limits), deadline, output_dir)
                 if candidate.get("baseline") else {})
     # A quick check that failed before the run began fails here for the repository's reason, perhaps with one of the
     # candidate's on top: named apart, by the record of the commit this candidate is built on, and never waived by it.
@@ -4167,7 +4202,8 @@ RUNNING_FILE = ".checks-running.json"  # the process running a candidate's check
 RETRIED = ("spawn-error", "lock-wait")  # causes worth one more try; every other one is final
 OUTCOMES = (("infrastructure", ("cannot-run", "spawn-error")),
             ("code-failure", ("exit", "signal", "output-limit", "failing-before")),
-            ("timeout", ("timeout", "deadline")))  # most decisive first
+            ("timeout", ("timeout", "deadline")),  # most decisive first
+            ("infrastructure", ("skipped",)))  # never green while one is unrun, whatever stopped it
 
 
 class Stale(Exception):
@@ -4208,7 +4244,7 @@ def outcome(results, cause=None):
 
 
 def failing_class(results):
-    return next((result["class"] for result in results if result["reason"] not in (None, "waived")), None)
+    return next((result["class"] for result in results if result["reason"] not in (None, "waived", "skipped")), None)
 
 
 def check_event(run, candidate):
@@ -4263,6 +4299,11 @@ def conclude(run, candidate, state, reason, results, **found):
         check.update(state="queued", tries=2, token=uuid.uuid4().hex, results=[], reason=reason, started=None, finished=None)
     else:
         check.update(state=state, reason=reason, results=results, finished=time.time())
+        flaky = flaky_checks(check, results, known_checks(str(run)))
+        if flaky:
+            check["flaky"] = flaky
+        for one in flaky:
+            event(run, "flaky", candidate=candidate["candidate"], **one)
         check.pop("kept", None)  # part of the results now
     save_candidate(run, candidate)
     check_event(run, candidate)
@@ -4488,10 +4529,16 @@ def kept_results(check, logs):
 
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
-    timeout, attempt_timeout = check_timeouts()
-    deadline = time.monotonic() + attempt_timeout
+    began_at = time.monotonic()
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "queued")
+        commands = candidate["checks"]
+        limits, attempt_timeout = check_limits(run, commands)
+        deadline = began_at + attempt_timeout
+        policy, known = policy_of(load_state(run)), known_checks(str(run))
+        # A failure the base may waive ends nothing: the rest can still pass the candidate.
+        stop = policy["stop_on_failure"] == "on" and not candidate.get("baseline")
+        order = cheap_first(commands, candidate["classes"], known) if stop else list(range(len(commands)))
         if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
             return conclude(run, candidate, "infrastructure", "superseded", [])
         try:
@@ -4501,12 +4548,15 @@ def detached_checks(run, project, identifier, token):
             changed, why = True, str(error)
         if changed:
             return conclude(run, candidate, "infrastructure", "dirty", [], changed=tree_changes(run, candidate, why))
-        candidate["check"].update(state="running", started=time.time())
+        candidate["check"].update(state="running", started=time.time(),
+                                  notice_after=int(policy["checks_notice"] or notice_after(commands, known)))
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
         began = os.stat(run / RUNNING_FILE).st_ctime_ns
         retired = {name for name, member in load_state(run)["members"].items() if member.get("killed")}
     check_event(run, candidate)
+    if order != sorted(order):
+        event(run, "checks-order", candidate=identifier, order=[at + 1 for at in order])
     start = TreeStart(began, time.time_ns(), untracked_sources(Path(candidate["path"])), retired)
     logs, number, output_dir = attempt_logs(run, candidate)
 
@@ -4515,22 +4565,28 @@ def detached_checks(run, project, identifier, token):
     def on_start(process):
         mark_running(run, identifier, token, process, step)
 
-    def on_step(index):
+    def on_step(index, turn):
         nonlocal step
-        step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
+        step = {"index": turn, "count": len(commands), "command": commands[index], "started": time.time(),
+                "limit": round(limits[index][0])}
 
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step,
-                            kept=kept_results(candidate["check"], logs))
+    results, _ = run_checks(candidate, logs, number, output_dir, limits, deadline, on_start, detached=True, on_step=on_step,
+                            on_result=functools.partial(note_result, run, candidate),
+                            kept=kept_results(candidate["check"], logs), order=order, stop=stop)
+    skipped = sum(1 for result in results if result["reason"] == "skipped")
+    if skipped:
+        event(run, "checks-stopped", candidate=identifier, skipped=skipped,
+              command=next(result["command"] for result in results if result["reason"] in STOPS))
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
-    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
+    verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
-    settle(results, verdicts, started_failing(run, candidate, project))
+    settle(results, placed(results, verdicts), started_failing(run, candidate, project))
     if not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
         # A failure no worker's change explains is run once on the start commit, so the board can say it was already
         # failing rather than route it as new. Seen live: a start probe that gave up at 45 s, then a 135k-token
         # coordinator turn spent learning what this run would have said.
-        same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start)
+        same_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     removed_by_change(results, started_runnable(run, candidate, project), candidate)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
     changed, output = judge_tree(run, candidate, start)
@@ -4732,7 +4788,7 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
     """(results, cause) of the gate GATE (name, token, commit) running CMDS in FOLDER: cause `dirty` when they changed
     what they read, as detached checks judge it, else None."""
     name, token, commit = gate
-    timeout, attempt_timeout = check_timeouts()
+    limits, attempt_timeout = check_limits(run, [command for _, command in cmds])
     deadline = time.monotonic() + attempt_timeout
     synthetic = {"candidate": f"gate-{name}", "path": str(folder),
                  "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
@@ -4751,7 +4807,7 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
         mark_gate_running(run, name, token, process)
 
     try:
-        results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+        results, _ = run_checks(synthetic, logs, number, output_dir, limits, deadline, on_start, detached=True)
     finally:
         remove_symlinks(folder, symlinks, project)  # before the checkout is read for what the commands changed
     work = run / f"gate-{name}"

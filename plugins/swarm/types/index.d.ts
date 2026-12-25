@@ -58,6 +58,12 @@ export type Policy = {
   gate?: 'on' | 'off'
   /** How many of the run's gates run at once: a count, or `auto` from the machine's CPUs. */
   gate_slots?: string
+  /** The seconds one check may take, over every other figure ('' = twice the command's slowest recorded pass). */
+  check_timeout?: string
+  /** The seconds an attempt's checks may take before the leader is told ('' = from what they usually take). */
+  checks_notice?: string
+  /** A check that fails leaves the ones still to run unrun. */
+  stop_on_failure?: 'on' | 'off'
   wake_on_ready: 'on' | 'off'
   wake_on_turn_end: 'on' | 'off'
   wake_on_note: 'on' | 'off'

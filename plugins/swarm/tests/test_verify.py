@@ -5069,7 +5069,7 @@ class DetachedChecks(Folders):
         self.assertEqual((check["state"], check["reason"]), ("code-failure", "failing-before"))
         self.assertEqual(check["results"][0]["class"], "compile")
         self.assertEqual(check["results"][0]["start_log"], record["checks"][lint]["log"])
-        self.assertIsNone(check["results"][1]["reason"])
+        self.assertEqual(check["results"][1]["reason"], "skipped", "the candidate cannot pass whatever it says")
         self.assertEqual((board / "start-checks.json").read_text(), started)
 
     def test_a_command_that_cannot_run_is_the_works_failure_only_when_the_candidate_took_its_file_away(self):
@@ -5509,7 +5509,7 @@ class DetachedChecks(Folders):
             self.assertEqual(verify.untracked_sources(self.proj), set())
 
     def test_new_files_stay_dirty_when_the_log_cannot_tell(self):
-        for name, command, why in (("gone", "rm %s", "No such file"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):
+        for name, command, why in (("gone", "rm %s", "does not say when the checks started"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):
             with self.subTest(name):
                 script = self.root / (name + ".sh")
                 board, cand = self._run("sh " + shlex.quote(str(script)), name=name)

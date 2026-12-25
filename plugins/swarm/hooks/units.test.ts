@@ -674,6 +674,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     relayed_actions?: { board: string[]; tools: string[] }
     limits: { note: number }
     gate_slots: [unknown, string][]
+    check_policy: [keyof Policy, unknown, string][]
     holds?: { name: string; entry: { paused?: string; paused_by?: string; decision?: unknown }; held: boolean; decision: Decision }[]
     held_names?: { name: string; args: string[]; expect: string }[]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
@@ -714,7 +715,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
@@ -783,6 +784,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     expect(DEFAULT_POLICY).toEqual(parity.policy.new)
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
+  for (const [key, raw, expected] of parity.check_policy) expect([key, raw, normalizePolicy({ [key]: raw })[key]]).toEqual([key, raw, expected])
   for (const [raw, slots] of parity.gate_slots) expect([raw, normalizePolicy({ gate_slots: raw as string }).gate_slots]).toEqual([raw, slots])
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
   for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])

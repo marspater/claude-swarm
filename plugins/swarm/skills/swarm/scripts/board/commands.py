@@ -107,7 +107,7 @@ from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
-    came_and_went, changed_tests, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
+    came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
     stale_candidate_refusal, tree_note,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
@@ -121,7 +121,7 @@ from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, 
 from .history import print_ledger, record_run
 from .journal import (
     ROSTER_FILE, STAMP,
-    BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
+    BIND_KEY, COMMIT, COORDINATOR, LATE_NOTICE, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
     saved_runs, wait_for_gate,
 )
@@ -138,13 +138,13 @@ from .posts import (
 )
 from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CAP_OFF, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, HANDED_ON, INIT_ONLY_POLICY,
-    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
+    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, FIGURE_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault,
     has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
-    reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
+    reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, figure_policy_value,
     usable_name, validate_member, widens, writes,
 )
 from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, owners_line, write_slice
@@ -154,7 +154,7 @@ from .text import (
 )
 from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause, checks_wait
 from .waiters import (
-    VERIFY_SCRIPT, check_event, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
+    VERIFY_SCRIPT, check_event, checks_late, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, stop_checks, stop_gate, stop_gates,
     unpublished_gate,
 )
@@ -570,8 +570,8 @@ def init_args(args):
             title = title[:match.start()].rstrip()
             continue
         allowed, _default = POLICY[key]
-        if key in TOKEN_POLICY:
-            val = token_policy_value("init", key, val)
+        if key in FIGURE_POLICY:
+            val = figure_policy_value("init", key, val)
         elif allowed is None:
             try:
                 val = clean_protected(val)
@@ -1548,7 +1548,7 @@ def main(argv):
             if mark["state"] == "green":
                 post = green_post(table, mark)
             elif mark["state"] == "code-failure" and rerun_no_owner(d, table, posts):
-                table["check"] = new_check(table, tries=2, reason="rerun")
+                table["check"] = new_check(table, tries=check.get("tries", 1) + 1, reason="rerun")
                 write_table(d, table)
                 check_event(d, mark["candidate"], table["check"])
                 return
@@ -1557,12 +1557,13 @@ def main(argv):
             else:
                 lines = "\n".join(map(result_line, check.get("results") or []))
                 # A rerun of `dirty` checks tests files that changed since: the next candidate is the dispatch's to make.
-                again = ("Put right what does not belong, then `board.py %s dispatch` prepares the candidate anew" if check.get("reason") == "dirty"
+                late = timeout_note(d, check)
+                again = "" if late else "\n%s." % ("Put right what does not belong, then `board.py %s dispatch` prepares the candidate anew" if check.get("reason") == "dirty"
                          else "`board.py %s checks` runs them again") % os.path.abspath(d)
                 post = post_message(COORDINATOR, "@coordinator The checks of candidate %s ended %s (%s): not a rejection of "
-                                    "anyone's work.%s\n%s." % (
+                                    "anyone's work.%s%s" % (
                                         mark["candidate"], mark["state"], check.get("reason"),
-                                        ("\n" + lines if lines else "") + tree_note(check),
+                                        ("\n" + lines if lines else "") + tree_note(check) + late + flaky_note(check),
                                         again), [COORDINATOR], told=False, check=mark)
             posts.append(post)
             if mark["state"] == "green":  # the candidate is this verifier's now: the roster says so for `deliver`
@@ -1580,7 +1581,7 @@ def main(argv):
                 lines += ("\nThese failed first and passed when run again on the same files:\n%s\nSuch a check is flaky, or "
                           "depends on order, or shows a race in the work. Read what failed in its log, and raise it as a finding "
                           "unless you can name a cause outside the work." % "\n".join(
-                              result_line(one) + failure_note(one) for one in unsteady))
+                              result_line(one) + failure_note(one) for one in unsteady)) + flaky_note(table["check"])
             return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
                                 "passed: run nothing. Review the diff and the READY reports, then post your verdict." % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
@@ -1611,12 +1612,12 @@ def main(argv):
                     return owner_post(table, mark, failing, owner, files)
             elif why == "one-owner":
                 why = "no-owner"  # its owner is retired with no successor
-            twice = " twice" if (table["check"].get("tries") or 1) > 1 else ""
+            twice = "" if failed_anew(table["check"], failing) else " twice"
             text = "@coordinator The checks of candidate %s failed%s, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
                        mark["candidate"], twice, why, ROUTE_WHY[why],
                        "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing)
-                       + tree_note(table["check"]))
+                       + tree_note(table["check"]) + timeout_note(d, table["check"]) + flaky_note(table["check"]))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route=why)
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why=why, token=mark["token"])
             return post
@@ -1661,7 +1662,7 @@ def main(argv):
                           first.get("log"), failure_note(first), ", ".join(files))}
             given = {"outcome": "fail", "rejects": [owner], "raised": [raised], "ruled": {},
                      "note": "Found by the candidate's detached checks, not by a verifier: fix it, then answer %s in your "
-                             "next READY." % raised["id"] + tree_note(table["check"])}
+                             "next READY." % raised["id"] + tree_note(table["check"]) + flaky_note(table["check"])}
             text = verdict_text(given, mark["candidate"])
             fields = {"outcome": "fail", "rejects": [owner], "findings": [raised["id"]], "raised": [raised], "rulings": {},
                       "candidate": mark["candidate"], "digest": table.get("digest"), "check": mark, "route": "one-owner"}
@@ -1669,6 +1670,27 @@ def main(argv):
             post = post_message(COORDINATOR, text, [owner], save_roster=bool(stuck), told=False, **fields)
             event(d, "route", candidate=mark["candidate"], finding=raised["id"], to=owner, why="one-owner", token=mark["token"])
             return post
+
+        def tell_late(token):
+            """Tell the leader, once for the attempt TOKEN names, that its checks have run past `notice_after`: the step, the
+            minutes and the limit. It asks nothing and ends nothing."""
+            nonlocal state, posts, members
+            state, posts = relocked()
+            members = state["members"]
+            check = check_of(None if state.get("closed") else table_of(d))
+            if not check or check.get("token") != token or not checks_late(check):
+                return
+            name, step = table_of(d)["candidate"], running_record(d).get("step") or {}
+            minutes = round((time.time() - check["started"]) / 60)
+            doing = "Check %s of %s runs, `%s`, since %s, and is ended at %s s." % (
+                step["index"], step["count"], step["command"], time.strftime("%H:%M", time.localtime(step["started"])),
+                step["limit"]) if step else "All have ended; a failure is being compared with the start commit."
+            event(d, "checks-late", candidate=name, token=token, minutes=minutes, limit=check["notice_after"], step=step.get("command"))
+            leader = LEAD if led_by_agent(state) else COORDINATOR
+            post_message(COORDINATOR, "@%s The checks of candidate %s have run for %d min, past the %d s after which you are "
+                         "told. %s Nothing is asked of you: the run goes on when they end. `limit checks_notice=SECONDS` moves "
+                         "this notice." % (leader, name, minutes, check["notice_after"], doing),
+                         [leader], told=False, notice=LATE_NOTICE, candidate=name)
 
         def serve_checks():
             """The checks waiter (`checks --owed`): run the queued checks of the candidate on the table through verify.py,
@@ -1696,7 +1718,12 @@ def main(argv):
                             return
                         continue
                     fcntl.flock(lock, fcntl.LOCK_UN)
-                    run_verify_checks(d, table, check["token"], waiter.fileno())
+                    def late(token=check["token"]):
+                        try:
+                            tell_late(token)
+                        finally:
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                    run_verify_checks(d, table, check["token"], waiter.fileno(), late)
                     state, posts = relocked()
                     members = state["members"]
                     crashed(check["token"])
@@ -2462,8 +2489,8 @@ def main(argv):
             policy = []
             for key, val in policy_raw:
                 allowed, _default = POLICY[key]
-                if key in TOKEN_POLICY:
-                    val = token_policy_value("limit", key, val)
+                if key in FIGURE_POLICY:
+                    val = figure_policy_value("limit", key, val)
                 elif allowed is None:
                     try:
                         val = clean_protected(val)
@@ -3308,6 +3335,7 @@ def main(argv):
                 table = table_of(d) or {}
                 if table.get("candidate") == (answer or given["candidate"]):  # the coordinator hears it with the verdict
                     given["unsteady"] = [one["command"] for one in came_and_went(table)]
+                    given["flaky"] = flaky_note(table.get("check") or {}).strip()
                 if given.get("unsteady"):
                     verdict["unsteady"] = given["unsteady"]
                 text = verdict_text(given, answer or given["candidate"],

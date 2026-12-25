@@ -22,6 +22,9 @@ Prepare refuses a whole-file rewrite, a lost newline, mixed formatting, a remove
 - Green: the board mentions the verifier in a CANDIDATE post. Start it if it is not running; post no command.
 - `route`: no single owner (`no-owner`, `many-owners`, `unchanged-file`, already failed on the base). Read the failing log and assign the fix yourself; `owner-stopped`: `replace` the owner that hit its cap and hand the fix over.
 - Red is classified by exit code: 126, 127, a failed spawn are `infrastructure`; any other non-zero exit is a code failure routed by the files in its log.
+- A check that fails or times out leaves the rest unrun (`skipped`), and the board's own rerun takes both; `stop_on_failure=off` runs all, in the plan's order. The quicker ones run first, but none passes a `compile:` check, one that fills `$SWARM_VERIFY_OUTPUT_DIR` or one with no pass on record: class a check `compile:` when a later one needs what it builds.
+- A check's limit is `check_timeout`, else `SWARM_VERIFY_TIMEOUT`, else twice its slowest pass in the project's ledger (300 s at least), else 900 s. One that passes it is ended and never rerun unasked. The post gives the end of its log and your choices: raise the limit and `BOARD checks`, record the plan without it, or have the cause fixed.
+- "Flaky" in a post is the ledger's word: that check failed and then passed on the same files before. It still decides; give its repair to somebody.
 - `timeout` or `infrastructure` rejects nobody: fix the cause, then `BOARD checks` again. Where the board sent a worker back, `checks` is refused: tell it the cause. Never prepare one by hand.
 - `START CHECK FAILS` is the repository's failure, not the run's: decide before a worker spends a cycle, give its files to a worker in the briefs, or plan without it. A candidate failing it is never waived.
 

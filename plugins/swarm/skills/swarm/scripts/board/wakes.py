@@ -2,7 +2,7 @@
 import json
 import time
 
-from .journal import COORDINATOR, LEAD, event, run_file, saved_keys
+from .journal import COORDINATOR, LATE_NOTICE, LEAD, event, run_file, saved_keys
 from .lease import ROLLOVER
 from .posts import OWN_WORK_CAUSES, runnable, unread_of
 from .roster import successor
@@ -79,6 +79,8 @@ def wakes_lead(occasion):
         approval = post.get("approval")
         if post.get("ask") is True and LEAD in (post.get("to") or ()):
             return "ask"
+        if post.get("notice") == LATE_NOTICE and LEAD in (post.get("to") or ()):
+            return "late"
         # A landed candidate's close waits on the user. A refused accept names a `why`, which is the coordinator's to settle.
         return "approval" if isinstance(approval, dict) and approval.get("what") == "close" and policy.get("close") == "user" else None
     if on == "accept":  # a candidate that passed and waits on the word `accept=user` keeps for the user

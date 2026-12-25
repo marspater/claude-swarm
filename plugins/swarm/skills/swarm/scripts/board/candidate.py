@@ -337,7 +337,7 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
 def failing_class(check):
     """The class of the first result that is not green, or None."""
     return next((result.get("class") for result in check.get("results") or []
-                 if isinstance(result, dict) and result.get("reason") not in (None, "waived")), None)
+                 if isinstance(result, dict) and result.get("reason") not in (None, "waived", "skipped")), None)
 
 
 def stale_candidate_refusal(candidate: "str | None", why: Exception, has_plan: bool) -> str:
@@ -493,16 +493,26 @@ def route_of(d, table, failing, posts):
     return None, "no-owner", []
 
 
+def failed_anew(check: dict, failing: "list[dict]") -> bool:
+    """Whether FAILING, results of CHECK, fail for the first time on this candidate's files: in its first run, or in a
+    later one that is the first to reach them."""
+    before = {one.get("command") for one in check.get("failed_before") or []}
+    return check.get("tries", 1) == 1 or bool(before) and not any(one.get("command") in before for one in failing)
+
+
 def rerun_no_owner(d, table, posts):
     """Whether the checks on the table are run once more before anyone hears of them: they ended a code failure that
     no worker's change explains, no result failed before the work, it is this candidate's first run, and the candidate
     still holds. The failure is then often the machine's (seen live: an xcodebuild test host crashed, the coordinator
-    paid 216k tokens for it, and the rerun passed)."""
+    paid 216k tokens for it, and the rerun passed). A check the first run left unrun has its first run in the second. One
+    that ran past its limit is never run again unasked."""
     check = check_of(table)
-    if not check or check.get("state") != "code-failure" or check.get("tries", 1) != 1:
+    if not check or check.get("state") != "code-failure":
         return False
-    failing = [one for one in check.get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
-    if not failing or any(one.get("reason") == "failing-before" for one in failing):
+    results = [one for one in check.get("results") or [] if isinstance(one, dict)]
+    failing = [one for one in results if one.get("reason") in FAILING]
+    if (not failing or not failed_anew(check, failing)
+            or any(one.get("reason") in ("failing-before", "timeout") for one in results)):
         return False
     if route_of(d, table, failing, posts)[1] != "no-owner":
         return False
@@ -540,6 +550,42 @@ def check_view(d, state):
     return {"candidate": table.get("candidate"), **view, "class": failing_class(check), "step": step}
 
 
+LIMIT_FROM = {"--timeout": "set with --timeout", "check_timeout": "the run's check_timeout",
+              "SWARM_VERIFY_TIMEOUT": "SWARM_VERIFY_TIMEOUT", "ledger": "from its slowest recorded pass",
+              "default": "the default, for no pass of it is on record"}
+LATE_LINES, LATE_BYTES = 8, 1200  # of the log of a check that ran past its limit
+
+
+def timeout_note(d: str, check: dict) -> str:
+    """What CHECK's record says of each check ended at its limit, with the end of its log, and what can be done; ""
+    where none was. The log's lines are a program's words: quoted, and never read here."""
+    import verify  # late: verify.py imports this module
+    late = [one for one in check.get("results") or [] if one.get("reason") == "timeout" and one.get("limit_from")]
+    if not late:
+        return ""
+    lines = []
+    for one in late:
+        lines.append("`%s` was ended at %g s, %s, with everything it started. Log %s" % (
+            one["command"], one["limit"], LIMIT_FROM.get(one["limit_from"], one["limit_from"]), one.get("log")))
+        try:
+            log = verify.Path(one["log"])
+            end = verify.excerpt(log, verify.lines_in(log), LATE_LINES, LATE_BYTES)[1]
+        except (OSError, ValueError, TypeError):
+            end = ""
+        lines += ["  | " + line for line in end.splitlines()]
+    return "\n%s\nNothing runs it again by itself. Choose: raise the limit with `board.py %s limit check_timeout=SECONDS` " \
+           "(it holds for every check of the run) and run `checks`; drop the check, by recording the plan again without " \
+           "it; or have what makes it slow fixed." % ("\n".join(lines), os.path.abspath(d))
+
+
+def flaky_note(check: dict) -> str:
+    """The line that names CHECK's checks known to be flaky (`flaky`), "" for none."""
+    known = ["`%s` (in %d runs, %d time(s) in this one)" % (one["command"], one["runs"], one["here"])
+             for one in check.get("flaky") or []]
+    return "\nFlaky, no accident of this candidate: %s failed and then passed on the same files before. It still " \
+           "decides; its repair belongs in a piece of its own." % ", ".join(known) if known else ""
+
+
 def paths_said(found):
     """The paths a check's record names (`verify.capped`), and how many more there are."""
     more = found["count"] - len(found["paths"])
@@ -572,7 +618,8 @@ def checks_item(d, state):
     if now in RERUNNABLE and check.get("reason") not in UNPOSTED:
         # As the post of the outcome: `checks` is refused for `dirty`, whose files changed since it was prepared.
         again = ("Run dispatch to prepare it anew from the files as they are now" if check.get("reason") == "dirty"
-                 else "Run checks to run them again")
+                 else "Raise its limit (limit check_timeout=SECONDS), drop the check or have it fixed, then run checks"
+                 if check.get("reason") == "timeout" else "Run checks to run them again")
         text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s%s" % (
             name, now, check.get("reason"), again, tree_note(check))
     elif now in LIVE_CHECK and isinstance(queued, (int, float)) and time.time() - queued > QUEUED_STALE_S and not checks_running(d):

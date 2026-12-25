@@ -186,6 +186,13 @@ POLICY = {
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),
+    # The seconds one check may take, the user's own figure over every other: unset reads as twice the command's slowest
+    # recorded pass (pace.py). Seen 2026-12-25: checks took 75 of 319 minutes, and nothing ended or named a slow one.
+    "check_timeout": (None, ""),
+    # The seconds an attempt's checks may take before the leader is told, once. It ends nothing.
+    "checks_notice": (None, ""),
+    # A check that fails leaves the ones still to run unrun, for the candidate cannot pass any more. Off runs them all.
+    "stop_on_failure": (("on", "off"), "on"),
     # Who coordinates: the user's conversation, or an agent of its own whose id the coordinator's entry then holds.
     "coordinator": (("session", "agent"), "session"),
 }
@@ -193,6 +200,12 @@ CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
 CAP_OFF = "off"  # `context_cap=off`, stored as the word: no cap, and no default stop for a writer either
 # The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
 TOKEN_POLICY = ("context_cap", "compact_at")
+# The policy keys that hold seconds, written as the count or "" for none. Mirrors hooks/roster.ts SECONDS_POLICY.
+SECONDS_POLICY = ("check_timeout", "checks_notice")
+# 1 to 99999 with no leading zero: "900" is taken, "0", "09" and "1.5" are not.
+# https://regex101.com/?flavor=python&regex=%5B1-9%5D%5Cd%7B0%2C4%7D&testString=900%0A0%0A09%0A1.5
+SECONDS_FIGURE = re.compile(r"[1-9]\d{0,4}", re.ASCII)
+FIGURE_POLICY = (*TOKEN_POLICY, *SECONDS_POLICY)
 # The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
 # trigger owes a new one at every turn end and the diet becomes a loop. Mirrors hooks/roster.ts COMPACT_FLOOR.
 COMPACT_FLOOR = 50000
@@ -225,14 +238,18 @@ def below_compact_floor(key, val):
     return key == "compact_at" and int(val) < COMPACT_FLOOR
 
 
-def token_policy_value(command, key, val):
-    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), save
+def figure_policy_value(command, key, val):
+    """VAL for policy KEY, one of FIGURE_POLICY, as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), save
     for `context_cap`, which keeps the word: a run that names none has a writer's default stop, and `off` removes that. A
     count out of range or under the key's floor is refused by name, and only `compact_at` keeps a floor."""
     if val == "off" and key == "context_cap":
         return CAP_OFF
     if val == "off":
         return "" if command == "init" else None
+    if key in SECONDS_POLICY:
+        if not SECONDS_FIGURE.fullmatch(val):
+            sys.exit("%s: %s is a count of seconds from 1 to 99999, or off" % (command, key))
+        return val
     if not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
         sys.exit("%s: %s is a token count of %d to 9999999, or off"
                  % (command, key, COMPACT_FLOOR if key == "compact_at" else 10000))
@@ -241,7 +258,9 @@ def token_policy_value(command, key, val):
 
 def policy_value(key, allowed, default, val):
     """Stored VAL for policy KEY when valid, else DEFAULT."""
-    if key in TOKEN_POLICY:
+    if key in SECONDS_POLICY:
+        valid = isinstance(val, str) and bool(SECONDS_FIGURE.fullmatch(val))
+    elif key in TOKEN_POLICY:
         valid = isinstance(val, str) and (bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
                                           or key == "context_cap" and val == CAP_OFF)
     elif allowed is None:

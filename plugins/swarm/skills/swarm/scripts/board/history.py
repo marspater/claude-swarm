@@ -62,7 +62,7 @@ def run_record(d: str) -> dict:
         "run": os.path.basename(os.path.abspath(d)), "closed_at": time.strftime(STAMP), "version": plugin_version(),
         **{key: figures[key] for key in (
             "status", "elapsed_seconds", "tokens", "roles", "members", "candidates", "failed_verdicts", "ceiling_stops",
-            "causes", "gate_failures", "check_failures")},
+            "causes", "gate_failures", "check_failures", "checks")},
         "sent_back": dict(sent_back),
         "refused": [{"tool": tool, "rule": rule, "count": count}
                     for (tool, rule), count in refused.most_common(RULES_KEPT)],

@@ -5267,7 +5267,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds", "held_names"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5299,11 +5299,13 @@ class BoardRegressions(unittest.TestCase):
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         # Every key the hooks mirror (hooks/roster.ts DEFAULT_POLICY, compared whole): a new one with no vector passed here
-        # unseen. detached_checks, gate and gate_slots are the board's alone.
-        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate", "gate_slots"}
+        # unseen. detached_checks, gate and gate_slots are the board's alone, and so are the three of `check_policy`.
+        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate", "gate_slots", "check_timeout", "checks_notice", "stop_on_failure"}
         for case in vectors["policy"]["cases"]:
             actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["new"]}
             assert actual == case["expect"], case
+        for key, raw, expected in vectors["check_policy"]:
+            assert board.policy_of({"policy": {key: raw}})[key] == expected, (key, raw)
         for raw, slots in vectors["gate_slots"]:
             assert board.policy_of({"policy": {"gate_slots": raw}})["gate_slots"] == slots, raw
         for case in vectors["wakes"]:
@@ -8851,6 +8853,151 @@ class DetachedChecks(unittest.TestCase):
         with open(os.path.join(flags, "count"), encoding="utf-8") as f:
             assert f.read() == "ran\n", "a check that left nothing for a later one ran again"
 
+    def _ended(self, d, project, *checks, policy=()):
+        """The `check` record of a candidate of CHECKS once the waiter has served it."""
+        if policy:
+            run(d, "limit", *policy)
+        self._prepare(d, project, "shared", *(arg for check in checks for arg in ("--check", check)))
+        self._check(d, "queued")
+        self._waiter(d)
+        return table(d)["check"]
+
+    def _ready(self, *policy):
+        d, project = self._fresh(*policy)
+        enroll(d, "w", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="done")
+        return d, project
+
+    def _past(self, d, name, commands):
+        """A closed run NAME in the project's ledger, whose checks went as COMMANDS says."""
+        with open(os.path.join(os.path.dirname(d), "ledger.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"run": name, "checks": {"commands": commands}}) + "\n")
+
+    def test_a_check_past_its_limit_is_ended_and_the_coordinator_gets_the_choices(self):
+        d, project = self._ready()
+        flag = os.path.join(engine.folder(self), "alive")
+        slow = "echo stuck on the simulator; (sleep 4; touch %s) & sleep 30" % shlex.quote(flag)
+        done = self._ended(d, project, slow, policy=("check_timeout=1",))
+        self.assertEqual((done["state"], done["reason"], done["tries"]), ("timeout", "timeout", 1), "never run again unasked")
+        self.assertEqual((done["results"][0]["limit"], done["results"][0]["limit_from"]), (1, "check_timeout"))
+        posts = [p for p in board_posts(d) if p.get("check")]
+        self.assertEqual([p["to"] for p in posts], [["coordinator"]])
+        for said in ("not a rejection of anyone's work", "ended at 1 s, the run's check_timeout", done["results"][0]["log"],
+                     "| stuck on the simulator", "limit check_timeout=SECONDS", "drop the check", "fixed"):
+            self.assertIn(said, posts[0]["text"])
+        time.sleep(4)
+        self.assertFalse(os.path.exists(flag), "what the check started outlived it")
+        self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["timeouts"], 1)
+        self.assertIn("checks: 1 ended at their limit", run(os.path.dirname(d), "stats"))
+
+    def test_a_limit_is_the_users_or_twice_the_slowest_pass_on_record(self):
+        d, _ = self._ready()
+        limits = lambda *given: [verify.check_limits(verify.Path(d), ["known", "quick", "new"], *given)[0][at] for at in range(3)]
+        self._past(d, "one", {"known": {"passes": 2, "seconds": 700, "slowest": 400}, "quick": {"passes": 1, "seconds": 2, "slowest": 2}})
+        self._past(d, "two", {"known": {"passes": 1, "seconds": 500, "slowest": 500}, "new": {"failures": 1}, "odd": 3})
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SWARM_VERIFY_TIMEOUT", None)
+            self.assertEqual(limits(), [(1000, "ledger"), (300, "ledger"), (900, "default")])
+            self.assertEqual(verify.check_limits(verify.Path(d), ["known"] * 9)[1], 9000, "the attempt cut a check short of its limit")
+            os.environ["SWARM_VERIFY_TIMEOUT"] = "50"
+            self.assertEqual(limits(), [(50, "SWARM_VERIFY_TIMEOUT")] * 3)
+            run(d, "limit", "check_timeout=70")
+            self.assertEqual(limits(), [(70, "check_timeout")] * 3)
+            self.assertEqual(limits("90"), [(90, "--timeout")] * 3)
+        for wrong in ("0", "1.5", "soon"):
+            run(d, "limit", "check_timeout=" + wrong, ok=False)
+        run(d, "limit", "check_timeout=off")
+        self.assertEqual(board.policy_of(saved(d))["check_timeout"], "")
+
+    def test_a_failure_leaves_the_rest_unrun_and_the_rerun_takes_both(self):
+        d, project = self._ready()
+        flags = engine.folder(self)
+        once, first, last = (shlex.quote(os.path.join(flags, name)) for name in ("once", "first", "last"))
+        checks = ("echo ran >> " + first, "test -f %s || { touch %s; exit 3; }" % (once, once), "echo ran >> " + last)
+        done = self._ended(d, project, *checks)
+        self.assertEqual((done["state"], done["tries"]), ("green", 2), done)
+        stopped = [e for e in board.events_of(d) if e["kind"] == "checks-stopped"]
+        self.assertEqual([(e["command"], e["skipped"]) for e in stopped], [(checks[1], 1)])
+        for name in ("first", "last"):
+            with open(os.path.join(flags, name), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "ran\n", name)
+        figures = json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]
+        self.assertEqual((figures["stopped"], figures["skipped"]), (1, 1))
+        # All results, for a run that asks for them; and one the rerun reaches first has a second run of its own.
+        ended = self._ended(d, project, "exit 4", "exit 5", policy=("stop_on_failure=off",))
+        self.assertEqual([one["exit"] for one in ended["results"]], [4, 5])
+        ended = self._ended(d, project, "test -f %s2 || { touch %s2; exit 3; }" % (once, once), "exit 5", policy=("stop_on_failure=on",))
+        self.assertEqual((ended["tries"], [one["exit"] for one in ended["results"]]), (3, [0, 5]))
+        self.assertIn("failed twice", board_posts(d)[-1]["text"])
+
+    def test_a_check_never_run_is_no_pass(self):
+        self.assertEqual(verify.outcome([{"reason": "waived"}, {"reason": "skipped"}]), ("infrastructure", "skipped"))
+        self.assertEqual(verify.placed([{"reason": "skipped"}, {"reason": "exit"}], {0: (True, "same")}), {1: (True, "same")})
+
+    def test_the_quicker_check_runs_first_and_never_past_one_that_holds_its_place(self):
+        from board.pace import cheap_first
+        took = lambda seconds, output=0: {"passes": 2, "seconds": 2 * seconds, "output": output}
+        known = {"build": took(1), "slow": took(90), "quick": took(2), "makes": took(50, 1), "reads": took(1)}
+        order = lambda *commands: [commands[at] for at in cheap_first(
+            list(commands), ["compile" if one == "build" else "unit" for one in commands], known)]
+        self.assertEqual(order("slow", "quick", "reads"), ["reads", "quick", "slow"])
+        self.assertEqual(order("slow", "makes", "reads"), ["slow", "makes", "reads"], "a writer of the output folder")
+        self.assertEqual(order("slow", "build", "quick"), ["slow", "build", "quick"], "a compile")
+        self.assertEqual(order("slow", "new", "quick"), ["slow", "new", "quick"], "one with no pass on record")
+        d, project = self._ready()
+        path = os.path.join(engine.folder(self), "order")
+        slow, quick = ("echo %s >> %s" % (word, shlex.quote(path)) for word in ("slow", "quick"))
+        self._past(d, "one", {slow: {"passes": 1, "seconds": 90, "slowest": 90}, quick: {"passes": 1, "seconds": 1, "slowest": 1}})
+        done = self._ended(d, project, slow, quick)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "quick\nslow\n")
+        self.assertEqual([one["command"] for one in done["results"]], [slow, quick], "the record keeps the candidate's order")
+        self.assertEqual([e["order"] for e in board.events_of(d) if e["kind"] == "checks-order"], [[2, 1]])
+
+    def test_a_check_that_came_back_in_two_runs_is_named_flaky(self):
+        d, project = self._ready()
+        flag = shlex.quote(os.path.join(engine.folder(self), "once"))
+        flaky = "test -f %s || { touch %s; exit 3; }" % (flag, flag)
+        self._past(d, "one", {flaky: {"passes": 1, "seconds": 1, "slowest": 1, "recovered": 1}})
+        done = self._ended(d, project, flaky)
+        self.assertEqual((done["state"], done["flaky"]), ("green", [{"command": flaky, "runs": 2, "here": 1}]))
+        verdict(d, "v", "pass", candidate=table(d)["candidate"])
+        said = last_post(d, outcome="pass")
+        self.assertIn("coordinator", said["to"])
+        self.assertIn("Flaky, no accident of this candidate: `%s` (in 2 runs, 1 time(s) in this one)" % flaky, said["text"])
+        self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["flaky"], 1)
+        # Still red, it goes to the coordinator with the same word; once in one run alone, it is not called so.
+        os.remove(shlex.split(flag)[0])
+        self._past(d, "two", {"exit 7": {"recovered": 2}, "exit 8": {"recovered": 1}})
+        self._past(d, "three", {"exit 7": {"recovered": 1}})
+        self._ended(d, project, "exit 7")
+        self.assertIn("Flaky, no accident of this candidate: `exit 7`", board_posts(d)[-1]["text"])
+        self._ended(d, project, "exit 8")
+        self.assertNotIn("Flaky", board_posts(d)[-1]["text"])
+
+    def test_the_leader_is_told_once_that_the_checks_take_long(self):
+        for who, leader in (("agent", "lead"), ("session", "coordinator")):
+            with self.subTest(who):
+                d, project = self._fresh("coordinator=" + who, name="late" + who)
+                enroll(d, "w", "v role=verifier id=v1")
+                if who == "agent":
+                    state = saved(d)
+                    state["members"]["coordinator"]["id"] = "c1"
+                    put_saved(d, state)
+                run(d, "ready", "w", stdin="done")
+                done = self._ended(d, project, "sleep 5", policy=("checks_notice=1",))
+                self.assertEqual(done["state"], "green", "told, not ended")
+                late = [p for p in board_posts(d) if p.get("notice") == "checks-late"]
+                self.assertEqual([(p["to"], p["ask"]) for p in late], [([leader], False)])
+                self.assertIn("Check 1 of 1 runs, `sleep 5`", late[0]["text"])
+                self.assertIn("past the 1 s", late[0]["text"])
+                self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["late"], 1)
+
+    def test_the_leader_is_told_later_than_the_checks_usually_take(self):
+        from board.pace import notice_after
+        self.assertEqual(notice_after(["a", "b", "new"], {"a": {"passes": 2, "seconds": 1000}, "b": {"passes": 1, "seconds": 300}}), 1200)
+        self.assertEqual(notice_after(["new"], {}), 600)
+
     def test_a_failure_the_coordinator_has_run_again_stays_on_record_and_everything_runs(self):
         table_was = {"check": {"state": "code-failure", "results": [
             {"command": "a", "class": "unit", "reason": None}, {"command": "b", "class": "unit", "reason": "exit"}]}}
@@ -8865,7 +9012,7 @@ class DetachedChecks(unittest.TestCase):
     def test_the_checks_start_in_the_runs_own_project_and_only_for_an_id_prepare_makes(self):
         d, project = self._fresh()
         started = []
-        with mock.patch.object(waiters.subprocess, "run", lambda args, **_: started.append(args)):
+        with mock.patch.object(waiters.subprocess, "Popen", lambda args, **_: started.append(args) or mock.Mock()):
             for name in ("--help", "abc", None, "0123456789abcdef\n"):
                 waiters.run_verify_checks(d, {"candidate": name, "project": project}, "t", 0)
             assert started == [], started

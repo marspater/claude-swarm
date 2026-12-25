@@ -4383,8 +4383,12 @@ for (const [how, isLost] of [['no message reaches', true], ['no message starts a
 
 const LANDED = { agent: 'coordinator', to: ['coordinator'], text: '@coordinator Candidate c-1 landed. Report it.', ask: false, approval: { what: 'close', candidate: 'c-1' } }
 type Led = Awaited<ReturnType<typeof ledRun>>
+const LONG_CHECK = { candidate: 'c-1', token: 't', state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
+const LATE = { agent: 'coordinator', to: ['lead'], text: '@lead Check 2 of 4 runs', ask: false, notice: 'checks-late', candidate: 'c-1' }
 const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happens: (led: Led) => void; lead?: string; agent?: string }[] = [
   { name: 'a question put to the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead May I drop IE?', ask: true }) }, lead: 'May I drop IE?' },
+  { name: 'checks that take long', happens: led => { led.report.check = LONG_CHECK; led.list.push(LATE) }, lead: 'Check 2 of 4 runs' },
+  { name: 'checks that took long and have ended', happens: led => { led.report.check = { ...LONG_CHECK, state: 'green', finished: 3 }; led.list.push(LATE) } },
   { name: 'a post that tells the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Halfway.', ask: false }) } },
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
   { name: 'a pause of the coordinator\'s own', happens: led => { Object.assign(led.state, { paused: 'the report is saved', paused_by: 'pause' }) }, lead: 'is paused: the report is saved' },

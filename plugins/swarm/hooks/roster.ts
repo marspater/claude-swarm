@@ -4,7 +4,7 @@ import type { AgentInfo } from 'claude-code'
 
 import type { AttentionItem, CandidateCheck, CheckState, Decision, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
-import { LEAD, ROLLOVER, standingOf } from './lease'
+import { LATE_NOTICE, LEAD, ROLLOVER, standingOf } from './lease'
 import { ANSWER_STATUSES, CHECK_LINES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
 
 export { mentions }
@@ -140,6 +140,12 @@ const contextCap = (val: unknown): string => val === CAP_OFF ? CAP_OFF : tokenPo
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aauto%7C%5B1-9%5D%7C1%5B0-6%5D%29%24&flags=gm&testString=1%0A9%0A16%0Aauto%0A0%0A17%0A03
 const GATE_SLOTS = /^(?:auto|[1-9]|1[0-6])$/
 
+// A policy key's count of seconds (board.py SECONDS_POLICY): 1 to 99999 with no leading zero, else '' for none.
+// Matches "900" and "99999"; rejects "0", "09" and "100000".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B0%2C4%7D%24&flags=gm&testString=900%0A99999%0A0%0A09%0A100000
+const POLICY_SECONDS = /^[1-9]\d{0,4}$/
+const secondsPolicy = (val: unknown): string => typeof val === 'string' && POLICY_SECONDS.test(val) ? val : ''
+
 /** Fill missing or invalid policy keys with the defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const handover = onOff(raw?.handover, DEFAULT_POLICY.handover ?? 'off')
@@ -168,6 +174,9 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
   if (raw?.gate_slots !== undefined) result.gate_slots = typeof raw.gate_slots === 'string' && GATE_SLOTS.test(raw.gate_slots) ? raw.gate_slots : 'auto'
+  if (raw?.check_timeout !== undefined) result.check_timeout = secondsPolicy(raw.check_timeout)
+  if (raw?.checks_notice !== undefined) result.checks_notice = secondsPolicy(raw.checks_notice)
+  if (raw?.stop_on_failure !== undefined) result.stop_on_failure = onOff(raw.stop_on_failure, 'on')
   return result
 }
 
@@ -253,14 +262,14 @@ type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
 /** What may reach the leader of a run an agent coordinates. */
 export type LeadOccasion =
-  | { readonly on: 'post'; readonly post: Pick<Post, 'to' | 'ask' | 'approval'>; readonly policy: Pick<Policy, 'close'> }
+  | { readonly on: 'post'; readonly post: Pick<Post, 'to' | 'ask' | 'approval' | 'notice'>; readonly policy: Pick<Policy, 'close'> }
   | { readonly on: 'accept'; readonly policy: Pick<Policy, 'accept'> }
   | { readonly on: 'pause'; readonly paused_by: string | null }
   | { readonly on: 'closed'; readonly closed_by: string | null; readonly killed: boolean }
   | { readonly on: 'revoked'; readonly why: string }
   | { readonly on: 'finished' }
 /** Why the leader is woken. */
-export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
+export type LeadTrigger = 'ask' | 'late' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
 const USER_PAUSES: ReadonlySet<string | null> = new Set(['budget', 'milestone-budget', 'pause'])
 
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
@@ -444,6 +453,7 @@ const LEAD_WAKES: { readonly [K in LeadOccasion['on']]: (occasion: Extract<LeadO
   // A landed candidate's close waits on the user. A refused accept names a `why`, which is the coordinator's to settle.
   post: ({ post, policy }) => {
     if (post.ask === true && post.to.includes(LEAD)) return 'ask'
+    if (post.notice === LATE_NOTICE && post.to.includes(LEAD)) return 'late'
     return post.approval?.what === 'close' && policy.close === 'user' ? 'approval' : null
   },
   accept: ({ policy }) => policy.accept === 'user' ? 'approval' : null,

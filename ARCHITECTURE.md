@@ -147,6 +147,9 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `detached_checks` | on | checks run outside model turns |
 | `gate` | off | each READY commit is checked alone first (isolated) |
 | `gate_slots` | auto | how many of a run's gates run at once, the rest in order: `1` to `16`, or one per four CPUs |
+| `check_timeout` | unset | the seconds one check may take: unset, twice its slowest recorded pass (5 minutes at least), else 15 minutes |
+| `checks_notice` | unset | the seconds an attempt's checks may run before the leader is told, once: unset, one and a half times what they usually take (10 minutes at least) |
+| `stop_on_failure` | on | a failed or timed-out check leaves the rest of the attempt unrun; the quicker checks go first |
 | `wake_on_ready`, `wake_on_turn_end`, `wake_on_note` | off | wake the coordinator for routine reports |
 | `auto_grant` | on | the engine grants a writer's request for files that are safe to give: at most 35, unclaimed, unprotected, inside the project by their real path |
 | `protected` | empty | paths `auto_grant` never gives away |

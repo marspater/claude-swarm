@@ -11,6 +11,8 @@ export const COORDINATOR_TYPE = 'swarm:coordinator'
 export const COORDINATOR = 'coordinator'
 /** The user's conversation in such a run: no member, it posts and is asked under this name. */
 export const LEAD = 'lead'
+// The `notice` of the post that tells the leader an attempt's checks run long (board/journal.py LATE_NOTICE).
+export const LATE_NOTICE = 'checks-late'
 
 /** Why a lease ended when a successor is on its way (board/lease.py writes the reason). */
 export const ROLLOVER = 'rollover'
@@ -173,6 +175,9 @@ export const isTeamWorking = (run: Pick<Swarm, 'members'>): boolean => run.membe
 export const awaitsClose = (run: Pick<Swarm, 'landed' | 'finished' | 'posts' | 'members'>): boolean =>
   run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : (run.landed?.final === true || run.finished !== undefined) && !isTeamWorking(run)
 
+/** The posts that tell the leader the checks of CANDIDATE, which run now, take long. */
+export const lateChecks = (posts: readonly Post[], candidate: string | undefined): readonly Post[] =>
+  posts.filter(post => candidate !== undefined && post.notice === LATE_NOTICE && post.candidate === candidate && post.to.includes(LEAD))
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
   !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))

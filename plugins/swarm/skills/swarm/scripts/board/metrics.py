@@ -575,6 +575,33 @@ def verifier_starts_saved(posts):
     return len(red - judged - {None})
 
 
+def check_costs(log: "list[dict]") -> "dict[str, object]":
+    """What the run's checks took and how they ended, off LOG's events: `commands`, {command: its passes, their whole
+    `seconds`, the `slowest`, failures, timeouts, how often it `recovered` (failed, then passed on the same files), and
+    whether it wrote in the `output` folder}, and what each guardrail did, a count each."""
+    commands, flaky = {}, set()
+    for entry in log:
+        if entry["kind"] == "flaky":
+            flaky.add((entry.get("candidate"), entry.get("command")))
+        if entry["kind"] != "check-result" or not isinstance(entry.get("command"), str):
+            continue
+        one = commands.setdefault(entry["command"], dict.fromkeys(
+            ("passes", "seconds", "slowest", "failures", "timeouts", "recovered", "output"), 0))
+        reason, took = entry.get("reason"), entry.get("seconds")
+        one["output"] |= int(entry.get("output") is True)
+        if reason is None:
+            took = math.ceil(took) if isinstance(took, (int, float)) else 0
+            one["passes"], one["seconds"], one["slowest"] = one["passes"] + 1, one["seconds"] + took, max(one["slowest"], took)
+            one["recovered"] += int(entry.get("recovered") is True)
+        else:
+            one["timeouts" if reason == "timeout" else "failures"] += 1
+    count = lambda kind: sum(1 for entry in log if entry["kind"] == kind)
+    return {"commands": commands, "timeouts": sum(one["timeouts"] for one in commands.values()),
+            "stopped": count("checks-stopped"), "skipped": sum(entry["skipped"] for entry in log if entry["kind"] == "checks-stopped"
+                                                               and type(entry.get("skipped")) is int),
+            "reordered": count("checks-order"), "late": count("checks-late"), "flaky": len(flaky)}
+
+
 def candidate_table(path):
     """The run's verification.json as a record, or {} when it is missing, unreadable or no record at all."""
     try:
@@ -880,7 +907,7 @@ def run_stats(path):
         "auto_spawn": {"started": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is True),
                        "failed": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is False)},
         "verifier_matches": sum(1 for e in log if e["kind"] == "verifier-tier"),
-        "gate_failures": gate_failures(posts),
+        "gate_failures": gate_failures(posts), "checks": check_costs(log),
         "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
                   "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
                   "waited": round(sum(e["waited"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
@@ -1180,6 +1207,14 @@ def stats(root, args):
     gates = [row["gates"] for row in rows if "gates" in row]
     print("gates run (gate_slots): %d, %.1f s waiting for a slot or the checkout, %.1f s running"
           % tuple(sum(one[key] for one in gates) for key in ("count", "waited", "seconds")))
+    checks = [row["checks"] for row in rows if "checks" in row]
+    print("checks: %d ended at their limit, %d attempts stopped at a failure (%d checks left unrun), %d run cheap first, "
+          "%d told of as long, %d found flaky"
+          % tuple(sum(one[key] for one in checks) for key in ("timeouts", "stopped", "skipped", "reordered", "late", "flaky")))
+    printed(("run", "check", "passes", "mean s", "slowest s", "failed", "timed out", "came back"),
+            ([[row["name"], command[:60], str(one["passes"]), str(round(one["seconds"] / one["passes"])) if one["passes"] else "-",
+               str(one["slowest"]), str(one["failures"]), str(one["timeouts"]), str(one["recovered"])]
+              for row in rows if "checks" in row for command, one in row["checks"]["commands"].items()]))
     print("verifiers registered on their writer's model family (verifier_tier): %d" % sum(row.get("verifier_matches", 0) for row in rows))
     turns = result["turns"]
     print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"

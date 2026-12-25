@@ -676,6 +676,8 @@ def verdict_text(given, candidate, line=""):
         lines.append("Not confirmed guarded by a test: %s" % "; ".join(given["unguarded"]))
     if given.get("unsteady"):  # the board's own record (`came_and_went`), whatever the verifier says of it
         lines.append("Failed, then passed when run again on the same files: %s" % "; ".join("`%s`" % one for one in given["unsteady"]))
+    if given.get("flaky"):
+        lines.append(given["flaky"])
     for entry in given["raised"]:
         body = entry["evidence"].replace("\n", "\n  ")
         lines.append("- %s%s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,

@@ -12,6 +12,7 @@ ROSTER_FILE = "members.json"
 STAMP = "%Y-%m-%dT%H:%M:%S%z"  # how the board writes a time
 
 COORDINATOR = "coordinator"
+LATE_NOTICE = "checks-late"  # the `notice` of the post that tells the leader an attempt's checks run long. Mirrors hooks/lease.ts.
 LEAD = "lead"  # the user's conversation in a run whose coordinator is an agent: no member, it posts, is asked and spends
 VERIFICATION_FILE = "verification.json"  # the candidate on the table, in a run folder
 SWARM_DIR = ".swarm"  # the project folder that holds every run

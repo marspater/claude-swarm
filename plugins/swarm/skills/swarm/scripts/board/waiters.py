@@ -377,13 +377,35 @@ def stop_gates(d, state, reason):
         stop_gate(d, state, name, reason)
 
 
-def run_verify_checks(d, table, token, fd):
+LATE_POLL_S = 1
+
+
+def checks_late(check: dict) -> bool:
+    """Whether CHECK runs, and has for longer than its attempt may before the leader is told (`notice_after`)."""
+    started, after = check.get("started"), check.get("notice_after")
+    return (check.get("state") == "running" and isinstance(started, (int, float)) and isinstance(after, int)
+            and time.time() - started > after)
+
+
+def run_verify_checks(d, table, token, fd, on_late=lambda: None):
     """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD. In the
-    project that holds the run, whatever the table names; an id `prepare` never made starts nothing, as an option would be."""
+    project that holds the run, whatever the table names; an id `prepare` never made starts nothing, as an option would be.
+    ON_LATE is called once, as the checks have run past what the leader is told of (`checks_late`)."""
     run_dir, named = os.path.abspath(d), CANDIDATE_ID.fullmatch(str(table.get("candidate")))
     if not named:
         return
     with contextlib.suppress(OSError):  # one that cannot start leaves the check as it was: the caller ends it, crashed
-        subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, os.path.dirname(os.path.dirname(run_dir)), "checks",
-                        named.group(), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen([sys.executable, "-B", VERIFY_SCRIPT, run_dir, os.path.dirname(os.path.dirname(run_dir)),
+                                    "checks", named.group(), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        told = False
+        while True:
+            try:
+                process.wait(None if told else LATE_POLL_S)
+                return
+            except subprocess.TimeoutExpired:
+                check = check_of(table_of(d)) or {}
+                if check.get("token") == token and checks_late(check):
+                    told = True
+                    with contextlib.suppress(OSError, ValueError):  # a notice that cannot be posted ends no check
+                        on_late()
