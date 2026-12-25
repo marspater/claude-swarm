@@ -49,6 +49,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
        board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time, tokens per accepted milestone and rework rate, then each member's context ledger (wakes, cold wakes, peak and mean held context, the tokens cold wakes read again), the peak-context distribution a cap is set under, and the run's cold steps by the band of context they re-read; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
+       board.py DIR ledger [--last N]             what repeats over the project's closed runs (all, or the last N): causes of findings, pieces that needed more than one cycle, refusals by rule, tokens by role
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
@@ -116,7 +117,7 @@ from .commits import (
 )
 from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
-from .history import record_run
+from .history import print_ledger, record_run
 from .journal import (
     ROSTER_FILE, STAMP,
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
@@ -170,7 +171,7 @@ ARG_COUNTS = {
     "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 2),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
-    "event": (1, 2), "checks": (0, 1), "goals": (0, None), "note": (1, None),
+    "event": (1, 2), "checks": (0, 1), "goals": (0, None), "note": (1, None), "ledger": (0, 2),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
     "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
 }
@@ -774,6 +775,8 @@ def main(argv):
         return
     if cmd == "prune":
         return prune(d, args)
+    if cmd == "ledger":
+        return print_ledger(d, args)
     if cmd == "agent-run":
         binding_file(d, args[0])
         ids = set(args[1:])

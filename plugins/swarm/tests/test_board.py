@@ -10791,7 +10791,7 @@ class M3BoardTests(unittest.TestCase):
         decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
-        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
+        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run", "ledger"}
         not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
@@ -14028,6 +14028,64 @@ class RunLedger(unittest.TestCase):
         run(d, "close")
         with open(target, encoding="utf-8") as f:
             self.assertEqual(f.read(), "mine")
+
+    def _record(self, name, **fields):
+        os.makedirs(self.swarm, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"run": name, **fields}) + "\n")
+
+    def test_ledger_prints_what_repeats_over_the_last_runs(self):
+        d = self._open("now")
+        refusal = {"tool": "Edit", "rule": "@… may not write …"}
+        self._record("one", causes={"unit": 1, "seam": 4}, sent_back={"w": 1}, roles={"coordinator": 100, "workers": 300},
+                     refused=[{**refusal, "count": 2}, {"tool": "Bash", "rule": "Nothing ran", "count": 1}])
+        self._record("two", causes={"unit": 2}, gate_failures={"unit": 1}, sent_back={"p": 2, "q": 0},
+                     roles={"coordinator": 100, "workers": 500}, refused=[{**refusal, "count": 3}])
+        text = run(d, "ledger")
+        rows = [line.split() for line in text.splitlines()]
+        self.assertIn("2 of 2 closed run(s), one to two", text)
+        # what more runs share comes first, whatever its count
+        self.assertLess(rows.index(["unit", "4", "2"]), rows.index(["seam", "4", "1"]))
+        self.assertIn(["one", "@w", "2"], rows)
+        self.assertIn(["two", "@p", "3"], rows)
+        self.assertNotIn("@q", text)
+        self.assertIn(["5", "2", "Edit", *refusal["rule"].split()], rows)
+        self.assertIn("(1 more were seen once)", text)
+        self.assertNotIn("Nothing ran", text)
+        self.assertIn(["workers", "800", "80%"], rows)
+        self.assertIn(["coordinator", "200", "20%"], rows)
+        for last in (("--last", "1"), ("--last=1",)):
+            with self.subTest(last=last):
+                self.assertIn("1 of 2 closed run(s), two to two", run(d, "ledger", *last))
+                self.assertNotIn("seam", run(d, "ledger", *last))
+        self.assertEqual(run(self.swarm, "ledger"), text)  # the project's folder is as good as a run's
+
+    def test_ledger_leaves_out_what_is_no_record_and_refuses_another_argument(self):
+        d = self._open("now")
+        self.assertIn("no closed run is in the ledger yet", run(d, "ledger"))
+        self._record("odd", causes=["unit"], sent_back={"w": "2"}, roles=None, refused=[7, {"rule": "x"}])
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write('{"run": "cut\n[1]\n')
+        code, out, err = engine.board(d, "ledger")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 of 1 closed run(s)", out)
+        self.assertIn("2 line(s) of ledger.jsonl are no record", err)
+        for wrong in (("--last", "0"), ("--last",), ("--all",)):
+            with self.subTest(wrong=wrong):
+                run(d, "ledger", *wrong, ok=False)
+
+    def test_a_piece_sent_back_twice_is_counted_under_its_last_holder(self):
+        d = self._open("r")
+        enroll(d, "w paths=src id=w1", "v role=verifier id=v1")
+        found = {"findings": [{"evidence": "src/a.ts:1 wrong", "cause": "unit"}]}
+        for said in (found, {"rulings": {"F1": "open"}}):
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["w"], "note": "n", **said}))
+        run(d, "replace", "w", "w-2")
+        run(d, "kill")
+        line = self._lines()[0]
+        self.assertEqual(line["sent_back"], {"w-2": 2})
+        self.assertEqual(line["causes"], {"unit": 1})
+        self.assertEqual(line["failed_verdicts"], 2)
 
 
 if __name__ == "__main__":

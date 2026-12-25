@@ -3763,7 +3763,7 @@ test('a refused leader command is told which part is its own, which is not and w
   expect(said).toContain(`Not yours in this command: \`python3 ${script} ${run} member x killed=1\`.`)
   expect(said).toContain(`Yours, and allowed when sent without the rest: \`python3 ${script} ${run} status\`.`)
   // What the parts say and what is refused are one reading.
-  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
+  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} ledger --last 3`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
     expect([command.slice(0, 80), runsEngineBeyond(command, leaderMayRun)]).toEqual([command.slice(0, 80), isRefused])
   }
   expect(leaderDenial(undefined)).toBe(LEADER_DENIAL)

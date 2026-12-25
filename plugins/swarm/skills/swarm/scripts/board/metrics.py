@@ -405,7 +405,7 @@ def model_lines(log, members, keys, ran, cell):
 TURN_OUTCOMES = ("decided", "relayed", "noop")  # a `coordinator-turn` event's, as the hooks decide it from its tool calls
 # Board calls that only read the run: a turn's `work_sets` leave them out.
 TURN_READS = frozenset("board " + action for action in (
-    "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats", "goals-read"))
+    "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats", "ledger", "goals-read"))
 WORK_SETS_SHOWN = 12  # the work sets `stats` prints, of the most turns; --json lists them all
 
 
