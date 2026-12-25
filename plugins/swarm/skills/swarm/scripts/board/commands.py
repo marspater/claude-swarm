@@ -60,9 +60,9 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (every post has "ask", a coordinator's brief adds "brief", the member it is for,
 and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,sliced,mapped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,sliced,mapped,owners_told,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "mapped" the paths a brief listed the files of; "ceiling" marks a member whose context
+`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "mapped" the paths a brief listed the files of, "owners_told" the line that told it who owns the rest; "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired, and "leftover" holds what
 an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
@@ -121,8 +121,8 @@ from .commits import (
 )
 from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import (
-    HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, is_spent, land_milestone, on_call_notice,
-    record_of, who_handled, whom_to_ask, write_handover,
+    HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, is_plain_note, is_spent, land_milestone,
+    on_call_notice, record_of, who_handled, whom_to_ask, write_handover,
 )
 from .history import print_ledger, record_run
 from .journal import (
@@ -153,7 +153,7 @@ from .roster import (
     back_to_work, is_writer, keep_handled, reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
-from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, write_slice
+from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, owners_line, write_slice
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
@@ -2003,6 +2003,10 @@ def main(argv):
             # what the old member was sent and never read (or left unanswered) would otherwise be lost with it
             owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
                                | set(open_questions))
+            if members[old].get("role") == "verifier":  # a plain note after its last verdict may be an order for the next candidate
+                judged = max((p["seq"] for p in posts if p["agent"] == old and "outcome" in p), default=0)
+                owed_seqs = sorted({*owed_seqs, *(p["seq"] for p in posts if p["seq"] > judged and p["agent"] == COORDINATOR
+                                                  and old in p["to"] and is_plain_note(p))})
             owed = " ".join("#%d" % seq for seq in owed_seqs)
             parts = ["Shared brief #%d: %s" % (p["seq"], brief_body(p)) for p in shared]
             if done:  # its own brief would have the successor do that work again
@@ -3218,16 +3222,22 @@ def main(argv):
                 text = "\n".join([text, *(line for _, line in cut)])
                 for name in briefs:  # the hooks refuse these members a Read of the whole document
                     members[name]["sliced"] = list(dict.fromkeys([*members[name].get("sliced", []), *(document for document, _ in cut)]))
-            # A question to a member that can answer nothing more would stay open for good: its asker gets the record. One
-            # named in the text alone counts too, as a retired member is no recipient. A verifier is asked as before.
+            # A question to a member that can answer nothing more would stay open for good: its asker gets the member that
+            # has the piece now, and the record. One named in the text alone counts too, as a retired member is no recipient.
             if cmd == "post" and sender != COORDINATOR and question["ask"] and not needs:
-                named = mentions(text)
-                spent = [name for name, entry in members.items() if name not in (sender, COORDINATOR) and entry.get("role") == "worker"
-                         and (name in recipients or name in named) and is_spent(state, posts, name)]
+                asked = {*recipients, *targets(text, members, include_killed=True, sender=sender)} - {sender, COORDINATOR}
+                spent = [name for name in members if name in asked and (
+                    members[name].get("killed") or members[name].get("role") == "worker" and is_spent(state, posts, name))]
                 recipients = [name for name in recipients if name not in spent]
-                spent_note = "; ".join("@%s can answer nothing more: %s" % (name, record_of(d, state, posts, name)) for name in spent)
-                if spent_note and not recipients:
-                    sys.exit(spent_note + ". Nothing was posted")
+                records = "; ".join("@%s: %s" % (name, record_of(d, state, posts, name)) for name in spent)
+                if spent:
+                    heirs = sorted({heir for heir in (successor(name, members) for name in spent)
+                                    if heir not in (*spent, sender) and not is_spent(state, posts, heir)})
+                    gone = " and ".join("@%s %s" % (name, "is retired" if members[name].get("killed") else "has its context spent") for name in spent)
+                    if not recipients:
+                        sys.exit("%s, so this question would reach nobody. Ask %s. %s. Nothing was posted"
+                                 % (gone, " or ".join("@" + name for name in heirs) or "@coordinator", records))
+                    spent_note = "%s and will not answer. %s" % (gone, records)
             if cmd == "post" and sender != COORDINATOR:  # an answer reaches the member that asked, named in it or not
                 asked_by = [successor(p["agent"], members) for p in (posts[seq - 1] for seq in replies)
                             if p.get("ask") and sender in (successor(to, members) for to in p["to"])]
@@ -3246,6 +3256,13 @@ def main(argv):
                     text += "\n" + lines
                     members[briefs[0]]["pointed"] = known
                     listed = listed or lines  # the roster is saved for it
+            if cmd == "post" and len(briefs) == 1 and briefs[0] != COORDINATOR:
+                owners = owners_line(briefs[0], {name: claims(member) for name, member in members.items() if writes(member)})
+                # Once as it stands: a later brief to the same member says it only when the owners changed.
+                if owners and members[briefs[0]].get("owners_told") != owners:
+                    text += "\n" + owners
+                    members[briefs[0]]["owners_told"] = owners
+                    listed = listed or owners  # the roster is saved with the post
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
                 verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
@@ -3483,7 +3500,7 @@ def main(argv):
                     if cause not in ("heavy", "cold"):
                         continue
                     held = members[name]["held"]
-                    costs = ("its work has landed, so each step of this task reads them again, about %s a step" % f"{held // 10:,}"
+                    costs = ("each step of this task reads them again, about %s a step" % f"{held // 10:,}"
                              if cause == "heavy" else "its cache has run out, so the wake for this buys all %s again" % f"{held:,}")
                     print("note: @%s holds %s tokens and %s. `replace %s %s` gives the task to a fresh agent with the record "
                           "of what @%s did; auto_handover=on does that by itself"

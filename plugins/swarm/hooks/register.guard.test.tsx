@@ -4022,6 +4022,53 @@ test('the agent that holds the coordinator\'s role is held to every guard of the
   expect((await Promise.all(reads)).filter(read => read.deny?.includes('repository lookup'))).toHaveLength(1)
 })
 
+test('the host\'s wake of a member whose own background command ended goes through while an agent coordinates, and one that does not goes to the coordinator', async ($, on) => {
+  const printed = { value: { stdout: '' } as Record<string, unknown> }
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const led = await ledRun($, on, undefined, {}, () => printed.value)
+  for (const one of led.agents) one.status = 'completed'
+  // The shape is the host's documented one: `resume.agentId`, the resuming message as `prompt`, no parent.
+  const note = (task: string) => `[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated event.\n<task-notification>\n<task-id>${task}</task-id>\n<status>completed</status>\n</task-notification>`
+  const wake = async (agentId: string, prompt: string) => (await $.agent.spawn({
+    tool_use_id: '', prompt, description: agentId === 'a1' ? '@parser: parser' : '@lexer: lexer', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
+  } as never)).deny
+  const background = async (agentId: string, task: string) => {
+    printed.value = { stdout: '', backgroundTaskId: task }
+    await toolCall($, { tool: 'Bash', command: 'echo build', agentId })
+    printed.value = { stdout: '' }
+  }
+  const told = () => led.sends.map(send => send.text).join('\n')
+  await background('a1', 'b1')
+  await background('a1', 'b2')
+  expect(await wake('a1', note('b1'))).toBeUndefined()
+  expect(led.seen.commands.filter(command => command.startsWith('event wake '))).toEqual(['event wake {"member":"parser","trigger":"command","source":"b1"}'])
+  // the same notice brought here after the wake starts nobody's turn
+  const brought = async (task: string) => (await $.prompt.submit({ text: note(task).slice(note(task).indexOf('<task')), origin: { kind: 'task-notification' } } as never)).drop
+  expect(await brought('b1')).toContain('was told of its end')
+  // a message the leader wrote stays refused, and is no news for the coordinator
+  expect(await wake('a1', 'Go on.')).toContain('an agent coordinates this run')
+  await led.clock.advance(20_000)
+  expect(told()).not.toContain('background command')
+  // another member's command is no reason to wake this one
+  expect(await wake('a2', note('b2'))).toContain('an agent coordinates this run')
+  await led.clock.advance(20_000)
+  expect(told()).toContain('A background command of @lexer\'s (task b2) ended')
+  await turnOf($, 'c1-told', 'c1')
+  // with no message appended, the command it still waits for is the reason, once
+  expect(await wake('a1', '')).toBeUndefined()
+  expect(await wake('a1', '')).toContain('an agent coordinates this run')
+  // refused for a reason of its own: said, not lost
+  await background('a1', 'b3')
+  led.state.members.parser!.paused = 'spent its budget'
+  expect(await wake('a1', note('b3'))).toContain('is paused')
+  await led.clock.advance(20_000)
+  expect(told()).toContain('(task b3) ended, and @parser was not woken for it: @parser is paused')
+  // should the host bring the notice here instead, it starts no turn of the leader's
+  await background('a2', 'b4')
+  expect(await brought('b4')).toContain('the coordinator is told')
+})
+
 test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
   const { seen } = await ledRun($, on)
   for (const command of ['post coordinator --no-ask go', 'read coordinator', 'post lead --no-ask go', 'member lexer killed=1', 'started coordinator a1 c1', 'revoke c1 rollover', 'limit budget=1']) {

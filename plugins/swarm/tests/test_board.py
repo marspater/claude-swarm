@@ -12282,6 +12282,39 @@ class M4BoardTests(unittest.TestCase):
         assert "reason" not in board_posts(d)[-1]
         self._verify(d, "accept", cand)
 
+    def test_a_verifier_past_the_context_stop_is_succeeded_before_it_takes_another_candidate(self):
+        # Seen 2026-12-25: a verifier took its second candidate at 234k held, an hour after its verdict on the first and
+        # one plain note, and tested it at 250k to 274k.
+        for held, ago, successor in ((200_000, 0, "v-2"), (234_000, 3600, "v-2"), (199_999, 0, None)):
+            with self.subTest(held=held, ago=ago):
+                d, _ = self._git_init("detached_checks=off")
+                enroll(d, "w id=w-1", "v role=verifier id=v-1")
+                run(d, "post", "coordinator", "--no-ask", "--brief=w,v", "@w @v BRIEF")
+                self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
+                run(d, "ready", "w", stdin="done")
+                run(d, "read", "v")
+                self._step(d, "v", held)
+                verdict(d, "v", "fail", candidate=table(d)["candidate"], rejects=["w"], findings=[{"evidence": "broken", "cause": "unit"}])
+                run(d, "post", "coordinator", "--no-ask", "@v nothing to do now")
+                run(d, "read", "v")
+                note = len(board_posts(d))
+                run(d, "ready", "w", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "a test"}}), stdin="fixed")
+                asked = next(post for post in board_posts(d)[note:] if post.get("requests") and "v" in post["to"])
+                state = saved(d)
+                state["members"]["v"]["last_step_at"] = int(time.time()) - ago
+                put_saved(d, state)
+                said = engine.board(d, "claim", "v", "v-1", str(asked["seq"]))
+                assert saved(d)["members"]["v"].get("replaced_by") == successor, said
+                if not successor:
+                    assert re.fullmatch(r"[0-9a-f]{32}", said[1].strip()), said
+                    continue
+                assert "@v-2 takes over" in said[2], said
+                given = run(d, "read", "v-2")
+                assert "test %s v-2" % asked["requests"] in given
+                # the finding it has to rule on, and the note its predecessor had read, which may be an order for this candidate
+                assert "F1" in given, given
+                assert "unread or unanswered, which are now yours to answer: #%d" % note in given, given
+
     def test_a_verifier_at_its_ceiling_files_every_owners_verdict_before_it_stops(self):
         d, _ = self._git_init("detached_checks=off")
         for name in ("a", "b"):
@@ -14430,7 +14463,11 @@ class MemberReading(unittest.TestCase):
         listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
         self.assertEqual(self._brief(d, "w"), listed + "\n" + LEAN_TESTS)
         self.assertEqual(self._brief(d, "w"), "")
-        self.assertEqual(self._brief(d, "probe"), "")  # claims nothing
+        # One that claims nothing is told who owns what, once, and by a name that wakes nobody.
+        owner = "Other members own (ask the owner about its file, in a post that mentions it): w src"
+        self.assertEqual(self._brief(d, "probe"), owner)
+        self.assertEqual(last_post(d)["to"], ["probe"])
+        self.assertEqual(self._brief(d, "probe"), "")
         # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
         subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
         run(d, "member", "w", "paths=other.py,new.py,dep")
@@ -14439,6 +14476,13 @@ class MemberReading(unittest.TestCase):
         self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1", "it runs no test")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
+        self.assertEqual(self._brief(d, "probe"), owner.replace("w src", "w-2 other.py, new.py, dep"))
+        # A question to the owner an older brief named is turned to the one that holds the file now, or to the coordinator.
+        count = len(board_posts(d))
+        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        run(d, "member", "w-2", "killed=1")
+        self.assertIn("Ask @coordinator.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertEqual(len(board_posts(d)), count)
 
     def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
         project = os.path.realpath(engine.folder(self))
@@ -15090,7 +15134,7 @@ class OnCallTests(unittest.TestCase):
         assert code, err
         assert "handovers/wa-1.json and show --post=" in err, err
         assert len(board_posts(d)) == before
-        assert "@wa can answer nothing more" in run(d, "post", "core", "--ask", "@wa @wb why?")
+        assert "@wa has its context spent and will not answer" in run(d, "post", "core", "--ask", "@wa @wb why?")
         assert board_posts(d)[-1]["to"] == ["wb"], board_posts(d)[-1]
         assert "@wa (context spent; its record: handovers/wa-1.json" in run(d, "who", "wa.py")
 

@@ -101,11 +101,11 @@ flowchart TB
 
 - read-only members and consultants;
 - a paused run or member, one held by name, for a milestone or for checks, one that used its budget;
-- a member that has not reported since it was last given something (`at_rest`), so a long build does not read as idle;
+- a member that has not reported since it was last given something (`at_rest`), so a long build does not read as idle; a verifier owes a plain note no report;
 - a piece that already changed hands twice (`HANDOVER_GENERATIONS`);
 - on a cold wake, a writer whose finished READY still counts, because a candidate may hold it.
 
-Verifiers are handed over on a cold wake only.
+A verifier is handed over on a cold wake, or, warm too, before another candidate once it holds 200,000 (`CONTEXT_STOP`).
 
 **The successor gets** the original and shared briefs, open findings, dead ends and unread posts. An automatic handover passes on what was left of a member's own budget; a typed `replace` keeps the full figure and counts from zero.
 
@@ -122,6 +122,7 @@ Verifiers are handed over on a cold wake only.
 | 125,000 | a READY that leaves work over becomes a handover, with `auto_handover=on` | `HANDOVER_READY_HELD` |
 | 200,000 | a read-only member may only report | `CONTEXT_STOP` |
 | 200,000 | a writer may only commit and report, with `handover=on` and `auto_handover=on` and no `context_cap` | `CONTEXT_STOP` |
+| 200,000 | a verifier is given no further candidate: a successor takes it, with `auto_handover=on` | `CONTEXT_STOP` |
 | 300,000 | a verifier may only file its verdicts | `VERIFIER_STOP` |
 | user's figure | a writer may only commit and report: it replaces the 200,000, higher or lower, and `context_cap=off` leaves a writer no stop. It can only lower a read-only member's | policy `context_cap` |
 
