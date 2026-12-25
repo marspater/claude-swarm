@@ -75,7 +75,7 @@ def record_run(d: str) -> None:
     try:
         line = json.dumps(run_record(d), ensure_ascii=False)
         handle = os.open(os.path.join(swarm_folder(d), LEDGER_FILE),
-                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(handle, "a", encoding="utf-8") as f:
             f.write("\n" + line + "\n")  # on a line of its own even after a write a crash cut short, as in `event`
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:

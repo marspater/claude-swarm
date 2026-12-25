@@ -41,7 +41,7 @@ def leftover_list(left):
 
 
 FAILED_IN_A_ROW = "@%s failed verification %d times in a row"
-FAILED_SINCE_PASS = "@%s failed verification %d times since its last pass"
+FAILED_SINCE_ACCEPT = "@%s failed verification %d times since its last pass"
 REWORK_WARNING, REWORK_PAUSE = 2, 3  # failed verification cycles in a row
 
 
@@ -56,7 +56,7 @@ def rework_pause(state, posts):
     limit = int(policy_of(state)["rework_cap"])
     for name, seqs in rework(state, posts).items():
         if seqs[-1] == seq and len(seqs) >= limit:
-            return FAILED_SINCE_PASS % (name, len(seqs)) + " (rework_cap=%d)" % limit, name
+            return FAILED_SINCE_ACCEPT % (name, len(seqs)) + " (rework_cap=%d)" % limit, name
     return "", None
 
 
@@ -100,7 +100,7 @@ def attention(state, posts, d=None):
                               if step else "Stop the rework and ask the user how to go on")})
         elif name in team and own and len(since_pass[name]) >= rework_cap:
             items.append({"kind": "rework", "member": name, "seq": failed[-1],
-                          "text": (FAILED_SINCE_PASS + ", each time on something new. Stop the rework and ask the user how "
+                          "text": (FAILED_SINCE_ACCEPT + ", each time on something new. Stop the rework and ask the user how "
                                    "to go on") % (name, len(since_pass[name]))})
     for finding in disputes(found):
         owners = [name for name in disputers(finding) if name in team]
