@@ -312,6 +312,8 @@ const agentRuns = new Map<string, string>()
 const agentModels = new Map<string, string>()
 // The background commands members started, by the host's task id, each with the agent that waits for its end.
 const commandOwners = new Map<string, string>()
+// Those whose end was settled: their member was woken, or the agent that coordinates was told.
+const settledCommands = new Set<string>()
 const pathsLogged = new Set<string>()
 // Agents looked up and found to be no member of a run: asked once, not on every model step and tool call.
 const strangers = new Set<string>()
@@ -865,18 +867,25 @@ function commandWake(e: AgentSpawnInput): CommandWake | undefined {
 }
 /** Logs WAKE as its member's, or, when it was refused, tells whoever coordinates: the host drops a refused one for good. */
 function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): void {
-  if (wake.task !== undefined && wake.isOwned) commandOwners.delete(wake.task)
-  const [name, member] = memberOfAgent(wake.agentId) ?? []
-  if (!ownedRoster || ownedRoster.closed || !name || !member || member.killed) return
-  const source = wake.task ?? 'unnamed'
-  if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: name, trigger: 'command', source })
-  logEvent($, ownedRoster.dir, 'command-end', { member: name, source, outcome: 'refused: the coordinator is told', owned: wake.isOwned })
-  const why = wake.isOwned ? clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS) : 'Swarm has no record of that command as its own.'
-  const text = `A background command of @${name}'s (task ${source}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`
-  if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
-  else {
-    roleNotes.push(text)
-    $.clock.after(0, () => void refresh($))
+  try {
+    if (wake.task !== undefined && wake.isOwned) {
+      commandOwners.delete(wake.task)
+      if (deny === undefined || holderOf(ownedRoster) !== undefined) settledCommands.add(wake.task)
+    }
+    const [name, member] = memberOfAgent(wake.agentId) ?? []
+    if (!ownedRoster || ownedRoster.closed || !name || !member || member.killed) return
+    const source = wake.task ?? 'unnamed'
+    if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: name, trigger: 'command', source })
+    logEvent($, ownedRoster.dir, 'command-end', { member: name, source, outcome: 'refused: the coordinator is told', owned: wake.isOwned })
+    const why = wake.isOwned ? clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS) : 'Swarm has no record of that command as its own.'
+    const text = `A background command of @${name}'s (task ${source}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`
+    if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
+    else {
+      roleNotes.push(text)
+      $.clock.after(0, () => void refresh($))
+    }
+  } catch {
+    // The start stands as answered: thrown on, the handler's fallback would ask the host for it again.
   }
 }
 /**
@@ -2124,6 +2133,7 @@ function resetMonitoring(): void {
   roleWake = roleTaken = undefined
   roleNotes = []
   commandOwners.clear()
+  settledCommands.clear()
   leadTold.clear()
   leadPause = ''
   leadHold = 0
@@ -8429,7 +8439,11 @@ export const register: Register = on => {
       return dropped({ drop: `Swarm: a member handed back while others still work; ${where}.` })
     }
     if (mirrored) e = { ...e, text: mirrored.text }
-    // A member's own command that ended is no turn of the leader's either, should its notice come here.
+    // A member's own command that ended is no turn of the leader's either, should its notice come here; one settled already is nobody's.
+    if (sender !== undefined && settledCommands.has(sender)) {
+      if (ownedRoster && !ownedRoster.closed) logEvent($, ownedRoster.dir, 'command-end', { source: sender, outcome: 'dropped: settled already', dropped: true })
+      return dropped({ drop: 'Swarm: the member that started this command was told of its end.' })
+    }
     const handed = end || (sender !== undefined && commandOwners.has(sender)) ? handOn(e.text) : undefined
     if (handed) return handed
     // A member's hand-back or task notification that starts the coordinator's next turn is that turn's wake, not the

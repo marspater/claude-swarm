@@ -4040,6 +4040,9 @@ test('the host\'s wake of a member whose own background command ended goes throu
   await background('a1', 'b2')
   expect(await wake('a1', note('b1'))).toBeUndefined()
   expect(led.seen.commands.filter(command => command.startsWith('event wake '))).toEqual(['event wake {"member":"parser","trigger":"command","source":"b1"}'])
+  // the same notice brought here after the wake starts nobody's turn
+  const brought = async (task: string) => (await $.prompt.submit({ text: note(task).slice(note(task).indexOf('<task')), origin: { kind: 'task-notification' } } as never)).drop
+  expect(await brought('b1')).toContain('was told of its end')
   // a message the leader wrote stays refused, and is no news for the coordinator
   expect(await wake('a1', 'Go on.')).toContain('an agent coordinates this run')
   await led.clock.advance(20_000)
@@ -4060,8 +4063,7 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(told()).toContain('(task b3) ended, and @parser was not woken for it: @parser is paused')
   // should the host bring the notice here instead, it starts no turn of the leader's
   await background('a2', 'b4')
-  const taken = await $.prompt.submit({ text: note('b4').slice(note('b4').indexOf('<task')), origin: { kind: 'task-notification' } } as never)
-  expect(taken.drop).toContain('the coordinator is told')
+  expect(await brought('b4')).toContain('the coordinator is told')
 })
 
 test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
