@@ -862,9 +862,13 @@ def open_leftovers(name, members, posts):
     return [(number, item["text"]) for number, item in enumerate(left["items"], 1) if not is_settled(item)]
 
 
+IS_A_WRITER = "is a writer"
+
+
 def owes_uncovered(name, members):
     """Why NAME's READY must carry `uncovered`, or None: it stopped at the context ceiling, or it took over the scope of
-    one that did, and its newest report is what says whether that scope is finished, now and after any later report."""
+    one that did, and its newest report is what says whether that scope is finished, now and after any later report; or
+    it is a writer (`writes`, the hooks' `holdsClaim`), whose undone part holds the candidate back until it is settled."""
     if members[name].get("ceiling"):
         return "stopped at the context ceiling"
     for gap, member in members.items():
@@ -874,7 +878,7 @@ def owes_uncovered(name, members):
                 return "took over @%s's scope, left at the context ceiling" % gap
             seen.add(later)
             later = members.get(later, {}).get("replaced_by")
-    return None
+    return IS_A_WRITER if writes(members[name]) else None
 
 
 def targets(text, members, *, include_killed=False, sender=None):

@@ -2163,5 +2163,21 @@
   {"rest": "goals", "expect": "board goals-read", "read": true},
   {"rest": "goals push=Pushed", "expect": "board goals", "read": false},
   {"rest": "goals done=push:https://example.test/pull/7", "expect": "board goals", "read": false}
+ ],
+ "uncovered": [
+  {"name": "omitted_from_a_writer", "writer": true, "accepted": false},
+  {"name": "an_empty_list_from_a_writer", "writer": true, "given": [], "accepted": true},
+  {"name": "null_from_a_writer", "writer": true, "given": null, "accepted": false},
+  {"name": "an_empty_item_from_a_writer", "writer": true, "given": [""], "accepted": false},
+  {"name": "a_blank_item_from_a_writer", "writer": true, "given": ["   "], "accepted": false},
+  {"name": "an_item_from_a_writer", "writer": true, "given": ["the settings sheet"], "accepted": true},
+  {"name": "a_blank_beside_an_item_from_a_writer", "writer": true, "given": ["the settings sheet", " "], "accepted": false},
+  {"name": "omitted_from_a_reader", "writer": false, "accepted": true},
+  {"name": "an_empty_list_from_a_reader", "writer": false, "given": [], "accepted": true},
+  {"name": "null_from_a_reader", "writer": false, "given": null, "accepted": false},
+  {"name": "an_empty_item_from_a_reader", "writer": false, "given": [""], "accepted": false},
+  {"name": "a_blank_item_from_a_reader", "writer": false, "given": ["   "], "accepted": false},
+  {"name": "an_item_from_a_reader", "writer": false, "given": ["the settings sheet"], "accepted": true},
+  {"name": "a_blank_beside_an_item_from_a_reader", "writer": false, "given": ["the settings sheet", " "], "accepted": false}
  ]
 }

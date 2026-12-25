@@ -14,7 +14,7 @@ import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, secti
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt } from './lease'
-import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
+import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
@@ -1711,7 +1711,7 @@ async function invoke($: EngineInterface): Promise<void> {
           declares: { type: 'array', items: { type: 'string' } },
           ask: { type: 'boolean' },
           re: { type: 'array', items: { type: 'integer', minimum: 1 } },
-          uncovered: { type: 'array', items: { type: 'string' }, description: 'ready: what it left out; [] if nothing.' },
+          uncovered: { type: 'array', items: { type: 'string' }, description: 'ready (writers must): undone work or []' },
           unread: { type: 'array', items: { type: 'string' } },
           unguarded: { type: 'array', items: { type: 'string' } },
           handback: { type: 'boolean' },
@@ -5973,7 +5973,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   if (first) return { deny: `${misplaced.join(', ')} ${misplaced.length === 1 ? 'belongs' : 'belong'} to the ${FIELD_ACTION[first]} action.` }
   // The board resolves HEAD in the checkout it runs in, which is not the member's own: only a full id is taken here.
   if (e.commit !== undefined && (action !== 'ready' || !COMMIT_ID.test(e.commit))) {
-    return { deny: action === 'ready' ? 'commit is a full 40- or 64-character commit id. HEAD is read only by the board command run from your own checkout: BOARD ready <your name> --no-ask HEAD (--ask when it asks something)' : 'A commit is only valid for ready.' }
+    return { deny: action === 'ready' ? 'commit is a full 40- or 64-character commit id. HEAD is read only by the board command run from your own checkout: BOARD ready <your name> --uncovered=\'[]\' HEAD (--ask when it asks something)' : 'A commit is only valid for ready.' }
   }
 
   const text = typeof e.text === 'string' ? e.text.trim() : ''
@@ -6007,9 +6007,10 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
     args.push(...e.declares.map(one => `--declare=${one}`))
   }
   // `[]` is a report that left nothing out: the field's presence, not its length, is what the board reads.
-  if (action === 'ready' && e.uncovered !== undefined) {
-    if (!Array.isArray(e.uncovered) || e.uncovered.some(one => typeof one !== 'string')) return { deny: 'uncovered is a list of what the report left out, such as ["the settings sheet"], or [] when it covered everything.' }
-    args.push(`--uncovered=${JSON.stringify(e.uncovered)}`)
+  if (action === 'ready') {
+    const fault = uncoveredFault(e.uncovered, holdsClaim(member))
+    if (fault) return { deny: fault }
+    if (e.uncovered !== undefined) args.push(`--uncovered=${JSON.stringify(e.uncovered)}`)
   }
   const deadEnds = action === 'handover' && e.dead_ends !== undefined ? deadEndsOf(e.dead_ends) : undefined
   if (deadEnds && 'deny' in deadEnds) return deadEnds

@@ -1586,7 +1586,7 @@ class VerifyRegressions(Folders):
             (work / "build" / "out.o").write_text("ignored")
             (work / "pkg").mkdir()
             (work / "pkg" / "new_feature.py").write_text("def feature(): return 42\n")
-            res = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask"], cwd=work / "build", input="added new_feature.py",
+            res = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask", "--uncovered=[]"], cwd=work / "build", input="added new_feature.py",
                                  capture_output=True, text=True)
             assert res.returncode != 0 and "pkg/new_feature.py" in res.stderr, res.stderr
             g("add", "pkg", cwd=work)
@@ -1635,7 +1635,7 @@ class VerifyRegressions(Folders):
             board, post, _ = started(proj, "Subfolder")
             run(*post, "member", "w")
             (proj / "feature.py").write_text("x = 1\n")
-            refused = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask"], cwd=proj, input="added", capture_output=True, text=True)
+            refused = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask", "--uncovered=[]"], cwd=proj, input="added", capture_output=True, text=True)
             assert refused.returncode != 0 and "package/feature.py" in refused.stderr and ".swarm" not in refused.stderr, refused.stderr
             g("add", "package/feature.py")
             g("commit", "-m", "feature")
@@ -1645,7 +1645,7 @@ class VerifyRegressions(Folders):
             try:
                 os.chdir(repo)
                 with mock.patch.object(verify, "toplevel", lambda path: None), self.assertRaises(SystemExit) as stopped:
-                    board_module.main(["board.py", board, "ready", "w", "HEAD", "--no-ask"])
+                    board_module.main(["board.py", board, "ready", "w", "HEAD", "--no-ask", "--uncovered=[]"])
                 assert "HEAD cannot be reported" in str(stopped.exception.code), stopped.exception.code
             finally:
                 os.chdir(here)

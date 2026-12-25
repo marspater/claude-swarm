@@ -339,7 +339,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   const ran: { args: string; stdin?: string }[] = []
   // the board's own refusals of the new flags, in its shell words
   const REFUSALS: Readonly<Record<string, string>> = {
-    owed: `@alice stopped at the context ceiling, so its report says what it left out: --uncovered='["<what it did not reach>"]', or --uncovered='[]' when it covered everything. Nothing was posted`,
+    owed: `@alice stopped at the context ceiling, so its report says what of its own brief it left undone: --uncovered='["<what it did not reach>"]', or --uncovered='[]' when it covered everything. Nothing was posted`,
     stale: `--re takes the numbers of posts on this board that this one answers, such as --re=4,7; '9' is none. Nothing was posted`,
   }
   on('process.run', (_, e) => {
@@ -377,23 +377,23 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     // a member's read pages but never asks for the coordinator's attention items
     { args: `${OWNED} read alice --max-bytes=48000`, stdin: undefined },
     { args: `${OWNED} status`, stdin: undefined },
-    { args: `${OWNED} ready alice --no-ask ${sha}`, stdin: 'Parser done.' },
+    { args: `${OWNED} ready alice --no-ask ${sha} --uncovered=[]`, stdin: 'Parser done.' },
     { args: `${OWNED} revise des --no-ask fixing the spacing`, stdin: undefined },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
     { args: `${OWNED} diff inv origin/main`, stdin: undefined },
-    { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts`, stdin: 'Fixed.' },
+    { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts --uncovered=[]`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
     { args: `${OWNED} post des --no-ask`, stdin: '@alice done' },
     { args: `${OWNED} ready alice --no-ask --uncovered=[]`, stdin: 'All of it.' },
   ])
   // a READY that leaves it out is passed on with neither flag: the board stores it as asking nothing
   expect((await as('alice-1', { action: 'ready', text: 'done', ask: undefined })).deny).toBeUndefined()
-  expect(ran.at(-1)).toEqual({ args: `${OWNED} ready alice`, stdin: 'done' })
+  expect(ran.at(-1)).toEqual({ args: `${OWNED} ready alice --uncovered=[]`, stdin: 'done' })
   // so is an architect's and an investigator's, a question in the text included
   for (const who of ['arch', 'inv']) {
-    expect((await as(`${who}-1`, { action: 'ready', text: 'Which store? Take B.', ask: undefined })).deny).toBeUndefined()
+    expect((await as(`${who}-1`, { action: 'ready', text: 'Which store? Take B.', ask: undefined, uncovered: undefined })).deny).toBeUndefined()
     expect(ran.at(-1)).toEqual({ args: `${OWNED} ready ${who}`, stdin: 'Which store? Take B.' })
   }
   ran.length = 0
@@ -429,8 +429,11 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('inv-1', { action: 'diff' })).deny).toContain('diff needs base')
   expect((await as('inv-1', { action: 'read', base: 'main' })).deny).toBe('base belongs to the diff action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
+  // a writer owes it, a designer included; what it lists is never blank
+  for (const who of ['alice-1', 'des-1']) expect((await as(who, { action: 'ready', text: 'hi', uncovered: undefined })).deny).toContain('Your ready needs uncovered')
+  for (const uncovered of [[''], ['   '], ['the sheet', '']]) expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered })).deny).toContain('none of it blank')
   // the board's refusals of them are told in the tool's words
-  expect((await as('alice-1', { action: 'ready', text: 'owed' })).deny).toBe('@alice stopped at the context ceiling, so its report says what it left out: uncovered ["<what it did not reach>"], or uncovered [] when it covered everything. Nothing was posted')
+  expect((await as('alice-1', { action: 'ready', text: 'owed' })).deny).toBe('@alice stopped at the context ceiling, so its report says what of its own brief it left undone: uncovered ["<what it did not reach>"], or uncovered [] when it covered everything. Nothing was posted')
   expect((await as('alice-1', { action: 'post', text: 'stale', re: [9] })).deny).toBe("re takes the numbers of posts on this board that this one answers, such as re [4,7]; '9' is none. Nothing was posted")
   // an agent started as another type than the roster gives it is refused, as the spawn hook refuses it
   expect((await as('odd-1', { action: 'read' })).deny).toContain('the roster has @odd as explorer, but this agent is a worker')

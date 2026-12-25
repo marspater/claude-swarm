@@ -13,8 +13,11 @@ export type ToolInput = ToolCallEnvelope extends infer I ? I extends { tool: str
 // A post or a REVISE must say whether it asks something (a READY may leave it out): one a test leaves without `ask`
 // asks nothing. A test of the refusal, or of a bare READY, passes `ask: undefined`, which is kept.
 export const ASKING_ACTIONS: readonly string[] = ['post', 'ready', 'revise']
+// A READY with no `uncovered` key left nothing undone: a writer owes the field, and only a test of that names it as undefined.
 export const withAsk = (input: ToolInput): ToolInput =>
-  input.tool === 'mcp__swarm__board' && ASKING_ACTIONS.includes(input.action) && !('ask' in input) ? { ...input, ask: false } : input
+  input.tool === 'mcp__swarm__board' && ASKING_ACTIONS.includes(input.action)
+    ? { ...(!('ask' in input) && { ask: false }), ...(input.action === 'ready' && !('uncovered' in input) && { uncovered: [] }), ...input }
+    : input
 export const toolCall = ($: Engine, input: ToolInput) => ($.tool.call as unknown as (input: ToolInput) => Promise<ToolCallResult>)(withAsk(input))
 // Pinned at compile time: each tool's own input holds through the helper, and a field only another tool takes is refused.
 // Never called; exported so the unused-locals check keeps it.

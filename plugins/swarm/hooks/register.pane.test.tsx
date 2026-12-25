@@ -1055,7 +1055,7 @@ test('a read-only specialist can report to the board under its own assignment', 
   expect((await toolCall($, { ...call, action: 'show', member: '@Scout' })).deny).toBeUndefined()
   expect(processed.at(-1)?.args.slice(-2)).toEqual(['show', 'scout'])
   processed.length = 1  // the assertions below count the calls from the first read on
-  expect((await toolCall($, { ...call, action: 'ready', text: 'Parser is in src/parser.ts.' })).deny).toBeUndefined()
+  expect((await toolCall($, { ...call, action: 'ready', text: 'Parser is in src/parser.ts.', uncovered: undefined })).deny).toBeUndefined()
   expect((await toolCall($, { ...call, action: 'post', member: 'other', text: 'Spoofed' })).deny).toBeDefined()
   expect((await toolCall($, { ...call, action: 'post', agentId: 'other-address', text: 'Retired' })).deny).toBeDefined()
   expect(processed).toEqual([

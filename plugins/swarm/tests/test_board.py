@@ -269,7 +269,7 @@ def scenario():
         run(d, "member", "art", "consult=1", ok=False)
         # unlike a specialist, its report may carry a commit: this one is refused only because the project has no such commit
         assert "no commit in the project's repository" in subprocess.run(
-            [sys.executable, BOARD, d, "ready", "--no-ask", "art", "a" * 40], input="icons drawn", capture_output=True, text=True).stderr
+            [sys.executable, BOARD, d, "ready", "--no-ask", "art", "--uncovered=[]", "a" * 40], input="icons drawn", capture_output=True, text=True).stderr
         run(d, "ready", "art", stdin="icons drawn")
         # a specialist turned designer writes again; one registered writes=0 stays read-only
         enroll(d, "art profile=architect", "art profile=designer")
@@ -842,7 +842,7 @@ def audit(name):
     run(quiet, "ready", "first", stdin="done again")
     assert run(quiet, "revise", "first", "and another").splitlines()[0].endswith("-> nobody")
     # `ready NAME HEAD` takes the commit from the checkout it runs in, so an isolated member needs no command substitution
-    refused = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True,
+    refused = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True,
                              capture_output=True, cwd=os.path.dirname(quiet))
     assert refused.returncode != 0 and "HEAD is no commit here" in refused.stderr
     repo = os.path.join(os.path.dirname(os.path.dirname(quiet)), "head-repo")
@@ -852,22 +852,22 @@ def audit(name):
     for args in (["init", "-q", "-b", "main"], one, ["switch", "-q", "-c", "work"], one):
         subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
     head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    took = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
+    took = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
     assert took.returncode == 0, took.stderr
     with open(os.path.join(quiet, "board.jsonl"), encoding="utf-8") as f:
         assert json.loads(f.read().splitlines()[-1])["revision"] == head
     # HEAD of a checkout with edits in it is not what is being reported, and an inherited GIT_DIR does not redirect it
     write(os.path.join(repo, "file"), "one")
     subprocess.run(["git", "-C", repo, "add", "file"], check=True, capture_output=True)
-    dirty = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
+    dirty = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
     assert dirty.returncode != 0 and "uncommitted changes" in dirty.stderr
     subprocess.run(["git", "-C", repo, "reset", "-q", "--hard"], check=True, capture_output=True)
-    astray = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True, capture_output=True, cwd=repo,
+    astray = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True, cwd=repo,
                             env=dict(os.environ, GIT_DIR=os.path.join(os.path.dirname(quiet), "nowhere")))
     assert astray.returncode == 0, astray.stderr
     # a read-only member is told that first, wherever it stands
     run(quiet, "member", "scout", "profile=explorer", "writes=0")
-    reader = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "scout", "HEAD"], input="done", text=True, capture_output=True,
+    reader = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "scout", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True,
                             cwd=os.path.dirname(quiet))
     assert "read-only report cannot include a commit" in reader.stderr
     # a candidate that holds a member's work is dead once the member takes it back: its verifier and the coordinator
@@ -4657,7 +4657,7 @@ class BoardRegressions(unittest.TestCase):
         git = engine.git_in(project)
 
         def ready(who, revision, cwd=None):
-            done = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, revision], input="done",
+            done = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", revision], input="done",
                                   capture_output=True, text=True, cwd=cwd)
             return done.returncode, done.stderr
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Claims").strip()
@@ -4737,7 +4737,7 @@ class BoardRegressions(unittest.TestCase):
         enroll(d, "w paths=a.txt", "other paths=lib.txt")
 
         def ready(who):
-            return subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "HEAD"], input="done",
+            return subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", "HEAD"], input="done",
                                   capture_output=True, text=True, cwd=project)
         commit("feature", "feature", "a.txt", "w\n")
         done = ready("w")
@@ -4768,7 +4768,7 @@ class BoardRegressions(unittest.TestCase):
         project, commit = self.git_project()
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Commits").strip()
         enroll(d, "w", "scout writes=0")
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "f" * 40], input="done", capture_output=True, text=True)
+        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "--uncovered=[]", "f" * 40], input="done", capture_output=True, text=True)
         assert refused.returncode != 0 and "no commit in the project's repository" in refused.stderr, refused.stderr
         run(d, "ready", "w", commit("w", "main", "a", "w\n"), stdin="done")
         run(d, "member", "art", "profile=designer")
@@ -5229,7 +5229,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5686,7 +5686,7 @@ class BoardRegressions(unittest.TestCase):
         def ready(who, revision, slow):
             env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"], SLOW=slow)
             with open(report) as stdin:
-                return subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", who, revision], stdin=stdin,
+                return subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", revision], stdin=stdin,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
 
         early = ready("first", one, "2")
@@ -5719,7 +5719,7 @@ class BoardRegressions(unittest.TestCase):
         write(os.path.join(clone, "solo.txt"), "solo")
         git("add", "solo.txt", cwd=clone)
         git("commit", "-q", "-m", "solo", cwd=clone)
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "solo", "HEAD"], input="done", capture_output=True,
+        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "solo", "--uncovered=[]", "HEAD"], input="done", capture_output=True,
                                  text=True, cwd=clone)
         assert refused.returncode and "no commit in the project's repository" in refused.stderr, refused.stderr
         # a merge Git cannot sign is aborted, and the message says what to configure
@@ -5742,7 +5742,7 @@ class BoardRegressions(unittest.TestCase):
 
         def ready(who, revision, cwd=None):
             held = answers(**{"F%d" % n: ("fixed", "the commit holds it") for n in range(1, 9)})
-            r = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, revision, held], input="done", capture_output=True,
+            r = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", revision, held], input="done", capture_output=True,
                                text=True, cwd=cwd)
             assert r.returncode == 0 and r.stdout.startswith("posted #"), r.stderr
             return int(r.stdout.split()[1][1:])
@@ -6311,14 +6311,14 @@ class Ride:
         self.git("switch", "-q", "main")
         return revision
 
-    def ready(self, who: str, revision: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, BOARD, self.d, "ready", "--no-ask", who, revision], input="done",
+    def ready(self, who: str, revision: str, uncovered: str = "[]") -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, BOARD, self.d, "ready", "--no-ask", who, "--uncovered=" + uncovered, revision], input="done",
                               capture_output=True, text=True)
 
-    def reported(self, who: str, revision: str) -> subprocess.CompletedProcess:
+    def reported(self, who: str, revision: str, uncovered: str = "[]") -> subprocess.CompletedProcess:
         """A `ready` that must be taken, sent once: a failure says its own stderr. Sent again for the message, a
         second READY could be taken where the first was refused, and leave the assertion no reason."""
-        done = self.ready(who, revision)
+        done = self.ready(who, revision, uncovered)
         assert done.returncode == 0, done.stderr
         return done
 
@@ -6452,7 +6452,7 @@ class SoftDependencies(unittest.TestCase):
         answer = answers(**{raised: ("fixed", "m.txt:1")})
 
         def report(revision: str) -> None:
-            done = subprocess.run([sys.executable, BOARD, r.d, "ready", "--no-ask", "m2", revision, answer], input="fixed",
+            done = subprocess.run([sys.executable, BOARD, r.d, "ready", "--no-ask", "m2", "--uncovered=[]", revision, answer], input="fixed",
                                   capture_output=True, text=True)
             assert done.returncode == 0, done.stderr
         anew = r.commit("m2", "main", "m2.txt")  # the successor began again, without the rejected commit
@@ -6563,7 +6563,7 @@ class SoftDependencies(unittest.TestCase):
             run(d, "member", "a", "after=synth", ok=False)  # still an edge: a cycle is one
             run(d, "ready", "c", stdin="c done")
             run(d, "ready", "a", stdin="a done")
-            assert "waiting for b" in subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "synth"], input="x",
+            assert "waiting for b" in subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "synth", "--uncovered=[]"], input="x",
                                                      capture_output=True, text=True).stderr
             view = json.loads(run(d, "attention", "--json"))
             assert view["members"]["synth"]["blocked_on"] == ["b"], view["members"]["synth"]
@@ -6816,7 +6816,12 @@ class PieceHandover(unittest.TestCase):
 
     def test_a_member_whose_work_is_not_finished_hands_on_its_whole_brief(self):
         def unreported(d):
-            run(d, "ready", "w", stdin="done")  # it does not say what it left
+            run(d, "ready", "w", stdin="done")
+            path = os.path.join(d, "board.jsonl")  # as a run from before a writer owed the field holds it
+            with open(path, encoding="utf-8") as f:
+                said = f.read()
+            write(path, said.replace(', "uncovered": []', ""))
+            assert "uncovered" not in board_posts(d)[-1]
 
         def left_over(d):
             self.hold(d, "w", held=1)  # light: the READY alone hands nothing on
@@ -7006,6 +7011,7 @@ class PieceHandover(unittest.TestCase):
         return r.git("rev-parse", "HEAD", cwd=folder)
 
     def at(self, r: "Ride", folder: str, *args: str) -> subprocess.CompletedProcess:
+        args = (*args, "--uncovered=[]") if args[0] == "ready" else args
         return subprocess.run([sys.executable, BOARD, r.d, *args], cwd=folder, input="done", capture_output=True, text=True)
 
     def test_a_successor_fixes_its_predecessors_rejected_commit_forward(self):
@@ -7142,7 +7148,7 @@ class PieceHandover(unittest.TestCase):
         for old, new, agent in (("w", "w-2", "w1"), ("w-2", "w-3", "w2")):
             run(r.d, "member", old, "id=" + agent, "isolated=1")
             commit = self.put(r, self.worktree(r, agent, "main" if old == "w" else "w1"), agent + ".txt")
-            r.reported(old, commit)
+            r.reported(old, commit, '["the error messages"]')  # unfinished: the successor takes over the brief
             run(r.d, "replace", old, new)
         brief = last_post(r.d, brief="w-3")["text"]
         assert "Build the parser" in brief, brief
@@ -7283,14 +7289,14 @@ class EngineRegressions(unittest.TestCase):
         tree = os.path.join(project, "b-tree")
         git("worktree", "add", "-q", "--detach", tree, built)
         # Before project HEAD holds `first`, both ready and sync refuse `built`.
-        refused_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", built], input="done", capture_output=True, text=True)
+        refused_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", "--uncovered=[]", built], input="done", capture_output=True, text=True)
         assert refused_ready.returncode and "still holds @a's commit" in refused_ready.stderr, refused_ready.stderr
         refused_sync = subprocess.run([sys.executable, BOARD, d, "sync", "b", "--check-only"], capture_output=True, text=True, cwd=tree)
         assert refused_sync.returncode and "HEAD still holds @a's commit" in refused_sync.stderr, refused_sync.stderr
         # Once project HEAD includes `first`, both ready and sync succeed, matching verify.py prepare.
         git("merge", "-q", "--ff-only", first)
         assert subprocess.run([sys.executable, BOARD, d, "sync", "b", "--check-only"], capture_output=True, text=True, cwd=tree).returncode == 0
-        ok_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", built], input="done", capture_output=True, text=True)
+        ok_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", "--uncovered=[]", built], input="done", capture_output=True, text=True)
         assert ok_ready.returncode == 0, ok_ready.stderr
         git("worktree", "remove", "--force", tree)
 
@@ -7322,7 +7328,7 @@ class EngineRegressions(unittest.TestCase):
     def test_post_and_ready_release_lock_while_reading_stdin(self):
         d, _ = self._fresh()
         run(d, "member", "w")
-        for cmd in (["post", "w"], ["ready", "w"]):
+        for cmd in (["post", "w"], ["ready", "w", "--uncovered=[]"]):
             proc = subprocess.Popen([sys.executable, BOARD, d, *cmd, "--no-ask"], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
@@ -7373,11 +7379,11 @@ class EngineRegressions(unittest.TestCase):
         d, _ = self._fresh()
         enroll(d, "a", "b depends=a")
         run(d, "ready", "a", stdin="a v1")
-        code, out, err = self._overtaken([d, "ready", "--no-ask", "b"], "b built on v1\n", lambda: run(d, "ready", "a", stdin="a v2"))
+        code, out, err = self._overtaken([d, "ready", "--no-ask", "b", "--uncovered=[]"], "b built on v1\n", lambda: run(d, "ready", "a", stdin="a v2"))
         assert code, (out, err)
         assert "changed while reading stdin" in err, (out, err)
         assert not json.loads(run(d, "attention", "--json"))["members"]["b"]["ready"]
-        ok = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b"], input="b built on v2\n", capture_output=True, text=True, timeout=10)
+        ok = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", "--uncovered=[]"], input="b built on v2\n", capture_output=True, text=True, timeout=10)
         assert ok.returncode == 0, ok
         assert "posted #" in ok.stdout, ok
 
@@ -7388,7 +7394,7 @@ class EngineRegressions(unittest.TestCase):
         fail(d, "v", ["w"], "the retry leaks a handle")
         report, answer = "fixed\n", answers(F1=("fixed", "the retry closes the handle"))
         run(d, "ready", "w", answer, stdin=report)
-        code, out, err = self._overtaken([d, "ready", "--no-ask", "w", answer], report, lambda: fail(d, "v", ["w"], ("F1", "the retry still leaks a handle")))
+        code, out, err = self._overtaken([d, "ready", "--no-ask", "w", "--uncovered=[]", answer], report, lambda: fail(d, "v", ["w"], ("F1", "the retry still leaks a handle")))
         assert code, (out, err)
         assert "rejected while reading stdin" in err, (out, err)
         assert not json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
@@ -7400,12 +7406,12 @@ class EngineRegressions(unittest.TestCase):
         run(d, "ready", "w", stdin="initial work")
         out = fail(d, "v", ["w"], "The save loses data.")
         assert "recorded: F1" in out, out
-        blocked = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w"], input="done again", capture_output=True, text=True)
+        blocked = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "--uncovered=[]"], input="done again", capture_output=True, text=True)
         assert blocked.returncode != 0 and "F1" in blocked.stderr and "The save loses data." in blocked.stderr, blocked.stderr
         run(d, "ready", "w", answers(F1=("fixed", "added flush test")), stdin="fixed")
         out2 = fail(d, "v", ["w"], "The retry drops headers.", rulings={"F1": "resolved"})
         assert "recorded: F2" in out2, out2
-        blocked2 = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w"], input="done again", capture_output=True, text=True)
+        blocked2 = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "--uncovered=[]"], input="done again", capture_output=True, text=True)
         assert blocked2.returncode != 0 and "F2" in blocked2.stderr and "The retry drops headers." in blocked2.stderr and "(@w)" not in blocked2.stderr, blocked2.stderr
 
     def test_consultant_addressed_verdict_does_not_withdraw_other_worker_ready(self):
@@ -7525,7 +7531,7 @@ class EngineRegressions(unittest.TestCase):
         try:
             with mock.patch.object(subprocess, "run", kill_during_prepare), \
                     contextlib.redirect_stdout(io.StringIO()):
-                board.main(["board.py", d2, "ready", "w", "--no-ask"])
+                board.main(["board.py", d2, "ready", "w", "--no-ask", "--uncovered=[]"])
         finally:
             sys.stdin = old_stdin
         posts2 = [p for p in board_posts(d2) if "could not be prepared" in p["text"]]
@@ -7692,7 +7698,7 @@ class EngineRegressions(unittest.TestCase):
         assert run(swarm, "agent-run", key, "agent-archived-1").strip() == archived_path
 
     def test_documented_ready_heredoc_is_stored_as_a_real_process(self):
-        # agents/worker.md: `BOARD ready <your-name> --no-ask` with the report on stdin. engine.board adds --no-ask by
+        # agents/worker.md: `BOARD ready <your-name> --uncovered='[]'` with the report on stdin. engine.board adds --no-ask by
         # default, so run each form itself as a process: the documented one is stored, and so is one with no flag, as
         # asking nothing (seen live: every member of a run lost a step to a READY refused for leaving it out).
         d, _ = self._fresh()
@@ -7708,12 +7714,12 @@ class EngineRegressions(unittest.TestCase):
             assert bare.returncode, bare
             assert "exactly one of the two" in bare.stderr, bare
         for seq, flags in enumerate(([], ["--no-ask"]), 1):
-            done = cli("ready", "w", *flags)
+            done = cli("ready", "w", "--uncovered=[]", *flags)
             assert done.returncode == 0, done
             post = json.loads(run(d, "show", "--post=%d" % seq, "--json"))
             # the key itself, not its absence: a post without `ask` is read by its wording as one from before 0.4.12
             assert post["text"].startswith("READY") and post["ask"] is False, post
-        asked = cli("ready", "w", "--ask")
+        asked = cli("ready", "w", "--uncovered=[]", "--ask")
         assert asked.returncode == 0, asked
         assert json.loads(run(d, "show", "--post=3", "--json"))["ask"] is True, asked
 
@@ -8189,7 +8195,7 @@ class DetachedChecks(unittest.TestCase):
         out = io.StringIO()
         with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(out), \
                 mock.patch.object(sys, "stdin", io.StringIO("done")):
-            board.main([BOARD, d, "ready", "w", "--no-ask"])
+            board.main([BOARD, d, "ready", "w", "--no-ask", "--uncovered=[]"])
         check = table(d)["check"]
         assert check["state"] == "queued", check
         assert check["tries"] == 1, check
@@ -8783,7 +8789,7 @@ class DetachedChecks(unittest.TestCase):
         c2 = self._commit(git, project, "w", ["a.py"], "ready 2")
         with engine.patched("spawn_checks"), mock.patch("sys.stdin", io.StringIO("ready 2")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w", c2, "--no-ask"])
+            board.main([BOARD, d, "ready", "w", c2, "--no-ask", "--uncovered=[]"])
         run(d, "checks", "--owed")
         assert not [p for p in board_posts(d) if p.get("outcome") == "fail"], board_posts(d)
         check = table(d)["check"]
@@ -8993,7 +8999,7 @@ class GateBoardTests(unittest.TestCase):
         def ready(name, *revision):
             with engine.patched("spawn_gate", lambda *a: spawned.append(a)), engine.patched("spawn_checks"), \
                  mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-                board.main([BOARD, d, "ready", name, *revision, "--no-ask"])
+                board.main([BOARD, d, "ready", name, *revision, "--no-ask", "--uncovered=[]"])
         for plan, name, revision in ((["shared", *gates], "w1", [c1]),  # a shared plan with a gate
                                      (["isolated", *gates], "w2", [c2]),  # an isolated plan, a member at isolated=0
                                      (["isolated", *gates], "r", [])):  # a read-only report carries no commit
@@ -9097,10 +9103,10 @@ class GateBoardTests(unittest.TestCase):
         put_plan(d, ["isolated", "--check=true", "--gate=compile:true"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 1")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+            board.main([BOARD, d, "ready", "w1", c1, "--no-ask", "--uncovered=[]"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 2")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w2", c2, "--no-ask"])
+            board.main([BOARD, d, "ready", "w2", c2, "--no-ask", "--uncovered=[]"])
         with engine.patched("spawn_gate"):  # recovery would start waiters that race the two below
             out = run(d, "dispatch")
         assert "waits for the gate of" in out, out
@@ -9121,7 +9127,7 @@ class GateBoardTests(unittest.TestCase):
         said, out = io.StringIO(), io.StringIO()
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(said):
-            board.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+            board.main([BOARD, d, "ready", "w1", c1, "--no-ask", "--uncovered=[]"])
         # The READY that completes the team opened the gate: the plan reads it, never preparing past it.
         self.assertIn("waits for the gate of @w1", said.getvalue())
         with engine.patched("spawn_gate"), contextlib.redirect_stdout(io.StringIO()):  # the gate stays queued
@@ -9140,7 +9146,7 @@ class GateBoardTests(unittest.TestCase):
         put_plan(d, ["isolated", "--check=true", "--gate=compile:true"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+            board.main([BOARD, d, "ready", "w1", c1, "--no-ask", "--uncovered=[]"])
         held = open(os.path.join(d, ".gate-waiter-w1"), "a")  # a waiter that lives: recovery in a real process starts none
         self.addCleanup(held.close)
         fcntl.flock(held, fcntl.LOCK_EX)
@@ -9196,7 +9202,7 @@ class GateBoardTests(unittest.TestCase):
         def ready(commit):
             with engine.patched("spawn_gate"), engine.patched("spawn_checks"), \
                  mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-                board.main([BOARD, d, "ready", "w", commit, "--no-ask"])
+                board.main([BOARD, d, "ready", "w", commit, "--no-ask", "--uncovered=[]"])
         ready(c1)
         first = saved(d)["members"]["w"]["gate"]["token"]
         failed = {"state": "code-failure", "reason": "exit", "results": [
@@ -9424,7 +9430,7 @@ class GateBoardTests(unittest.TestCase):
         c4b = self._commit(git4, project4, "a.py", "b")
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("b")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d4, "ready", "w", c4b, "--no-ask"])
+            board.main([BOARD, d4, "ready", "w", c4b, "--no-ask", "--uncovered=[]"])
         until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
         assert table(d4)["check"]["state"] == "infrastructure"
 
@@ -9634,7 +9640,7 @@ class GateBoardTests(unittest.TestCase):
         put_plan(d2, ["isolated", "--check=true", "--gate=compile:true"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("one")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d2, "ready", "w1", c1])
+            board.main([BOARD, d2, "ready", "w1", c1, "--uncovered=[]"])
         real_save = board.save
         seen_saves = []
 
@@ -12967,6 +12973,35 @@ class WhatWasNotCovered(unittest.TestCase):
         finished, waits = look()
         assert finished is None, (finished, waits)
         assert "@probe's report #%s" % found in waits, (finished, waits)
+
+    def _ready(self, d, name, *flags):
+        """`board.py ready` as a member's own shell runs it, past the default the test harness gives a writer."""
+        return subprocess.run([sys.executable, BOARD, d, "ready", name, "--no-ask", *flags], input="done", capture_output=True, text=True)
+
+    def test_a_writers_ready_says_what_it_left_undone(self):
+        _, d = self._run()
+        enroll(d, "w paths=src", "ui profile=designer paths=ui", "scout profile=explorer writes=0", "reader writes=0", "aide profile=architect writes=0 consult=1")
+        for name in ("w", "ui"):
+            refused = self._ready(d, name)
+            assert refused.returncode != 0, name
+            assert "@%s is a writer, so its report says what of its own brief it left undone: --uncovered=" % name in refused.stderr, refused.stderr
+        assert board_posts(d) == []
+        for name in ("scout", "reader", "aide"):  # none of them holds a claim, so none owes the field
+            answered = self._ready(d, name)
+            assert answered.returncode == 0, answered.stderr
+            assert "uncovered" not in last_post(d, agent=name), name
+        assert self._ready(d, "w", "--uncovered=[]").returncode == 0
+        assert last_post(d, agent="w")["uncovered"] == []
+
+    def test_uncovered_is_read_as_the_board_tool_reads_it(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
+            cases = json.load(f)["uncovered"]
+        _, d = self._run()
+        enroll(d, "w paths=src", "r writes=0")
+        for case in cases:
+            flags = ["--uncovered=" + json.dumps(case["given"])] if "given" in case else []
+            answered = self._ready(d, "w" if case["writer"] else "r", *flags)
+            assert (answered.returncode == 0) == case["accepted"], (case, answered.stderr)
 
     def _passed(self, files, change, ok: bool = True, policy: str = "require_guarded=off", **fields: typing.Any):
         """A run under POLICY whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""

@@ -58,6 +58,16 @@ export function questionArgs(e: BoardInput): string[] | { deny: string } {
   const replies = Array.isArray(e.re) && e.re.length ? [`--re=${e.re.join(',')}`] : []
   return isReplyOnly || isBareReady ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
 }
+/** Why a READY's GIVEN `uncovered` is refused before the board refuses it (board.py `ready`), or undefined. A writer owes the field: ISOWED. */
+export function uncoveredFault(given: unknown, isOwed: boolean): string | undefined {
+  if (given === undefined) {
+    return isOwed
+      ? 'Your ready needs uncovered: what of your own brief you left undone, such as ["the settings sheet"], or [] when you covered everything. A part listed there holds the candidate until the coordinator settles it, so a note about someone else\'s piece goes in the text. Nothing was posted.'
+      : undefined
+  }
+  const isList = Array.isArray(given) && given.every(one => typeof one === 'string' && one.trim())
+  return isList ? undefined : 'uncovered is a list of what the report left out, none of it blank, such as ["the settings sheet"], or [] when it covered everything.'
+}
 /** Whether `re` is left out or a list of post numbers (positive safe integers). */
 function isPostList(re: unknown): boolean {
   return re === undefined || (Array.isArray(re) && re.every((seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1))
