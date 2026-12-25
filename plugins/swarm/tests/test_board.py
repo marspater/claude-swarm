@@ -12231,6 +12231,35 @@ class M4BoardTests(unittest.TestCase):
         assert "reason" not in board_posts(d)[-1]
         self._verify(d, "accept", cand)
 
+    def test_a_verifier_past_the_context_stop_is_succeeded_before_it_takes_another_candidate(self):
+        # Seen 2026-12-25: a verifier took its second candidate at 234k held, an hour after its verdict on the first and
+        # one plain note, and tested it at 250k to 274k.
+        for held, ago, successor in ((200_000, 0, "v-2"), (234_000, 3600, "v-2"), (199_999, 0, None)):
+            with self.subTest(held=held, ago=ago):
+                d, _ = self._git_init("detached_checks=off")
+                enroll(d, "w id=w-1", "v role=verifier id=v-1")
+                run(d, "post", "coordinator", "--no-ask", "--brief=w,v", "@w @v BRIEF")
+                self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
+                run(d, "ready", "w", stdin="done")
+                run(d, "read", "v")
+                self._step(d, "v", held)
+                verdict(d, "v", "fail", candidate=table(d)["candidate"], rejects=["w"], findings=[{"evidence": "broken", "cause": "unit"}])
+                run(d, "post", "coordinator", "--no-ask", "@v nothing to do now")
+                run(d, "read", "v")
+                note = len(board_posts(d))
+                run(d, "ready", "w", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "a test"}}), stdin="fixed")
+                asked = next(post for post in board_posts(d)[note:] if post.get("requests") and "v" in post["to"])
+                state = saved(d)
+                state["members"]["v"]["last_step_at"] = int(time.time()) - ago
+                put_saved(d, state)
+                said = engine.board(d, "claim", "v", "v-1", str(asked["seq"]))
+                assert saved(d)["members"]["v"].get("replaced_by") == successor, said
+                if not successor:
+                    assert re.fullmatch(r"[0-9a-f]{32}", said[1].strip()), said
+                    continue
+                assert "@v-2 takes over" in said[2], said
+                assert "test %s v-2" % asked["requests"] in run(d, "read", "v-2")
+
     def test_a_verifier_at_its_ceiling_files_every_owners_verdict_before_it_stops(self):
         d, _ = self._git_init("detached_checks=off")
         for name in ("a", "b"):
