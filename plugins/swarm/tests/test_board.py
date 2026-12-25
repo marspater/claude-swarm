@@ -12403,6 +12403,24 @@ class TaskGoals(unittest.TestCase):
         verified(d, self.project, "prepare", "shared", "--check", "true")
         assert self._goals(d)["safe"] == ("todo", 0), "the next candidate is still to pass"
 
+    def test_a_second_verifier_retired_while_the_pass_stands_leaves_its_goal_settled(self):
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = self._pass(d)
+        said = run(d, "member", "sec", "killed=1", "why=done")
+        assert "never passed a candidate" not in said, said
+        assert self._goals(d)["safe"][0] == "verified"
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["safe"][0] == "landed"
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="one more case")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert self._goals(d)["safe"][0] == "open", "nobody is left to pass the next one"
+
     def test_a_pass_of_green_detached_checks_settles_a_second_verifiers_goal(self):
         d = self._run("close=user")
         run(d, "goals", "safe=Input is safe")

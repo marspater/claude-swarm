@@ -1426,6 +1426,17 @@ class VerifyRegressions(Folders):
         run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "still failing"))
         assert json.loads(members_path.read_text())["paused"] == "@w failed verification 3 times in a row"
 
+    def test_a_retest_that_fails_leaves_no_verifiers_of_an_earlier_pass(self):
+        board, post, gate = team(self._folder(), "Stale verifiers")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "false"))["candidate"]
+        path = Path(board) / "verification.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "verifiers": ["v"]}))
+        run(*gate, "test", cand, "v", ok=False)
+        record = json.loads(path.read_text())
+        assert "attempt" in record, record
+        assert "verifiers" not in record, record
+
     def test_negative_verdict_voids_the_pass_until_a_fresh_test(self):
         proj = self._folder()
         (proj / "app.txt").write_text("ok")

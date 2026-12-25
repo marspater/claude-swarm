@@ -2298,7 +2298,10 @@ def main(argv):
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
-                if (tied(member) and latest_reports(posts).get(name, {}).get("kind") != "ready"
+                table = table_of(d) or {}
+                # another verifier's pass settles its goals too (`verify.pass_record`)
+                settled = table.get("verified_by") and not table.get("partial") and name in (table.get("verifiers") or ())
+                if (tied(member) and not settled and latest_reports(posts).get(name, {}).get("kind") != "ready"
                         and not any(post["agent"] == name and post.get("outcome") == "pass" for post in posts)):
                     print("note: @%s never %s, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
                           % (name, "passed a candidate" if member.get("role") == "verifier" else "reported", ", ".join(tied(member)), name))

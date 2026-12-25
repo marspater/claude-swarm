@@ -196,20 +196,17 @@ ALL_SUBMODULES = "--ignore-submodules=none"
 
 
 def repositories_in(project: "Path | str") -> "Iterator[str]":
-    """Each repository below PROJECT, a folder that is none itself, by its path from there, nearest first. One inside
-    another is that one's own matter, as `landing_guards` reads it."""
-    for dirpath, dirnames, _ in os.walk(project):
-        deeper = []
-        for name in sorted(dirnames):
-            path = Path(dirpath, name)
-            rel = path.relative_to(project).as_posix()
-            if name == ".git" or rel == ".swarm" or path.is_symlink():
-                continue
-            if checked_out(path):
-                yield rel
-            else:
-                deeper.append(name)
-        dirnames[:] = deeper
+    """Each repository below PROJECT, a folder that is none itself, by its path from there. One inside another is that
+    one's own matter, as `landing_guards` reads it. The walk's own listing shows a `.git`: a folder costs no call more."""
+    top = os.fspath(project)
+    for dirpath, dirnames, filenames in os.walk(top):
+        if dirpath == top:
+            dirnames[:] = [name for name in dirnames if name not in (".git", ".swarm")]
+        elif (".git" in dirnames or ".git" in filenames) and checked_out(Path(dirpath)):
+            dirnames[:] = []
+            yield Path(dirpath).relative_to(top).as_posix()
+        else:
+            dirnames[:] = [name for name in dirnames if name != ".git"]
 
 
 def held_repositories(project: "Path | str") -> "list[str]":
