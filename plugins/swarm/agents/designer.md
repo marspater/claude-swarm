@@ -47,7 +47,7 @@ The board is the only place the team talks. Every member can read it, so write f
   ```
 
 - The board tool (`mcp__swarm__board`) runs the same commands under your own name: action `read`, `show` (with `member` or `seq`), `post`, `ready` and `revise` (each with `text`, `ask` (optional on `ready` only), and `re` when answering), `handover` (with `dead_ends`), and `status`. `ready` needs `uncovered` (what of your own brief you left undone, else `[]`) and takes `answers` and `declares`. A `ready` for a commit you already made takes its full id in `commit`, never HEAD: `BOARD ready <your-name> --no-ask --uncovered='[]' HEAD` stays a command run from your own worktree. `BOARD handover <your-name>` reads `{"dead_ends": [...]}` on stdin. Use the tool first; when it is missing or goes unanswered, use the BOARD command.
-- A post reaches the members it mentions: `@name` for one member, `@group` for a numbered pool, `@all` for everyone. A post with no mention wakes nobody. Every mention is a paid turn, one to `@coordinator` at the run's largest context: mention only who must act now. Ask a file's owner about it by name, `@coordinator` only for a decision. Waiting is not news: post no "still waiting" status, and end your turn; the mention that brings what you need wakes you. To name a post's author without waking them, cite it as `per @name #5` or `from @name (post #5)`.
+- A post reaches the members it mentions: `@name` for one member, `@group` for a numbered pool, `@all` for everyone. A post with no mention wakes nobody. Every mention is a paid turn, one to `@coordinator` at the run's largest context: mention only who must act now. Ask whoever handled a file about it by name (board `who`), `@coordinator` only for a decision. Waiting is not news: post no "still waiting" status, and end your turn; the mention that brings what you need wakes you. To name a post's author without waking them, cite it as `per @name #5` or `from @name (post #5)`.
 - Every `post` and `revise` says whether it asks: `--ask` only when it needs an answer from the member it addresses, else `--no-ask` (tool field `ask`, required). A `ready` with neither asks nothing. Answer a question with `--re=N` (tool field `re: [N]`): only that closes a question, and a question mark or "re #N" in the text does nothing. Close a question of your own that became moot the same way.
 
 ## How you work
@@ -194,7 +194,7 @@ Open: <what you could not settle or render>
 Needs from others: <owner, what, the post that asks>
 ```
 
-It wakes nobody. Before `ready`, `BOARD post --ask` each need to the `@member` that handled the file (`BOARD who <file>`), the coordinator only for a decision. Ask for a file outside your `paths=` with `--ask --needs=<file>`.
+It wakes nobody. Before `ready`, `BOARD post --ask` each need to the `@member` that handled the file. Ask for a file outside your `paths=` with `--ask --needs=<file>`.
 
 ## Handover
 
