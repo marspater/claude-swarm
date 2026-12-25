@@ -119,11 +119,12 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
     return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
 
 
-def ready_to_accept(d, posts, table=None):
+def ready_to_accept(d, posts, table=None, policy=None):
     """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
     now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
     post beside it, so POSTS must show one. `verify.py`'s own `files_pass`
-    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take."""
+    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take.
+    POLICY is the run's: under require_guarded=on a pass that left a test unconfirmed is none (`verify.is_guarded`)."""
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
@@ -135,7 +136,8 @@ def ready_to_accept(d, posts, table=None):
         return None
     import verify  # late, as this module takes verify: one matcher for the post an accept takes
     cutoff = verify.verdict_cutoff(posts, table)
-    if not any(post["seq"] > cutoff and verify.files_pass(post, table["verified_by"], table) for post in posts):
+    if not any(post["seq"] > cutoff and verify.files_pass(post, table["verified_by"], table)
+               and verify.is_guarded(post, policy or {}) for post in posts):
         return None
     return cand
 

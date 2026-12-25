@@ -7333,6 +7333,29 @@ class HeldRepositories(Folders):
         assert [goal["state"] for goal in landed["goals"]["items"]] == ["landed"], landed["goals"]
         assert not [item for item in landed["items"] if item["kind"] == "stale"], landed["items"]
 
+    def test_an_edit_behind_an_index_mark_is_refused_before_the_candidate_is_called_landed(self):
+        """Seen in review 2026-12-25: Git status passes over an entry marked assume-unchanged, so the repository was
+        left out of the landing and the candidate was called landed without its edit."""
+        proj, gits, post, gate = self._held("Marked")
+        gits["deps"]("update-index", "--assume-unchanged", "file.txt")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        refused = attempt(*gate, "accept", cand)
+        assert refused.returncode != 0 and "deps holds an edit no commit would take: file.txt" in refused.stderr, refused
+        gits["deps"]("update-index", "--no-assume-unchanged", "file.txt")
+        accepted = run(*gate, "accept", cand)  # the mark is no source: the same candidate, no new fingerprint
+        assert accepted.count("Commit with:") == 2 and "--in=deps" in accepted, accepted
+
+    def test_work_outside_every_repository_is_named_when_no_repository_changed(self):
+        """Seen in review 2026-12-25: with no commit to print, `accept` said nothing of a claimed file no commit takes."""
+        proj, gits, post, gate = self._held("Outside")
+        (proj / "notes.md").write_text("changed")
+        cand = passed(post, gate, "true")
+        accepted = run(*gate, "accept", cand)
+        assert "Commit with:" not in accepted and "no commit takes it: tell the user of notes.md" in accepted, accepted
+        assert self._attention(post)["landed"]["candidate"] == cand
+
     def test_what_a_held_repository_ignores_is_no_source(self):
         """Seen 2026-12-24: build output under a folder the nested repository ignores was fingerprinted file by file, so
         six green checks ended dirty and ran again from cold."""

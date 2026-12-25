@@ -2007,6 +2007,23 @@ test('member Bash write guard: a $TMPDIR target is resolved, so a link under it 
   expect(await bash('d=$(mktemp -d /tmp/T/link/.swarm/x.XXXXXX) && echo x > "$d/a"')).toContain('.swarm/')
 })
 
+test('member write guard: a claim the engine granted as one file covers nothing under its name', async ($, on) => {
+  // Seen in review 2026-12-25: a granted file name made a folder covered every file in it.
+  const state = { title: 'T', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    p: { role: 'worker', id: 'p1', last_read_seq: 1, paths: 'src/mine,src/new', files: 'src/new' },
+  } }
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
+  idleHost(on, agent('p1', 'p'))
+  on('fs.stat', () => ({ deny: 'unavailable' }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
+  expect(await bash('echo x > src/new')).toBeUndefined()
+  expect(await bash('echo x > src/mine/deep.ts')).toBeUndefined()
+  expect(await bash('mkdir src/new && echo x > src/new/deep.ts')).toContain('"src/new" was granted to @p as one file')
+})
+
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {
   const state = { title: 'T', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },

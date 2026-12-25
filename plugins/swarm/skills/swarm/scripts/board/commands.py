@@ -133,10 +133,10 @@ from .posts import (
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
-    ACCEPT_ORDER, AGENT_STATE, CAP_OFF, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, INHERITED, INIT_ONLY_POLICY,
+    ACCEPT_ORDER, AGENT_STATE, CAP_OFF, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, HANDED_ON, INIT_ONLY_POLICY,
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
-    context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, grant_fault,
+    context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault,
     has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
@@ -1000,7 +1000,7 @@ def main(argv):
             verdict = posts[members[old].pop("rotating") - 1]
             after, word = verdict.get("candidate"), verdict_word(verdict)
             new = next_name(old, members)
-            entry = {key: value for key, value in members[old].items() if key in INHERITED}
+            entry = {key: value for key, value in members[old].items() if key in HANDED_ON}
             entry["generation"] = member_generation(members[old]) + 1
             if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
                 entry.pop("effort", None)
@@ -1826,7 +1826,7 @@ def main(argv):
             if members[old].get("replaced_by"):
                 sys.exit("@%s was already replaced by @%s; replace @%s instead" % (old, members[old]["replaced_by"], members[old]["replaced_by"]))
             before_counts, before_family = roster_counts(state), set(family_limit_errors(state))
-            entry = {key: value for key, value in members[old].items() if key in INHERITED}
+            entry = {key: value for key, value in members[old].items() if key in HANDED_ON}
             if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
                 entry.pop("effort", None)
             # One more generation than the member it succeeds.
@@ -2547,6 +2547,12 @@ def main(argv):
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
                 print("policy: " + ", ".join("%s=%s" % (k, "off" if v is None else v) for k, v in policy))
+                held_pass = table_of(d) or {}
+                # A pass given before the key was turned on is held by it from now (`verify.is_guarded`): said here, once.
+                if ready_to_accept(d, posts, held_pass) and not ready_to_accept(d, posts, held_pass, policy_of(state)):
+                    print("Candidate %s's pass left a test unconfirmed, so it is not accepted under require_guarded=on: @%s confirms "
+                          "each and passes it again with unguarded [], or run limit require_guarded=off"
+                          % (held_pass["candidate"], held_pass["verified_by"]))
             if changes and led_by_agent(state) and members[COORDINATOR].get("id"):
                 print("The coordinator is told of the limits with its next wake: post nothing about them.")
             for error in limit_errors(state):
@@ -2849,7 +2855,9 @@ def main(argv):
             if not requested:
                 sys.exit("grant takes NAME paths=P[,P]")
             existing = claims(member)
-            added = [p for p in requested if not any(path_covers(c, p) for c in existing)]
+            # A path the engine granted as one file is granted again as an ordinary claim, a folder's included.
+            single = file_claims(member)
+            added = [p for p in requested if not any(path_covers(c, p) and c not in single for c in existing)]
             if not added:
                 sys.exit("@%s's paths= already cover %s: nothing to grant" % (name, ", ".join(requested)))
             for path in added:
@@ -2862,6 +2870,9 @@ def main(argv):
                 sys.exit("@%s and @%s both claim %s. Only one writer may claim a path; give it to one of them"
                          % (name, clash[0], clash[1]))
             member["paths"] = probe["paths"]
+            member["files"] = ",".join(p for p in single if p not in added)
+            if not member["files"]:
+                del member["files"]
             validate_member(name, member, {"paths": member["paths"]}, members)
             post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
                          % (name, ",".join(added), member["paths"]), [name],
@@ -2877,7 +2888,7 @@ def main(argv):
                 eff_accept = accept_policy(state)
                 if eff_accept != "user":
                     sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
-                cand = ready_to_accept(d, posts)
+                cand = ready_to_accept(d, posts, policy=policy_of(state))
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
                 if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it
@@ -3224,6 +3235,7 @@ def main(argv):
                     grant_added, grant_refused = auto_grant(os.path.dirname(os.path.dirname(os.path.abspath(d))), sender, needs, members, pol)
                     if grant_added:
                         members[sender]["paths"] = ",".join(dict.fromkeys([*claims(members[sender]), *grant_added]))
+                        members[sender]["files"] = ",".join(dict.fromkeys([*file_claims(members[sender]), *grant_added]))
                         question["granted"] = True
             # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
             # a paused or closed run asks for no successor. The spawn is the coordinator's, once the next candidate
@@ -3810,6 +3822,7 @@ def main(argv):
                 held["items"] = settle(held["items"])
                 save(d, state)
                 say_open()
+                run_plan(COORDINATOR)  # the last part settled may be all the planned candidate waited for
                 return
             latest = latest_reports(posts).get(name, {})
             uncovered = [{"text": " ".join(str(one).split()), "status": "open"}
@@ -3821,6 +3834,7 @@ def main(argv):
                 member["leftover"] = {"seq": latest["seq"], "items": settle(uncovered)}
                 save(d, state)
                 say_open()
+                run_plan(COORDINATOR)
                 return
             if is_own_list and latest.get("kind") == "ready":
                 sys.exit("@%s's READY #%s is settled by the numbers of what it left uncovered, and %s. Nothing was changed" % (

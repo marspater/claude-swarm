@@ -9894,6 +9894,26 @@ class M2BoardTests(unittest.TestCase):
         assert notice["text"] == "@w1 granted paths=%s; your paths= are now %s" % (",".join(wanted), held)
         assert [e["paths"] for e in board_events(d) if e["kind"] == "grant"] == [wanted]
 
+    def test_a_file_the_engine_granted_stays_one_file_until_the_coordinator_grants_it(self):
+        """Seen in review 2026-12-25: a granted name the writer made a folder covered everything under it."""
+        d, project, _ = self._git_project()
+        enroll(d, "w1 paths=src/a.py")
+        self._asked(d, "src/new.py,src/c.py")
+        assert saved(d)["members"]["w1"]["files"] == "src/new.py,src/c.py"
+        run(d, "replace", "w1", "w2")
+        assert saved(d)["members"]["w2"]["files"] == "src/new.py,src/c.py", "a successor's claim is no wider"
+        # What lies under a granted file is asked for like any other path, of the engine or of the coordinator.
+        os.remove(os.path.join(project, "src", "c.py"))
+        os.makedirs(os.path.join(project, "src", "c.py"))
+        run(d, "post", "w2", "--ask", "--needs=src/c.py/deep.py", stdin="need it")
+        run(d, "grant", "w2", "paths=src/c.py/more.py")
+        assert saved(d)["members"]["w2"]["paths"] == "src/a.py,src/new.py,src/c.py,src/c.py/deep.py,src/c.py/more.py"
+        run(d, "grant", "w2", "paths=src/new.py")  # the coordinator's word makes it an ordinary claim
+        after = saved(d)["members"]["w2"]
+        assert after["files"] == "src/c.py,src/c.py/deep.py", after
+        run(d, "grant", "w2", "paths=src/c.py")  # a folder by now, and the coordinator's to give whole
+        assert saved(d)["members"]["w2"]["files"] == "src/c.py/deep.py"
+
     def test_auto_grant_takes_no_new_file_through_a_link_or_a_file(self):
         d, project, _ = self._git_project()
         enroll(d, "w1 paths=src/a.py", "w2 paths=lib/theirs")
@@ -12451,6 +12471,48 @@ class TaskGoals(unittest.TestCase):
         ready("wa")
         assert len(started) == 1, started  # the control: the step that completes the team prepares, once
 
+    def test_settling_the_last_part_a_writer_left_prepares_the_planned_candidate(self):
+        """Seen in review 2026-12-25: the part was accepted and the plan waited for a `dispatch` typed by hand."""
+        d = self._run()
+        enroll(d, "wa paths=a.py", "v role=verifier")
+        verified(d, self.project, "prepare", "shared", "--check", "true", "--when-ready")
+        started = []
+        real = subprocess.run
+
+        def spied(command, *args, **options):
+            if "prepare" in command:
+                started.append(command)
+            return real(command, *args, **options)
+
+        def settle(how):
+            with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+                run(d, "confirm", "wa", str(last_post(d, agent="wa", kind="ready")["seq"]), how)
+        with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+            run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call in b.py", "the docs"]), stdin="done")
+        settle("accept=1:not needed")
+        assert not started, "one part is still open: %s" % started
+        settle("accept=2:not needed")
+        assert len(started) == 1, started
+
+    def test_a_part_given_out_while_a_candidate_is_built_holds_it_back(self):
+        """Seen in review 2026-12-25: `prepare` asked before its slow steps only, and recorded the candidate after them."""
+        import verify
+        d = self._run()
+        enroll(d, "wa paths=a.py", "wb paths=b.py", "v role=verifier")
+        run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call in b.py"]), stdin="done")
+        run(d, "ready", "wb", "--uncovered=[]", stdin="done")
+        seq = str(last_post(d, agent="wa", kind="ready")["seq"])
+        run(d, "confirm", "wa", seq, "accept=1:not needed")
+        real = verify.candidate_record
+
+        def meanwhile(*args, **options):
+            run(d, "confirm", "wa", seq, "assign=1:wb")  # between the two locks of `prepare`
+            return real(*args, **options)
+        with mock.patch.object(verify, "candidate_record", meanwhile):
+            code, out, err = engine.verify(d, self.project, "prepare", "shared", "--check", "true")
+        assert code != 0 and "waiting for READY from the member that takes what @wa" in out + err, (code, out, err)
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+
     def test_what_a_reader_leaves_out_is_noted_and_what_a_writer_leaves_is_undone(self):
         """No command settles the list of a member's own READY. A finished audit read as 0 of 3 goals (seen 2026-12-24)."""
         d = self._run("close=user")
@@ -13210,6 +13272,18 @@ class WhatWasNotCovered(unittest.TestCase):
             assert stats["transitions"].get("pass-refused") == 1, stats
             verdict(d, "v", "pass", candidate=cand, unguarded=[])
             assert last_post(d, outcome="pass")["unguarded"] == []
+
+    def test_require_guarded_turned_on_later_holds_a_pass_given_before(self):
+        """Seen in review 2026-12-25: only a new verdict was held to the key, so an earlier pass still landed."""
+        project, d, cand, _ = self._passed({"a.py": "1\n"}, {"a.py": "2\n"}, unguarded=["the retry"])
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        assert "Candidate %s's pass left a test unconfirmed" % cand in run(d, "limit", "require_guarded=on")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+        code, out, err = engine.verify(d, project, "accept", cand)
+        assert code != 0 and "require_guarded=on" in out + err, (code, out, err)
+        verdict(d, "v", "pass", candidate=cand, unguarded=[])
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        verified(d, project, "accept", cand)
 
     def test_require_guarded_judges_no_other_verdict(self):
         files, change = {"a.py": "1\n"}, {"a.py": "2\n"}

@@ -171,7 +171,8 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `verification.json` | the one candidate on the table and its checks | `verify.py`; `board.py` queues and ends checks |
 | `verification-plan.json` | the recorded `--when-ready` plan | `verify.py` |
 | `candidate-sources.json` | the files the candidate's fingerprint read, each with its digest | `verify.py` |
-| `check-output/` | what each check attempt printed and wrote | `verify.py` |
+| `checks/` | what each check attempt printed, one log an attempt | `verify.py` |
+| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR` | `verify.py` |
 | `events.jsonl` | debug log, source of `stats` | both, plus the hooks through `board.py event` |
 | `handovers/` | handover records, named to a successor by path | `write_handover`; `close_record` adds a coordinator's closing words |
 | `handbacks/` | members' closing words | hooks |

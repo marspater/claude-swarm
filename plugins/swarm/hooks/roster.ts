@@ -842,6 +842,8 @@ export type Roster = Record<
     /** How large its piece is (s, m, l): sets its effort when none is named. */
     size?: string
     paths?: string
+    /** The claims among `paths` the engine granted as single files: each covers that file alone. */
+    files?: string
     isolated?: string
     handover?: number
     ceiling?: string

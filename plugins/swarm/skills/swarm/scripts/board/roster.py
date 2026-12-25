@@ -353,9 +353,17 @@ def grant_fault(project: str, path: str, policy: dict, allow_protected: bool = F
     return None if fits else "not-a-file"
 
 
+def file_claims(member: dict) -> "list[str]":
+    """The claims of MEMBER's the engine granted as single files (`files`, beside `paths`): each covers that one file,
+    never what lies under its name, so a file a writer turns into a folder gives it nothing more. The write hook
+    holds a write to it (`repositoryRefusal`); the coordinator's `grant` of the same path makes it an ordinary claim."""
+    return [path for path in str(member.get("files") or "").split(",") if path]
+
+
 def auto_grant(project: str, name: str, needs: "list[str]", members: dict, policy: dict) -> "tuple[list[str], tuple[str, str] | None]":
     """(the files NAME's request for NEEDS is granted, None), or ([], (the path refused, why)): all of them or none."""
     own, files = claims(members[name]), []
+    single = file_claims(members[name])  # each covers itself alone: a file under one made a folder is asked for like any other
     if len(needs) > AUTO_GRANT_MAX:
         return [], (needs[0], "too-many")
     if not own:
@@ -373,7 +381,7 @@ def auto_grant(project: str, name: str, needs: "list[str]", members: dict, polic
         if any(other not in (name, COORDINATOR) and writes(entry) and any(path_covers(c, path) or path_covers(path, c) for c in claims(entry))
                for other, entry in members.items()):
             return [], (raw, "claimed")
-        if any(path_covers(c, path) for c in own):
+        if any(path_covers(c, path) and (c not in single or c == path) for c in own):
             return [], (raw, "covered")
         files.append(path)
     return list(dict.fromkeys(files)), None
@@ -449,6 +457,8 @@ LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budg
           *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone", "goals")
+# What a successor takes of its predecessor's entry: `files` is the engine's own record, no field `member` sets.
+HANDED_ON = (*INHERITED, "files")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.

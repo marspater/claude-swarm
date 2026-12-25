@@ -2217,7 +2217,12 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
   const taken = isOutside ? undefined : claimedBy(who, rel, Boolean(target.isTree))
   if (taken) return `Path "${rel}" is claimed by @${taken.owner} (paths=${taken.claimed}), so @${name} cannot edit it.${askHint}`
   const ownPaths = parsePaths(member.paths)
-  const isOwn = !isOutside && ownPaths.some(p => pathCovers(p, rel))
+  // A claim the engine granted as one file (`files`, `file_claims` in roster.py) covers that file alone: made a folder,
+  // it would cover everything under its name, past the grant's own checks.
+  const singleFiles = parsePaths(member.files)
+  const isOwn = !isOutside && ownPaths.some(p => pathCovers(p, rel) && (!singleFiles.includes(p) || pathCovers(rel, p)))
+  const under = isOutside ? undefined : singleFiles.find(p => ownPaths.includes(p) && pathCovers(p, rel))
+  if (!isCache && !isOwn && under) return `"${under}" was granted to @${name} as one file, so it may not edit "${rel}" under it.${askHint}`
   if (!isCache && ownPaths.length && !isOwn) return `@${name} may only edit its claimed paths (${ownPaths.join(', ')}), not "${rel}".${askHint}`
   return undefined
 }

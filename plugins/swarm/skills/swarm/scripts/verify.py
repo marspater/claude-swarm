@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -1529,6 +1529,12 @@ def files_pass(post, verifier, candidate):
     return (post.get("candidate"), post.get("digest")) == (identifier, digest)
 
 
+def is_guarded(post, policy):
+    """Whether the pass POST files may land under POLICY: any pass, or under require_guarded=on only one whose
+    `unguarded` is []. The verdict is refused so when it is posted; this holds one posted before the key was turned on."""
+    return policy.get("require_guarded") != "on" or post.get("unguarded") == []
+
+
 def input_seq(value):
     """The sequence of one recorded input, `[seq, revision]` as `prepare` writes it."""
     return value[0] if isinstance(value, (list, tuple)) and value and isinstance(value[0], int) else 0
@@ -1832,6 +1838,8 @@ def settle_candidate(run, project, mode, subset, keep_standing, identifier, cand
     elif isinstance(previous, dict) and isinstance(previous.get("candidate"), str):
         comparison = supersede(run, project, mode, previous, candidate, entries)
     if standing is None:
+        if subset is None:  # again, as `prepare` asked before the slow steps: a `confirm` may have given a part out since
+            refuse_unsettled(*load(run))
         record_candidate(run, identifier, entries, candidate)
     return previous, standing, comparison
 
@@ -4687,9 +4695,48 @@ def landing(run, project, identifier, folders=()):
                       *("Commit with: %s --in=%s -m '<message>'" % (command, shlex.quote(folder)) for folder in folders)])
 
 
+def hidden_edits(root):
+    """The tracked files of the repository ROOT that differ from its index behind a mark Git status passes over
+    (assume-unchanged, skip-worktree): the fingerprint read them, and `git add` would leave them out of the commit.
+    A skip-worktree entry with no file is a sparse checkout's and no edit."""
+    marked = set()
+    for entry in (git(root, "ls-files", "-v", "-z") or b"").split(b"\0"):
+        tag, _, name = entry.partition(b" ")
+        # `h` is assume-unchanged, `S` skip-worktree, `s` both.
+        if name and (tag.islower() or tag == b"S") and (tag.lower() != b"s" or os.path.lexists(os.path.join(os.fsencode(root), name))):
+            marked.add(name)
+    if not marked:
+        return []
+    live = Path(os.fsdecode((git(root, "rev-parse", "--path-format=absolute", "--git-path", "index") or b"").rstrip(b"\n")))
+    with tempfile.TemporaryDirectory(prefix="swarm-marks-") as scratch:
+        private = os.path.join(scratch, "index")
+        snapshot = index_snapshot(live)
+        if snapshot is None:
+            return []
+        Path(private).write_bytes(snapshot[0])  # the marks are cleared in a copy: the repository's own index is left as it is
+        # Its own time too: Git rechecks by content only a file written within the index's timestamp resolution.
+        os.utime(private, ns=(snapshot[1], snapshot[1]))
+        git(root, "update-index", "--no-assume-unchanged", "--no-skip-worktree", "-z", "--stdin", index=private,
+            data=b"\0".join(sorted(marked)) + b"\0")
+        seen = (git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no", index=private) or b"").split(b"\0")
+    return sorted(os.fsdecode(line[3:]) for line in seen if line[3:] in marked)
+
+
 def changed_repositories(project):
-    """The repositories PROJECT holds (`held_repositories`) with a change to commit, by folder."""
-    return [folder for folder in held_repositories(project)
+    """The repositories PROJECT holds (`held_repositories`) with a change to commit, by folder. Raises for one with an
+    edit Git status does not show: by status alone it would be left out, and the candidate called landed without it."""
+    # shortcut: an executable bit alone, changed where core.filemode is false, is still passed over: no record of a held
+    # repository's bits is made at `init` to tell the run's from a stray one. Record `mode_drift` a repository then.
+    held = held_repositories(project)
+    for folder in held:
+        hidden = hidden_edits(project / folder)
+        if hidden:
+            raise ValueError("%s holds an edit no commit would take: %s is marked assume-unchanged or skip-worktree in its "
+                             "index, so Git status passes over it. Clear the mark (`git -C %s update-index "
+                             "--no-assume-unchanged --no-skip-worktree -- %s`), then accept again" % (
+                                 shown(folder), ", ".join(map(shown, hidden[:5])), shlex.quote(str(project / folder)),
+                                 " ".join(map(shlex.quote, hidden[:5]))))
+    return [folder for folder in held
             if git(project / folder, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", ALL_SUBMODULES)]
 
 
@@ -4707,9 +4754,13 @@ def held_landing(run, project, identifier, candidate):
     left = [folder for folder in candidate.get("lands_in") or () if folder not in (candidate.get("landed_in") or {})]
     if not left:
         return None
+    return landing(run, project, identifier, left) + outside_note(run, project, "\nNo commit holds what lies outside them")
+
+
+def outside_note(run, project, lead):
+    """LEAD and the claimed paths no repository PROJECT holds takes a commit for, or nothing."""
     outside = unheld_claims(run, project)
-    return landing(run, project, identifier, left) + ("\nNo commit holds what lies outside them: tell the user of %s" % (
-        ", ".join(map(shown, outside[:10])) + (" and more" if len(outside) > 10 else "")) if outside else "")
+    return "%s: tell the user of %s" % (lead, ", ".join(map(shown, outside[:10])) + (" and more" if len(outside) > 10 else "")) if outside else ""
 
 
 def ref_state(root):
@@ -5195,9 +5246,14 @@ def _accept_locked(run, project, identifier):
     # the report and this cannot disagree about which VERIFIED line lands the candidate.
     expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
     cutoff_seq = verdict_cutoff(posts, candidate)
-    if not any(p["seq"] > cutoff_seq and files_pass(p, verifier, candidate) for p in posts):
+    passes = [p for p in posts if p["seq"] > cutoff_seq and files_pass(p, verifier, candidate)]
+    if not passes:
         raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
-    guidance = None
+    if not any(is_guarded(p, policy_of(state)) for p in passes):
+        raise ValueError(f"this run takes a pass only with every new test confirmed (require_guarded=on), and @{verifier}'s "
+                         f"pass of {identifier} was given before that and does not say so: @{verifier} confirms each fix's "
+                         f"new test reaches the changed code and passes it again with unguarded []")
+    guidance, aside = None, ""  # ASIDE is said and owes nothing: with no GUIDANCE the candidate has landed
     if candidate["mode"] == "isolated":
         # A candidate built on a named base is accepted from whatever branch sits on that base, not from the
         # branch the checkout happened to be on when it was prepared.
@@ -5246,6 +5302,9 @@ def _accept_locked(run, project, identifier):
             landing_guards(home, not_source(home)[1:])
         candidate["lands_in"] = changed
         guidance = held_landing(run, project, identifier, candidate)
+    elif held_repositories(project):
+        # The candidate changed none of them: what it wrote lies outside, where nothing commits it.
+        aside = outside_note(run, project, "The candidate changed no repository this folder holds, so no commit takes it")
     state, posts = load(run)
     if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
@@ -5267,7 +5326,7 @@ def _accept_locked(run, project, identifier):
             land_milestone(run, *load(run), candidate, candidate["commit"])
         except (OSError, ValueError) as error:
             milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
-    return candidate, guidance, milestone_note, False
+    return candidate, guidance or aside or None, milestone_note, False
 
 
 def accept(run, project, identifier):
