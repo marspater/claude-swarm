@@ -2196,5 +2196,5 @@
   {"name": "a_blank_beside_an_item_from_a_reader", "writer": false, "given": ["the settings sheet", " "], "accepted": false}
  ],
  "limits": {"note": 12000},
- "gate_slots": [["auto", "auto"], ["1", "1"], ["16", "16"], ["0", "auto"], ["17", "auto"], ["03", "auto"], ["on", "auto"]]
+ "gate_slots": [["auto", "auto"], ["1", "1"], ["16", "16"], ["0", "auto"], ["17", "auto"], ["03", "auto"], ["on", "auto"], [5, "auto"]]
 }

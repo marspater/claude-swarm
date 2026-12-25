@@ -671,7 +671,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     limits: { note: number }
-    gate_slots: [string, string][]
+    gate_slots: [unknown, string][]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
@@ -773,7 +773,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     expect(DEFAULT_POLICY).toEqual(parity.policy.new)
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
-  for (const [raw, slots] of parity.gate_slots) expect([raw, normalizePolicy({ gate_slots: raw }).gate_slots]).toEqual([raw, slots])
+  for (const [raw, slots] of parity.gate_slots) expect([raw, normalizePolicy({ gate_slots: raw as string }).gate_slots]).toEqual([raw, slots])
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
   for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.

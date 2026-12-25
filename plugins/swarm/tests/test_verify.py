@@ -6283,6 +6283,8 @@ class GateChecks(Folders):
         started = [subprocess.Popen(
             [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", name, "--token=tok-" + name],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in names]
+        for process in started:
+            self.addCleanup(process.kill)
         for waiter, process in zip(waiters, started):
             _, err = process.communicate(timeout=60)
             waiter.close()
@@ -6308,6 +6310,30 @@ class GateChecks(Folders):
                 self.assertEqual(max(sum(start <= at < end for start, end in spans) for at, _ in spans), slots)
                 # Those that start together start in any order; the last queued waits for a slot.
                 self.assertEqual(sorted(started[:slots]) + started[slots:], order)
+
+    def test_a_gate_whose_waiter_waits_for_a_slot_runs_when_the_one_before_it_ends(self):
+        go = self.root / "go"
+        proj, board = self._project("until [ -e %s ]; do sleep 0.1; done" % go)
+        script = [sys.executable, str(SCRIPTS / "board.py"), str(board)]
+        run(*script, "limit", "gate_slots=1", "gate=on")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        waiters = []
+        for name, state in (("w1", "running"), ("w2", "queued")):
+            waiters.append(subprocess.Popen([*script, "checks", "--gate=" + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.addCleanup(waiters[-1].wait)
+            self.addCleanup(run, *script, "kill")  # ends a waiter that never gets its slot, and the command of one that did
+            deadline = time.monotonic() + 15
+            while self._gate_state(board, name)["state"] != state and time.monotonic() < deadline:
+                time.sleep(0.05)
+        time.sleep(2)
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["running", "queued"])
+        go.touch()
+        for waiter in waiters:
+            waiter.wait(timeout=30)
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
+        self.assertGreater(self._gate_state(board, "w2")["waited"], 1)
 
     def test_a_dead_gate_holds_no_slot_and_a_closed_run_ends_the_wait(self):
         proj, board = self._project("true")

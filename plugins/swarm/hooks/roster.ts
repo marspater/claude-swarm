@@ -158,7 +158,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
-  if (raw?.gate_slots !== undefined) result.gate_slots = GATE_SLOTS.test(raw.gate_slots) ? raw.gate_slots : 'auto'
+  if (raw?.gate_slots !== undefined) result.gate_slots = typeof raw.gate_slots === 'string' && GATE_SLOTS.test(raw.gate_slots) ? raw.gate_slots : 'auto'
   return result
 }
 
