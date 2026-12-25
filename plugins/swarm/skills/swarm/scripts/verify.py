@@ -5044,8 +5044,9 @@ def note_landing(run, candidate, revision, within=None, base=""):
 def recover_command(run, project, candidate):
     """The `recover-index` command for CANDIDATE, as a line to print: its id is the one the run's own record holds,
     never the word the caller typed."""
-    return shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project), "recover-index",
-                       str(candidate["candidate"])])
+    # Quoted word by word, as `landing` writes its line: nothing here runs it.
+    return "%s %s %s %s recover-index %s" % tuple(map(shlex.quote, (
+        sys.executable, os.path.abspath(__file__), str(run), str(project), str(candidate["candidate"]))))
 
 
 def commit_home(project, candidate, within):
