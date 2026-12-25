@@ -183,6 +183,10 @@ POLICY = {
     # next slot is registered on that writer's family. Warns alone until a run shows the match pays: one verifier costs
     # 0.3 to 1.3 million tokens.
     "verifier_tier": (("warn", "match"), "warn"),
+    # The model steps a member may take with no post and no edit before it is asked where it stands; as many again hold it
+    # for the coordinator (`budget.stalled`). The longest such stretch of five recorded runs was 31. A named set, so a
+    # figure too low to work under cannot be typed.
+    "stall_steps": (("off", "20", "30", "40", "60", "80", "120", "160"), "40"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),

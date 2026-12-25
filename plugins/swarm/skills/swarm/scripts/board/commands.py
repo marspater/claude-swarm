@@ -66,7 +66,7 @@ reached its stop (context_stop), and "why" says why a member was retired, and "l
 an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
 that found its prompt cache warm from one that found it cold. "room_told" marks an investigator whose `ready` was refused once
-for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
+for leaving part of its brief out far below every bound (ROOM_SHARE). "held_for" is "coordinator" on a member `stalled` holds. "predecessor_commit" is the commit a successor builds on, and
 "handed_over" on a retired member why the engine itself replaced it (`handover_due`). "last_landed_seq" is the READY of the
 member's that the last accepted candidate to hold it held, and "start_on" the candidate a blocked verdict's successor is
 released onto for as long as it stands. "rotating" is the number of the fail or blocked verdict a verifier still on the
@@ -97,11 +97,11 @@ from collections import Counter
 from common import HEAD_COMMIT, RUN_CLOSED, atomic_write, path_covers
 
 from .budget import (
-    BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
+    BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, EDIT_MARK, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
     advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
     charged_member, cold_wake, decision_args, envelope_note, heavy, held_name, hold, is_held, keys_by_name, member_budget, member_stop, outgrown,
     parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
-    spent, usage_key, usage_keys, used_by,
+    showed, spent, stalled, usage_key, usage_keys, used_by,
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
@@ -242,6 +242,7 @@ def account(d, args):
     if len(args) > 4 and args[-1].startswith("tools="):
         tools_detail = parse_tools_detail(args[-1])
         args = args[:-1]
+    edited = bool(tools_detail and tools_detail.pop(EDIT_MARK, None))
     turn, actor, count = args[:3]
     detail = USAGE_DETAIL.fullmatch(args[3]) if len(args) > 3 else None
     if len(args) > 3 and not detail:
@@ -267,6 +268,7 @@ def account(d, args):
     usage = state.setdefault("usage", {})
     turns = usage.setdefault("turns", {})
     recorded = turn not in turns
+    worked = None  # the member whose own step this is, unless the run counts it apart
     # A retried report is answered as it was booked: what the run owed then may have changed since.
     if not recorded:
         apart = (usage.get("turns_apart") or {}).get(turn, "")
@@ -299,6 +301,8 @@ def account(d, args):
         # on the step either way: the log then holds what the board decided, warm or cold, instead of a gap a later
         # reader has to guess a TTL and a cache write from.
         cold = steps_here and cold_wake(stepped, now)
+        if steps_here and not apart and actor != COORDINATOR:
+            worked = stepped
         if cold and actor == COORDINATOR and detail and detail[6]:
             # Its cache may hold for an hour (`cacheTtl` in its agent file, a main conversation on a subscription): past
             # five minutes only the counts tell whether it did.
@@ -370,6 +374,15 @@ def account(d, args):
             member.pop("paused_by", None)
             member.update(stop)
             result["member_paused"] = name
+    # One that only ran and read for too long is asked where it stands, then held for the coordinator.
+    if worked is not None and not worked.get("paused") and not state.get("paused"):
+        if edited:
+            showed(state, worked)
+        stage, quiet_steps = stalled(state, worked)
+        if stage:
+            name = charged_member(state, actor)
+            result.update({"member_asked": quiet_steps} if stage == "ask" else {"member_paused": name, "member_held": worked["paused"]})
+            event(d, "loop-guard", guard="nothing-shown", stage=stage, member=name, steps=quiet_steps)
     if recorded or rose_from or paused or "member_paused" in result or "milestone_paused" in result:
         save(d, state)
     if rose_from:
@@ -974,7 +987,7 @@ def main(argv):
                         post["owes_prepare"] = True
                 # A verifier that starts on green checks hears of the work from the CANDIDATE post that says so.
                 recipients = post["to"] = [name for name in recipients if name not in held]
-            marked = sender != LEAD and progress(state, members[sender])
+            marked = sender != LEAD and any([progress(state, members[sender]), showed(state, members[sender])])
             if save_roster:
                 state["pending_post"] = post
                 if submitted:
@@ -4379,7 +4392,7 @@ def main(argv):
                 sys.exit("@%s has had %d advisor answers, over the %d each member may have. %s"
                          % (name, advisor_answers(state, member), advisor_limit(state), pause_remedy(name, stop)))
             was_held = is_held(member)
-            for key in ("paused", "paused_by", "decision"):
+            for key in ("paused", "paused_by", "decision", "held_for"):
                 member.pop(key, None)
             ready = readiness(members, posts)
             if was_held and (not member.get("id") or name in ready or unmet(member, members, ready)):

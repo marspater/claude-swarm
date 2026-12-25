@@ -32,6 +32,18 @@ export function turnOutcome(calls: Iterable<string>): TurnOutcome {
   return ran.some(call => RELAYED.has(call)) ? 'relayed' : 'noop'
 }
 
+/** This many coordinating turns in a row that decided and relayed nothing pause the run for the user. */
+export const IDLE_TURNS = 3
+// The turns that count toward it neither way. The user started one, and a question to the coordinator is no loop; a
+// pause's own turn only tells the user of it.
+const UNCOUNTED_WAKES: ReadonlySet<string> = new Set(['pause'])
+const USER_WAKE = 'user'
+/** The idle turns in a row after one that WAKE started and that came to OUTCOME, BEFORE of them standing before it. */
+export function idleTurns(before: number, wake: string, outcome: TurnOutcome): number {
+  if (UNCOUNTED_WAKES.has(wake)) return before
+  return outcome === 'noop' && wake !== USER_WAKE ? before + 1 : 0
+}
+
 // The most distinct calls an event names, and the longest name: the event's detail stays far under the board's 4,000 characters.
 const ACTIONS_KEPT = 24
 const NAME_CHARS = 32

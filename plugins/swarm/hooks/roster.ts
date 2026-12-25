@@ -104,6 +104,7 @@ export const DEFAULT_POLICY: Policy = {
   require_guarded: 'off',
   auto_spawn: 'off',
   rework_cap: '4',
+  stall_steps: '40',
   each_verifier: 'off',
   verifier_tier: 'warn',
   coordinator: 'session',
@@ -114,6 +115,10 @@ const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
 
 // The fails a piece may get since its last pass before the run pauses (board.py POLICY `rework_cap`).
 const REWORK_CAPS = ['2', '3', '4', '5', '6', '7', '8', '9'] as const satisfies readonly NonNullable<Policy['rework_cap']>[]
+
+// The model steps a member may take with no post and no edit before it is asked, and as many again before it is held
+// (board.py POLICY `stall_steps`).
+const STALL_STEPS = ['off', '20', '30', '40', '60', '80', '120', '160'] as const satisfies readonly NonNullable<Policy['stall_steps']>[]
 
 const approvalMode = (val: unknown, fallback: Policy['accept']): Policy['accept'] =>
   val === 'user' || val === 'coordinator' || val === 'preapproved' ? val : fallback
@@ -161,6 +166,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
     auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
     rework_cap: REWORK_CAPS.find(cap => cap === raw?.rework_cap) ?? DEFAULT_POLICY.rework_cap,
+    stall_steps: STALL_STEPS.find(steps => steps === raw?.stall_steps) ?? DEFAULT_POLICY.stall_steps,
     each_verifier: onOff(raw?.each_verifier, DEFAULT_POLICY.each_verifier ?? 'off'),
     verifier_tier: raw?.verifier_tier === 'match' ? 'match' : 'warn',
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
@@ -893,6 +899,8 @@ export type Roster = Record<
     paused?: string
     /** `advisor` when its pause is the run's limit on advisor calls, `pause` when `pause NAME` holds it, absent when it is its token budget. */
     paused_by?: string
+    /** `coordinator` when the engine held it (board/budget.py `stalled`): the leader is not told of that hold. */
+    held_for?: string
     /** The answers `pause` offers the user: read it through `decisionOf`. */
     decision?: unknown
     /** The most advisor calls its requests allow in one turn, fixed when it started (`limit advisor_calls=`). */

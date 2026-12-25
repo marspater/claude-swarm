@@ -6,7 +6,7 @@ export const SAME_RESULTS = 3
 /** The same call refused in this many model steps ends the member's turn. */
 export const SAME_REFUSALS = 3
 
-const EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit'])
+export const EDIT_TOOLS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit'])
 const SHELL_TOOL = 'Bash'
 // The host's own fields on a call, which the tool never sees and which differ from one call to the next.
 const ENVELOPE: ReadonlySet<string> = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta', 'consent'])

@@ -36,6 +36,7 @@ import board  # noqa: E402
 import verify  # noqa: E402
 from board import candidate, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
+from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
 from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
@@ -2528,6 +2529,41 @@ class BoardRegressions(unittest.TestCase):
         self.turns = getattr(self, "turns", 0) + 1
         key = hashlib.sha256(("swarm-agent:" + member_id).encode()).hexdigest()
         return json.loads(run(d, "account", "%064x" % self.turns, key, str(tokens)))
+
+    def test_a_member_with_nothing_to_show_is_asked_and_then_held_for_the_coordinator(self):
+        """Only a read of the board and a token cap ended such a stretch: a member that ran and read on was in no one's way."""
+        def step(*tools):
+            self.turns = getattr(self, "turns", 0) + 1
+            return json.loads(run(d, "account", "%064x" % self.turns, key, "10", "wake:1,2,3,4", "tools=" + ",".join(tools or ("Read:1:9",))))
+
+        d = self.init_run()
+        run(d, "limit", "stall_steps=20")
+        enroll(d, "w id=agent-w paths=src")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        for _ in range(19):
+            assert "member_asked" not in step()
+        assert "member_asked" not in step("Bash:1:0", "edited:1:0")  # its twentieth step changed a file
+        said = [step().get("member_asked") for _ in range(20)]
+        assert said == [None] * 19 + [20], said
+        run(d, "read", "w")
+        said = [step() for _ in range(20)]
+        assert "member_paused" not in said[18], said[18]
+        assert said[19]["member_paused"] == "w", said[19]
+        held = saved(d)["members"]["w"]
+        assert held["paused"] == "40 model steps with no post and no edit", held
+        assert (held["paused_by"], held["held_for"]) == ("pause", "coordinator"), held
+        assert held["decision"] == {"options": ["continue", "narrow the brief", "replace"]}, held
+        run(d, "resume", "w")
+        assert "held_for" not in saved(d)["members"]["w"]
+        assert "member_asked" not in step()
+        run(d, "post", "w", "--no-ask", "the lexer is the slow part")
+        said = [step().get("member_asked") for _ in range(20)]
+        assert said == [None] * 19 + [20], said  # from the post, not from the resume
+        run(d, "limit", "stall_steps=off")
+        assert not any({"member_asked", "member_paused"} & set(step()) for _ in range(45))
+        found = json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["loop_guards"]
+        assert (found["nothing-shown ask"], found["nothing-shown held"], found["idle-turns"]) == (2, 1, 0), found
+        assert "members asked where they stand 2, members held 1" in run(os.path.dirname(d), "stats")
 
     def test_member_budget_pauses_one_member(self):
         d = self.init_run()
@@ -5267,7 +5303,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds", "held_names"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds", "held_names", "edit_mark"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5311,6 +5347,7 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["wakes_lead"]:  # what reaches the user's conversation while an agent coordinates
             assert board.wakes_lead(case["occasion"]) == case["expect"], case
         # the hooks write a step's tool counts, the board parses them: one format on both sides
+        assert EDIT_MARK == vectors["edit_mark"]
         for case in vectors["tools"]:
             expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
             assert board.parse_tools_detail(case["detail"]) == expect, case

@@ -9,7 +9,7 @@ import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterA
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
-import { ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -25,8 +25,8 @@ import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, r
 import { countRender, forgetRenders, invalidateRender, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
-import { callText, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
-import { turnActions, turnOutcome } from './turns'
+import { callText, EDIT_TOOLS, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
+import { IDLE_TURNS, idleTurns, turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, noteHookPost, partsOf, reportedPointer } from './handback'
 
 // A literal here, so `validate` reads the matchers on it; the type holds it to the one view.tsx opens.
@@ -649,6 +649,11 @@ function spendNotes(agentId: string): string[] {
   if (mention && mention.told !== mention.seq) {
     mention.told = mention.seq
     notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, it costs the coordinator a turn to pass on.`)
+  }
+  const quiet = stallAsks.get(agentId)
+  if (quiet !== undefined) {
+    stallAsks.delete(agentId)
+    notes.push(`Swarm: ${quiet} model steps since your last post or edit. Say now where you stand, with the board's post action: what you know, what is left and what is in your way. As many steps again without a post or an edit hold you until the coordinator decides.`)
   }
   if (aloneTold.get(agentId) === 'owed') {
     aloneTold.set(agentId, 'told')
@@ -1631,11 +1636,16 @@ const turnsOver = new Set<string>()
 // under a shared-checkout writer, a post the person made in its name from the pane.
 let notesOwed: string[] = []
 // Members that spent their own token budget, told once each as a paused run is: with the next tool call, or a prompt when idle.
-let memberPausesOwed: { name: string; read: number }[] = []
+let memberPausesOwed: { name: string; read: number; held?: string }[] = []
+/** The members the board asks where they stand, by agent id, and the steps it counted: said with the next tool result. */
+const stallAsks = new Map<string, number>()
 // Each read of the owned roster, numbered as it begins.
 let rosterReads = 0
 let memberPausesTold = new Set<string>()
-const memberPauseNotice = (name: string) => memberNamed(ownedRoster?.members ?? {}, name)?.paused_by === 'advisor'
+/** What the coordinator hears of the member the engine held for it (board/budget.py `stalled`), its choices each with their command. */
+const stallNotice = (name: string, reason: string): string =>
+  `@${name} is held: ${reason}. It was asked once where it stands. Its tool calls are refused, and the rest of the run goes on. Read its last post, then choose: continue (the board's resume ${name}), narrow the brief (post the smaller piece to @${name}, then resume ${name}), or replace it (replace ${name}).`
+const memberPauseNotice = ({ name, held }: Readonly<{ name: string; held?: string }>) => held !== undefined ? stallNotice(name, held) : memberNamed(ownedRoster?.members ?? {}, name)?.paused_by === 'advisor'
   ? `@${name} passed the run's limit on advisor calls and is paused: its tool calls are refused. Raise it with the board's limit advisor_calls=<count>, or lift it with limit advisor_calls=, and then run resume ${name}, or replace it.`
   : `@${name} has spent its own token budget and is paused: its tool calls are refused. With the user's word, raise its budget with the board's member ${name} budget=+<tokens> and then run resume ${name}, or replace it.`
 /** What lifts a member's own pause, before the `resume` that ends it. */
@@ -2152,6 +2162,8 @@ function resetMonitoring(): void {
   settledCommands.clear()
   memberRepeats.clear()
   turnEnds.clear()
+  stallAsks.clear()
+  idleRun = 0
   leadTold.clear()
   leadPause = ''
   leadHold = 0
@@ -3600,7 +3612,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) + offered(decisionOf(state)) }] : []),
-      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
+      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && one.held_for !== COORDINATOR && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
@@ -4099,9 +4111,9 @@ async function refresh($: EngineInterface): Promise<void> {
       // The clock is read first: between the last look at the revision and the prompt there is no wait.
       const pauseAt = (pauseOwed || memberPausesOwed.length > 0) && !isBusy() && now >= noticeHold ? await $.clock.now() : 0
       if (pauseAt && epoch === generation && isFresh() && (pauseOwed || memberPausesOwed.length > 0)) {
-        const what = pauseOwed ? `"${full.title}": ${reason}` : 'a member on its own token budget'
+        const what = pauseOwed ? `"${full.title}": ${reason}` : `@${memberPausesOwed.map(owed => owed.name).join(', @')}`
         const text = `Swarm: ${pauseOwed ? 'Run paused' : 'Member paused'}\n${[
-          ...(pauseOwed ? [pauseNotice(full.title.replace(/\s+/g, ' '), pauseOwed)] : []), ...memberPausesOwed.map(owed => memberPauseNotice(owed.name)), ...limitNews()].join('\n\n')}`
+          ...(pauseOwed ? [pauseNotice(full.title.replace(/\s+/g, ' '), pauseOwed) + offered(decisionOf(state))] : []), ...memberPausesOwed.map(memberPauseNotice), ...limitNews()].join('\n\n')}`
         const unheard = () => $.ui.toast(TOASTS.pausedUntold(what))
         // Logged once the prompt is taken: one dropped or refused woke nobody.
         const wake = { member: 'coordinator', trigger: 'pause', source: [...(pauseOwed ? ['run'] : []), ...memberPausesOwed.map(owed => `@${owed.name}`)].join(',') }
@@ -5710,6 +5722,20 @@ async function repeatedCall($: EngineInterface, e: { readonly agentId?: string; 
     return `Swarm could not check whether this call repeats an earlier one (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator with the board tool.`
   }
 }
+const SCRATCH_ROOTS = ['/dev/', '/tmp/', '/private/tmp/'] as const
+/**
+ * Whether a member's call changed a file outside the scratch folders: what `stall_steps` takes for an edit. A program that
+ * writes files its command does not name is not seen, so the board asks such a member before it holds it.
+ */
+function changedFile(e: { readonly tool: string; readonly command?: unknown }, answer: ToolCallResult): boolean {
+  if (answer.deny !== undefined || answer.isError === true || answer.isReadOnly === true) return false
+  if (e.tool !== 'Bash') return EDIT_TOOLS.has(e.tool)
+  try {
+    return bashWriteTargets(String(e.command ?? ''), '', '/tmp').targets.some(target => !SCRATCH_ROOTS.some(root => target.startsWith(root)))
+  } catch {
+    return false
+  }
+}
 /** Counts a member's call that ran. Never throws: the call has run, and its result is the member's whatever this does. */
 async function countRan(e: { readonly agentId?: string; readonly tool: string }, raw: ToolCallResult): Promise<void> {
   try {
@@ -5918,7 +5944,7 @@ function haltForMilestone(dir: string, milestone: string, standing: { paused?: s
   appliedRev = ++rosterRev
   halted = { dir, why: `paused (${standing?.paused ?? `milestone ${milestone} budget spent`})` }
 }
-type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; milestone_paused?: unknown; accepted?: unknown; apart?: unknown }
+type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; member_held?: unknown; member_asked?: unknown; milestone_paused?: unknown; accepted?: unknown; apart?: unknown }
 /** board.py account's answer, or undefined when it printed no JSON object. */
 function parsedEntry(stdout: string): AccountEntry | undefined {
   try {
@@ -6031,6 +6057,7 @@ async function account(
   if (!entry) return amount
   const accepted = typeof entry.accepted === 'number' && Number.isFinite(entry.accepted) ? entry.accepted : amount
   if (entry.apart) stepped.tookOutside(turnId, accepted)
+  if (agentId !== undefined && typeof entry.member_asked === 'number') stallAsks.set(agentId, entry.member_asked)
   const pausedName = typeof entry.member_paused === 'string' ? entry.member_paused : ''
   const milestoneName = typeof entry.milestone_paused === 'string' ? entry.milestone_paused : ''
   // The answer is as old as the charge. The user may have raised the budget and resumed since: a pause the roster no
@@ -6064,7 +6091,7 @@ async function account(
     memberPaused = new Set([...memberPaused, ...(id ? [id] : []), ...(agentId && (!id || id === address) ? [agentId] : [])])
     if (!memberPausesTold.has(pausedName)) {
       memberPausesTold.add(pausedName)
-      memberPausesOwed.push({ name: pausedName, read: rosterReads })
+      memberPausesOwed.push({ name: pausedName, read: rosterReads, ...(typeof entry.member_held === 'string' && { held: clean(entry.member_held) }) })
     }
   }
   if (milestoneName && isHere) haltForMilestone(dir, milestoneName, standing)
@@ -6345,7 +6372,7 @@ async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, ca
       pauseOwed = ''
     }
     if (dir && memberPausesOwed.length > 0) {
-      notices.push(...memberPausesOwed.map(owed => `Swarm: ${memberPauseNotice(owed.name)}`))
+      notices.push(...memberPausesOwed.map(owed => `Swarm: ${memberPauseNotice(owed)}`))
       memberPausesOwed = []
     }
     if (dir && notesOwed.length > 0) {
@@ -6409,11 +6436,41 @@ async function logCoordinatorTurn($: EngineInterface, ended: NonNullable<typeof 
   // A /clear while the run was read: the run read is the new session's, and the turn is not its.
   if (epoch !== sessionEpoch || isEnding) return
   const spent = stepped.of(turnId)
+  const actor = ended.agentId === undefined && isAgentLed(ownedRoster) ? LEAD : COORDINATOR
+  const outcome = turnOutcome(ended.calls.keys())
   logEvent($, dir, 'coordinator-turn', {
-    turn: turnId, actor: ended.agentId === undefined && isAgentLed(ownedRoster) ? LEAD : COORDINATOR,
+    turn: turnId, actor,
     wake: ended.wake, source: ended.source, charged: (spent?.charged ?? 0) - (spent?.outside ?? 0),
-    outcome: turnOutcome(ended.calls.keys()), actions: turnActions(ended.calls),
+    outcome, actions: turnActions(ended.calls),
   })
+  if (actor !== COORDINATOR || !dir || dir !== ownedRoster?.dir) return
+  idleRun = idleTurns(idleRun, ended.wake, outcome)
+  if (idleRun >= IDLE_TURNS) await pauseIdle($, dir)
+}
+
+/** The coordinating turns in a row that decided and relayed nothing (`idleTurns`). */
+let idleRun = 0
+// The most of what is owed that a pause names, and the length of each: the pane and the board hold the rest.
+const OWED_NAMED = 3
+const OWED_CHARS = 160
+const IDLE_OPTIONS = ['continue', 'narrow the work', 'close the run'] as const
+/**
+ * Pauses the run DIR for the user, in place of a fourth turn that does nothing: the reason names what the board says is
+ * owed. Awaited before the turn's end lets the next notice go. A pause the board refused is tried again at the next idle
+ * turn. A run already stopped, or that rests on a landed candidate, has nothing to pause.
+ */
+async function pauseIdle($: EngineInterface, dir: string): Promise<void> {
+  if (halted || ownedRoster?.closed !== false || snapshot?.isPaused || snapshot?.isResting) return
+  const items = lastReport?.dir === dir ? lastReport.report.items : []
+  const owing = items.slice(0, OWED_NAMED).map(item => clipPlain(clean(item.text), OWED_CHARS)).join('; ')
+  const reason = `${idleRun} coordinating turns in a row decided and relayed nothing. Owed: ${owing || 'nothing the board can name'}`
+  const paused = await boardCommand($, dir, ['pause', reason, `--options=${JSON.stringify(IDLE_OPTIONS)}`])
+  if (paused.exitCode !== 0) return
+  logEvent($, dir, LOOP_GUARD, { guard: 'idle-turns', member: COORDINATOR, turns: idleRun, owed: items.length })
+  idleRun = 0
+  // Known at once, as a budget's pause is: the poll that reads it tells the user.
+  appliedRev = ++rosterRev
+  halted = { dir, why: `paused (${reason})` }
 }
 
 /**
@@ -7800,6 +7857,7 @@ export const register: Register = on => {
       (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
+    if (e.agentId !== undefined && memberId !== undefined && changedFile(e, answer)) recordToolCall(e.agentId, EDIT_MARK, 0)
     return refusedAgain($, e, answer)
   }).catch(($, e, next) => toolCallFallback($, e, next, pendingIncrements))
 
