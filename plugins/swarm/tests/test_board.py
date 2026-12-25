@@ -38,7 +38,7 @@ from board import candidate, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
-from board.slices import MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
+from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -14421,13 +14421,15 @@ class MemberReading(unittest.TestCase):
             write(os.path.join(project, name), text)
         os.symlink(os.path.join(project, "other.py"), os.path.join(project, "src", "link.py"))
         listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
-        self.assertEqual(self._brief(d, "w"), listed)
+        self.assertEqual(self._brief(d, "w"), listed + "\n" + LEAN_TESTS)
         self.assertEqual(self._brief(d, "w"), "")
         self.assertEqual(self._brief(d, "probe"), "")  # claims nothing
         # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
         subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
         run(d, "member", "w", "paths=other.py,new.py,dep")
-        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1")
+        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1\n" + LEAN_TESTS)
+        run(d, "member", "probe", "writes=0", "paths=other.py")
+        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1", "it runs no test")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
 
@@ -14499,6 +14501,33 @@ class MembersAdvisor(unittest.TestCase):
             with self.subTest(agent=name), open(os.path.join(agents, name + ".md"), encoding="utf-8") as file:
                 paragraphs = file.read().split("\n\n")
                 self.assertIn("**Send `advisor` alone**: beside another tool call it never runs.", [one.strip() for one in paragraphs])
+
+
+class LeanTests(unittest.TestCase):
+    """Seen in a run of 2026-12-25: checks took 75 of 319 minutes, a worker ran all 940 tests for a change of two files,
+    and the verifier built again a candidate whose checks had just run."""
+
+    def _says(self, agent, *rules):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents", agent + ".md")
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        for rule in rules:
+            self.assertIn(rule, text)
+
+    def test_a_worker_runs_the_tests_of_its_change_and_never_the_suite(self):
+        self._says("worker", "Run only the tests that cover your change, the narrowest that exist, and lint or types on the files you changed.",
+                   "Never run the whole suite: it is the candidate's check", "Do not rerun a test that passed unless the code under it changed.")
+
+    def test_a_verifier_reads_the_candidates_checks_and_reruns_none(self):
+        self._says("verifier", "The candidate's checks ran on this exact candidate", "and rerun none of them.",
+                   "Run a command only for what no check covers, and then the narrowest one.")
+
+    def test_an_investigator_asks_for_the_one_failing_test(self):
+        self._says("investigator", "ask for the one failing test or the smallest command that shows it, never the suite.")
+
+    def test_a_coordinator_puts_the_suite_in_the_checks_once_and_in_no_brief(self):
+        self._says("coordinator", "The whole suite belongs in these checks, once: leave out a check that only repeats another.",
+                   "Never ask a member to run the whole suite.")
 
 
 class AgentCoordinator(unittest.TestCase):

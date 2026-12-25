@@ -82,7 +82,7 @@ Other installed plugins add types named `<plugin>:<agent>`. Use only the ones th
 | Check that built UI matches the designer's spec | `swarm:verifier` |
 | Implement a handler and its tests | `swarm:worker` |
 | Fix failing tests in one package of many | `swarm:worker` in a numbered pool |
-| Run the suite on everything together | `swarm:verifier` |
+| Judge everything together, on the candidate and its checks | `swarm:verifier` |
 | Analyse one slice of a 40,000-line log | `swarm:explorer` |
 | Combine twelve slice reports | `swarm:worker`, registered `writes=0` |
 | "Which directories does this touch?" before splitting | `Explore`, one-shot |
