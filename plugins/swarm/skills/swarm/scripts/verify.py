@@ -689,12 +689,19 @@ def candidate_for(run, project, identifier):
         raise ValueError("verification.json is not a candidate; prepare a new one")
     if candidate.get("candidate") != identifier or candidate.get("project") != str(project):
         raise ValueError("that verification candidate has been superseded or belongs to another project")
-    # A candidate is the project itself or a checkout in the run folder: a record naming another folder is not followed.
-    path = os.path.realpath(str(candidate.get("path")))
-    if not any(path == home or path.startswith(home + os.sep)
-               for home in (os.path.realpath(str(project)), os.path.realpath(str(run)))):
-        raise ValueError("that verification candidate names a folder outside the project and the run; prepare a new one")
+    candidate["path"] = candidate_folder(run, project, candidate.get("path"))
     return candidate
+
+
+def candidate_folder(run, project, recorded):
+    """Where a candidate is: the project itself as the command line named it, or a checkout in the run folder by its
+    real path, which is the name `prepare` recorded. ValueError for a record that names any other folder: none is followed."""
+    folder, kept = os.path.realpath(str(recorded)), os.path.realpath(str(run))
+    if folder == os.path.realpath(str(project)):
+        return str(project)
+    if not folder.startswith(kept + os.sep):
+        raise ValueError("that verification candidate names a folder outside the project and the run; prepare a new one")
+    return folder
 
 
 def check_no_checks(run, recorded):
