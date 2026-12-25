@@ -63,9 +63,9 @@ export function slotFloors(width: number, height: number): { minWidth: number; m
 
 /**
  * An image held in a slot of its own: the `Svg` at the size its site declares, inside a `Box` of that same size in the
- * pane's own cells. The desktop draws every image on the pane anew on each render, and an image it has just made asks
- * for no size until it is drawn: the slot then keeps the row the image was drawn in, so nothing above or below it moves
- * and the board does not jump under the pointer.
+ * pane's own cells. The app loads a new image for every source that changed, and an image it has just made asks for no
+ * size until it is drawn: the slot then keeps the row the image was drawn in, so nothing above or below it moves and
+ * the board does not jump under the pointer.
  */
 export function imageSlot(
   $: EngineInterface,
