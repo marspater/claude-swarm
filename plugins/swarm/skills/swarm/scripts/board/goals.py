@@ -203,8 +203,13 @@ class Board:
         self.is_owed = bool(candidate.get("accepted")) and not is_landed
         self.inputs = ready_seqs(candidate)
         # Who passed the candidate on the table; a partial one never lands, so its pass finishes nobody's goal.
-        # shortcut: one verifier, as the candidate records it; read the verdict posts if two verifiers ever hold goals.
-        self.passer = "" if candidate.get("partial") else str(candidate.get("verified_by") or "").lstrip("@")
+        # The board takes one pass a candidate, and any verifier's rejection withdraws it: while it stands it is the word
+        # of every verifier at work when it was given (`verifiers`; one recorded before that field, the passer's).
+        passer = "" if candidate.get("partial") else str(candidate.get("verified_by") or "").lstrip("@")
+        among = candidate.get("verifiers")
+        is_given = (self.members.get(passer) or {}).get("role") == "verifier"
+        self.passers = {successor(str(name), self.members)
+                        for name in (passer, *(among if isinstance(among, list) else ()))} if is_given else set()
         self.is_accepted = bool(candidate.get("accepted"))
         # What an accepted candidate held that was replaced before its commit was made: in the project only with this one.
         replaced = candidate.get("superseded")
@@ -231,8 +236,9 @@ class Board:
     def piece(self, name: str) -> Standing:
         """(step or "open", the post that shows it, why it is left open) for owner NAME."""
         member = self.members[name]
-        if member.get("role") == "verifier" and self.passer and successor(self.passer, self.members) == name:
-            # A verifier's piece is its pass. A new candidate, or a verdict against this one, takes it back to work.
+        if member.get("role") == "verifier" and name in self.passers:
+            # A verifier's piece is the candidate's pass, its own or the one it let stand. A new candidate, or a
+            # verdict against this one, takes it back to work.
             if self.is_accepted and not self.is_owed:
                 return "landed", self.passed, self.caveat
             if self.is_accepted or self.passed:

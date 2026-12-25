@@ -1488,6 +1488,15 @@ def is_active_verifier(run, verifier):
     return member.get("role") == "verifier" and not member.get("killed")
 
 
+def pass_record(state, verifier):
+    """What a candidate records of the pass VERIFIER gives it on roster STATE: itself, that it was active then, which keeps
+    the pass once it leaves (`pass_holds`), and every verifier at work then, whose goals the one pass settles: one with no
+    agent yet has looked at nothing."""
+    return {"verified_by": verifier, "verifier_active": True, "verifiers": sorted(
+        name for name, member in state["members"].items()
+        if member.get("role") == "verifier" and member.get("id") and not member.get("killed"))}
+
+
 def pass_holds(candidate):
     """Whether CANDIDATE's recorded pass still stands: `verifier_active`, written with the pass, says the verifier was
     on the roster when it gave the verdict, and a retirement after it voids nothing. The field is a presence flag — both
@@ -3914,6 +3923,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                              "prepare and test a new candidate")
         candidate.pop("verified_by", None)
         candidate.pop("verifier_active", None)  # the last pass's: a record naming no verifier holds no flag either
+        candidate.pop("verifiers", None)
         candidate.pop("waived", None)  # the last attempt's: this one says anew what it waives
         candidate["attempt"] = attempt
         save_candidate(run, candidate)
@@ -3981,8 +3991,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                                                link_from=candidate.get("project")) != exact:
             raise ValueError("the checks changed files in the candidate's checkout (a submodule they filled in or emptied?), "
                              "so what they read is not what the commit holds; prepare and test a new candidate")
-        candidate["verified_by"] = verifier
-        candidate["verifier_active"] = True  # its pass holds once its verifier leaves
+        candidate.update(pass_record(load_state(run), verifier))
         if waived:
             candidate["waived"] = waived
         save_candidate(run, candidate)

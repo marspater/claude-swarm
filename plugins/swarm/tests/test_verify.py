@@ -2956,7 +2956,7 @@ class VerifyRegressions(Folders):
         assert first.splitlines()[-1] == again.splitlines()[-1] == f"VERIFIED {cand['candidate']} {cand['digest']}", again
         tested = json.loads((board / "verification.json").read_text())
         # the attempt and the pass are all a test adds, and that the pass's verifier was active when it gave it
-        assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by", "verifier_active")} == prepared
+        assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by", "verifier_active", "verifiers")} == prepared
         assert tested["verified_by"] == "v" and len(tested["attempt"]) == 32
         # one log per attempt, the earlier one kept
         assert sorted(log.name for log in (board / "checks").iterdir()) == [

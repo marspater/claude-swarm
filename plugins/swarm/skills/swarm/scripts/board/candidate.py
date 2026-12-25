@@ -555,7 +555,7 @@ def claimed_pass(d, verifier, candidate):
         sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
         return False
-    return {**candidate, "verified_by": verifier, "verifier_active": True}
+    return {**candidate, **verify.pass_record(verify.load_state(verify.Path(d)), verifier)}
 
 
 def stale_pass(d, candidate, closed=False):
@@ -625,5 +625,6 @@ def void_pass(d, members, rejected_names=()):
             "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
         candidate.pop("verified_by", None)
         candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
+        candidate.pop("verifiers", None)
         candidate.pop("attempt", None)
         atomic_write(path, json.dumps(candidate, indent=2))

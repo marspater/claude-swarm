@@ -12355,6 +12355,65 @@ class TaskGoals(unittest.TestCase):
         assert "@v-2 never passed a candidate" in said, said
         assert self._goals(d)["checked"] == ("open", 0)
 
+    def test_one_pass_settles_the_goal_of_every_verifier_at_work_when_it_was_given(self):
+        """The candidate named the verifier that passed it alone, and the board takes no second pass: the goal of a
+        second verifier stayed at `work` until it was untied."""
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe", "late=Docs are right", "idle=Nobody started")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1",
+               "unused role=verifier goals=idle")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        assert self._goals(d)["safe"] == ("work", 0)
+        cand = self._pass(d)
+        passed = board_posts(d)[-1]["seq"]
+        assert self._goals(d)["tests"] == ("verified", passed)
+        assert self._goals(d)["safe"] == ("verified", passed)
+        assert self._goals(d)["idle"] == ("todo", 0)
+        run(d, "member", "docs", "role=verifier", "goals=late", "id=d-1")
+        assert self._goals(d)["late"] == ("work", 0), "it came after the pass"
+        for change in ({"partial": True}, {"verified_by": None}, {"verifiers": None}):
+            kept = table(d)
+            put_table(d, {**kept, **change})
+            assert self._goals(d)["safe"] == ("work", 0), change
+            put_table(d, kept)
+        # its own rejection withdraws the pass, for both
+        run(d, "verdict", "sec", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["wa"],
+                                                   "findings": [{"evidence": "a.py:1", "cause": "review"}], "rulings": {}}))
+        assert self._goals(d)["safe"] == ("work", 0)
+        assert self._goals(d)["tests"] == ("work", 0)
+        assert "verifiers" not in table(d), table(d)
+
+    def test_a_second_verifiers_goal_lands_with_the_candidate_and_goes_to_its_successor(self):
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = self._pass(d)
+        passed = board_posts(d)[-1]["seq"]
+        verified(d, self.project, "accept", cand)
+        assert self._goals(d)["safe"] == ("verified", passed), "accepted, and still uncommitted"
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["safe"] == ("landed", passed)
+        run(d, "replace", "sec", "sec-2")
+        assert self._goals(d)["safe"] == ("landed", passed)
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="one more case")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert self._goals(d)["safe"] == ("todo", 0), "the next candidate is still to pass"
+
+    def test_a_pass_of_green_detached_checks_settles_a_second_verifiers_goal(self):
+        d = self._run("close=user")
+        run(d, "goals", "safe=Input is safe")
+        enroll(d, "wa paths=a.py", "v role=verifier id=v-1", "sec role=verifier goals=safe id=s-1")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert table(d)["verifiers"] == ["sec", "v"], table(d)
+        assert self._goals(d)["safe"][0] == "verified"
+
     def test_only_a_goal_nobody_owns_is_settled_by_a_command_and_a_post_settles_none(self):
         d = self._run()
         run(d, "goals", "parser=Dates parse", "push=Pushed")
