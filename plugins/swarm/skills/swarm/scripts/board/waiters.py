@@ -395,7 +395,7 @@ def run_verify_checks(d, table, token, fd, on_late=lambda: None):
     if not named:
         return
     with contextlib.suppress(OSError):  # one that cannot start leaves the check as it was: the caller ends it, crashed
-        process = subprocess.Popen([sys.executable, "-B", VERIFY_SCRIPT, run_dir, os.path.dirname(os.path.dirname(run_dir)),
+        process = subprocess.Popen([sys.executable, "-B", VERIFY_SCRIPT, run_dir, os.path.dirname(os.path.dirname(run_dir)),  # NOSONAR pythonsecurity:S6350: this package's own script, an id CANDIDATE_ID matched  # nosec B603
                                     "checks", named.group(), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         told = False

@@ -5763,7 +5763,7 @@ async function repeatedCall($: EngineInterface, e: { readonly agentId?: string; 
     return `Swarm could not check whether this call repeats an earlier one (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator with the board tool.`
   }
 }
-const SCRATCH_ROOTS = ['/dev/', '/tmp/', '/private/tmp/'] as const
+const SCRATCH_ROOTS = ['/dev/', '/tmp/', '/private/tmp/'] as const // NOSONAR typescript:S5443: prefixes a path is compared with, nothing is written there
 /**
  * Whether a member's call changed a file outside the scratch folders: what `stall_steps` takes for an edit. A program that
  * writes files its command does not name is not seen, so the board asks such a member before it holds it.

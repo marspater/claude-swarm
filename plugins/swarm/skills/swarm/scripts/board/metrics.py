@@ -623,7 +623,7 @@ def check_costs(log: "list[dict]") -> "dict[str, object]":
 def candidate_table(path):
     """The run's verification.json as a record, or {} when it is missing, unreadable or no record at all."""
     try:
-        with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:
+        with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in a run folder
             table = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -863,7 +863,7 @@ def run_stats(path):
         roles[LEAD] = tokens[LEAD] - advisor_of({LEAD})
     roles["workers"] = total - sum(roles.values())
     posts = []
-    with open(os.path.join(path, "board.jsonl"), "rb") as f:
+    with open(os.path.join(path, "board.jsonl"), "rb") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in a run folder
         for raw in f:
             try:
                 post = json.loads(raw)

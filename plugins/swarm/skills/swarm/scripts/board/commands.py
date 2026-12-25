@@ -4362,7 +4362,7 @@ def main(argv):
                     continue
                 print("@%s (%s): %s" % (name, *team[name]) if name in team else "@%s has handled no file" % name)
                 if os.path.isfile(notes_path(d, name)):
-                    with open(notes_path(d, name), encoding="utf-8", errors="replace") as f:
+                    with open(notes_path(d, name), encoding="utf-8", errors="replace") as f:  # NOSONAR pythonsecurity:S8707: a roster name (NAME) under the run folder
                         kept = f.read()
                     print("Its notes%s:\n%s" % (", the last %d characters of %s" % (NOTE_LIMIT, notes_path(d, name)) if len(kept) > NOTE_LIMIT
                                               else "", kept[-NOTE_LIMIT:].strip()))

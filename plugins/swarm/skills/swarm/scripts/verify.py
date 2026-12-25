@@ -2282,7 +2282,7 @@ def run_check(command, cwd, timeout, output=None, *, output_dir=None, on_start=N
         env = clean_env()
         if output_dir is not None:
             env["SWARM_VERIFY_OUTPUT_DIR"] = str(output_dir)
-        process = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, stdin=subprocess.DEVNULL,  # NOSONAR pythonsecurity:S6350: running the check the plan names is what this does
                                    stdout=None if output is None else subprocess.PIPE,
                                    stderr=None if output is None else subprocess.STDOUT,
                                    env=env, start_new_session=True)

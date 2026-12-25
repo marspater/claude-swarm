@@ -77,7 +77,7 @@ def record_run(d: str) -> None:
         if any(record["run"] == os.path.basename(os.path.abspath(d)) for record in ledger_lines(d)[0]):
             return
         line = json.dumps(run_record(d), ensure_ascii=False)
-        handle = os.open(os.path.join(swarm_folder(d), LEDGER_FILE),
+        handle = os.open(os.path.join(swarm_folder(d), LEDGER_FILE),  # NOSONAR pythonsecurity:S8707: a fixed name in the .swarm folder the command names
                          os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(handle, "a", encoding="utf-8") as f:
             f.write("\n" + line + "\n")  # on a line of its own even after a write a crash cut short, as in `event`
@@ -88,7 +88,7 @@ def record_run(d: str) -> None:
 def ledger_lines(d: str) -> "tuple[list[dict], int]":
     """The records of the ledger of D's project, oldest first, and how many of its lines are none."""
     try:
-        with open(os.path.join(swarm_folder(d), LEDGER_FILE), encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(swarm_folder(d), LEDGER_FILE), encoding="utf-8", errors="replace") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in the .swarm folder the command names
             raw = [line for line in f if line.strip()]
     except FileNotFoundError:
         return [], 0

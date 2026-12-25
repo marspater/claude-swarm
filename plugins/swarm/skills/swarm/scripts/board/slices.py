@@ -196,7 +196,7 @@ def files_under(project: str, claim: str) -> "list[str]":
 def line_count(path: str) -> "int | None":
     """How many lines the file PATH holds, or None for one that is not text or cannot be read."""
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb") as f:  # NOSONAR pythonsecurity:S8707: the caller lists only files inside the project
             head = f.read(8192)
             return None if b"\0" in head else len((head + f.read()).splitlines())
     except OSError:
