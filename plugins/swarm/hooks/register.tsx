@@ -9,7 +9,7 @@ import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRu
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -17,11 +17,11 @@ import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, L
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
+import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
-import { PAUSE_KEY, bandLine, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
+import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -1797,7 +1797,7 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
     keys.forEach(key => leadTold.delete(key))
     wakeNext = wakeSource = ''
     leadHold = at + DROP_RETRY_MS
-    $.ui.toast('Swarm could not tell you what the run waits on. See the Attention tab.')
+    $.ui.toast(TOASTS.leaderUntold)
   }
   // Never awaited by the poll: a prompt is answered when its turn is.
   const say = async (): Promise<void> => {
@@ -3215,7 +3215,7 @@ async function viewAgent($: EngineInterface, member: Member | undefined): Promis
   if (await isStale()) return true
   if (agentId === undefined || !Array.isArray(messages)) {
     const why = Array.isArray(messages) ? '' : (messages as { deny: string }).deny.replace(/\.$/, '')
-    $.ui.toast(`@${member.name}: ${why}. Showing its posts instead.`)
+    $.ui.toast(TOASTS.noConversation(member.name, why))
     return false
   }
   await stop($)
@@ -3819,8 +3819,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const checking = owned && check && isChecking(full) ? `${dir}\n${check.token}` : ''
     if (checking && checking !== checksToasted) {
       checksToasted = checking
-      const before = checksTook?.dir === dir ? ` The last run took ${minutesOf(checksTook.seconds)}.` : ''
-      $.ui.toast(`Swarm: the candidate's checks are running. The run goes on by itself when they end.${before}`)
+      $.ui.toast(TOASTS.checksRunning(checksTook?.dir === dir ? minutesOf(checksTook.seconds) : ''))
     }
     // Between two coordinators: the last one handed over and its successor is on its way, so nobody else is woken. A paused
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
@@ -3929,7 +3928,7 @@ async function refresh($: EngineInterface): Promise<void> {
         const what = pauseOwed ? `"${full.title}": ${reason}` : 'a member on its own token budget'
         const text = `Swarm: ${pauseOwed ? 'Run paused' : 'Member paused'}\n${[
           ...(pauseOwed ? [pauseNotice(full.title.replace(/\s+/g, ' '), pauseOwed)] : []), ...memberPausesOwed.map(owed => memberPauseNotice(owed.name)), ...limitNews()].join('\n\n')}`
-        const unheard = () => $.ui.toast(`Swarm paused ${what}. The coordinator could not be told.`)
+        const unheard = () => $.ui.toast(TOASTS.pausedUntold(what))
         // Logged once the prompt is taken: one dropped or refused woke nobody.
         const wake = { member: 'coordinator', trigger: 'pause', source: [...(pauseOwed ? ['run'] : []), ...memberPausesOwed.map(owed => `@${owed.name}`)].join(',') }
         pauseOwed = ''
@@ -3958,7 +3957,7 @@ async function refresh($: EngineInterface): Promise<void> {
           if (epoch !== generation || isEnding) return
           if (recText === undefined) {
             boundaryFailed = boundary.record
-            $.ui.toast(`Swarm: milestone ${boundary.accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${boundary.next} has not started. The handover record is at ${recAbs}.`)
+            $.ui.toast(TOASTS.boundaryStuck(boundary, recAbs))
           } else {
             owedCompaction = {
               epoch: sessionEpoch,
@@ -4194,14 +4193,14 @@ async function refresh($: EngineInterface): Promise<void> {
             untell()
             noticeRetry = now + DROP_RETRY_MS
             noticeDroppedThrough = Math.max(noticeDroppedThrough, answerThrough)
-            $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
+            $.ui.toast(TOASTS.coordinatorUntold)
           }
         }).catch(() => {
           if (epoch !== generation) return
           untell()
           if (++noticeFailures >= WAKE_ATTEMPTS) {
             noticeFailures = 0
-            $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
+            $.ui.toast(TOASTS.coordinatorUntold)
             return
           }
           noticeRetry = now + noticeFailures * 5000
@@ -5021,7 +5020,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // conversation that is about to be thrown away.
   decided({ stage: Stage.owed, held, least, floor, ...(pendingWhy ? { why: pendingWhy } : {}) })
   owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '') }
-  $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
+  $.ui.toast(TOASTS.compacting(compact(held)))
   return true
 }
 
@@ -5273,7 +5272,7 @@ async function startNextMilestone($: EngineInterface, owed: OwedCompaction, runD
 function nextMilestoneFailed($: EngineInterface, milestoneRecord: string, why: string): void {
   boundaryFailed = milestoneRecord
   boundaryNextFailed = { record: milestoneRecord, why }
-  $.ui.toast(`Swarm: milestone --next failed (${why}).`)
+  $.ui.toast(TOASTS.nextMilestoneFailed(why))
   void refresh($)
 }
 /** What a milestone boundary's compaction came to: the next milestone starts, or the run waits at the boundary. */
@@ -5286,7 +5285,7 @@ function milestoneCompacted($: EngineInterface, owed: OwedCompaction, milestone:
   }
   if (skip !== undefined && owed.run) {
     boundaryFailed = milestone.record
-    $.ui.toast(`Swarm: milestone ${milestone.accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${milestone.next} has not started. The handover record is at ${owed.run}/${milestone.record}.`)
+    $.ui.toast(TOASTS.boundaryStuck(milestone, `${owed.run}/${milestone.record}`))
   }
 }
 /** A compaction that stood (SKIP undefined) or that a hook vetoed, which is final. */
@@ -5310,7 +5309,7 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   const tagged = owed.milestone ? { milestone: owed.milestone.next } : {}
   logCompaction($, owed.run, skip === undefined ? { stage: Stage.done, route, ...tagged } : { stage: Stage.skipped, route, why: skip, ...tagged })
   if (owed.milestone) return milestoneCompacted($, owed, owed.milestone, skip)
-  if (skip !== undefined) $.ui.toast(`Swarm: the compaction was skipped (${skip}). Run /compact between turns to shrink this conversation.`)
+  if (skip !== undefined) $.ui.toast(TOASTS.compactionSkipped(skip))
 }
 /**
  * Runs the /compact command and waits for its outcome. Its own `session.compact` event, heard by this plugin's hook,
@@ -5378,16 +5377,15 @@ function failedByCommand($: EngineInterface, owed: OwedCompaction, outcome: { re
     if (stopped) {
       boundaryFailed = owed.milestone.record
       logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure, stopped, milestone: owed.milestone.next })
-      $.ui.toast(`Swarm: milestone ${owed.milestone.accepted} is accepted, but the coordinator's conversation could not be compacted, so milestone ${owed.milestone.next} has not started. The handover record is at ${owed.run}/${owed.milestone.record}.`)
+      $.ui.toast(TOASTS.boundaryStuck(owed.milestone, `${owed.run}/${owed.milestone.record}`))
       return
     }
     boundaryAsked = ''
   }
   // A kill's is never told as a run's, whose advice is for a run that goes on.
-  if (owed.instructions === undefined) return $.ui.toast('Swarm: the conversation could not be compacted after the run ended. Run /compact between turns to shrink it.')
+  if (owed.instructions === undefined) return $.ui.toast(TOASTS.endCompactionFailed)
   logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure, stopped, ...(owed.milestone && { milestone: owed.milestone.next }) })
-  const next = stopped ? 'Swarm does not ask again in this session' : 'Swarm asks once more after a pause'
-  $.ui.toast(`Swarm: the coordinator's conversation could not be compacted (${clipPlain(why, TOLD_CHARS)}). ${next}: run /compact between turns, and every later wake reads less.`)
+  $.ui.toast(TOASTS.compactionFailed(clipPlain(why, TOLD_CHARS), stopped))
 }
 
 /** What a kill leaves behind belongs to its conversation: a new one, after /clear or a resume, starts without it. */
@@ -5757,7 +5755,7 @@ async function account(
   appliedRev = ++rosterRev
   halted = { dir, why: `paused (${reason})` }
   // The board reports the crossing once. A prompt that does not land would leave the run paused with nobody told.
-  const unheard = () => $.ui.toast(`Swarm paused "${entry.title}": its token budget of ${compact(entry.budget)} is spent, and the coordinator could not be told. Raise it with +500k & resume in the Swarm pane's Attention tab.`)
+  const unheard = () => $.ui.toast(TOASTS.budgetUntold(entry.title, compact(entry.budget)))
   if (isTold) return accepted
   noticeHold = readAt + NOTICE_HOLD_MS
   wakeNext = 'pause'
@@ -6294,7 +6292,7 @@ async function control($: EngineInterface, dir: string, ...steps: string[][]): P
         const failed = wordFor(CONTROL_FAILED, args[0]) ?? `the board's ${args[0]} command failed`
         $.ui.toast(index
           ? await stillPaused($, dir, steps[0]!, why || (wordFor(RAISE_LEFT_PAUSED, raise) ?? 'ask the coordinator why.'))
-          : `Swarm: ${failed}. ${why || 'Ask the coordinator why.'}`)
+          : TOASTS.stepFailed(failed, why))
         break
       }
     }
@@ -6353,7 +6351,7 @@ async function reloadBrowsed($: EngineInterface): Promise<void> {
     if (gen !== browseGen || browsed?.dir !== dir) return
     browsed = next
   } catch {
-    if (gen === browseGen) $.ui.toast('Swarm could not read this run again.')
+    if (gen === browseGen) $.ui.toast(TOASTS.runUnread)
   } finally {
     if (retryingRun === gen) retryingRun = 0
     invalidateRender($, 'browse')
@@ -6399,7 +6397,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
     const runFrom = (index: number, by: 1 | -1) => runFromAt($, root, names, live.dir, index, by)
     // A run the list does not hold has no neighbours in it: from nowhere, the newest run is no older one.
     if (step !== 0 && at < 0 && shownDir !== '') {
-      $.ui.toast('Swarm could not find this run among the project\'s runs.')
+      $.ui.toast(TOASTS.runUnlisted)
       return
     }
     if (step !== 0) {
@@ -6407,7 +6405,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
       if (gen !== browseGen) return
       if (!found) {
         runEdge = { ...(runEdge.dir === shownDir ? runEdge : {}), dir: shownDir, [step > 0 ? 'older' : 'newer']: false }
-        $.ui.toast(step > 0 ? 'No earlier run in this project.' : 'No later run in this project.')
+        $.ui.toast(step > 0 ? TOASTS.noEarlierRun : TOASTS.noLaterRun)
         invalidateRender($, 'browse')
         return
       }
@@ -6431,7 +6429,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
     browsed = undefined
     await resetView($)
   } catch {
-    if (gen === browseGen) $.ui.toast('Swarm could not read this project\'s runs.')
+    if (gen === browseGen) $.ui.toast(TOASTS.runsUnread)
   }
 }
 
@@ -6822,7 +6820,7 @@ async function showDiff($: EngineInterface, dir: string, seq: number, revision: 
     // git may take seconds: a diff for a run no longer shown would open under another run's post of the same number.
     if (sEpoch !== sessionEpoch || (await shownSwarm($)).dir !== dir || asked !== diffAsked) return
     if (shown.exitCode !== 0) {
-      $.ui.toast(`Swarm could not show ${revision.slice(0, 12)}: ${clean(shown.stderr).trim().split('\n')[0] || 'git failed'}`)
+      $.ui.toast(TOASTS.diffFailed(revision.slice(0, 12), clean(shown.stderr).trim().split('\n')[0] ?? ''))
       return
     }
     const text = clipPlain(clean(shown.stdout).trimEnd(), DIFF_CLIP)
@@ -6848,7 +6846,7 @@ async function exportRun($: EngineInterface, dir: string): Promise<void> {
   try {
     const written = await boardCommand($, dir, ['export']).catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
     const path = clean(written.stdout).trim().split('\n').at(-1) ?? ''
-    if (exportingRun === asked) $.ui.toast(written.exitCode === 0 && path ? `Swarm wrote ${path}` : `Swarm: ${clean(written.stderr).trim() || 'the board\'s export command failed'}`)
+    if (exportingRun === asked) $.ui.toast(written.exitCode === 0 && path ? TOASTS.exported(path) : TOASTS.exportFailed(clean(written.stderr).trim()))
   } finally {
     if (exportingRun === asked) exportingRun = 0
     invalidateRender($, 'export')
@@ -8084,24 +8082,24 @@ export const register: Register = on => {
   on('command.run', { command: 'swarm-approve' }, async ($, e) => {
     const arg = (e.args ?? '').trim().toLowerCase()
     if (arg !== 'accept' && arg !== 'close') {
-      $.ui.toast('Usage: /swarm-approve accept|close')
+      $.ui.toast(TOASTS.approveUsage)
       return {}
     }
     const owned = await read($, run)
     if (!owned) {
-      $.ui.toast('No active Swarm run in this conversation.')
+      $.ui.toast(TOASTS.noActiveRun)
       return {}
     }
     // The candidate the pane shows: the board refuses the approval once another has taken its place.
     const shownCandidate = arg === 'accept' && snapshot?.dir === owned ? snapshot.readyToAccept : null
     if (arg === 'accept' && !shownCandidate) {
-      $.ui.toast('No candidate is shown ready to accept in this conversation\'s run: nothing was approved.')
+      $.ui.toast(TOASTS.noCandidate)
       return {}
     }
     const res = await boardCommand($, owned, ['approve', arg, ...(shownCandidate ? [shownCandidate] : [])]).catch(() => undefined)
     // A command that could not be run at all says nothing of the approval: the pane's next read shows where it stands.
     if (!res) {
-      $.ui.toast(`Swarm: /swarm-approve ${arg} could not be run, so whether it went through is not known. The pane shows where the run stands.`)
+      $.ui.toast(TOASTS.approvalUnknown(arg))
       void refresh($)
       return {}
     }
@@ -8110,7 +8108,7 @@ export const register: Register = on => {
     const said = clean(res.exitCode === 0 ? res.stdout : res.stderr).trim().split('\n').filter(Boolean).join(' · ')
     const outcome = res.exitCode === 0 ? APPROVED[arg] : APPROVAL_FAILED[arg]
     const told = said ? `${outcome.lead}${said}` : outcome.silent
-    $.ui.toast(`Swarm: ${told}`)
+    $.ui.toast(TOASTS.said(told))
     void refresh($)
     return {}
   })
@@ -8343,7 +8341,7 @@ export const register: Register = on => {
       // Neither end starts or stops between the two halves of a character.
       const tail = e.args.length - TASK_TAIL
       args = `${head(e.args, TASK_HEAD)}\n\n[Swarm: the task is ${size} characters long, and its middle is left out here. All of it is in ${path}. What you keep in this conversation is re-read at every step of the run: search that file with Grep and read the parts the task needs, all of it only when it is a specification to follow as a whole, and give a member the path and the lines to look at instead of pasting from it. The task ends:]\n\n${e.args.slice(/[\udc00-\udfff]/.test(e.args[tail] ?? '') ? tail + 1 : tail)}`
-      $.ui.toast(`Swarm: the task holds ${size} characters, so the coordinator got its start and its end and reads the rest from ${path}. Held in the conversation, every step of the run would re-read it.`)
+      $.ui.toast(TOASTS.taskSaved(size, path))
     } catch {
       // The file could not be written: the task goes on whole.
     }
@@ -8434,14 +8432,7 @@ export const register: Register = on => {
     const reply = await next(e)
     const shown = await read($, swarm)
     const state = emblemStateOf(shown)
-    const working = shown.members.filter(m => m.status === 'working').length
-    const borderColor = shown.dir === '' || shown.isClosed ? 'subtle'
-      : shown.isPaused || shown.attention.length > 0 ? 'warning'
-        : working > 0 ? 'success' : 'claude'
-    const subtitle = shown.dir === '' ? 'Multi-agent board & graph'
-      : shown.isClosed ? 'Closed run · board & graph'
-        : shown.isPaused ? 'Paused run · board & graph'
-          : 'Live multi-agent board & graph'
+    const { borderColor, caption } = runCard($, e, shown.dir === '' ? undefined : shown, 'Multi-agent board & graph')
     const emblemOffset = phase(`${e.surface}:reply:${shown.dir}`, shown.dir, state, await $.clock.now().catch(() => 0))
     return (
       <Box flexDirection="column" rowGap="sm">
@@ -8463,7 +8454,7 @@ export const register: Register = on => {
             {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
             <Box flexDirection="column" flexShrink={1} minWidth={0}>
               <Text weight="semibold" color={shown.isClosed ? undefined : 'claude'} wrap="truncate-end">Swarm Board</Text>
-              <Text size="caption" dimColor wrap="truncate-end">{subtitle}</Text>
+              {caption}
             </Box>
           </Box>
           {/* One row: the caption gives way, the button keeps its width and never wraps under it. */}
@@ -8511,12 +8502,8 @@ export const register: Register = on => {
     const shown = await read($, swarm)
     const isShown = shown.dir !== '' && openerOf(shown.dir) === e.props.id
 
-    const activeMembers = shown.members.filter(m => m.role !== 'coordinator' && m.status !== 'killed').length
-    const working = shown.members.filter(m => m.status === 'working').length
     const state = isShown ? emblemStateOf(shown) : 'idle'
-    const borderColor = !isShown || shown.isClosed ? 'subtle'
-      : shown.isPaused || shown.attention.length > 0 ? 'warning'
-        : working > 0 ? 'success' : 'claude'
+    const { borderColor, caption } = runCard($, e, isShown ? shown : undefined, 'Open Swarm Board')
     const emblemOffset = Emblem ? phase(`${e.surface}:placed:${e.props.id}`, isShown ? shown.dir : e.props.id, state, await $.clock.now().catch(() => 0)) : 0
 
     return (
@@ -8540,21 +8527,7 @@ export const register: Register = on => {
               <Text weight="semibold" color={isShown && !shown.isClosed ? 'claude' : undefined}>Swarm Board</Text>
               {isShown && <Text weight="medium">{` · ${shown.title}`}</Text>}
             </Text>
-            {isShown ? (
-              <Text size="caption" dimColor tabular wrap="truncate-end">
-                {shown.isClosed ? 'closed' : shown.isPaused ? <Text color="warning" weight="medium">paused</Text> : null}
-                {shown.isClosed ? '' : `${shown.isPaused ? ' · ' : ''}${counted(activeMembers, 'member')}`}
-                {` · ${counted(shown.total ?? shown.posts.length, 'post')}`}
-                {!shown.isClosed && !shown.isPaused && working > 0 && (
-                  <Text color="success" weight="medium">{` · ${working} working`}</Text>
-                )}
-                {!shown.isClosed && shown.attention.length > 0 && (
-                  <Text color="warning" weight="medium">{` · ${attentionCount(shown.attention.length)}`}</Text>
-                )}
-              </Text>
-            ) : (
-              <Text size="caption" dimColor wrap="truncate-end">Open Swarm Board</Text>
-            )}
+            {caption}
           </Box>
         </Box>
         {/* One row: the caption gives way, the button keeps its width and never wraps under it. */}
@@ -8603,26 +8576,17 @@ export const register: Register = on => {
       // Minimised: nothing of the pane is in view, so no live animation is started for it.
       isPaneOpen = false
       for (const part of ['hive', 'budget', 'members', 'live', 'timeline', 'route']) hideMotion(slot(part))
-      const active = shown.members.filter(member => member.status === 'working').length
-      const coordinating = shown.members.filter(member => member.status === 'coordinating').length
       const state = emblemStateOf(shown)
-      // The first that holds; one without a colour is said dimly.
-      const standings: readonly { readonly holds: boolean; readonly text: string; readonly color?: 'warning' | 'success' | 'claude' }[] = [
-        { holds: shown.dir === '', text: 'No swarm' },
-        { holds: Boolean(shown.isClosed), text: 'Closed' },
-        { holds: userWaits(shown).some(wait => wait.kind !== 'pause'), text: isDriven ? 'Needs you' : 'Waits for the user', color: 'warning' },
-        { holds: Boolean(shown.isPaused), text: 'Paused', color: 'warning' },
-        { holds: active > 0, text: `${active} working`, color: 'success' },
-        { holds: coordinating > 0, text: `${coordinating} coordinating`, color: 'claude' },
-      ]
-      const standing = standings.find(one => one.holds)
+      // Closed or none, nothing is under way: said dimly. An open run stands as the band's badge says it.
+      const settled = [shown.dir === '' && 'No swarm', shown.isClosed && 'Closed'].find(Boolean)
+      const standing = settled ? undefined : runStanding(shown, isDriven, checks || undefined)
       return (
         <Box flexDirection="row" columnGap="xs" alignItems="center">
           {HeaderArt && imageSlot($, e, { source: swarmEmblem(state, phase(slot('widget'), shown.dir, state, now)), alt: 'Swarm', width: 16, height: 16 })}
           <Text weight="semibold">Swarm Board</Text>
-          {standing && !standing.color && <Text dimColor>{standing.text}</Text>}
-          {standing?.color && <Text color={standing.color} weight="medium" tabular>{standing.text}</Text>}
-          {shown.dir !== '' && checks && <Text dimColor tabular>{checks}</Text>}
+          {settled && <Text dimColor>{settled}</Text>}
+          {standing && <Text color={standing.color} weight="medium" tabular>{capitalised(standing.text)}</Text>}
+          {shown.dir !== '' && checks && checks !== standing?.text && <Text dimColor tabular>{checks}</Text>}
           {shown.dir !== '' && !shown.isClosed && shown.attention.length > 0 && (
             <Text color="warning" weight="semibold" tabular>{attentionCount(shown.attention.length)}</Text>
           )}
@@ -8773,7 +8737,7 @@ export const register: Register = on => {
         // Asked before the tab changed, a lookup that failed says nothing on the tab shown now.
         if (navigation !== boardNavigation) return
         if (!older) {
-          $.ui.toast(`Post #${seq} could not be loaded.`)
+          $.ui.toast(TOASTS.postUnread(seq))
           return
         }
         if ((await shownSwarm($)).dir !== shown.dir) return
@@ -8889,7 +8853,7 @@ export const register: Register = on => {
                 const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
                 if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
                 const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout) : []
-                if (!posts.length) { $.ui.toast('Could not load earlier board posts.'); return }
+                if (!posts.length) { $.ui.toast(TOASTS.olderPostsUnread); return }
                 await update($, history, current => navigation === boardNavigation ? { dir: shown.dir, posts } : current)
                 await update($, expanded, current => navigation === boardNavigation ? 0 : current)
               } finally {
@@ -8970,7 +8934,7 @@ export const register: Register = on => {
               const posted = await boardCommand($, shown.dir, ['post', 'coordinator', '--no-ask'], `(from the user, in the pane)\n${text}`)
                 .catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
               if (posted.exitCode !== 0) {
-                $.ui.toast(`Swarm: ${clean(posted.stderr).trim() || 'the board\'s post command failed'}`)
+                $.ui.toast(TOASTS.postFailed(clean(posted.stderr).trim()))
                 return
               }
               const seq = /^posted #(\d+)/m.exec(posted.stdout)?.[1]
@@ -9209,7 +9173,7 @@ export const register: Register = on => {
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]
-      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'), ATTENTION_WAKE)
+      const ask = (text: string) => submitHeld($, text, () => $.ui.toast(TOASTS.requestUnsent), ATTENTION_WAKE)
       const seenKeys = new Map<string, number>()
       // The live run's report is read again on the next poll; a browsed run's only on Retry.
       const isAttentionIssue = Boolean(shown.attentionUnavailable || browsed?.boardUnavailable)

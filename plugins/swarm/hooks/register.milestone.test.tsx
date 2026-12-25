@@ -885,7 +885,7 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
 
   // with no candidate shown ready to accept, nothing is approved unseen
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
-  expect(seen.toasts.at(-1)).toContain('No candidate is shown ready to accept')
+  expect(seen.toasts.at(-1)).toContain('Swarm: no candidate is shown ready to accept')
   // /swarm-approve accept runs approve accept for the candidate the pane shows
   readyToAccept = 'c1'
   state.title = 'M2 wakes ready'
@@ -987,7 +987,7 @@ test('the pane shows the checks and their age on every surface, read again when 
     await ui.unmount()
   }
   const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
-  expect(await widget.find({ type: 'Text', text: new RegExp(`^checks running ${age}s$`) })).toBeDefined()
+  expect(await widget.find({ type: 'Text', text: new RegExp(`^Checks running ${age}s$`) })).toBeDefined()
   await widget.unmount()
 })
 

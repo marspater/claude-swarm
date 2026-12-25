@@ -82,26 +82,41 @@ export function wideBar($: EngineInterface, e: AnyRenderEvent, props: Parameters
   return bar && <Box flexDirection="row">{bar}</Box>
 }
 
-/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating, checking, waiting for the person, landed) and its attention count. */
+/** What an open run is doing, in a few words and their colour. */
+export interface RunStanding { readonly text: string; readonly color: ShortcutBadge['color'] }
+/**
+ * What an open run is doing: paused, working, coordinating, checking, waiting for the person, landed. The one order of
+ * them, for the band's badge and the minimised pane. IS_DRIVEN: this conversation drives the run, so its person is `you`.
+ * CHECKS are the running checks' own words, with their age, where the caller has them.
+ */
+export function runStanding(shown: Swarm, isDriven = true, checks = 'checks running'): RunStanding | undefined {
+  const working = shown.members.filter(m => m.status === 'working').length
+  const coordinating = shown.members.filter(m => m.status === 'coordinating').length
+  const waits = userWaits(shown)
+  const needs = isDriven ? 'needs you' : 'waits for the user'
+  // First that holds names the run: a pause outranks the members' own work.
+  const row = ([
+    [shown.isPaused, 'paused', 'warning'],
+    [working > 0, `${working} working`, 'success'],
+    // Only the person can answer these. This conversation's own turn, which reads as coordinating, must not hide them.
+    [waits.some(wait => wait.kind === 'returned' || wait.kind === 'question'), needs, 'warning'],
+    [coordinating > 0, `${coordinating} coordinating`, 'claude'],
+    // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
+    [isChecking(shown), checks, 'success'],
+    [isGating(shown), 'checks running', 'success'],
+    [waitsForAcceptance(shown), isDriven ? 'waiting for you' : needs, 'warning'],
+    [waits.some(wait => wait.kind === 'close'), `${shown.landed?.final ? 'landed' : 'finished'}, ${needs}`, 'warning'],
+    [shown.isResting === true, 'landed', 'success'],
+  ] as const).find(([holds]) => holds)
+  return row && { text: row[1], color: row[2] }
+}
+
+/** The Swarm Board shortcut's badge: where the run stands (`runStanding`) and its attention count. */
 export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
   if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
   const working = shown.members.filter(m => m.status === 'working').length
-  const coordinating = shown.members.filter(m => m.status === 'coordinating').length
   const attention = shown.attention.length
-  const waits = userWaits(shown)
-  // First that holds names the run: a pause outranks the members' own work.
-  const activity = ([
-    [shown.isPaused, 'paused'],
-    [working > 0, `${working} working`],
-    // Only the person can answer these. This conversation's own turn, which reads as coordinating, must not hide them.
-    [waits.some(wait => wait.kind === 'returned' || wait.kind === 'question'), 'needs you'],
-    [coordinating > 0, `${coordinating} coordinating`],
-    // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
-    [isChecking(shown) || isGating(shown), 'checks running'],
-    [waitsForAcceptance(shown), 'waiting for you'],
-    [waits.some(wait => wait.kind === 'close'), `${shown.landed?.final ? 'landed' : 'finished'}, needs you`],
-    [shown.isResting === true, 'landed'],
-  ] as const).find(([holds]) => holds)?.[1]
+  const activity = runStanding(shown)?.text
   const text = [activity, attention > 0 ? attentionCount(attention) : undefined].filter(Boolean).join(' · ')
   const calm = working > 0 || isChecking(shown) || isGating(shown) ? 'success' : 'claude'
   return { text, color: shown.isPaused || attention > 0 ? 'warning' : calm, isPrimary: !shown.isPaused || attention > 0 }
@@ -109,6 +124,32 @@ export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
 
 /** How many attention items an open run holds, as the band, the widget and the pane say it: `1 needs attention`, `2 need attention`. */
 export const attentionCount = (items: number): string => `${items} ${items === 1 ? 'needs' : 'need'} attention`
+
+/**
+ * What a card in the chat says of SHOWN: its border, and its caption, which says the same in words. With no run to show
+ * the caption is OTHERWISE.
+ */
+export function runCard($: EngineInterface, e: AnyRenderEvent, shown: Swarm | undefined, otherwise: string) {
+  const { Text } = $.ui.resolve(e)
+  if (!shown) return { borderColor: 'subtle', caption: <Text size="caption" dimColor wrap="truncate-end">{otherwise}</Text> } as const
+  const posts = ` · ${counted(shown.total ?? shown.posts.length, 'post')}`
+  if (shown.isClosed) return { borderColor: 'subtle', caption: <Text size="caption" dimColor tabular wrap="truncate-end">{`closed${posts}`}</Text> } as const
+  const team = shown.members.filter(m => m.role !== 'coordinator' && m.status !== 'killed').length
+  const working = shown.members.filter(m => m.status === 'working').length
+  const attention = shown.attention.length
+  const calm = working > 0 ? 'success' : 'claude'
+  return {
+    borderColor: shown.isPaused || attention > 0 ? 'warning' : calm,
+    caption: (
+      <Text size="caption" dimColor tabular wrap="truncate-end">
+        {shown.isPaused && <Text color="warning" weight="medium">paused</Text>}
+        {`${shown.isPaused ? ' · ' : ''}${counted(team, 'member')}${posts}`}
+        {!shown.isPaused && working > 0 && <Text color="success" weight="medium">{` · ${working} working`}</Text>}
+        {attention > 0 && <Text color="warning" weight="medium">{` · ${attentionCount(attention)}`}</Text>}
+      </Text>
+    ),
+  } as const
+}
 
 /** Whether the open run waits for the person's `/swarm-approve accept`: a candidate is ready and acceptance is the user's. */
 export function waitsForAcceptance(shown: Pick<Swarm, 'isClosed' | 'readyToAccept' | 'policy' | 'milestones' | 'milestoneBoundary'>): boolean {

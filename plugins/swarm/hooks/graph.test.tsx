@@ -3,6 +3,7 @@ import type { Post, Swarm } from '../types'
 import { SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphWidth, isBroadcast, labelPx, labelWidth, orderOuterMembers, visibleMembers } from './graph'
 import { hexDivider, memberHex, sectionHex, semanticIcon, statusDot, swarmEmblem } from './palette'
 import { hiveArt } from './hive'
+import { STATUS_LOOP_MS, easeOut, hashSeed, loopDelay } from './motion'
 import { statusLabel } from './text'
 
 test('the graph counts posts the pane no longer keeps', async () => {
@@ -768,6 +769,23 @@ test('graph regression: scoped .node hover, UTF-8 byte SVG_LIMIT, clamped badges
   expect(liveCenter.svg).toContain('class="node unreachable"')
   expect(liveCenter.svg).toContain('class="node killed"')
   expect(liveCenter.key).toContain('Statuses: coordinating, working, waiting, paused, not started, stopped, failed, unreachable, retired')
+
+  // Each status beats alike on its dot and its node, the node's resume point with it, and a queued one starts bright on both.
+  const NODE_LOOPS = {
+    working: 'gp-ring', coordinating: 'gp-hex', waiting: 'gp-wait', paused: 'gp-pause', 'not started': 'gp-queue', stopped: 'gp-stop', failed: 'gp-alert', unreachable: 'gp-sig',
+  } as const satisfies Record<keyof typeof STATUS_LOOP_MS, string>
+  for (const [status, loop] of Object.entries(NODE_LOOPS)) {
+    const ms = STATUS_LOOP_MS[status as keyof typeof NODE_LOOPS]
+    const member = swarm.members.find(one => one.status === status)
+    const names = [status, liveCenter.svg!.includes(`animation:${loop} ${ms}ms `), statusDot(status).includes(` ${ms}ms `)]
+    expect([...names, liveCenter.svg!.includes(`animation-delay:${loopDelay(120, ms, hashSeed(member?.name ?? '') % ms)}`)]).toEqual([status, true, true, true])
+  }
+  for (const drawn of [liveCenter.svg!, statusDot('not started')]) expect(drawn).toContain('{0%,100%{opacity:.85}50%{opacity:')
+  // Loops and hovers take the shared curves: no keyword easing is left, live, paused or replayed.
+  for (const isPaused of [false, true]) {
+    expect(drawGraph({ ...swarm, isPaused }, 1, new Set(), false, true, true, 120, false).svg).not.toContain(' ease')
+  }
+  expect(liveCenter.svg).toContain(`.edge{stroke:var(--edge);transition:stroke .18s ${easeOut}}`)
 
   // Paused run gates p-ping while keeping the 2.6s latest-post breathing loop and paused treatment on live workers
   const pausedRun = drawGraph({ ...swarm, isPaused: true }, 1, new Set(), false, true, true, 120, false)

@@ -290,6 +290,39 @@ test('what is shown is a switch whose words and size stay as they are, and nothi
   await pane.unmount()
 })
 
+test('a run that waits says so in the same words on the reply card, the minimised pane and the band', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const replyCard = async (): Promise<{ readonly border: unknown; readonly caption: string }> => {
+    const reply = await $.ui.mount({ component: 'AssistantMessage', plugin: 'swarm', surface: 'desktop', props: { text: 'Swarm deployed.', isFirstOfReply: true } })
+    const card = await reply.find({ key: 'swarm-reply-card' })
+    const caption = await reply.find({ type: 'Text', text: /members? · \d+ posts?/ })
+    await reply.unmount()
+    return { border: card?.props.borderColor, caption: caption?.text ?? '' }
+  }
+  expect(await replyCard()).toEqual({ border: 'success', caption: '1 member · 2 posts · 1 working' })
+  await run.next(() => { run.report.items = [{ kind: 'question', member: 'wiring', seq: 2, text: 'which format?' }] })
+  expect(await replyCard()).toEqual({ border: 'warning', caption: '1 member · 2 posts · 1 working · 1 needs attention' })
+
+  // Paused, with a question for the person: the pause comes first everywhere.
+  await run.next(() => {
+    run.state.paused = 'paused by user'
+    run.state.paused_by = 'user'
+    run.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead which format?', ask: true })
+  })
+  expect(await replyCard()).toEqual({ border: 'warning', caption: 'paused · 1 member · 3 posts · 1 needs attention' })
+  const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
+  expect(await widget.find({ type: 'Text', text: 'Paused' })).toBeDefined()
+  expect(await widget.find({ type: 'Text', text: 'Needs you' })).toBeUndefined()
+  await widget.unmount()
+  const band = await $.ui.mount({
+    component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop',
+    props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} },
+  })
+  expect((await band.find({ key: 'swarm-board-shortcut' }))?.props.label).toBe('Swarm Board · paused · 1 needs attention')
+  await band.unmount()
+})
+
 test('the pane says first what waits for the person, on every size of it', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
@@ -305,7 +338,7 @@ test('the pane says first what waits for the person, on every size of it', async
   await pane.press({ key: 'tab-goals' })
   // Minimised, the pane still says so; the band drops its line where only the button has room.
   const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
-  expect(await widget.find({ type: 'Text', text: 'Needs you' })).toBeDefined()
+  expect(await widget.find({ type: 'Text', text: 'Landed, needs you' })).toBeDefined()
   await widget.unmount()
   const bandLines = await Promise.all([60, 34].map(async bodyColumns => {
     const band = await $.ui.mount({
