@@ -2,12 +2,14 @@
 import hashlib
 import json
 import re
+import typing
 
 from .journal import COORDINATOR, LEAD
 from .roster import (
     ALLOWANCE, AUTO_MAX, COORDINATOR_BASE, COORDINATOR_PER_MEMBER, DEFAULTS, EFFORT_COST, EFFORT_LEVELS, MEMBER_CAP,
     RESERVE, ROOM_SHARE, SIZES, assigned, context_stop, kind_of, own_report, policy_of, team_of,
 )
+from .text import NAME
 
 SPEND_FLOOR = 200_000  # a share of less says nothing about the run
 SPEND_SHARE, PAIR_SHARE = 1 / 2, 3 / 4  # of the run's tokens with three or more members using any, of the pair's with two
@@ -99,6 +101,15 @@ def decision_args(args: "list[str]") -> "tuple[list[str], dict]":
     if "recommend" in decision and decision["recommend"] not in decision.get("options", ()):
         raise ValueError("--recommend names one of the --options, word for word")
     return rest, decision
+
+
+def held_name(words: "list[str]", members: "typing.Iterable[str]") -> str:
+    """The member that a `pause` of WORDS, its decision already taken out, holds, or "" for a pause of the run: a first
+    word that names one of MEMBERS, or an @name of nobody, which the caller refuses. Mirrored by `heldName` in
+    hooks/lease.ts, which keeps the leader to the run's own pause (tests/parity.json `held_names`)."""
+    word = words[0] if words else ""
+    name = word.lstrip("@").lower()
+    return name if name in members or (word.startswith("@") and NAME.fullmatch(name)) else ""
 
 
 def hold(entry: dict, reason: str, decision: dict) -> None:

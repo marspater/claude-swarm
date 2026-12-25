@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, startedWorker, workerPrompt } from './lease'
+import { heldName, LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, startedWorker, workerPrompt } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
@@ -675,6 +675,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     limits: { note: number }
     gate_slots: [unknown, string][]
     holds?: { name: string; entry: { paused?: string; paused_by?: string; decision?: unknown }; held: boolean; decision: Decision }[]
+    held_names?: { name: string; args: string[]; expect: string }[]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
@@ -713,10 +714,13 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
+  // which member a `pause` holds: what keeps the leader to the run's own pause
+  const team = { coordinator: { last_read_seq: 0 }, parser: { last_read_seq: 0 } }
+  for (const one of parity.held_names ?? []) expect([one.name, heldName(one.args, team)]).toEqual([one.name, one.expect])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
   for (const one of parity.available ?? []) {
@@ -3912,7 +3916,13 @@ test('a refused leader command is told which part is its own, which is not and w
   // A hold is the coordinator's, to set as to lift; the run's pause is the leader's too, whatever words its reason has.
   const members = { parser: { last_read_seq: 0 } }
   for (const [typed, isRefused] of [['pause', false], ['pause waiting for the user', false], ['pause "parser is stuck"', false],
-    ['pause parser is stuck', true], ['pause @Parser is stuck', true], ['pause PARSER "is stuck"', true], ['resume parser', true], ['resume', false]] as const)
+    ['pause parser is stuck', true], ['pause @Parser is stuck', true], ['pause PARSER "is stuck"', true], ['resume parser', true], ['resume', false],
+    // The answers a pause offers stand before the name as well as after it, and the board reads past them.
+    [`pause --options='["ship it","wait"]' parser stuck on the schema`, true], [`pause --options='["a","b"]' --recommend=b @parser is stuck`, true],
+    [`pause --options='["ship it","wait"]' waiting for the user`, false], [`pause "which API?" --options='["a","b"]'`, false],
+    // However a name is quoted, wherever a redirection stands, and whatever only the shell can tell.
+    [`pause par''ser is stuck`, true], ['pause 2>&1 parser is stuck', true], ['pause $M is stuck', true], ['pause --options=$O is stuck', true], ['pause {parser,is} stuck', true],
+    [`resume par''ser`, true], ['resume $M', true], ['resume --budget', false], ['resume 2>&1', false]] as const)
     expect([typed, runsEngineBeyond(`python3 ${script} ${run} ${typed}`, call => leaderMayRun(call, members))]).toEqual([typed, isRefused])
   expect(leaderDenial(undefined)).toBe(LEADER_DENIAL)
 })

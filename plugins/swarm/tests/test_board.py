@@ -5264,7 +5264,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots", "holds", "held_names"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5273,6 +5273,8 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone
             assert board.is_held(case["entry"]) == case["held"], case
             assert board.decision_of(case["entry"]) == case["decision"], case
+        for case in vectors["held_names"]:  # which member a `pause` holds, its --options and --recommend taken out first
+            assert board.held_name(board.decision_args(case["args"])[0], {"coordinator", "parser"}) == case["expect"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
