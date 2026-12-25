@@ -355,8 +355,14 @@ function programsOf(words: readonly string[], expand: (word: string) => readonly
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BPg%5D%7C--%28%3F%3Aparent%7Cpgroup%29%28%3F%3A%3D%7C%24%29%29&flags=gm&testString=-P%0A-P123%0A-g%0A--parent%3D5%0A-f%0A-x%0A--full
 const PKILL_SCOPED = /^(?:-[Pg]|--(?:parent|pgroup)(?:=|$))/
 
+// The options that turn pkill's match around, so that a scope names what is spared: `-v` alone or in a cluster, and
+// `--inverse`, shortened too. A value glued to its option that holds a v (`-usteve`) reads as one and is refused as well.
+// Matches "-v", "-fv", "-vP1", "--inverse" and "--inv"; rejects "-P1", "-TERM", "--ignore-case" and "my-v".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-Za-z0-9%5D%2Av%7C--in%29&flags=gm&testString=-v%0A-fv%0A-vP1%0A--inverse%0A--inv%0A-P1%0A-TERM%0A--ignore-case%0Amy-v
+const PKILL_INVERTED = /^(?:-[A-Za-z0-9]*v|--in)/
+
 /** Whether a command ends processes by name (`killall NAME`, `pkill NAME`): whoever runs them, the user's own app and a
- * teammate's build among them. One held to a parent or a process group is the caller's own. Read off the words alone:
+ * teammate's build among them. One held to a parent or a process group is the caller's own, unless its match is inverted. Read off the words alone:
  * the command's text may spell the name in pieces (`p'kill' node`, `P=pk; ${P}ill node`). */
 export function killsByName(command: string): boolean {
   if (isOverlong(command)) return true
@@ -364,7 +370,8 @@ export function killsByName(command: string): boolean {
   const kills = (words: readonly string[]): boolean => {
     const { at, names } = programsOf(words, expand)
     const options = words.slice(at + 1)
-    if (names.includes('killall') || (names.includes('pkill') && !options.some(word => PKILL_SCOPED.test(word)))) return true
+    const isScoped = options.some(word => PKILL_SCOPED.test(word)) && !options.flatMap(expand).some(word => PKILL_INVERTED.test(word))
+    if (names.includes('killall') || (names.includes('pkill') && !isScoped)) return true
     if (!names.includes('rtk')) return false
     const run = withoutRtk(['rtk', ...options])
     // A form of rtk no reader can place may run any of its words, or one of them as a line (`rtk run -c 'pkill node'`).
