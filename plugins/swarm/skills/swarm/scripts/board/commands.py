@@ -116,6 +116,7 @@ from .commits import (
 )
 from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
+from .history import record_run
 from .journal import (
     ROSTER_FILE, STAMP,
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
@@ -735,6 +736,7 @@ def close_by_policy(d):
         state.pop("paused_by", None)
         save(d, state)
         event(d, "transition", what="closed", by="engine")
+        record_run(d)
         print("closed: by the run's policy")
         return True
 
@@ -1116,6 +1118,7 @@ def main(argv):
             state.pop("paused_by", None)
             save(d, state)
             event(d, "transition", what="closed", by=by)
+            record_run(d)
             print("closed: by the user" if by == "user" else "closed: by the run's policy")
             if gaps:
                 print("note: closed with scope left at the context ceiling: %s"
@@ -4398,6 +4401,7 @@ def main(argv):
                 append_post(d, post)
                 del state["pending_post"]
                 save(d, state)
+                record_run(d)
             print("killed: %d member(s) retired, run closed" % len(retired))
             for name in retired:
                 if members[name].get("id"):
@@ -4435,6 +4439,7 @@ def main(argv):
             state.pop("paused", None)
             state.pop("paused_by", None)
             save(d, state)
+            record_run(d)
             pass_notes(candidate, stale)
 
         elif cmd == "export":

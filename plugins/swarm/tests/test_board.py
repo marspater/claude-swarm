@@ -13960,5 +13960,75 @@ class AgentCoordinator(unittest.TestCase):
         assert "@lead" not in self._summary(plain)
 
 
+class RunLedger(unittest.TestCase):
+    """The line a closed run leaves in the project's ledger.jsonl (`record_run`), and what `ledger` prints of them."""
+
+    def setUp(self):
+        self.project = os.path.realpath(engine.folder(self))
+        self.swarm = os.path.join(self.project, ".swarm")
+        self.path = os.path.join(self.swarm, "ledger.jsonl")
+
+    def _open(self, name="r", *policy):
+        return run(os.path.join(self.swarm, name), "init", "Ledger", *policy).strip()
+
+    def _lines(self):
+        with open(self.path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_a_close_leaves_one_line_with_the_run_its_date_and_the_plugin_version(self):
+        d = self._open("r", "close=coordinator")
+        enroll(d, "w paths=src id=w1", "v role=verifier id=v1")
+        for path in ("src/a.ts", "src/b.ts"):
+            run(d, "event", "refused", json.dumps({"member": "w", "tool": "Edit", "why": "@w may not write %s" % path}))
+        run(d, "account", "%064x" % 1, "coordinator", "600", "user:100,500,0,0,150000", "claude-opus-5-6")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        self.assertEqual(len(self._lines()), 1)
+        line = self._lines()[0]
+        self.assertEqual(line["run"], os.path.basename(d))
+        self.assertRegex(line["closed_at"], r"^\d{4}-\d\d-\d\dT")
+        with open(os.path.join(os.path.dirname(BOARD), "..", "..", "..", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            self.assertEqual(line["version"], json.load(f)["version"])
+        self.assertEqual(line["status"], "closed")
+        self.assertEqual(line["tokens"], 600)
+        self.assertEqual(line["roles"]["coordinator"], 600)
+        self.assertEqual(line["refused"], [{"tool": "Edit", "rule": "@… may not write …", "count": 2}])
+        self.assertEqual(line["sent_back"], {})
+
+    def test_every_way_a_run_ends_leaves_one_line_and_none_rewrites_the_last(self):
+        killed = self._open("killed")
+        run(killed, "member", "w", "id=w1")
+        run(killed, "kill")
+        with open(self.path, "rb") as f:
+            first = f.read()
+        run(killed, "kill")  # a closed run is over once
+        approved = self._open("approved", "close=user")
+        run(approved, "approve", "close")
+        landed = self._open("landed", "close=preapproved")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(board.close_by_policy(landed))
+        self.assertEqual([line["run"] for line in self._lines()], [os.path.basename(d) for d in (killed, approved, landed)])
+        self.assertEqual([line["status"] for line in self._lines()], ["killed", "closed", "closed"])
+        with open(self.path, "rb") as f:
+            self.assertTrue(f.read().startswith(first))
+
+    def test_a_close_that_cannot_write_its_line_still_closes_and_says_so(self):
+        d = self._open("r", "close=coordinator")
+        os.mkdir(self.path)
+        code, _, err = engine.board(d, "close")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(saved(d)["closed"])
+        self.assertIn("the run is closed, but ledger.jsonl holds no line for it", err)
+
+    def test_a_ledger_that_is_a_link_is_not_followed(self):
+        d = self._open("r", "close=coordinator")
+        target = os.path.join(self.project, "notes.txt")
+        write(target, "mine")
+        os.symlink(target, self.path)
+        run(d, "close")
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "mine")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -181,6 +181,8 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `notes/` | a member's own notes, named in its successor's brief | `board.py note` |
 | `outputs/` | members' command outputs past 12,000 characters, whole | hooks |
 
+Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`).
+
 Two locks matter: the board lock for the run, and `<git dir>/.verification.lock` for the checkout. Detached waiters hold a lock while they live, so a lock and not a process id says one is running.
 
 ## Rules that must hold
