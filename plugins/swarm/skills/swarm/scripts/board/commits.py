@@ -95,7 +95,7 @@ def commit_follows(d, candidate=None):
         return bool(candidate.get("lands_in"))
     import verify  # late: verify.py imports this module
     try:
-        return bool(verify.held_repositories(os.path.dirname(os.path.dirname(os.path.abspath(d)))))
+        return any(verify.repositories_in(os.path.dirname(os.path.dirname(os.path.abspath(d)))))
     except (OSError, ValueError):
         return True
 
@@ -213,16 +213,14 @@ DIFF_LISTED = 300
 
 
 def nested_repository(home: str, base: str) -> "tuple[str | None, str]":
-    """(the folder directly in HOME that BASE names as `folder:ref`, the ref), or (None, BASE) when HOME is in a repository
+    """(the repository in HOME that BASE names as `folder:ref`, the ref), or (None, BASE) when HOME is in a repository
     itself. Raises ValueError, naming the repositories there are, for a base that names none of them."""
     import verify  # late: verify.py imports this module
     if verify.toplevel(home) is not None:
         return None, base
-    with os.scandir(home) as entries:
-        found = sorted(entry.name for entry in entries
-                       if entry.is_dir(follow_symlinks=False) and os.path.exists(os.path.join(entry.path, ".git")))
+    found = verify.held_repositories(home)
     folder, sep, ref = base.partition(":")
-    if sep and folder in found and verify.checked_out(verify.Path(home, folder)):
+    if sep and folder in found:
         return folder, ref
     if not found:
         raise ValueError("the project folder is no Git repository")

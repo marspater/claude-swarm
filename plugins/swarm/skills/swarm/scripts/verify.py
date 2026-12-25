@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, NamedTuple, NoReturn
+from typing import Any, Callable, Iterator, NamedTuple, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
@@ -74,12 +74,14 @@ def not_source(found: "tuple[Path, list[bytes]]", run_data: "list[bytes] | None"
     return [run_data or own, *linked_worktrees(root, deadline=deadline)]
 
 
-def new_sources(root: "Path | str", skip: "list[list[bytes]]", index: "str | None" = None) -> "list[bytes]":
+def new_sources(root: "Path | str", skip: "list[list[bytes]]", index: "str | None" = None, *,
+                deadline: "float | None" = None) -> "list[bytes]":
     """The untracked files of ROOT's checkout that are source: outside SKIP (what `not_source` returns), and none that
-    is a check's recorded output (`set_aside`)."""
-    names = [name for name in git(root, "ls-files", "-z", "--others", "--exclude-standard", index=index).split(b"\0")
+    is a check's recorded output (`set_aside`). DEADLINE bounds the Git calls (`time_left`)."""
+    names = [name for name in git(root, "ls-files", "-z", "--others", "--exclude-standard", index=index,
+                                  timeout=time_left(deadline)).split(b"\0")
              if name and not in_worktree(name, skip)]
-    aside = set_aside(root, names)
+    aside = set_aside(root, names, deadline=deadline)
     return [name for name in names if name not in aside]
 
 
@@ -193,15 +195,24 @@ def _hash_dir(update, root_dir):
 ALL_SUBMODULES = "--ignore-submodules=none"
 
 
+def repositories_in(project: "Path | str") -> "Iterator[str]":
+    """Each repository below PROJECT, a folder that is none itself, by its path from there. One inside another is that
+    one's own matter, as `landing_guards` reads it. The walk's own listing shows a `.git`: a folder costs no call more."""
+    top = os.fspath(project)
+    for dirpath, dirnames, filenames in os.walk(top):
+        if dirpath == top:
+            dirnames[:] = [name for name in dirnames if name not in (".git", ".swarm")]
+        elif (".git" in dirnames or ".git" in filenames) and checked_out(Path(dirpath)):
+            dirnames[:] = []
+            yield Path(dirpath).relative_to(top).as_posix()
+        else:
+            dirnames[:] = [name for name in dirnames if name != ".git"]
+
+
 def held_repositories(project: "Path | str") -> "list[str]":
-    """The repositories a project folder that is none itself holds directly in it, by folder name: where its work is
-    committed, one commit a repository (`commit --in`). Read by the fingerprint, `accept`, `commit` and the board alike.
-    shortcut: direct children only, one deeper is fingerprinted file by file and takes no commit; walk further when a
-    project nests them."""
-    with os.scandir(project) as entries:
-        names = sorted(entry.name for entry in entries if entry.name != ".swarm" and entry.is_dir(follow_symlinks=False)
-                       and os.path.exists(os.path.join(entry.path, ".git")))
-    return [name for name in names if checked_out(Path(project, name))]
+    """The repositories a project folder that is none itself holds, at any depth, by path: where its work is committed,
+    one commit a repository (`commit --in`). Read by the fingerprint, `accept`, `commit` and the board alike."""
+    return sorted(repositories_in(project))
 
 
 def _walked_files(root, nested, held=()):
@@ -214,7 +225,7 @@ def _walked_files(root, nested, held=()):
         rel_dir = here.relative_to(root)
         dirnames[:] = [
             d for d in dirnames
-            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm") and (rel_dir != Path(".") or d not in held)
+            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm") and (rel_dir / d).as_posix() not in held
         ]
         files.extend(os.fsencode((here / d).relative_to(root)) for d in dirnames if (here / d).is_symlink())
         files.extend(os.fsencode((here / fn).relative_to(root)) for fn in filenames)
@@ -380,7 +391,7 @@ def _links_left(project, rel_prefix, names, link_from):
     return kept, gone
 
 
-def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from, besides=()):
+def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from, besides=(), is_held=False):
     """The source files Git lists in the repository FOUND, with every tracked name's "mode object stage", the
     submodules' recorded commits, and the --symlink names that are no longer Swarm's link.
     An untracked file in BESIDES, or recorded as a check's output (`set_aside`), is none of them."""
@@ -396,7 +407,7 @@ def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from,
         file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
         if file and file not in ignored_links and file not in besides
     ]
-    if not nested:  # a nested repository's files are all the user's
+    if is_held or not nested:  # any other nested repository's files are all the user's
         aside = set_aside(root, untracked)
         untracked = [file for file in untracked if file not in aside]
     files = [file for file in [*tracked, *untracked] if file and not in_worktree(file, skip)]
@@ -474,7 +485,7 @@ def _into(digest, entry):
 
 
 def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=(),
-                  link_from=None, besides=(), heads=None):
+                  link_from=None, besides=(), heads=None, is_held=False):
     """Fingerprint the sources. The project's own .swarm folder holds run data and is left out; a folder of that
     name anywhere else, a nested repository's included, is the user's and counts as source.
     With POINTERS, as for an isolated candidate, a clean checked-out submodule stands for its commit, as an empty one
@@ -486,7 +497,8 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left.
     BESIDES names untracked files to fingerprint the sources without, as `git ls-files` names them.
     A folder that is no repository and holds some (`held_repositories`) fingerprints each as Git lists it, its entries
-    named from the project; HEADS gives the commit one of them is read as of, by folder, as HEAD does for a checkout."""
+    named from the project; HEADS gives the commit one of them is read as of, by folder, as HEAD does for a checkout.
+    IS_HELD says PROJECT is such a one: a check's output there is set aside, as its commit leaves it out."""
     resolved_project = project.resolve()
     seen_roots = seen_roots or set()
     if resolved_project in seen_roots:
@@ -498,11 +510,14 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         root, head = resolved_project, b"non-git"
         held = {os.fsencode(name) for name in held_repositories(root)} if not nested else set()
         files, tracked, gitlinks, gone = _walked_files(root, nested, [os.fsdecode(name) for name in held]), {}, {}, []
+        if not nested:
+            aside = set_aside(root, [name for name in files if name not in held]).union(besides)
+            files = [name for name in files if name not in aside]
     else:
         root = found[0]
         rel_prefix = resolved_project.relative_to(root.resolve())
         files, tracked, gitlinks, gone = _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from,
-                                                         besides)
+                                                         besides, is_held)
         # HEAD, when given, stands for the checkout's own: the files as they are, fingerprinted as of another commit.
         head = head or git(root, "rev-parse", "HEAD", optional=True) or b"unborn"
     digest = hashlib.sha256(head + b"\0")
@@ -516,7 +531,8 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
             # never the entries, which is what a landed candidate is compared by.
             inner = None if entries is None else {}
             digest.update(len(name).to_bytes(8, "big") + name + b"repo\0" + bytes.fromhex(source_digest(
-                path, nested=True, seen_roots=seen_roots, pointers=pointers, entries=inner, head=(heads or {}).get(os.fsdecode(name)))))
+                path, nested=True, seen_roots=seen_roots, pointers=pointers, entries=inner, head=(heads or {}).get(os.fsdecode(name)),
+                besides={one[len(name) + 1:] for one in besides if one.startswith(name + b"/")}, is_held=True)))
             if entries is not None and inner is not None:
                 entries.update({"%s/%s" % (os.fsdecode(name), key): value for key, value in inner.items()})
             continue
@@ -1274,12 +1290,12 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
     return issues
 
 
-def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None):
+def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None, prefix=""):
     """What is wrong with the shape of the candidate's change against BASE, one line for each defect: a file rewritten
     whole, a trailing newline lost, formatting mixed with real changes, a removed public symbol something still
     imports. COMMIT is the candidate's, or None when the candidate is the checkout's own files. REPORTS are the READY
     posts and the coordinator's allowances, which declare a case as meant (see `declared`). SKIP is what `not_source`
-    returns."""
+    returns. PREFIX leads each path of ROOT as a member names it, for a repository the project folder holds (`app/`)."""
     revisions = [base, commit] if commit else [base]
     excluded = [":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip]
 
@@ -1311,8 +1327,9 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
     blank = {name for name, (added, deleted) in changed.items() if added + deleted and not sum(unspaced.get(name, (0, 0)))}
     allowed, issues, paths = declared(*reports), [], set(changed) | new
     if paths_out is not None:
-        paths_out.update(paths)
-    rewritten, unended, respaced = (allowed[kind] & paths for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
+        paths_out.update(prefix + path for path in paths)
+    rewritten, unended, respaced = ({path for path in paths if prefix + path in allowed[kind]}
+                                    for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
     for name, (_, deleted) in sorted(changed.items()):
         if name in new:
             continue
@@ -1325,19 +1342,21 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
             issues.append("%s lost %d of its %d lines (%d%%): that is a rewrite. Restore the file and make only the intended "
                           "change with targeted edits, or declare it with `--declare=rewrite:%s` on the BOARD ready command (the board tool's `declares`) if the task is "
                           "to rewrite it"
-                          % (name, deleted, lines, round(100 * deleted / lines), name))
+                          % (prefix + name, deleted, lines, round(100 * deleted / lines), prefix + name))
         if (old.endswith(b"\n") and now and b"\0" not in now and not now.endswith(b"\n")
                 and name not in unended):
             issues.append("%s lost the newline at its end: put it back, or declare it with `--declare=newline:%s` on the BOARD ready command (the board "
-                          "tool's `declares`) if the file is meant to end without one" % (name, name))
+                          "tool's `declares`) if the file is meant to end without one" % (prefix + name, prefix + name))
     reformatted = sorted(name for name in blank if not INDENT_SENSITIVE.search(name) and not GENERATED.search(name)
                          and name not in respaced)
     real = sorted({name for name in changed if name not in blank or INDENT_SENSITIVE.search(name)} | new)
     if reformatted and real:
         issues.append("%s changed in whitespace only, beside real changes (%s): revert the formatting there, or declare "
                       "each with `--declare=reformat:<path>` on the BOARD ready command (the board tool's `declares`) if it is meant"
-                      % (", ".join(reformatted), ", ".join(real[:5]) + (" and more" if len(real) > 5 else "")))
-    return issues + caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)
+                      % (", ".join(prefix + name for name in reformatted),
+                         ", ".join(prefix + name for name in real[:5]) + (" and more" if len(real) > 5 else "")))
+    where = "in %s: " % prefix.rstrip("/") if prefix else ""
+    return issues + [where + issue for issue in caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)]
 
 
 def allowances(given):
@@ -1354,9 +1373,11 @@ def allowances(given):
     return list(dict.fromkeys(lines))
 
 
-def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
+def check_hygiene(run, homes, base, commit, recorded, allowed=()):
     """Raise when the candidate's change has a hygiene defect that neither its workers declared in their READY reports
-    nor the coordinator allowed (ALLOWED, what `allowances` returns)."""
+    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, what the fingerprint leaves out,
+    what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
+    root = homes[0][0]
     state, posts = read_board(run)
     reports = {seq for seq, _ in recorded.values()}
     if commit:
@@ -1368,7 +1389,8 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
     sources = [*(post for post in posts if post["seq"] in reports), {"declares": list(allowed)}]
     removed, paths = {}, set()
-    issues = hygiene_issues(root, base, commit, sources, skip, removed, paths)
+    issues = [issue for home, skip, prefix in homes
+              for issue in hygiene_issues(home, base, commit, sources, skip, removed, paths, prefix)]
     # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
     for line in allowed:
         kind, _, target = line.partition(": ")
@@ -1467,6 +1489,15 @@ def is_active_verifier(run, verifier):
     act. A pass already given goes by `pass_holds`, which keeps it once its verifier was active when it gave it."""
     member = load_state(run)["members"].get(verifier.lstrip("@").lower(), {})
     return member.get("role") == "verifier" and not member.get("killed")
+
+
+def pass_record(state, verifier):
+    """What a candidate records of the pass VERIFIER gives it on roster STATE: itself, that it was active then, which keeps
+    the pass once it leaves (`pass_holds`), and every verifier at work then, whose goals the one pass settles: one with no
+    agent yet has looked at nothing."""
+    return {"verified_by": verifier, "verifier_active": True, "verifiers": sorted(
+        name for name, member in state["members"].items()
+        if member.get("role") == "verifier" and member.get("id") and not member.get("killed"))}
 
 
 def pass_holds(candidate):
@@ -1577,6 +1608,20 @@ def active_verifier(run, verifier):
                          "verifier's test or verdict passes a candidate" % verifier.lstrip("@"))
 
 
+def refuse_isolated(project: Path) -> None:
+    """Refuse an isolated candidate, and with it a gate, a baseline diff, a --base and a --symlink, in a project folder
+    that is no repository: it is built from commits in one."""
+    if repository(project) is not None:
+        return
+    held = held_repositories(project)
+    raise ValueError("an isolated candidate is built from commits in one Git repository, and the project folder is none%s. "
+                     "Prepare a shared one instead (prepare shared, without --gate, --baseline-diff, --base, --members or "
+                     "--symlink), with the writers in the project folder itself%s" % (
+                         " and holds several (%s)" % ", ".join(map(shown, held[:5])) if len(held) > 1 else
+                         " and holds %s" % shown(held[0]) if held else "",
+                         ", or start a run of its own in the one repository the work is in" if held else ""))
+
+
 def isolated_base(project, onto, recorded):
     """The commit an isolated candidate is built on, the checkout's branch and its top folder, with a note on stderr
     for each member that did not branch from that commit."""
@@ -1676,7 +1721,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     work = integration / project.relative_to(root)
     if not work.is_dir():
         raise ValueError("the requested project directory is missing in the candidate")
-    check_hygiene(run, integration, base, commit, recorded, [run_data], allowed)
+    check_hygiene(run, [(integration, [run_data], "")], base, commit, recorded, allowed)
     return commit, work
 
 
@@ -1709,13 +1754,17 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
 
 
 def shared_hygiene(run, project, recorded, allowed):
-    """Check a shared candidate's files against the checkout's HEAD, when there is one."""
-    # A shared candidate is the checkout's own files, compared with its HEAD. Outside a repository, or in one
+    """Check a shared candidate's files against the checkout's HEAD, when there is one: in a project folder that is no
+    repository, those of each repository it holds against that one's."""
+    # A shared candidate is the checkout's own files, compared with its HEAD. Outside every repository, or in one
     # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    if found is not None and git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True):
-        check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
+    homes = [(found[0], not_source(found), "")] if found is not None else [
+        (project / folder, held_skip(project / folder), folder + "/") for folder in held_repositories(project)]
+    homes = [home for home in homes if git(home[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)]
+    if homes:
+        check_hygiene(run, homes, "HEAD", None, recorded, allowed)
 
 
 def read_previous(run):
@@ -1978,6 +2027,8 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
             check_no_checks(run, recorded)
     # After the team's readiness: the board reads a refusal for an unready team as "nothing to prepare yet".
     refuse_probe_output(run, project, mode)
+    if mode == "isolated":
+        refuse_isolated(project)
     work = project
     integration = None
     base = commit = branch = None
@@ -2548,7 +2599,7 @@ def base_checkout(project, candidate):
         return candidate["base"], (lambda checkout: checkout / Path(candidate["path"]).relative_to(worktree))
     found = repository(project)
     if found is None:
-        raise ValueError("Git names no repository for the project")
+        raise ValueError("the project folder is no Git repository, so it has no one commit to run the check on")
     base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True) or b"").decode().strip()
     if not base:
         raise ValueError("the project has no starting commit to measure a candidate's failures against")
@@ -2747,6 +2798,10 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
 
 
 COMMIT_PEEL = "^{commit}"  # a ref read as the commit it names
+# Why no check is measured before the work in a project folder that is no repository, whatever it holds.
+START_NO_REPOSITORY = ("the project folder is no Git repository, so no commit says what it held before the work. Run it in "
+                       "the folder yourself before the team starts: what fails then is no worker's, and nothing later can "
+                       "tell the two apart")
 START_FILE = "start-checks.json"  # how each quick check ended on the commit the run started from
 QUICK_TIMEOUT = 120  # a quick check is one the coordinator's own call can wait for
 # The plan's full checks get this long between them on the starting commit: a missing tool, module or generated file
@@ -2762,7 +2817,8 @@ def start_commit(project, onto=None):
     plan's `--base`: the folder is that commit's files only when its HEAD is that commit."""
     found = git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
     if not found:
-        return "", "the project has no starting commit (no repository, or no commit yet)"
+        return "", ("the project has no starting commit (its repository holds no commit yet)"
+                    if git(project, "rev-parse", "--git-dir", optional=True) else START_NO_REPOSITORY)
     head = found.decode().strip()
     if not onto:
         return head, ""
@@ -3181,11 +3237,13 @@ def set_aside(root: "Path | str", names: "list[bytes]", *, deadline: "float | No
     (`record_output`), untouched since: no source, so no candidate holds them and no commit takes them. Anything else
     is source: a file changed since, one that cannot be read, or every one while the record cannot be read. Read
     without the verification lock, too: the record is replaced whole."""
-    git_dir = git(root, "rev-parse", "--absolute-git-dir", optional=True, timeout=time_left(deadline)) if names else None
-    if not git_dir:
+    if not names:
         return set()
+    git_dir = git(root, "rev-parse", "--absolute-git-dir", optional=True, timeout=time_left(deadline))
+    # A folder that is no repository keeps its record where its verification lock is (`lock_directory`).
+    home = Path(os.fsdecode(git_dir.rstrip(b"\n"))) if git_dir else Path(root, ".swarm")
     try:
-        output = json.loads((Path(os.fsdecode(git_dir.rstrip(b"\n"))) / LEFTOVERS_FILE).read_text(encoding="utf-8"))["output"]
+        output = json.loads((home / LEFTOVERS_FILE).read_text(encoding="utf-8"))["output"]
     except (OSError, ValueError, KeyError, TypeError):
         return set()
     aside = set()
@@ -3202,19 +3260,33 @@ def set_aside(root: "Path | str", names: "list[bytes]", *, deadline: "float | No
 
 
 def record_output(run: Path, project: Path, candidate: "dict[str, Any]", output: "dict[str, Any]") -> "list[str]":
-    """Add OUTPUT, the files CANDIDATE's checks wrote, to the checkout's record under the verification lock the caller
-    holds, and drop what no longer stands. The names of all that stands of this candidate's, an earlier run of its
-    checks included."""
+    """Add OUTPUT, the files CANDIDATE's checks wrote, to the record of the checkout each lies in, and drop what no
+    longer stands. The names of all that stands of this candidate's, an earlier run of its checks included. The caller
+    holds PROJECT's verification lock. A repository PROJECT holds, when it is none itself, has a record and a lock of
+    its own: what lists that repository's files, its commit too, then leaves the output out."""
     found = repository(project)
-    if found is None:
-        raise ValueError(NO_REPOSITORY)
+    if found is not None:
+        return record_in(run, project, found[0], candidate, output)
+    held, rest, standing = held_repositories(project), dict(output), []
+    for folder in held:
+        inside = {name: rest.pop(name) for name in output if name.startswith(folder + "/")}
+        home = project / folder
+        if inside or leftovers_path(home, run).exists():
+            with verification_lock(lock_directory(home, run)):
+                standing += ["%s/%s" % (folder, name) for name in record_in(
+                    run, home, home, candidate, {name[len(folder) + 1:]: entry for name, entry in inside.items()})]
+    return sorted([*standing, *record_in(run, project, project, candidate, rest)])
+
+
+def record_in(run: Path, project: Path, root: Path, candidate: "dict[str, Any]", output: "dict[str, Any]") -> "list[str]":
+    """`record_output` for the files of one checkout, PROJECT's, named from ROOT, under its verification lock."""
     store = read_leftovers(project, run)
     by = {"run": str(run), "candidate": candidate["candidate"]}
     store["output"].update({name: {**entry, **by} for name, entry in output.items()})
     if not store["output"]:
         return []
     write_leftovers(project, run, store)
-    standing = {os.fsdecode(name) for name in set_aside(found[0], [os.fsencode(name) for name in store["output"]])}
+    standing = {os.fsdecode(name) for name in set_aside(root, [os.fsencode(name) for name in store["output"]])}
     if set(output) - standing:
         raise ValueError("%s changed while it was recorded as check output" % shown(min(set(output) - standing)))
     if len(standing) < len(store["output"]):
@@ -3660,11 +3732,24 @@ def positive_timeout(raw, name):
     return timeout
 
 
-def untracked_sources(project):
-    found = repository(project)
-    if found is None:
-        return set()
-    return set(new_sources(found[0], not_source(found)))
+def untracked_sources(project: Path, *, deadline: "float | None" = None) -> "set[bytes]":
+    """The untracked files that are source: of PROJECT's repository, named from its root; or, when PROJECT is none, of
+    each one it holds, and every file outside them, named from PROJECT. DEADLINE bounds the Git calls (`time_left`)."""
+    found = repository(project, deadline=deadline)
+    if found is not None:
+        return set(new_sources(found[0], not_source(found, deadline=deadline), deadline=deadline))
+    held = held_repositories(project)
+    names = outside_files(project, held)
+    for folder in held:
+        home = project / folder
+        names |= {os.fsencode(folder) + b"/" + name for name in new_sources(home, held_skip(home, deadline=deadline), deadline=deadline)}
+    return names
+
+
+def held_skip(home: Path, *, deadline: "float | None" = None) -> "list[list[bytes]]":
+    """What the fingerprint leaves out of HOME, a repository the project folder holds: linked worktrees. Its own .swarm
+    folder is the user's, as the fingerprint reads it."""
+    return linked_worktrees(home, deadline=deadline)
 
 
 def check_timeouts(timeout_arg=None):
@@ -3845,6 +3930,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                              "prepare and test a new candidate")
         candidate.pop("verified_by", None)
         candidate.pop("verifier_active", None)  # the last pass's: a record naming no verifier holds no flag either
+        candidate.pop("verifiers", None)
         candidate.pop("waived", None)  # the last attempt's: this one says anew what it waives
         candidate["attempt"] = attempt
         save_candidate(run, candidate)
@@ -3912,8 +3998,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                                                link_from=candidate.get("project")) != exact:
             raise ValueError("the checks changed files in the candidate's checkout (a submodule they filled in or emptied?), "
                              "so what they read is not what the commit holds; prepare and test a new candidate")
-        candidate["verified_by"] = verifier
-        candidate["verifier_active"] = True  # its pass holds once its verifier leaves
+        candidate.update(pass_record(load_state(run), verifier))
         if waived:
             candidate["waived"] = waived
         save_candidate(run, candidate)
@@ -4198,14 +4283,13 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
     if writers:
         raise ValueError("%s may have written there while the checks ran, so a new file is not known to be the checks' own"
                          % ", ".join("@" + shown(name) for name in writers))
-    found = repository(Path(candidate["path"]))
-    if found is None:
-        raise ValueError(NO_REPOSITORY)
-    refuse_other_writers(run, found[0], created, start)
+    path = Path(candidate["path"])
+    root = (repository(path) or (path.resolve(),))[0]
+    refuse_other_writers(run, root, created, start)
     at_rest = files_at_rest(run, rested, start)
     budget, output = LeftBudget(), {}
     for name in sorted(created):
-        path = found[0] / os.fsdecode(name)
+        path = root / os.fsdecode(name)
         entry = output_entry(path, budget)
         if entry["digest"] in (None, UNREADABLE):
             raise ValueError("%s cannot be read as check output: no plain file, or more than is read" % shown(name))
@@ -4292,7 +4376,7 @@ def detached_checks(run, project, identifier, token):
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
         written = []
-        if changed is None and candidate["mode"] == "shared" and repository(project) is not None:
+        if changed is None and candidate["mode"] == "shared":
             try:
                 written = record_output(run, project, candidate, output)
             except (OSError, ValueError) as error:
@@ -4756,16 +4840,52 @@ def changed_repositories(run, project):
                                  shown(folder), ", ".join(map(shown, hidden[:5])), shlex.quote(str(project / folder)),
                                  " ".join(map(shlex.quote, hidden[:5]))))
     return [folder for folder in held
-            if git(project / folder, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", ALL_SUBMODULES)]
+            if git(project / folder, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", ALL_SUBMODULES)
+            or new_sources(project / folder, held_skip(project / folder))]
 
 
-def unheld_claims(run, project):
-    """The paths the roster's writers claim (`paths=`) that lie in no repository PROJECT holds: no commit takes them.
-    Read off the roster, so it names what a member may have written there, not what one did."""
+OUTSIDE_FILE = "outside-files.json"  # the files no repository of the project folder held as the run began
+
+
+def outside_files(project: Path, held: "list[str]") -> "set[bytes]":
+    """The files of PROJECT, a folder that is no repository, outside the ones it holds (HELD), by path from it: no
+    commit takes them. Without a check's own output (`set_aside`)."""
+    names = [name for name in _walked_files(project, False, held) if os.fsdecode(name) not in held]
+    return set(names) - set_aside(project, names)
+
+
+def outside_stats(project: Path, held: "list[str]") -> "dict[str, list[int]]":
+    """{path: [mode, size, mtime]} of `outside_files`. A file gone since it was listed is none."""
+    stats = {}
+    for name in outside_files(project, held):
+        with suppress(FileNotFoundError):
+            found = os.lstat(os.path.join(os.fsencode(project), name))
+            stats[os.fsdecode(name)] = [found.st_mode, found.st_size, found.st_mtime_ns]
+    return stats
+
+
+def note_outside(run: Path, project: Path, held: "list[str]") -> None:
+    """Record at the start of RUN what lies outside the repositories PROJECT holds, for `unheld_work`."""
+    atomic_write(run / OUTSIDE_FILE, json.dumps(outside_stats(project, held)))
+
+
+def unheld_work(run: Path, project: Path) -> "list[str]":
+    """What lies in no repository PROJECT holds, so in no commit: the paths the roster's writers claim there, and each
+    other file made, changed or removed since `init` listed them (`note_outside`; a run begun before that record has
+    the claims alone)."""
     held = held_repositories(project)
-    claimed = [path.strip().strip("/") for member in load_state(run)["members"].values() if isinstance(member, dict)
-               for path in str(member.get("paths") or "").split(",")]
-    return sorted({path for path in claimed if path and path.split("/")[0] not in held})
+    claimed = {path.strip().strip("/") for member in load_state(run)["members"].values() if isinstance(member, dict)
+               for path in str(member.get("paths") or "").split(",")}
+    named = {path for path in claimed if path and not any(path_covers(folder, path) or path_covers(path, folder) for folder in held)}
+    try:
+        before = json.loads((run / OUTSIDE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        before = None
+    if isinstance(before, dict):
+        now = outside_stats(project, held)
+        named |= {path for path in before.keys() | now.keys() if before.get(path) != now.get(path)
+                  and not any(path_covers(claim, path) for claim in named)}
+    return sorted(named)
 
 
 def held_landing(run, project, identifier, candidate):
@@ -4777,8 +4897,8 @@ def held_landing(run, project, identifier, candidate):
 
 
 def outside_note(run, project, lead):
-    """LEAD and the claimed paths no repository PROJECT holds takes a commit for, or nothing."""
-    outside = unheld_claims(run, project)
+    """LEAD and the paths no repository PROJECT holds takes a commit for (`unheld_work`), or nothing."""
+    outside = unheld_work(run, project)
     return "%s: tell the user of %s" % (lead, ", ".join(map(shown, outside[:10])) + (" and more" if len(outside) > 10 else "")) if outside else ""
 
 
@@ -5067,7 +5187,7 @@ def commit_home(project, candidate, within):
     home = repository(project / within)
     if home is None or not checked_out(project / within):
         raise ValueError("%s is no longer a Git repository of its own" % shown(within))
-    return home, not_source(home)[1:]  # its own .swarm folder is the user's, as the fingerprint reads it
+    return home, held_skip(project / within)
 
 
 def commit(run, project, identifier, message, within=None):
@@ -5331,7 +5451,7 @@ def _accept_locked(run, project, identifier):
             home = repository(project / folder)
             if home is None:
                 raise ValueError("%s is no longer a Git repository of its own" % shown(folder))
-            landing_guards(home, not_source(home)[1:])
+            landing_guards(home, held_skip(project / folder))
         candidate["lands_in"] = changed
         guidance = held_landing(run, project, identifier, candidate)
     elif held_repositories(project):
@@ -5485,6 +5605,8 @@ def main():
             allowed = allowances(args.allow)
             if args.symlink and args.mode != "isolated":
                 raise ValueError("--symlink is for an isolated candidate; a shared one already has the folder")
+            if args.mode == "isolated" and (args.when_ready or args.symlink):
+                refuse_isolated(project)  # before the plan is recorded: every READY after it would only find this out
             symlinks = validate_symlinks(project, args.symlink)
             gates, seen_gates = [], set()
             if args.gate:
