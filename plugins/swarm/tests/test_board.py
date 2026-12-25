@@ -12926,9 +12926,9 @@ class WhatWasNotCovered(unittest.TestCase):
         assert finished is None, (finished, waits)
         assert "@probe's report #%s" % found in waits, (finished, waits)
 
-    def _passed(self, files, change, ok: bool = True, **fields: typing.Any):
-        """A run whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
-        project, d = self._run(files)
+    def _passed(self, files, change, ok: bool = True, policy: str = "require_guarded=off", **fields: typing.Any):
+        """A run under POLICY whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
+        project, d = self._run(files, policy)
         enroll(d, "w", "v role=verifier")
         for name, text in change.items():
             write(os.path.join(project, name), text)
@@ -12986,7 +12986,7 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "partial coverage" not in exported(d)
         for wrong in ("tests", [1], [""], ["x" * 201], ["x"] * 21):
             for field in ("unread", "unguarded"):
-                assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, ok=False, **{field: wrong})[3], (field, wrong)
+                assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, False, "require_guarded=off", **{field: wrong})[3], (field, wrong)
 
     def test_a_fix_whose_test_was_not_confirmed_to_guard_it_is_told_to_the_acceptor(self):
         """Seen live: three of five fixes landed with a test that never reached them, one calling the new helper itself."""
@@ -13000,6 +13000,33 @@ class WhatWasNotCovered(unittest.TestCase):
         accepted = verified(d, project, "accept", cand)
         assert "partial coverage: no test was confirmed to guard " + listed in accepted, accepted
         assert "- Candidate %s passed with fixes @v did not confirm a test guards: %s." % (cand, listed) in exported(d), exported(d)
+
+    def test_require_guarded_refuses_a_pass_whose_tests_were_not_confirmed(self):
+        # No test file changes, so the coverage check asks for nothing: only the policy refuses the field left out.
+        files, change = {"a.py": "1\n"}, {"a.py": "2\n"}
+        for unguarded, said in ((None, "gives no unguarded"), (["the retry", "the sheet"], "leaves 2 unguarded")):
+            project, d, cand, err = self._passed(files, change, ok=False, policy="require_guarded=on", unguarded=unguarded)
+            assert "require_guarded=on" in err, err
+            assert said in err, err
+            assert not any(post.get("outcome") for post in board_posts(d)), err
+            assert saved(d)["members"]["v"]["tested"] == cand, "a refusal changes nothing"
+            stats = json.loads(run(os.path.join(project, ".swarm"), "stats", "--json"))["runs"][0]
+            assert stats["transitions"].get("pass-refused") == 1, stats
+            verdict(d, "v", "pass", candidate=cand, unguarded=[])
+            assert last_post(d, outcome="pass")["unguarded"] == []
+
+    def test_require_guarded_judges_no_other_verdict(self):
+        files, change = {"a.py": "1\n"}, {"a.py": "2\n"}
+        for outcome, more in (("fail", {"rejects": ["w"], "findings": [{"evidence": "broken", "cause": "unit"}]}), ("blocked", {})):
+            _, d, cand, _ = self._passed(files, change, ok=False, policy="require_guarded=on")
+            verdict(d, "v", outcome, candidate=cand, note="as it is", **more)
+            assert last_post(d, outcome=outcome)["candidate"] == cand
+        # A partial pass is of some pieces, never the run's; and `limit` turns the rule on in a run that has it off.
+        _, d, cand, _ = self._passed(files, change)
+        run(d, "limit", "require_guarded=on")
+        put_table(d, {**table(d), "partial": True, "members": ["w"]})
+        verdict(d, "v", "pass", candidate=cand)
+        assert last_post(d, outcome="pass", partial=True)
 
     def test_which_changed_files_are_tests(self):
         from board.candidate import TEST_FILE

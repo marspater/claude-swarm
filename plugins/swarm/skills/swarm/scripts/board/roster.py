@@ -166,6 +166,8 @@ POLICY = {
     # registered in its place, started only once the next candidate is actionable. Off until a measured run says it
     # saves (0.8.0 Phase 4): on, it retires a verifier the rework rounds used to keep, and every run's loop changes.
     "fresh_verifier": (("on", "off"), "off"),
+    # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
+    "require_guarded": (("on", "off"), "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),

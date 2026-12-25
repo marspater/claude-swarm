@@ -101,6 +101,7 @@ export const DEFAULT_POLICY: Policy = {
   milestone_compact: 'off',
   compact_at: '',
   fresh_verifier: 'off',
+  require_guarded: 'off',
   coordinator: 'session',
 }
 
@@ -141,6 +142,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     milestone_compact: onOff(raw?.milestone_compact, DEFAULT_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
+    require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')

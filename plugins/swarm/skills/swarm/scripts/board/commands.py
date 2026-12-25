@@ -3042,6 +3042,12 @@ def main(argv):
                 sys.exit("candidate %s changes test files (%s), so its pass also gives %s. Nothing was posted" % (
                     passed["candidate"], ", ".join(tests[:3]) + (" and %d more" % (len(tests) - 3) if len(tests) > 3 else ""),
                     "; and ".join("%s, %s" % (field, COVERAGE[field][0]) for field in unsaid)))
+            if passed and not passed.get("partial") and given["unguarded"] != [] and policy_of(state)["require_guarded"] == "on":
+                event(d, "transition", what="pass-refused", candidate=passed["candidate"], verifier=sender)  # `stats` counts it
+                sys.exit("this run takes a pass only with every new test confirmed (require_guarded=on), and this one %s. Confirm "
+                         "that each fix's new test reaches the changed code and pass with unguarded [], or give a fail or "
+                         "blocked verdict. Nothing was posted" % (
+                             "gives no unguarded" if given["unguarded"] is None else "leaves %d unguarded" % len(given["unguarded"])))
             if given:
                 text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]

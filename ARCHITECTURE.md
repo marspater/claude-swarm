@@ -153,6 +153,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `context_cap` | unset | a context limit for non-verifiers, on the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
+| `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
 | `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |
 
 `accept`, `close` and `coordinator` cannot change after `init`. A limit (`budget=`, `max_workers=`) is no policy: `init` refuses one, and `limit` sets it. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
