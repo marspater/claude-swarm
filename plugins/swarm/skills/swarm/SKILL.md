@@ -204,7 +204,7 @@ Wakes reach you for what only you can decide: a disputed finding, a failure no w
 
    **A new request from the user mid-run goes to a member, not to you.** Answer a question from what the board already shows, or from one quick read-only lookup. Anything more is work: post it to the member that owns the area, or register a member for it within the limits, and say so to the user in one line. Work you do yourself is read again at every later wake, and while you do it nobody is steering the run.
 
-   **Consult the architect** when you face a decision you cannot settle from the board: two members disagree about a contract, a finding implies a redesign, the split itself looks wrong, or the user asks about the system's structure. Register `BOARD member <name> profile=architect writes=0 consult=1 owns='consultation: <the question>'` (`consult=1` keeps it out of verification, so asking never blocks or voids a candidate), post a brief that states the question, the options you see, the board posts that hold the evidence, and what you will decide with the answer, then spawn it. One consultant per question, removed when it has answered (`killed=1`).
+   **Consult the architect** when you face a decision you cannot settle from the board: two members disagree about a contract, a finding implies a redesign, the split itself looks wrong, or the user asks about the system's structure. Register `BOARD member <name> profile=architect writes=0 consult=1 owns='consultation: <the question>'` (`consult=1` keeps it out of verification, so asking never blocks or voids a candidate), post a brief that states the question, the options you see, the board posts that hold the evidence, and what you will decide with the answer, then spawn it. One consultant per question; it stays at rest once it has answered, to be asked about it again.
 
 2. The hooks deliver mentions and retry a failed send: leave delivery to them.
    - A Swarm relay notice names each waiting specialist with its address and sequence. Relay it through your own `SendMessage` tool with the exact message the notice gives, `Swarm board: call the board tool with action read for mentions through #N.`; Swarm claims the wake and records accepted delivery. If the member already read that sequence, go on with the run.
@@ -214,4 +214,4 @@ Wakes reach you for what only you can decide: a disputed finding, a failure no w
 
 ## Change the team
 
-For adding, removing or replacing a member, including changing its model or recovering an unreachable member, follow `team-management.md`'s **Changing the team**. A retired member's tool calls are refused, but a build it started keeps running.
+For adding, removing or replacing a member, including changing its model or recovering an unreachable member, follow `team-management.md`'s **Changing the team**. A member whose work landed is not removed: it is on call (**On call** there). A retired member's tool calls are refused, but a build it started keeps running.

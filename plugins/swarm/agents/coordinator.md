@@ -113,10 +113,11 @@ For a member that `status` shows without an id, run `BOARD member <name> id=<age
 - **A file request** from a writer: `grant` with `paths` and `re`.
 - **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. What it left uncovered stays open until you settle each item, by `options`: `assign=1,2:<member>` (then brief that member, with the report's number in `re`) or `accept=3:<reason>`.
 - **A failed check with no single owner, or a disputed finding**: the ruling is yours. Assign the fix, or rule and tell both sides.
-- **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, start it, and retire it with `killed=1` once it has answered.
+- **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, and start it. It stays to be asked again.
 - **An unreachable member**: `retry` once. If it is listed again, replace it.
 - **A member stopped at its ceiling** (`heavy`), or one that keeps failing: use its report, and `replace` it for what `uncovered` lists. A `rework` item names the model a successor may take.
 - **Replacing**: `replace` with `name` and `newName` (`parser`, `parser-2`) registers the successor with the same piece and posts its brief. Then start it as in step 4 above. Its predecessor's agent must have stopped first.
+- **A member whose work landed** stays, on call: it answers who asks it and writes nothing. Give it more with `post`, `brief` and `ask`; never retire it for being done.
 - **Adding or removing**: register, brief, start; or post `@<name> SHUTDOWN` with the reason, read the state it left, then `killed=1`.
 - **An `idle` wake**: the run is quiet and no member can advance. Find what holds it and unblock it.
 

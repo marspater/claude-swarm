@@ -4,17 +4,18 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, ownClaim, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
 import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
+import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from './touched'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
@@ -639,6 +640,37 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   return `${lead} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 const INVESTIGATOR = 'investigator'
+/**
+ * Keeps what a member's finished call read or changed on the run's index, and returns the line that names the teammates
+ * at rest which hold the same large file, or nothing. Reading on stays its own choice, so a failure here says nothing.
+ */
+async function touchNotes($: EngineInterface, agentId: string, tool: string, target: string, result: unknown): Promise<string[]> {
+  const roster = ownedRoster
+  const reader = memberOfAgent(agentId)
+  if (!roster || roster.closed || !reader || !(tool === 'Read' || EDITS.has(tool)) || !roster.dir.includes('/.swarm/')) return []
+  try {
+    const root = roster.dir.slice(0, roster.dir.lastIndexOf('/.swarm/'))
+    const touched = await touch($, roster.dir, reader[0], { tool, target, root, result })
+    const holders = touched && reader[1].role !== 'verifier' ? holdersToAsk(reader[0], touched) : []
+    if (!touched || !holders.length) return []
+    const agents = await $.agent.list()
+    const free = holders.filter(name => {
+      const member = roster.members[name]
+      if (!member?.id || member.killed || member.ceiling || member.role === 'verifier') return false
+      const stop = contextStop(member.profile || member.role || 'worker', currentPolicy(roster.dir))
+      const agent = agents.find(one => one.id === member.id || one.teammateId === member.id)
+      return (heldBy.get(member.id) ?? 0) < (stop ?? Infinity) && agent !== undefined && !AGENT_BUSY.has(agent.status)
+    })
+    if (!free.length) return []
+    toldOf(reader[0], touched.path)
+    const noted = (await Promise.all(free.map(async name => await $.fs.exists(`${roster.dir}/notes/${name}.md`) ? name : ''))).filter(Boolean)
+    const named = (names: readonly string[]): string => names.map(name => `@${name}`).join(' and ')
+    return [`Swarm: ${named(free)} already read all ${touched.total} lines of ${touched.path} and can answer: ask by name with the board's post action, ask true, before you read further.` +
+      (noted.length ? ` Notes: the who action, paths "${noted.map(name => `@${name}`).join(',')}".` : '')]
+  } catch {
+    return []
+  }
+}
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {
   const notes: string[] = []
@@ -935,7 +967,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   const stateOf = async (dir: string) => JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunState
   // The start's own refusals, read again on the roster once the agent exists: the run paused or its budget spent,
   // or the member paused, while it started.
-  const isHeld = (state: RunState, member: Roster[string]) => Boolean(state.paused || member.paused || member.milestone_held === '1') ||
+  const isHeld = (state: RunState, member: Roster[string]) => Boolean(state.paused || member.paused || isMilestoneHeld(member)) ||
     (budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state))
   // Stopped, not retired: a pause or a spent budget passes, and the member may start or resume again after it.
   const stopHeld = async (id: string) => {
@@ -1084,7 +1116,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
     if (!entry && !isUnrecorded) return { deny: 'This agent is no member of this Swarm run, so it is not resumed: a swarm: agent runs only as a member its coordinator registered. Use a general-purpose or Explore agent for other work.' }
     const memberName = entryPair?.[0] ?? named ?? ''
     const targetEntry = entry ?? resumed!
-    if (targetEntry.milestone_held === '1') {
+    if (isMilestoneHeld(targetEntry)) {
       return { deny: `@${memberName} belongs to milestone ${targetEntry.milestone}, which has not started: it starts with that milestone, after the current one lands.` }
     }
     if (entry?.paused || resumed?.paused) {
@@ -1200,7 +1232,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   const memberPaths = holdsClaim(member) ? parsePaths(member.paths) : []
   if (memberPaths.length > 0) {
     for (const [killedName, entry] of Object.entries(state.members)) {
-      if (!entry.killed || !entry.id || visited.has(killedName) || !(entry.wrote === '1' || holdsClaim({ ...entry, killed: undefined }))) continue
+      if (!entry.killed || !entry.id || visited.has(killedName) || !(entry.wrote === '1' || isWriter(entry))) continue
       if (!pathsOverlap(memberPaths, parsePaths(entry.paths))) continue
       const before = findAgent(liveAgents, entry.id)
       if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
@@ -1208,7 +1240,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       }
     }
   }
-  const team = Object.entries(state.members).filter(([name, entry]) => name !== 'coordinator' && !entry.killed)
+  const team = Object.entries(state.members).filter(([name, entry]) => name !== 'coordinator' && !entry.killed && entry.on_call !== '1')
   if (team.length > Number(state.limits?.max_members ?? Infinity) ||
       team.filter(([, entry]) => entry.role !== 'verifier').length > Number(state.limits?.max_workers ?? Infinity)) {
     return { deny: 'The Swarm roster exceeds this run’s member limit. Check the board plan before launching more agents.' }
@@ -2308,14 +2340,14 @@ async function invoke($: EngineInterface): Promise<void> {
     if (isInvoked || isStale()) return
     const registered: BoardRegistration = await $.tool.register({
       name: 'board',
-      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
+      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, who (the team; paths: who handled a file, or @name for its notes), post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
         'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
       isDeferred: false,
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'note', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks', 'goals'] },
+          action: { enum: ['read', 'show', 'who', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'note', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks', 'goals'] },
           member: { type: 'string', description: 'show: member filter.' },
           seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
           text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
@@ -2341,7 +2373,7 @@ async function invoke($: EngineInterface): Promise<void> {
           newName: { type: 'string', description: 'replace: successor name.' },
           options: { type: 'array', items: { type: 'string' }, description: 'key=value; pause: options=["a","b"], recommend=a' },
           out: { type: 'string', description: 'export: path (default summary.md).' },
-          paths: { type: 'string', description: 'grant: paths' },
+          paths: { type: 'string', description: 'grant, who: paths; who: also @name' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
           dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
         },
@@ -2486,7 +2518,7 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
 }
 
 // The board actions open to every member, and each role's own reports: a verdict is a verifier's, readiness a worker's.
-const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post', 'handover', 'diff', 'note']
+const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'who', 'status', 'post', 'handover', 'diff', 'note']
 type ReportingRole = 'verifier' | 'worker'
 // Typed wide: matched against the action a member's tool call named, a string nothing has checked yet.
 const ROLE_REPORTS: Readonly<Record<ReportingRole, readonly string[]>> = { verifier: ['verdict'], worker: ['ready', 'revise'] }
@@ -2552,10 +2584,6 @@ function resolveGitRoot($: EngineInterface, realCwd: string): Promise<string | u
 
 /** A member's tool call as the guard reads it: plain values, read off the event once. */
 type MemberCall = { agentId: string; tool: string; target: string; command: string; isBackground: boolean }
-// A folder in or under a worktree, and the main checkout: "/app/.claude/worktrees/c" → "/app", "/app/.claude/worktrees/c/src" → "/app";
-// rejects "/app/src".
-// https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp%2Fsrc
-const UNDER_WORKTREE = /^(.+?)\/\.claude\/worktrees\/[^/]+/
 // A worktree or a path inside it, from the checkout: ".claude/worktrees/agent-a1/src/x.ts" → ("agent-a1", "src/x.ts"),
 // ".claude/worktrees/agent-a1" → ("agent-a1", undefined); rejects ".claude/worktrees" and "src/x.ts".
 // https://regex101.com/?flavor=javascript&regex=%5E%5C.claude%5C%2Fworktrees%5C%2F%28%5B%5E%2F%5D%2B%29%28%3F%3A%5C%2F%28.%2A%29%29%3F%24&flags=gm&testString=.claude%2Fworktrees%2Fagent-a1%2Fsrc%2Fx.ts%0A.claude%2Fworktrees%2Fagent-a1%0A.claude%2Fworktrees%0Asrc%2Fx.ts
@@ -2733,9 +2761,15 @@ function worktreeScope(who: Writer, found: Located): Scope {
 
 // The profiles whose members claim no path, as the board's claimed_twice has it.
 const CLAIMLESS_PROFILES: ReadonlySet<string> = new Set(['explorer', 'investigator', 'architect'])
+/** The states of `handlers` in which a member still answers a question. */
+const CAN_ANSWER: ReadonlySet<string> = new Set(['active', 'on call'])
+/** Whether OTHER is registered to write, retired, on call or not (board.py `is_writer`). */
+function isWriter(other: Roster[string]): boolean {
+  return other.role === 'worker' && other.writes !== '0' && other.consult !== '1' && !CLAIMLESS_PROFILES.has(other.profile ?? '')
+}
 /** Whether OTHER's paths= are a claim: exactly the members the board's claimed_twice does not ignore. */
 function holdsClaim(other: Roster[string]): boolean {
-  return other.role === 'worker' && !other.killed && other.writes !== '0' && other.consult !== '1' && !CLAIMLESS_PROFILES.has(other.profile ?? '')
+  return isWriter(other) && !other.killed && other.on_call !== '1'
 }
 
 /** The other member whose claim covers REL, and the claim; a tree (`rm -r src`) also writes every claimed file inside it. */
@@ -2751,6 +2785,7 @@ function claimedBy(who: Writer, rel: string, isTree: boolean): { owner: string; 
 /** How the roster names a member that edits nothing, or undefined for one that may. */
 function readOnlyAs(member: Roster[string]): string | undefined {
   if (member.role === 'verifier') return 'verifier'
+  if (member.on_call === '1') return 'on call: its work landed, and it writes again once the coordinator briefs it'
   return member.writes === '0' ? 'writes=0' : undefined
 }
 
@@ -2828,6 +2863,8 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
   if (foreign) return foreign
   // No file the member means: asking for it would only widen its claim over a file that was meant for another folder.
   const strayHint = ' The command also runs where the `cd` before it failed, and then writes here: name the file by its full path, or join it to the `cd` with `&&`.'
+  const knowing = isOutside ? [] : handlers(who.members, rel).filter(([other, state]) => other !== name && CAN_ANSWER.has(state))
+  const handledHint = knowing.length ? ` ${knowing.map(([other]) => `@${other}`).join(' and ')} handled it: ask there what you need to know of it.` : ''
   const askHint = target.isStray ? strayHint : viaBash ? ` Ask for the file with \`BOARD post ${name} --ask --needs=${rel}\`.` : ''
   const taken = isOutside ? undefined : claimedBy(who, rel, Boolean(target.isTree))
   if (taken) return `Path "${rel}" is claimed by @${taken.owner} (paths=${taken.claimed}), so @${name} cannot edit it.${askHint}`
@@ -2843,7 +2880,7 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
       ? `"${under}" was granted to @${name} as one file, so no command that takes a whole folder may name it: remove or copy the file alone.`
       : `"${under}" was granted to @${name} as one file, so it may not edit "${rel}" under it.${askHint}`
   }
-  if (!isCache && ownPaths.length && !isOwn) return `@${name} may only edit its claimed paths (${ownPaths.join(', ')}), not "${rel}".${askHint}`
+  if (!isCache && ownPaths.length && !isOwn) return `@${name} may only edit its claimed paths (${ownPaths.join(', ')}), not "${rel}".${askHint}${handledHint}`
   return undefined
 }
 
@@ -3375,7 +3412,7 @@ async function deliver(
     // A member paused on its own budget, held for a future milestone or held for a candidate's checks is woken by
     // nobody, as the board's own wake list has it: its turn would be refused, or it has nothing to act on but a
     // candidate, which arrives with the CANDIDATE post that releases it.
-    if (member.killed || member.paused || member.milestone_held === '1' || member.checks_held === '1' ||
+    if (member.killed || member.paused || isMilestoneHeld(member) || member.checks_held === '1' ||
         member.role === 'coordinator') continue
     const from = Math.max(member.last_read_seq, member.last_nudged_seq ?? 0)
     // `older`: what the board itself says is owed, for a mention that lies before the tail read of a large board.
@@ -4546,6 +4583,8 @@ const POSTED = /\bposted #(\d+)/
 function wroteBoard(agentId: string | undefined, printed: string): void {
   if (agentId === undefined) return
   const seq = Number(POSTED.exec(printed)?.[1] ?? 0)
+  const author = memberOfAgent(agentId)?.[0]
+  if (author) forgetEdits(author)
   boardWrites.set(agentId, seq ? { seq, isWorkAfter: false } : { seq: 0, isWorkAfter: true })
 }
 /**
@@ -6927,8 +6966,11 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   }
   if (action === 'note' && (closed || !text || text.length > TEXT_LIMIT)) return { deny: 'note takes a nonempty text of at most 12,000 characters, on an open run.' }
   if (action === 'verdict' && (closed || text.length > TEXT_LIMIT)) return { deny: `A verdict's note is at most ${TEXT_LIMIT.toLocaleString('en-US')} characters, on an open run.` }
-  const args = action === 'show' ? shown : action === 'status' ? [action] : [action, name, ...asked]
+  const args = action === 'show' ? shown : action === 'status' || action === 'who' ? [action] : [action, name, ...asked]
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
+  if (action === 'who') {
+    if (typeof e.paths === 'string' && e.paths.trim()) args.push(e.paths.trim())
+  }
   if (action === 'revise') args.push(text)
   if (action === 'diff') {
     if (typeof e.base !== 'string' || !e.base.trim()) return { deny: 'diff needs base: the branch, tag or commit to compare with, such as origin/main, or two as A..B.' }
@@ -7114,11 +7156,12 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'retry': return [action, name, ...options]
       case 'limit': return [action, ...when(needsRaise, '--raise'), ...options]
       case 'milestone': return isMilestoneNext ? [action, '--next'] : [action, name, ...when(needsRaise, '--raise'), ...options]
-      case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked]
+      case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked, ...options]
       // The charter comes before its reader: a brief for the coordinator is the leader's, whoever holds the role yet.
       case 'post': return [action, isLeader || (e.agentId === undefined && briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`), ...slices]
       case 'read': return [action, 'coordinator', `--max-bytes=${page}`, '--attention', ...options]
       case 'show': return shown
+      case 'who': return [action, ...when(e.paths?.trim(), e.paths?.trim() ?? '')]
       case 'confirm': return [action, ...when(name, name), String(e.seq), ...options]
       case 'replace': return [action, name, newName, ...options]
       case 'pause': return [action, ...when(name, name), ...when(text, text), ...options.map(option => `--${option}`)]
@@ -7781,7 +7824,8 @@ export const register: Register = on => {
         else boardReadsOnly.delete(memberId)
       }
       if (memberId !== undefined && result.deny === undefined) {
-        const spend = spendNotes(memberId)
+        const used = e as { readonly file_path?: unknown; readonly notebook_path?: unknown; readonly path?: unknown }
+        const spend = [...spendNotes(memberId), ...raw.isError ? [] : await touchNotes($, memberId, e.tool, String(used.file_path ?? used.notebook_path ?? ''), raw.result)]
         if (spend.length > 0) result = { ...result, context: [...(result.context ?? []), ...spend] }
       }
       if (bgWarning && result.deny === undefined && result.isError === undefined) {

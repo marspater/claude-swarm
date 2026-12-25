@@ -175,3 +175,29 @@ test('a wake lost on a member held by its own command is made ready to send agai
   await wait(run, 40)
   expect(run.seen.commands).toContain('rearm 0 k3')
 })
+
+for (const [from, member, expected] of [['core', 'windows', 'k3'], ['coordinator', 'windows', 'c2']] as const) {
+  test(`the answer of a member on call, its milestone landed, wakes @${from} that asked, and nobody else`, async ($, on) => {
+    const run = await restingRun($, on, {
+      core: { role: 'worker', id: 'k3', last_read_seq: 2, last_nudged_seq: 2 },
+      windows: { role: 'worker', id: 'w1', on_call: '1', milestone: 'a', milestone_held: '1', last_read_seq: 2, last_nudged_seq: 2 },
+    }, [
+      { agent: from, to: [member], text: `@${member} why is it one?`, ask: true },
+      { agent: member, to: [from], text: 'the parser counts from it', ask: false, re: [2] },
+    ], { members: { core: { ...HINT, ready: from === 'coordinator' }, windows: { ...HINT, ready: true } }, unread: { [from]: 1 }, unread_through: { [from]: 3 }, quiet: { key: '3::', waiting_on: [] } }, from === 'coordinator' ? 2 : 3)
+    await run.endsIn('w1', RESTS[1][1])
+    await wait(run, 60)
+    expect([...new Set(sentTo(run))]).toEqual([expected])
+  })
+}
+
+test('a question wakes a member on call though its milestone has landed', async ($, on) => {
+  const run = await restingRun($, on, {
+    core: { role: 'worker', id: 'k3', last_read_seq: 2 },
+    windows: { role: 'worker', id: 'w1', on_call: '1', milestone: 'a', milestone_held: '1', last_read_seq: 1 },
+  }, [{ agent: 'core', to: ['windows'], text: '@windows why is it one?', ask: true }],
+  { members: { core: HINT, windows: { ...HINT, ready: true } }, unread: { windows: 1 }, unread_through: { windows: 2 }, quiet: { key: '2::', waiting_on: [] } }, 2)
+  await run.endsIn('k3', RESTS[1][1])
+  await wait(run, 60)
+  expect([...new Set(sentTo(run))]).toEqual(['w1'])
+})

@@ -7,15 +7,16 @@ import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, 
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
+import { holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { STATUS_LOOP_MS, elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem, toggleSwitch } from './palette'
 import { runStanding, shortcutBadge } from './view'
-import { decisionOf, isHeldMember, CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { decisionOf, isHeldMember, CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type Roster, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
 import { FINDING_FIELDS, TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
@@ -665,6 +666,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     rulings?: string[]
     answers?: string[]
     covers?: { claim: string; path: string; covers: boolean }[]
+    handlers?: { members: Roster; path: string; expect: [string, string][] }[]
     own_claim?: { paths: string; files: string; path: string; claim: string | null }[]
     context?: { stop: number }
     latest?: Record<string, string>
@@ -717,7 +719,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
@@ -756,6 +758,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
   if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
   for (const one of parity.covers ?? []) expect([one.claim, one.path, pathCovers(one.claim, one.path)]).toEqual([one.claim, one.path, one.covers])
+  for (const one of parity.handlers ?? []) expect([one.path, handlers(one.members, one.path)]).toEqual([one.path, one.expect])
   for (const one of parity.own_claim ?? []) expect([one, ownClaim(one, one.path) ?? null]).toEqual([one, one.claim])
   for (const one of parity.uncovered ?? []) expect([one.name, uncoveredFault(one.given, one.writer) === undefined]).toEqual([one.name, one.accepted])
   for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
@@ -5228,4 +5231,12 @@ test('only turns nobody asked for count toward an idle pause, and one that acts 
     run([['unread', 'noop'], ['wake', 'noop'], ['attention', 'noop']]), run([['unread', 'noop'], ['wake', 'relayed'], ['attention', 'noop']]),
     run([['unread', 'noop'], ['user', 'noop']]), run([['unread', 'noop'], ['pause', 'noop'], ['unread', 'noop']]),
   ]).toEqual([IDLE_TURNS, 1, 0, 2])
+})
+
+test('a file is held whole once its lines were read without a gap, and is named from the project whoever read it', () => {
+  expect([holdsWhole([[101, 200], [1, 100]], 200), holdsWhole([[1, 90], [101, 200]], 200), holdsWhole([[1, 100]], 200), holdsWhole([], 0)]).toEqual([true, false, false, false])
+  const named = (raw: string, root = '/app'): string | undefined => projectPath(raw, root)
+  expect([named('/app/src/a.ts'), named('src/../b.ts'), named('/app/.claude/worktrees/agent-a1/src/a.ts')]).toEqual(['src/a.ts', 'b.ts', 'src/a.ts'])
+  expect([named('/app/.claude/worktrees/c/x.ts', '/app/.claude/worktrees/c'), named('/app/.claude/worktrees/agent-1/x.ts', '/app/.claude/worktrees/c')]).toEqual(['x.ts', 'x.ts'])
+  expect([named('/other/a.ts'), named('/app/.swarm/run/board.jsonl'), named('/application/a.ts'), named('/app')]).toEqual([undefined, undefined, undefined, undefined])
 })

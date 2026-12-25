@@ -5,12 +5,12 @@ import time
 
 from common import atomic_write
 
-from .budget import budget_usage, cold_wake, member_budget, used_by
+from .budget import budget_usage, cold_wake, heavy, member_budget, used_by
 from .candidate import table_of
 from .journal import STAMP, COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
 from .posts import ledger, readiness, rejected, unmet
-from .roster import CONTEXT_STOP, assigned, briefed, cap, kind_of, member_generation, newest_statement, policy_of, writes
+from .roster import CONTEXT_STOP, assigned, briefed, cap, handler_state, kind_of, member_generation, newest_statement, own_report, policy_of, put_on_call, successor, writes
 from .store import save
 from .waiters import stop_gate
 
@@ -224,7 +224,8 @@ def store_handover(d, state, record, swallow_error, out):
 
 
 def retire_milestone_members(d, state, posts, milestone):
-    """Retire every live member of MILESTONE, keeping its standing READY revision as stood; return their names."""
+    """Put every worker of MILESTONE whose agent still holds its context on call, and retire its other members, keeping
+    each one's standing READY revision as stood; return the names of the retired."""
     members = state.get("members") or {}
     ready_map = readiness(members, posts)
     retired = []
@@ -233,6 +234,10 @@ def retire_milestone_members(d, state, posts, milestone):
             continue
         if name in ready_map and ready_map[name].get("revision"):
             member["stood"] = ready_map[name]["revision"]
+        if (member.get("role") == "worker" and member.get("id") and not member.get("ceiling") and name in ready_map
+                and not heavy(name, member, posts, policy_of(state))):
+            put_on_call(member)
+            continue
         member["killed"] = "1"
         member["why"] = "milestone %s accepted" % milestone
         member["retired_at"] = len(posts)
@@ -373,6 +378,37 @@ def at_rest(name, member, posts):
     given = max(member.get("last_read_seq", 0), member.get("last_nudged_seq", 0))
     return report is not None and not any(
         report < p["seq"] <= given and name in p["to"] and not (verifier and is_plain_note(p)) for p in posts)
+
+
+def seen_as(state: dict, posts: list, name: str) -> str:
+    """What someone who would ask NAME needs to know of it: "at work", "at rest", "on call", "context spent" or "retired"."""
+    member = state["members"][name]
+    known = handler_state(member)
+    if known in ("retired", "context spent"):
+        return known
+    if heavy(name, member, posts, policy_of(state)):
+        return "context spent"
+    if known == "on call":
+        return known
+    last = max((p["seq"] for p in posts if p["agent"] == name), default=0)
+    given = max(member.get("last_read_seq", 0), member.get("last_nudged_seq", 0))
+    is_busy = own_report(name, assigned(member, posts)) is None or any(last < p["seq"] <= given and name in p["to"] for p in posts)
+    return "at work" if is_busy else "at rest"
+
+
+def is_spent(state: dict, posts: list, name: str) -> bool:
+    """Whether NAME can answer nothing more: retired, or past its context stop with its report on the board."""
+    member = state["members"][name]
+    return bool(member.get("killed")) or heavy(name, member, posts, policy_of(state))
+
+
+def record_of(d: str, state: dict, posts: list, name: str) -> str:
+    """Where what NAME knew is written: its handover record and its last report, or that there is neither."""
+    member, report = state["members"][name], own_report(name, posts)
+    found = [os.path.relpath(handover_path(d, name, member["handover"]), os.path.abspath(d))] if member.get("handover") else []
+    found += ["show --post=%d" % report["seq"]] if report else []
+    after = successor(name, state["members"])
+    return "its record: %s%s" % (" and ".join(found) or "none", "; @%s has its piece" % after if after != name else "")
 
 
 def landed_ready(state, posts, name):

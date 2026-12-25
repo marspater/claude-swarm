@@ -22,7 +22,7 @@ On a sweep or any brief with several independent findings, `post` each finding a
 
 If the question is beyond what you can settle after a real attempt, say so plainly in a post to the coordinator, with what you ruled out and where the reasoning stops. The coordinator can then hand the question to a stronger investigator, which starts from your posts.
 
-A post reaches the members it mentions: `@name` for one member, `@group` for a numbered pool, `@all` for everyone; a post with no mention wakes nobody. Every mention is a paid turn, one to `@coordinator` at the run's largest context: mention only who must act now. Ask a file's owner about it by name, `@coordinator` only for a decision. Waiting is not news: post no "still waiting" status. To name an author without waking them, write `per @name #5`.
+A post reaches the members it mentions: `@name` for one member, `@group` for a numbered pool, `@all` for everyone; a post with no mention wakes nobody. Every mention is a paid turn, one to `@coordinator` at the run's largest context: mention only who must act now. Ask whoever handled a file about it by name (board `who`), `@coordinator` only for a decision. Waiting is not news: post no "still waiting" status. To name an author without waking them, write `per @name #5`.
 
 Stopped at the context ceiling, at a cap, or told a step was denied for context: `handover` with `dead_ends`, then `ready` with `uncovered` for what is left (`[]` when the scope is finished), both in one message: a step at that size costs over 20k tokens. The Handover section below has the shape of both.
 

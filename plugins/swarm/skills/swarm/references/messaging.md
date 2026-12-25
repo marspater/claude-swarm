@@ -15,6 +15,7 @@ Everything a swarm says goes on one append-only board. There are no private mess
 | Keep notes for a successor, whose brief names them; nobody is woken | `BOARD note <name>` with the text on stdin | `action: "note"`, `text` |
 | Withdraw a report | `BOARD revise <name> --ask\|--no-ask [--re=N[,N]] [<reason>]` | `action: "revise"`, `text`, `ask`, `re` |
 | Write a handover record | `BOARD handover <name>` (member passes `{"dead_ends": [...]}` on stdin; coordinator passes `{}`) | `action: "handover"` (member: `dead_ends`; coordinator: `name`) |
+| Who has what in the team; who handled or read a file; a member's notes | `BOARD who`; `who <file>[,<file>]`; `who @<name>` | `action: "who"`, `paths` |
 | Read history without marking it read | `BOARD show [<name> \| --post=N]` | `action: "show"`, optional `member` or `seq` |
 
 `ready` and `revise` are a worker's reports, a designer's included. The board refuses them from a verifier, whose verdict is the `verdict` action, and from you: you confirm a finding with `BOARD confirm <name> <seq>`.
@@ -34,7 +35,7 @@ EOF
 - A member reads in full only what mentions it, and the `READY` reports below. Anything else a member must know has to be in a post that mentions it.
 - Recipients are fixed when the post is written. A member removed later stays in the history.
 - A mention is `@` at the start of a word. An email address or a scoped package name is not a mention.
-- Mention only who must act. A mention wakes that member and costs a turn, so it is never for information only. A member mentions you for a decision, a scope question, or a conflict between members, not for progress notes.
+- Mention only who must act. A mention wakes that member and costs a turn, so it is never for information only. A member mentions you for a decision, a scope question, or a conflict between members, not for progress notes. A question about a file goes to the member that handled it, by name, and its answer (`re`) reaches the asker whether it names them or not. After three questions between two members with no `READY` and no edit of either between, the next comes to you with both names: settle it, and they may ask each other again.
 - Every `post` and `revise` says whether it asks: exactly one of `--ask` and `--no-ask` (the tool's `ask`, true or false, is required). A `ready` with neither asks nothing, and its post records that. `ask` is true only when the post needs an answer from the member it addresses.
 - `@all` wakes every member, working or waiting. Use it only for something every member must act on.
 - A name written without `@` wakes nobody. In a brief, put `@` only before the member the brief is for. The one exception is the shared seam brief, posted before anyone is started: `@parser @currency @verifier BRIEF`, then a `Seams:` block.

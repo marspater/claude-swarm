@@ -375,6 +375,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] })).deny).toBeUndefined()
   // a member with no shell has the engine write a branch's changes to a file it can read
   expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
+  expect((await as('inv-1', { action: 'who', paths: ' a.ts,b.ts ' })).deny).toBeUndefined()
+  expect((await as('inv-1', { action: 'who' })).deny).toBeUndefined()
   // and keeps its notes for a successor in a file, the text on stdin
   expect((await as('inv-1', { action: 'note', text: ' seek: player.c:40 ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
@@ -393,6 +395,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
     { args: `${OWNED} diff inv origin/main`, stdin: undefined },
+    { args: `${OWNED} who a.ts,b.ts`, stdin: undefined },
+    { args: `${OWNED} who`, stdin: undefined },
     { args: `${OWNED} note inv`, stdin: 'seek: player.c:40' },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts --uncovered=[]`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },

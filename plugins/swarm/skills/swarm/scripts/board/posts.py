@@ -8,7 +8,7 @@ from collections import Counter
 from .journal import ASKS_NOTHING, COMMIT, COORDINATOR, REPORT_KINDS, VERIFICATION_FILE, is_handback
 from .roster import (
     FAMILIES, assigned, assignment_start, briefed, dependencies, family, family_allowed, has_pending_milestones, held, kind_of,
-    model_of, open_gaps, open_leftovers, soft, successor, targets, team_of, writes,
+    is_writer, model_of, open_gaps, open_leftovers, soft, successor, targets, team_of,
 )
 from .text import NAME, body_lines, mentions, one_of, plain, unfenced
 
@@ -35,7 +35,7 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
     members = members if isinstance(members, dict) else {}
     active = {name: member for name, member in members.items()
               if name != COORDINATOR and isinstance(member, dict) and not member.get("killed")}
-    if not active or any(writes(member) for member in active.values()):
+    if not active or any(is_writer(member) for member in active.values()):
         return False
     if any(member.get("role") == "verifier" for member in active.values()):  # a verifier holds a piece to judge
         return False
@@ -135,11 +135,15 @@ def readiness(members, posts):
     # counts again once the worker answers by number (`re`) or reports READY anew. Seen live: checks were queued on a
     # READY the coordinator had just asked the worker to rework, failed on the worker's own build, and woke the
     # coordinator for nothing.
-    asked = {recipient for _, asker, recipient in unanswered(members, posts) if asker == COORDINATOR}
+    # Not one on call: it answers without writing, so what it landed stands.
+    asked = {recipient for _, asker, recipient in unanswered(members, posts)
+             if asker == COORDINATOR and members.get(recipient, {}).get("on_call") != "1"}
     for name, post in sorted(latest_reports(posts).items(), key=lambda entry: entry[1]["seq"]):
         member = members.get(name, {})
         # A NOT PASSED withdraws the report it answers: the fix is on the record only once the worker reports again.
+        # On call past its milestone, its report is in what landed: the next milestone's candidate is made without it.
         if (post["kind"] == "ready" and member.get("role") == "worker" and not member.get("killed")
+                and not (member.get("on_call") == "1" and member.get("milestone_held") == "1")
                 and name not in asked
                 and refused.get(name, 0) < post["seq"]
                 and not unmet(member, members, ready, post["seq"])):

@@ -377,6 +377,9 @@ const WAKE_ATTEMPTS = 3
 /** No member's agent can be started, the answer for a caller that reads no scheduling state (board.py `startable`). */
 const NONE_STARTABLE: ReadonlySet<string> = new Set()
 
+/** Whether MEMBER waits for its milestone. One on call answers whatever milestone runs: its own has landed. */
+export const isMilestoneHeld = (member: Roster[string]): boolean => member.milestone_held === '1' && member.on_call !== '1'
+
 /**
  * Whether MEMBER can be given another step now (board.py `can_receive_turn`). A member that never started is no route
  * until the engine can start it — NAME in STARTABLE, which is the board's own `unstarted` attention items, from
@@ -384,7 +387,7 @@ const NONE_STARTABLE: ReadonlySet<string> = new Set()
  */
 function canReceiveTurn(name: string, member: Roster[string] | undefined, startable: ReadonlySet<string>): boolean {
   if (member === undefined) return false
-  if (member.killed || member.ceiling || member.paused || member.milestone_held === '1') return false
+  if (member.killed || member.ceiling || member.paused || isMilestoneHeld(member)) return false
   if (!member.id && !startable.has(name)) return false
   // Told `WAKE_ATTEMPTS` times with what it was told still unread: the wake reaches nothing, whatever its agent id
   // says (board.py ignored). The claim ledger is the hooks' own count of refusals, this one the engine's deliveries.
@@ -895,6 +898,10 @@ export type Roster = Record<
     dead_ends?: string[]
     milestone?: string
     milestone_held?: string
+    /** Its work landed: it keeps its agent, answers questions, claims nothing and writes nothing until it is briefed again. */
+    on_call?: string
+    /** The paths it handled besides its paths= (board.py `keep_handled`). */
+    handled?: readonly string[]
     checks_held?: string
     id?: string
     killed?: string

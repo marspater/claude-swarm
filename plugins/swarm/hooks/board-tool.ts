@@ -85,7 +85,7 @@ export const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 're
 // A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
 export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict', 'handover'])
 // What answers without changing the board: the hive shows its caller inspecting.
-export const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention', 'diff']
+export const BOARD_READS = ['read', 'show', 'who', 'status', 'plan', 'attention', 'diff']
 export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 /** A show's arguments from its `member` filter or `seq`, taken as a member would write them; a deny for any other use of the two. */
@@ -104,8 +104,8 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
-  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
-  post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
+  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re', 'options']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
+  post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], who: [[], ['paths']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['name', 'text', 'options']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
 }
