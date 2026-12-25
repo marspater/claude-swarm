@@ -7459,6 +7459,18 @@ class HeldRepositories(Folders):
         assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
         assert gits["deps"]("ls-tree", "HEAD", "file.txt").startswith("100755 ")
 
+    def test_a_record_that_names_a_folder_outside_the_project_and_the_run_is_not_followed(self):
+        proj, _, post, gate = self._held("Elsewhere")
+        (proj / "app" / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        record = Path(gate[2]) / "verification.json"
+        kept = json.loads(record.read_text())
+        with tempfile.TemporaryDirectory() as elsewhere:
+            record.write_text(json.dumps({**kept, "path": elsewhere}))
+            refused = attempt(*gate, "accept", cand)
+        assert refused.returncode != 0, refused
+        assert "names a folder outside the project and the run" in refused.stderr, refused
+
     def test_a_commit_the_run_could_not_record_is_recovered_and_not_made_twice(self):
         """Seen in review 2026-12-25: the commit was published and its recovery record dropped before `landed_in` named
         it, so a stop in between left a commit Swarm did not know, and the next repository's refused as source drift."""
