@@ -2267,7 +2267,8 @@ def main(argv):
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
-                if tied(member) and latest_reports(posts).get(name, {}).get("kind") != "ready":
+                if (tied(member) and latest_reports(posts).get(name, {}).get("kind") != "ready"
+                        and not any(post["agent"] == name and post.get("outcome") for post in posts)):  # a verifier's report
                     print("note: @%s never reported, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
                           % (name, ", ".join(tied(member)), name))
                 # Whoever only came after the retired member, and waits for nobody else, starts now: no READY will say so.

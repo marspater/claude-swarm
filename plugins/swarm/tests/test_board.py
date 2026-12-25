@@ -12240,6 +12240,40 @@ class TaskGoals(unittest.TestCase):
         run(d, "goals", "open=push:")
         assert self._goals(d)["push"] == ("todo", 0)
 
+    def test_a_verifiers_goal_follows_its_verdict_and_the_candidate(self):
+        d = self._run("close=user")
+        run(d, "goals", "parser=Dates parse", "checked=Tests pass")
+        enroll(d, "wa paths=a.py goals=parser", "v role=verifier goals=checked")
+        assert self._goals(d)["checked"] == ("todo", 0)
+        run(d, "member", "v", "id=v-1")
+        run(d, "post", "v", "it is all verified, passed and landed")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        assert self._goals(d)["checked"] == ("work", 0), "no prose settles it"
+        assert "goal checked is @v's" in engine.board(d, "goals", "done=checked:trust me")[2]
+        cand = self._pass(d)
+        passed = board_posts(d)[-1]["seq"]
+        assert self._goals(d)["checked"] == ("verified", passed)
+        for change, step in (({"partial": True}, "work"), ({"verified_by": None}, "work"), ({"verified_by": "wa"}, "work"),
+                             ({"verifier_active": None}, "work"), ({"accepted": True}, "verified")):
+            kept = table(d)
+            put_table(d, {**kept, **change})
+            assert self._goals(d)["checked"][0] == step, change
+            put_table(d, kept)
+        verified(d, self.project, "accept", cand)
+        assert self._goals(d)["checked"] == ("verified", passed), "accepted, and still uncommitted"
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["checked"] == ("landed", passed)
+        run(d, "replace", "v", "v-2")
+        assert self._goals(d)["checked"] == ("landed", passed), "its successor answers for it"
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="one more case")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert self._goals(d)["checked"][0] == "todo", "the next candidate is for the successor, which has not started, to pass"
+        said = run(d, "member", "v-2", "killed=1", "why=not needed")
+        assert "@v-2 never reported" in said, said
+        assert self._goals(d)["checked"] == ("open", 0)
+
     def test_only_a_goal_nobody_owns_is_settled_by_a_command_and_a_post_settles_none(self):
         d = self._run()
         run(d, "goals", "parser=Dates parse", "push=Pushed")
@@ -12256,11 +12290,9 @@ class TaskGoals(unittest.TestCase):
             assert code, (args, err)
             assert why in err, (args, err)
         assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "push"], "a refused command changes nothing"
-        for args, why in ((("wb", "goals=nope"), "names no goal of this run: nope. Its goals are: parser, push"),
-                          (("v", "role=verifier", "goals=push"), "a verifier judges every one")):
-            code, _, err = engine.board(d, "member", *args)
-            assert code, (args, err)
-            assert why in err, (args, err)
+        code, _, err = engine.board(d, "member", "wb", "goals=nope")
+        assert code, err
+        assert "names no goal of this run: nope. Its goals are: parser, push" in err, err
         assert "wb" not in saved(d)["members"]
         run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]

@@ -48,8 +48,6 @@ def tie_refusal(state: dict[str, Any], member: dict[str, Any]) -> str | None:
     if unknown:
         return "goals= names no goal of this run: %s. %s" % (", ".join(unknown), (
             "Its goals are: " + ", ".join(known)) if known else "Register them first: goals <id>=<label>")
-    if names and member.get("role") == "verifier":
-        return "goals= is for the members whose work settles a goal: a verifier judges every one of them"
     return None
 
 
@@ -167,7 +165,7 @@ def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
         if key == "done" and parts:
             raise ValueError("goal %s is settled by its parts: %s" % (goal["id"], ", ".join(parts)))
         if key == "done" and owners:
-            raise ValueError("goal %s is %s's: its READY and the candidate that lands it settle it, not a command"
+            raise ValueError("goal %s is %s's: its report or verdict, and the candidate that lands it, settle it, not a command"
                              % (goal["id"], ", ".join("@" + name for name in owners)))
         if key == "done" and not why:
             raise ValueError("done=%s: needs what shows it, such as a commit or an address: done=%s:<evidence>" % (goal["id"], goal["id"]))
@@ -204,6 +202,10 @@ class Board:
         candidate = candidate if isinstance(candidate, dict) else {}
         self.is_owed = bool(candidate.get("accepted")) and not is_landed
         self.inputs = ready_seqs(candidate)
+        # Who passed the candidate on the table; a partial one never lands, so its pass finishes nobody's goal.
+        # shortcut: one verifier, as the candidate records it; read the verdict posts if two verifiers ever hold goals.
+        self.passer = "" if candidate.get("partial") else str(candidate.get("verified_by") or "").lstrip("@")
+        self.is_accepted = bool(candidate.get("accepted"))
         # What an accepted candidate held that was replaced before its commit was made: in the project only with this one.
         replaced = candidate.get("superseded")
         self.unlanded = {} if is_landed else {name: seq for one in (replaced if isinstance(replaced, list) else ())
@@ -229,7 +231,13 @@ class Board:
     def piece(self, name: str) -> Standing:
         """(step or "open", the post that shows it, why it is left open) for owner NAME."""
         member = self.members[name]
-        report, own = self.reports(name)
+        if member.get("role") == "verifier" and self.passer and successor(self.passer, self.members) == name:
+            # A verifier's piece is its pass. A new candidate, or a verdict against this one, takes it back to work.
+            if self.is_accepted and not self.is_owed:
+                return "landed", self.passed, self.caveat
+            if self.is_accepted or self.passed:
+                return "verified", self.passed, self.caveat
+        report, own = self.reports(name) if member.get("role") != "verifier" else (None, None)
         if report is None:
             if member.get("killed"):
                 return "open", 0, "@%s was retired%s" % (name, ": " + str(member["why"]) if member.get("why") else "")
