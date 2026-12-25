@@ -27,6 +27,8 @@ test('the pane counts what it drew into the run events a second at a time, with 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // A poll of a run that changed draws, and a press draws: both are what the line is for.
   await clock.advance(2400)
+  // The app draws when a poll asks; no host here answers `ui.invalidate`, so the draw is asked for by hand.
+  await ui.redraw(PANE.props)
   await ui.press({ key: 'tab-members' })
   await ui.press({ key: 'hide-inactive' })
   await clock.advance(1200)

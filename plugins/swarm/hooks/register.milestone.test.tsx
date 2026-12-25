@@ -745,7 +745,7 @@ test('a mounted pane\'s checks age keeps time while the checks run and nothing e
   const before = await label()
   for (let i = 0; i < 5; i++) await clock.advance(2000)
   const after = await label()
-  expect(after).toStartWith(`Checks running ${Math.floor(clock.now() / 1000 - started)}s`)
+  expect(after).toStartWith(`Checking the work, ${Math.floor(clock.now() / 1000 - started)}s`)
   expect(after).not.toBe(before)
   await ui.unmount()
 })
@@ -995,13 +995,13 @@ test('the pane shows the checks and their age on every surface, read again when 
   const age = Math.floor(clock.now() / 1000 - started)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ key: 'run-line' }))?.text).toStartWith(`Checks running ${age}s`)
+    expect((await ui.find({ key: 'run-line' }))?.text).toStartWith(`Checking the work, ${age}s`)
     // no member works, and the hive still shows the run at work
     if (surface === 'desktop') expect((await ui.findAll({ type: 'Svg' })).some(art => String(art.props.alt) === 'Swarm hive: verify')).toBe(true)
     await ui.unmount()
   }
   const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
-  expect(await widget.find({ type: 'Text', text: new RegExp(`^Checks running ${age}s$`) })).toBeDefined()
+  expect(await widget.find({ type: 'Text', text: new RegExp(`^Checking the work, ${age}s$`) })).toBeDefined()
   await widget.unmount()
 })
 
