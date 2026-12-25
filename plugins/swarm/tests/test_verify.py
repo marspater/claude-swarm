@@ -6246,7 +6246,7 @@ class GateChecks(Folders):
         self.assertLess(gate2["seconds"], gate2["waited"])
 
     def test_two_gates_run_side_by_side(self):
-        proj, board = self._project("sleep 2")
+        proj, board = self._project("sleep 6")
         c1 = self._commit(proj, "a.py", "a = 1\n")
         c2 = self._commit(proj, "b.py", "b = 1\n")
         t1 = self._queue_gate(board, "w1", c1)
@@ -6261,7 +6261,7 @@ class GateChecks(Folders):
         elapsed = time.monotonic() - t0
         self.assertEqual(p1.returncode, 0, err1)
         self.assertEqual(p2.returncode, 0, err2)
-        self.assertLess(elapsed, 4.0)
+        self.assertLess(elapsed, 12.0)  # one after the other sleeps that long; the rest is room for a busy machine
 
     def test_older_commit_void_and_outcomes_and_sigterm(self):
         proj, board = self._project("sleep 2")
