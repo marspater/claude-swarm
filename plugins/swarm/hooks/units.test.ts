@@ -8,7 +8,7 @@ import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
@@ -673,6 +673,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     limits: { note: number }
+    gate_slots: [unknown, string][]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
@@ -711,7 +712,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
@@ -776,6 +777,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     expect(DEFAULT_POLICY).toEqual(parity.policy.new)
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
+  for (const [raw, slots] of parity.gate_slots) expect([raw, normalizePolicy({ gate_slots: raw as string }).gate_slots]).toEqual([raw, slots])
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
   for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
@@ -3753,6 +3755,31 @@ test('bashWriteTargets: a literal name that may not hold, or not here, stays unr
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
 })
 
+test('actsAsAnother: only a glob the shell reads as one may name the board', () => {
+  const verdict = (command: string) => actsAsAnother(command, 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')
+  for (const command of [
+    'n=0; while kill -0 16745 2>/dev/null && [ $n -lt 50 ]; do sleep 10; n=$((n+1)); done; tail -c 500 /p/run.json', '[ -f x ] && ls', '[[ -f x ]] && ls',
+    'for f in *; do echo "== $f"; ffprobe -v error "$f"; done; footprint 21730 | head -40', 'A="/x/I.app"; otool -L "$A/MacOS/"* | grep -i tsan',
+    'python3 /p/ipc.py \'["playlist-play-index",5]\'; sleep 4', 'python3 /p/a.py "[a"',
+  ]) expect([command, verdict(command)]).toEqual([command, undefined])
+  for (const command of [
+    'python3 /p/boar* /p/.swarm/r close', 'python3 /p/[b]oard.py /p/.swarm/r close', 'python3 /p/[[:alpha:]]oard.py /p/.swarm/r close', 'python3 /p/[]b]oard.py /p/.swarm/r close',
+    'python3 /p/[z-ab]oard.py /p/.swarm/r close', 'python3 /p/*', 'f=*; ./run.sh "$f"',
+  ]) expect([command, verdict(command)]).toEqual([command, expect.stringContaining('typed plainly')])
+})
+
+test('bashWriteTargets: a value the line may split on its own IFS is spelled only in double quotes', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    'O=/tmp/T; IFS=/; rm $O', 'IFS=/; O=/tmp/T; rm -rf $O/src', 'IFS=/\nO=/tmp/T; rm ${O}', 'O=/tmp/T; read IFS < f; rm $O', 'O=/tmp/T; export IFS=/; rm $O',
+    'O=/tmp/T; eval "IFS=/"; rm $O', 'O=/tmp/T; IFS=, read IFS; rm $O', 'O=/tmp/T; export IFS=/ read; rm $O', 'O=/tmp/T; typeset IFS=/ read x; rm $O', 'O=/tmp/T; IFS=/ eval "x"; rm $O', 'f=$TMPDIR/src; IFS=/; rm $f', 'IFS=/; rm $TMPDIR/src',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+  for (const [command, target] of [
+    ['O=/tmp/T; IFS=/; rm "$O/a"', '/tmp/T/a'], ['O=/tmp/T; while IFS= read -r l; do echo "$l"; done > $O/a', '/tmp/T/a'], ['IFS=/; rm "$TMPDIR/a"', '/tmp/T/a'],
+    ["O=/tmp/T; IFS=$'\\t' read -r a b < f; echo x > $O/a", '/tmp/T/a'],
+  ] as const) expect([command, read(command).targets, read(command).unreadable]).toEqual([command, [target], false])
+})
+
 test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {
   const run = '/Users/x/project/.swarm/r'
   const script = '/p/skills/swarm/scripts/board.py'
@@ -3767,7 +3794,7 @@ test('a refused leader command is told which part is its own, which is not and w
   expect(said).toContain(`Not yours in this command: \`python3 ${script} ${run} member x killed=1\`.`)
   expect(said).toContain(`Yours, and allowed when sent without the rest: \`python3 ${script} ${run} status\`.`)
   // What the parts say and what is refused are one reading.
-  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
+  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} ledger --last 3`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
     expect([command.slice(0, 80), runsEngineBeyond(command, leaderMayRun)]).toEqual([command.slice(0, 80), isRefused])
   }
   expect(leaderDenial(undefined)).toBe(LEADER_DENIAL)
@@ -4998,4 +5025,13 @@ test('goals, a landing and a running check are kept only in their own shape', ()
   const running = { candidate: 'c1', token: 't1', state: 'running', queued: 1, started: 2, finished: null }
   expect(checkOf({ ...running, step: { index: 1, count: 2, command: 'make', started: 3 } })?.step).toEqual({ index: 1, count: 2, command: 'make', started: 3 })
   expect(checkOf({ ...running, step: { index: 1 } })).not.toHaveProperty('step')
+})
+
+test('a kill by name is told from one of the caller\'s own processes', () => {
+  for (const [command, expected] of [
+    ['killall node', true], ['pkill node', true], ['pkill -x iina', true], ['cd app && /usr/bin/pkill -9 -f "npm test"', true],
+    ['sudo killall -9 Dock', true], ["bash -c 'pkill node'", true], ['stop(){ pkill node; }; stop', true],
+    ['pkill -P $$ node', false], ['pkill -TERM -g 0 node', false], ['pkill --parent=12 node', false],
+    ['kill 123', false], ['kill "$!"', false], ['grep -n killall build.sh', false], ['echo pkill node', false],
+  ] as const) expect([command, killsByName(command)]).toEqual([command, expected])
 })

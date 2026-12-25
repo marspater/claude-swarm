@@ -33,10 +33,11 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import roster, triage, waiters  # noqa: E402
+from board import candidate, roster, triage, waiters  # noqa: E402
+from board import slices  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
-from board.slices import NOTE_LIMIT, extract  # noqa: E402
+from board.slices import MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -2392,6 +2393,15 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "x")
         refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "x", "READY done"], capture_output=True, text=True)
         assert "Use: board.py DIR ready x --uncovered='[]' (report on stdin)" in refused.stderr, refused.stderr
+
+    def test_an_interim_finding_is_told_how_to_be_posted(self):
+        d = self.init_run()
+        run(d, "member", "scout", "profile=investigator", "writes=0")
+        refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "scout", "FINDING F1 stale cache"], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("An interim finding: post it again opening with its id", refused.stderr)
+        self.assertIn("The final report: board.py DIR ready scout", refused.stderr)
+        run(d, "post", "--no-ask", "scout", "F1: stale cache")
 
     def test_low_limits_pause_and_a_pending_post_are_validated(self):
         d = self.init_run()
@@ -5253,7 +5263,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "gate_slots"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5280,11 +5290,13 @@ class BoardRegressions(unittest.TestCase):
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         # Every key the hooks mirror (hooks/roster.ts DEFAULT_POLICY, compared whole): a new one with no vector passed here
-        # unseen. detached_checks and gate are the board's alone.
-        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate"}
+        # unseen. detached_checks, gate and gate_slots are the board's alone.
+        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate", "gate_slots"}
         for case in vectors["policy"]["cases"]:
             actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["new"]}
             assert actual == case["expect"], case
+        for raw, slots in vectors["gate_slots"]:
+            assert board.policy_of({"policy": {"gate_slots": raw}})["gate_slots"] == slots, raw
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         for case in vectors["wakes_lead"]:  # what reaches the user's conversation while an agent coordinates
@@ -9507,6 +9519,20 @@ class GateBoardTests(unittest.TestCase):
         assert len(board_posts(d)) == before
         assert not os.path.exists(os.path.join(d, "verification.json"))
 
+    def test_gate_slots_is_a_count_or_what_the_cpus_allow(self):
+        d, _, _ = self._git_project(extra="gate=on gate_slots=3")
+        self.assertEqual(candidate.gate_slots(saved(d)), 3)
+        run(d, "limit", "gate_slots=auto")
+        for cpus, slots in ((None, 1), (2, 1), (8, 2), (12, 3)):
+            with self.subTest(cpus=cpus), mock.patch.object(os, "cpu_count", return_value=cpus):
+                self.assertEqual(candidate.gate_slots(saved(d)), slots)
+        for wrong in ("0", "17", "many"):
+            with self.subTest(wrong=wrong):
+                run(d, "limit", "gate_slots=" + wrong, ok=False)
+        run(d, "event", "gate", json.dumps({"state": "green", "waited": 2.5, "seconds": 4}))
+        self.assertIn("gates run (gate_slots): 1, 2.5 s waiting for a slot or the checkout, 4.0 s running",
+                      run(os.path.dirname(d), "stats"))
+
     def test_newer_gate_replaces_the_older_while_it_runs(self):
         d, project, git = self._git_project()
         run(d, "member", "w")
@@ -11078,7 +11104,7 @@ class M3BoardTests(unittest.TestCase):
         decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
-        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
+        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run", "ledger"}
         not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
@@ -14075,6 +14101,57 @@ class MemberReading(unittest.TestCase):
         self.assertIn(path, last_post(d, to=["probe-2"])["text"])
         self.assertEqual(saved(d)["members"]["probe-2"]["sliced"], [document])
 
+    def test_a_key_after_a_blank_line_in_a_list_item_takes_the_whole_item(self):
+        text = "- Task\n\n  B7: keep the data\n\n  B8: test it\n- Next\n\nIntro\n\n    B9 stands alone"
+        lines = text.split("\n")
+        for key, expected in (("B7", lines[:5]), ("B8", lines[:5]), ("B9", lines[9:])):
+            with self.subTest(key=key):
+                self.assertEqual([lines[at] for at in extract(text, [key])], expected)
+        nested = "- One\n  - Two\n\n    B7 here\n  - Three"
+        self.assertEqual(extract(nested, ["B7"]), [1, 2, 3])
+
+    def _brief(self, d, name):
+        run(d, "post", "coordinator", "--no-ask", "--brief=" + name, stdin="@%s BRIEF part %d" % (name, len(board_posts(d))))
+        return last_post(d)["text"].partition("\n")[2]
+
+    def test_a_brief_lists_the_files_under_its_members_paths_once(self):
+        project, d = self._run()
+        subprocess.run(["git", "init", "-q", project], check=True)
+        for name, text in (("src/a.py", "1\n2\n3"), ("src/sub/b.py", "1\n"), ("src/x.png", "\0\n"), ("src/out.log", "1\n"),
+                           ("other.py", "1\n"), ("dep/own.c", "1\n2\n"), (".gitignore", "*.log\n")):
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), text)
+        os.symlink(os.path.join(project, "other.py"), os.path.join(project, "src", "link.py"))
+        listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
+        self.assertEqual(self._brief(d, "w"), listed)
+        self.assertEqual(self._brief(d, "w"), "")
+        self.assertEqual(self._brief(d, "probe"), "")  # claims nothing
+        # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
+        subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
+        run(d, "member", "w", "paths=other.py,new.py,dep")
+        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1")
+        run(d, "replace", "w", "w-2")
+        self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
+
+    def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
+        project = os.path.realpath(engine.folder(self))
+        subprocess.run(["git", "init", "-q", project], check=True)
+        for number in range(MAP_FILES + 5):
+            write(os.path.join(project, "f%02d" % number), "x\n" * (number + 1))
+        write(os.path.join(project, "data"), "x\n" * MAP_BYTES)
+        head, files = file_map(project, ["."]).split("\n")
+        self.assertEqual(head, "The %d largest text files of %d under your paths, with their line counts:" % (MAP_FILES, MAP_FILES + 6))
+        self.assertEqual(files.split(", ")[0], "./ f05 6")
+        self.assertEqual(len(files.split(", ")), MAP_FILES)
+
+    def test_no_repository_and_a_git_that_hangs_leave_the_brief_without_a_list(self):
+        project, d = self._run()
+        os.makedirs(os.path.join(project, "src"))
+        write(os.path.join(project, "src", "a.py"), "1\n")
+        self.assertEqual(self._brief(d, "w"), "")
+        with mock.patch.object(slices, "git", side_effect=slices.GitTimeout("late")):
+            self.assertEqual(file_map(project, ["src"]), "")
+
     def test_a_slice_that_names_nothing_posts_nothing(self):
         project, d = self._run()
         before = len(board_posts(d))
@@ -14380,6 +14457,134 @@ class AgentCoordinator(unittest.TestCase):
         run(plain, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,5000")
         assert "held" not in saved(plain)["members"]["coordinator"]
         assert "@lead" not in self._summary(plain)
+
+
+class RunLedger(unittest.TestCase):
+    """The line a closed run leaves in the project's ledger.jsonl (`record_run`), and what `ledger` prints of them."""
+
+    def setUp(self):
+        self.project = os.path.realpath(engine.folder(self))
+        self.swarm = os.path.join(self.project, ".swarm")
+        self.path = os.path.join(self.swarm, "ledger.jsonl")
+
+    def _open(self, name="r", *policy):
+        return run(os.path.join(self.swarm, name), "init", "Ledger", *policy).strip()
+
+    def _lines(self):
+        with open(self.path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_a_close_leaves_one_line_with_the_run_its_date_and_the_plugin_version(self):
+        d = self._open("r", "close=coordinator")
+        enroll(d, "w paths=src id=w1", "v role=verifier id=v1")
+        for path in ("src/a.ts", "src/b.ts"):
+            run(d, "event", "refused", json.dumps({"member": "w", "tool": "Edit", "why": "@w may not write %s" % path}))
+        run(d, "account", "%064x" % 1, "coordinator", "600", "user:100,500,0,0,150000", "claude-opus-5-6")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        self.assertEqual(len(self._lines()), 1)
+        line = self._lines()[0]
+        self.assertEqual(line["run"], os.path.basename(d))
+        self.assertRegex(line["closed_at"], r"^\d{4}-\d\d-\d\dT")
+        with open(os.path.join(os.path.dirname(BOARD), "..", "..", "..", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            self.assertEqual(line["version"], json.load(f)["version"])
+        self.assertEqual(line["status"], "closed")
+        self.assertEqual(line["tokens"], 600)
+        self.assertEqual(line["roles"]["coordinator"], 600)
+        self.assertEqual(line["refused"], [{"tool": "Edit", "rule": "@… may not write …", "count": 2}])
+        self.assertEqual(line["sent_back"], {})
+
+    def test_every_way_a_run_ends_leaves_one_line_and_none_rewrites_the_last(self):
+        killed = self._open("killed")
+        run(killed, "member", "w", "id=w1")
+        run(killed, "kill")
+        with open(self.path, "rb") as f:
+            first = f.read()
+        run(killed, "kill")  # a closed run is over once
+        approved = self._open("approved", "close=user")
+        run(approved, "approve", "close")
+        landed = self._open("landed", "close=preapproved")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(board.close_by_policy(landed))
+        self.assertEqual([line["run"] for line in self._lines()], [os.path.basename(d) for d in (killed, approved, landed)])
+        self.assertEqual([line["status"] for line in self._lines()], ["killed", "closed", "closed"])
+        with open(self.path, "rb") as f:
+            self.assertTrue(f.read().startswith(first))
+
+    def test_a_close_that_cannot_write_its_line_still_closes_and_says_so(self):
+        d = self._open("r", "close=coordinator")
+        os.mkdir(self.path)
+        code, _, err = engine.board(d, "close")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(saved(d)["closed"])
+        self.assertIn("the run is closed, but ledger.jsonl holds no line for it", err)
+
+    def test_a_ledger_that_is_a_link_is_not_followed(self):
+        d = self._open("r", "close=coordinator")
+        target = os.path.join(self.project, "notes.txt")
+        write(target, "mine")
+        os.symlink(target, self.path)
+        run(d, "close")
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "mine")
+
+    def _record(self, name, **fields):
+        os.makedirs(self.swarm, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"run": name, **fields}) + "\n")
+
+    def test_ledger_prints_what_repeats_over_the_last_runs(self):
+        d = self._open("now")
+        refusal = {"tool": "Edit", "rule": "@… may not write …"}
+        self._record("one", causes={"unit": 1, "seam": 4}, sent_back={"w": 1}, roles={"coordinator": 100, "workers": 300},
+                     refused=[{**refusal, "count": 2}, {"tool": "Bash", "rule": "Nothing ran", "count": 1}])
+        self._record("two", causes={"unit": 2}, gate_failures={"unit": 1}, sent_back={"p": 2, "q": 0},
+                     roles={"coordinator": 100, "workers": 500}, refused=[{**refusal, "count": 3}])
+        text = run(d, "ledger")
+        rows = [line.split() for line in text.splitlines()]
+        self.assertIn("2 of 2 closed run(s), one to two", text)
+        # what more runs share comes first, whatever its count
+        self.assertLess(rows.index(["unit", "4", "2"]), rows.index(["seam", "4", "1"]))
+        self.assertIn(["one", "@w", "2"], rows)
+        self.assertIn(["two", "@p", "3"], rows)
+        self.assertNotIn("@q", text)
+        self.assertIn(["5", "2", "Edit", *refusal["rule"].split()], rows)
+        self.assertIn("(1 more were seen once)", text)
+        self.assertNotIn("Nothing ran", text)
+        self.assertIn(["workers", "800", "80%"], rows)
+        self.assertIn(["coordinator", "200", "20%"], rows)
+        for last in (("--last", "1"), ("--last=1",)):
+            with self.subTest(last=last):
+                self.assertIn("1 of 2 closed run(s), two to two", run(d, "ledger", *last))
+                self.assertNotIn("seam", run(d, "ledger", *last))
+        self.assertEqual(run(self.swarm, "ledger"), text)  # the project's folder is as good as a run's
+
+    def test_ledger_leaves_out_what_is_no_record_and_refuses_another_argument(self):
+        d = self._open("now")
+        self.assertIn("no closed run is in the ledger yet", run(d, "ledger"))
+        self._record("odd", causes=["unit"], sent_back={"w": "2"}, roles=None, refused=[7, {"rule": "x"}])
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write('{"run": "cut\n[1]\n')
+        code, out, err = engine.board(d, "ledger")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 of 1 closed run(s)", out)
+        self.assertIn("2 line(s) of ledger.jsonl are no record", err)
+        for wrong in (("--last", "0"), ("--last",), ("--all",)):
+            with self.subTest(wrong=wrong):
+                run(d, "ledger", *wrong, ok=False)
+
+    def test_a_piece_sent_back_twice_is_counted_under_its_last_holder(self):
+        d = self._open("r")
+        enroll(d, "w paths=src id=w1", "v role=verifier id=v1")
+        found = {"findings": [{"evidence": "src/a.ts:1 wrong", "cause": "unit"}]}
+        for said in (found, {"rulings": {"F1": "open"}}):
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["w"], "note": "n", **said}))
+        run(d, "replace", "w", "w-2")
+        run(d, "kill")
+        line = self._lines()[0]
+        self.assertEqual(line["sent_back"], {"w-2": 2})
+        self.assertEqual(line["causes"], {"unit": 1})
+        self.assertEqual(line["failed_verdicts"], 2)
 
 
 if __name__ == "__main__":

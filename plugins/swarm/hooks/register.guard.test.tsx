@@ -1852,6 +1852,10 @@ test('guard: a member\'s board and verify commands are read through cd, env, pyt
   expect(await deny(`python3 /p/verify.py ${OWNED} /project commit abc -m land`, 'vera-1')).toContain("verify.py commit is the coordinator's")
   // the user's kill is the coordinator's alone: a member's is refused before the board runs, the coordinator's runs
   expect(await deny(`${B} kill`)).toContain("the board's kill is the coordinator's")
+  expect(await deny(`${B} ledger`)).toContain("the board's ledger is the coordinator's")
+  expect(await deny('pkill -f "npm test"')).toContain('ends every process of that name')
+  expect(await deny('kill 4242')).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'pkill -f "npm test"' })).deny).toBeUndefined()
   expect(await deny(`${B} kill`, 'vera-1')).toContain("the board's kill is the coordinator's")
   expect((await toolCall($, { tool: 'Bash', command: `${B} kill` })).deny).toBeUndefined()
 })

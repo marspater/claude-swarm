@@ -29,4 +29,4 @@ A follow-up on an open run goes to its team: post it to the active member that o
 - anything unfinished, unverified or in dispute, stated plainly;
 - where the board is (`<run>/board.jsonl`); the report is written at the close, and `BOARD export` writes it sooner when the user wants one to keep or share.
 
-Report only what the board shows: if the verifier did not run a check, say that it did not. Leave waiting members as they are unless the user asks to remove them. `BOARD stats`, run on `<project>/.swarm` with no run folder and not as a board tool action, reads each run's spend by role when the user asks what one cost.
+Report only what the board shows: if the verifier did not run a check, say that it did not. Leave waiting members as they are unless the user asks to remove them. `BOARD stats`, run on `<project>/.swarm` with no run folder and not as a board tool action, reads each run's spend by role when the user asks what one cost. `BOARD ledger [--last N]`, typed in Bash too, prints what repeats over the project's closed runs: causes of findings, pieces sent back, refusals by rule and tokens by role.

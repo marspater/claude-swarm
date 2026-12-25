@@ -11,7 +11,7 @@ from common import atomic_write
 from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
 from .posts import readiness
-from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, successor
+from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, policy_of, successor
 from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
@@ -167,6 +167,32 @@ def gate_running_record(d, name):
     except (OSError, ValueError):
         return {}
     return running if isinstance(running, dict) else {}
+
+
+CPUS_PER_GATE = 4  # a compile takes about this many: `gate_slots=auto` gives each running gate its own
+
+
+def gate_slots(state):
+    """How many gates of the run may run at once."""
+    slots = policy_of(state)["gate_slots"]
+    return max(1, (os.cpu_count() or 1) // CPUS_PER_GATE) if slots == "auto" else int(slots)
+
+
+def gate_has_slot(d, state, name):
+    """Under the board lock: whether NAME's queued gate may start now, after every gate queued before it. Only a gate
+    whose waiter lives counts: nothing else will end a dead one's turn. A gate a newer READY queued over still runs, so
+    what runs is told by its running mark and not by the member's state."""
+    queued = lambda one: (state["members"][one]["gate"].get("queued") or 0, one)
+    running = before = 0
+    for other, member in state["members"].items():
+        gate_rec = member.get("gate")
+        if other in (COORDINATOR, name) or not isinstance(gate_rec, dict) or not gate_waiter_running(d, other):
+            continue
+        if gate_running_record(d, other):
+            running += 1
+        elif gate_rec.get("state") == "queued" and queued(other) < queued(name):
+            before += 1
+    return running + before < gate_slots(state)
 
 
 def plan_has_gates(d):

@@ -1832,7 +1832,7 @@
    "expect": "VERIFIED"
   }
  ],
- "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "goals", "grant", "handing", "handover", "init", "kill", "limit", "locate", "member", "milestone", "note", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
+ "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "goals", "grant", "handing", "handover", "init", "kill", "ledger", "limit", "locate", "member", "milestone", "note", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
  "effort": [["worker", "", "medium"], ["worker", "s", "low"], ["worker", "l", "high"], ["investigator", "s", "low"], ["investigator", "l", "high"], ["architect", "s", "medium"], ["architect", "l", "high"], ["explorer", "s", "low"], ["verifier", "m", "medium"]],
  "defaults": {"worker": ["sonnet", "medium"], "verifier": ["sonnet", "medium"], "explorer": ["haiku", "medium"], "investigator": ["opus", "medium"], "architect": ["opus", "high"], "designer": ["opus", "high"]},
  "edges": [
@@ -2212,5 +2212,6 @@
   {"name": "an_item_from_a_reader", "writer": false, "given": ["the settings sheet"], "accepted": true},
   {"name": "a_blank_beside_an_item_from_a_reader", "writer": false, "given": ["the settings sheet", " "], "accepted": false}
  ],
- "limits": {"note": 12000}
+ "limits": {"note": 12000},
+ "gate_slots": [["auto", "auto"], ["1", "1"], ["16", "16"], ["0", "auto"], ["17", "auto"], ["03", "auto"], ["on", "auto"], [5, "auto"]]
 }

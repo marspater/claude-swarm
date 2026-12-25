@@ -6322,6 +6322,100 @@ class GateChecks(Folders):
         self.assertEqual(p2.returncode, 0, err2)
         self.assertLess(elapsed, 12.0)  # one after the other sleeps that long; the rest is room for a busy machine
 
+    def _gates(self, board, proj, names):
+        """Each of NAMES' gates run to its end, all started at once as their waiters start them, each holding its lock."""
+        waiters = [open(board / (".gate-waiter-" + name), "a") for name in names]
+        for waiter in waiters:
+            self.addCleanup(waiter.close)
+            fcntl.flock(waiter, fcntl.LOCK_EX)
+        started = [subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", name, "--token=tok-" + name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in names]
+        for process in started:
+            self.addCleanup(process.kill)
+        for waiter, process in zip(waiters, started):
+            _, err = process.communicate(timeout=60)
+            waiter.close()
+            self.assertEqual(process.returncode, 0, err)
+
+    def test_gate_slots_runs_that_many_gates_at_once_and_the_rest_in_order(self):
+        for slots, order in ((1, ["w3", "w1", "w2"]), (2, ["w1", "w3", "w2"])):
+            ran = self.root / ("ran%d" % slots)
+            ran.mkdir()
+            # A gate ends once as many as there are slots have started: with fewer at once it runs into its time limit.
+            proj, board = self._project("touch %s/$$; until [ $(ls %s | wc -l) -ge %d ]; do sleep 0.1; done; sleep 1"
+                                        % (ran, ran, slots), name="slots%d" % slots)
+            for command in ("limit", "gate_slots=%d" % slots), ("member", "w3"):
+                run(sys.executable, str(SCRIPTS / "board.py"), str(board), *command)
+            for number, name in enumerate(("w3", "w1", "w2")):
+                self._queue_gate(board, name, self._commit(proj, "a.py", "a = %d\n" % number), token="tok-" + name)
+            self._gates(board, proj, ("w2", "w1", "w3"))  # started in another order than they were queued in
+            gates = {name: self._gate_state(board, name) for name in order}
+            spans = [(gate["started"], gate["finished"]) for gate in gates.values()]
+            started = sorted(gates, key=lambda name: gates[name]["started"])
+            with self.subTest(slots=slots):
+                self.assertEqual({gate["state"] for gate in gates.values()}, {"green"})
+                self.assertEqual(max(sum(start <= at < end for start, end in spans) for at, _ in spans), slots)
+                # Those that start together start in any order; the last queued waits for a slot.
+                self.assertEqual(sorted(started[:slots]) + started[slots:], order)
+
+    def test_a_gate_whose_waiter_waits_for_a_slot_runs_when_the_one_before_it_ends(self):
+        go = self.root / "go"
+        proj, board = self._project("until [ -e %s ]; do sleep 0.1; done" % go)
+        script = [sys.executable, str(SCRIPTS / "board.py"), str(board)]
+        run(*script, "limit", "gate_slots=1", "gate=on")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        waiters = []
+        for name, state in (("w1", "running"), ("w2", "queued")):
+            waiters.append(subprocess.Popen([*script, "checks", "--gate=" + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.addCleanup(waiters[-1].wait)
+            self.addCleanup(run, *script, "kill")  # ends a waiter that never gets its slot, and the command of one that did
+            deadline = time.monotonic() + 15
+            while self._gate_state(board, name)["state"] != state and time.monotonic() < deadline:
+                time.sleep(0.05)
+        time.sleep(2)
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["running", "queued"])
+        go.touch()
+        for waiter in waiters:
+            waiter.wait(timeout=30)
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
+        self.assertGreater(self._gate_state(board, "w2")["waited"], 1)
+
+    def test_a_dead_gate_holds_no_slot_and_a_closed_run_ends_the_wait(self):
+        proj, board = self._project("true")
+        run(sys.executable, str(SCRIPTS / "board.py"), str(board), "limit", "gate_slots=1")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        mark = board / ".gate-running-w1.json"
+        mark.write_text(json.dumps({"member": "w1", "token": "killed"}))
+        self._gates(board, proj, ("w2",))  # nobody holds w1's waiter: its mark and its place in the queue count for nothing
+        self.assertEqual(self._gate_state(board, "w2")["state"], "green")
+        self._queue_gate(board, "w2", commit, token="tok-w2")
+        with open(board / ".gate-waiter-w1", "a") as waiter:
+            fcntl.flock(waiter, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w2",
+                                        "--token=tok-w2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=2)
+            self.assertEqual(self._gate_state(board, "w2")["state"], "queued")
+            roster = json.loads((board / "members.json").read_text())
+            (board / "members.json").write_text(json.dumps(dict(roster, closed=True)))
+            _, err = waiting.communicate(timeout=20)
+        self.assertEqual(waiting.returncode, 3, err)
+
+    def test_a_mark_a_killed_gate_left_is_gone_before_its_member_waits_again(self):
+        proj, board = self._project("true")
+        run(sys.executable, str(SCRIPTS / "board.py"), str(board), "limit", "gate_slots=1")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):  # w1 first, and w2's own leftover mark: each would wait for the other
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        (board / ".gate-running-w2.json").write_text(json.dumps({"member": "w2", "token": "killed"}))
+        self._gates(board, proj, ("w1", "w2"))
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
+
     def test_older_commit_void_and_outcomes_and_sigterm(self):
         proj, board = self._project("sleep 2")
         c1 = self._commit(proj, "a.py", "a = 1\n")

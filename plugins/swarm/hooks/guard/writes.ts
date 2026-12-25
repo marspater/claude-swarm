@@ -3,7 +3,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, hasOutputRedirect, heldBoardNames, isOverlong, makesCommit, NAMES_COMMIT, type ParsedBoardCall, PRINTERS, printersMayRun, QUOTED_CHAR, RUNNERS, runsHeldInitStatement, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, suCommand, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
-import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, literalAssignment, literalWord, mayRebind, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
+import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, literalAssignment, literalWord, mayRebind, mayResplit, opensTmpDirUnquoted, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
 
 /**
  * True when a shared writer's command may make a commit in the shared checkout: `git commit` and the other commands
@@ -1564,10 +1564,12 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   // to warn it by: `source ./cleanup.sh` is refused on its own, with no other write in it to be read beside.
   const readsFile = scripts.some(readsUnseenFile)
   // `$TMPDIR` is the hooks' own only while the line leaves it alone: `read TMPDIR <<< /project/src; x > $TMPDIR/a` writes
-  // in the checkout. Asked only when a target may have come from it.
+  // in the checkout, and an unquoted one on a line that sets IFS is other words. Asked only when a target may have come
+  // from it.
   const tmpRoot = tmpDir.replace(TRAILING_SLASHES, '')
   const movesTmpDir = usesTmpDir(command) && targets.some(target => target.startsWith(tmpRoot)) &&
-    [...top, ...nested].some(stmt => mayRebind(stmt, TMPDIR_NAME))
+    ([...top, ...nested].some(stmt => mayRebind(stmt, TMPDIR_NAME)) ||
+      (mayResplit([...top, ...nested]) && [...top, ...nested].some(stmt => opensTmpDirUnquoted(stmt.text))))
   // What an unnamed command does not explain: a write this cannot name for any other reason, which no init excuses.
   const hidesWrites = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || movesTmpDir || found.some(f => f.unreadable && !f.unnamed) ||
     movesGitPaths || readsFile

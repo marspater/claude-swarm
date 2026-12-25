@@ -145,6 +145,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 |---|---|---|
 | `detached_checks` | on | checks run outside model turns |
 | `gate` | off | each READY commit is checked alone first (isolated) |
+| `gate_slots` | auto | how many of a run's gates run at once, the rest in order: `1` to `16`, or one per four CPUs |
 | `wake_on_ready`, `wake_on_turn_end`, `wake_on_note` | off | wake the coordinator for routine reports |
 | `auto_grant` | on | the engine grants a writer's request for files that are safe to give: at most 35, unclaimed, unprotected, inside the project by their real path |
 | `protected` | empty | paths `auto_grant` never gives away |
@@ -152,7 +153,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `close` | user | who closes the run |
 | `handover` | on | write a handover record on replacement |
 | `auto_handover` | on | the engine replaces members by itself |
-| `context_cap` | unset | a context limit for non-verifiers in place of a writer's default, or `off` for none, on the user's word |
+| `context_cap` | unset | a writer's context limit in place of the default, or `off` for none; it can only lower a read-only member's, and `off` leaves that one its 200k. On the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
@@ -180,6 +181,8 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `context/` | members' reports as `<name>.md`, and parts of a document a brief names as `slice-<digest>.md` | `board.py` |
 | `notes/` | a member's own notes, named in its successor's brief | `board.py note` |
 | `outputs/` | members' command outputs past 12,000 characters, whole | hooks |
+
+Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`).
 
 Two locks matter: the board lock for the run, and `<git dir>/.verification.lock` for the checkout. Detached waiters hold a lock while they live, so a lock and not a process id says one is running.
 

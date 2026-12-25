@@ -384,10 +384,17 @@ export function quotesTmpDir(text: string): boolean {
   return false
 }
 
+/** Whether TEXT expands `$TMPDIR` outside double quotes, where the shell splits its value. */
+export function opensTmpDirUnquoted(text: string): boolean {
+  const quoted = expandingSigns(text, '$', true)
+  return [...expandingSigns(text)].some(at => !quoted.has(at) && tmpDirLength(text, at) > 0)
+}
+
 // The characters that open an expansion: a `$` and a backquote.
 export const EXPANDING = '$`'
-/** Where TEXT holds one of SIGNS (a `$` by default) the shell expands: one outside single quotes and not escaped. */
-export function expandingSigns(text: string, signs = '$'): Set<number> {
+/** Where TEXT holds one of SIGNS (a `$` by default) the shell expands: one outside single quotes and not escaped. With
+ * ONLY_QUOTED, those in double quotes alone, whose value the shell does not split. */
+export function expandingSigns(text: string, signs = '$', onlyQuoted = false): Set<number> {
   const expanding = new Set<number>()
   let quote = ''
   for (let i = 0; i < text.length; i++) {
@@ -395,7 +402,9 @@ export function expandingSigns(text: string, signs = '$'): Set<number> {
     if (quote === "'") {
       if (ch === "'") quote = ''
     } else if (ch === '\\') i++
-    else if (signs.includes(ch)) expanding.add(i)
+    else if (signs.includes(ch)) {
+      if (quote || !onlyQuoted) expanding.add(i)
+    }
     else if (ch === '"') quote = quote ? '' : '"'
     else if (ch === "'" && !quote) quote = "'"
   }
@@ -627,6 +636,16 @@ export function mayRebind(stmt: Statement, name: string): boolean {
   return stmt.text.includes(ARITHMETIC) && new RegExp(String.raw`(?<![\w$])${name}(?!\w)`).test(stmt.text)
 }
 
+// An `IFS=` that lasts one `read` alone, as in `while IFS= read -r line`: it splits nothing else on the line. Only where
+// the command starts: `export IFS=/ read` sets it for good. Matches "IFS= read", "while IFS=, read" and "IFS=$'\t' read";
+// rejects "IFS=/ rm", "export IFS=/ read" and "X=1 IFS= read".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%28%3F%3A%28%3F%3Awhile%7Cuntil%7Cif%7C%21%7Cdo%7Cthen%29%5B%20%5Ct%5D%2B%29%2A%29IFS%3D%28%3F%3A%5C%24%3F%27%5B%5E%27%5D%2A%27%7C%22%5B%5E%22%24%60%5C%5C%5D%2A%22%7C%5B%5Cw%2C%3A%5C%2F.%5D%2A%29%5B%20%5Ct%5D%2B%28%3F%3Dread%5Cb%29&flags=gm&testString=IFS%3D%20read%0Awhile%20IFS%3D%2C%20read%0AIFS%3D%24%27%5Ct%27%20read%0AIFS%3D%2F%20rm%0Aexport%20IFS%3D%2F%20read%0AX%3D1%20IFS%3D%20read
+const READS_OWN_IFS = /^((?:(?:while|until|if|!|do|then)[ \t]+)*)IFS=(?:\$?'[^']*'|"[^"$`\\]*"|[\w,:\/.]*)[ \t]+(?=read\b)/
+/** Whether a statement of a line may change what the shell splits an unquoted value on: its pieces are then words, and
+ * paths, that no reader here spells (`O=/tmp/x; IFS=/; rm $O` removes `tmp` and `x`). */
+export const mayResplit = (statements: readonly Statement[]): boolean =>
+  statements.some(stmt => mayRebind({ ...stmt, text: stmt.text.trimStart().replace(READS_OWN_IFS, '$1') }, 'IFS'))
+
 /**
  * TOP without the assignments that lead it, each `$f` and `${f}` they name replaced by the `$TMPDIR` path it holds
  * (`f="$TMPDIR/a" && x > "$f"`), so that path is read as if it were spelled. Only a name this can follow: one no
@@ -636,6 +655,7 @@ export function mayRebind(stmt: Statement, name: string): boolean {
  * of that line, runs the next one with the old value.
  * The folder `mktemp -d` makes is read the same way (`d=$(mktemp -d) && x > "$d/a"`), but only down the `&&` chain it
  * opens: where it failed the name is empty, and `cd "$d"` or `rm -rf "$d"/a` would mean another folder.
+ * On a line that may set IFS only a quoted `"$f"` is spelled (`mayResplit`).
  */
 export function withHeldTmpPaths(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean): readonly Statement[] {
   const held = new Map<string, string>()
@@ -661,7 +681,8 @@ export function withHeldTmpPaths(top: readonly Statement[], nested: readonly Sta
   if (isMade && [...top, ...nested].some(stmt => shellWords(stmt.text).join(' ').includes(PARENT))) return top
   for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
   const last = rest.findIndex(stmt => stmt.endsLine || (isMade && !ONLY_AFTER.has(stmt.next)))
-  const spelled = rest.map((stmt, at) => last < 0 || at <= last ? { ...stmt, text: spellHeld(stmt.text, held) } : stmt)
+  const isResplit = mayResplit([...top, ...nested])
+  const spelled = rest.map((stmt, at) => last < 0 || at <= last ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
   return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
 }
 /** The name a statement gives a literal absolute path, and that path; undefined for one this cannot follow. */
@@ -685,11 +706,13 @@ const opensCompound = (stmt: Statement): boolean =>
  * command may set, before or after, and only down to the end of its line, for the reason `withHeldTmpPaths` gives.
  * A statement HIDES_COMMAND says runs a command it names in a variable (`T=/usr/bin/git; $T commit`) stays as typed: the
  * other guards read the line without the value, so only its being unnamed refuses it.
+ * On a line that may set IFS only a quoted `"$O"` is spelled (`mayResplit`).
  */
 export function withHeldLiterals(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean, hidesCommand: (stmt: Statement) => boolean): readonly Statement[] {
   if (isUnread) return top
   const compound = top.findIndex(opensCompound)
   const reached = compound < 0 ? top.length : compound
+  const isResplit = mayResplit([...top, ...nested])
   const heldAt = new Set<number>()
   let spelled: readonly Statement[] = top
   for (let at = 0; at < reached; at++) {
@@ -701,7 +724,7 @@ export function withHeldLiterals(top: readonly Statement[], nested: readonly Sta
     heldAt.add(at)
     const end = top.findIndex((stmt, other) => other >= at && stmt.endsLine)
     const held = new Map([[found.name, found.path]])
-    spelled = spelled.map((stmt, other) => other > at && (end < 0 || other <= end) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held) } : stmt)
+    spelled = spelled.map((stmt, other) => other > at && (end < 0 || other <= end) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
     if (spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS) return top
   }
   return spelled
@@ -717,10 +740,10 @@ const FOLLOWS_ON: ReadonlySet<Statement['next']> = new Set(['', '&&', ';'])
 // "$f.md" → "$f", "${f}/a" → "${f}", "$f:h" → "$f:". Rejects "$1" and "${f:-x}".
 // https://regex101.com/?flavor=javascript&regex=%5C%24%28%3F%3A%28%5BA-Za-z_%5D%5Cw%2A%29%7C%5C%7B%28%5BA-Za-z_%5D%5Cw%2A%29%5C%7D%29%28%5B%3A%5B%5D%3F%29&flags=gm&testString=%24f.md%0A%24%7Bf%7D%2Fa%0A%24f%3Ah%0A%241%0A%24%7Bf%3A-x%7D
 const VARIABLE_AT = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})([:[]?)/y
-/** TEXT with each variable of HELD the shell expands replaced by its value. */
-function spellHeld(text: string, held: ReadonlyMap<string, string>): string {
+/** TEXT with each variable of HELD the shell expands replaced by its value; with ONLY_QUOTED, those in double quotes. */
+function spellHeld(text: string, held: ReadonlyMap<string, string>, onlyQuoted: boolean): string {
   // One pass: rebuilt at each sign, 11,000 of them cost seconds.
-  const { said, from } = [...expandingSigns(text)].reduce<{ readonly said: string; readonly from: number }>((done, at) => {
+  const { said, from } = [...expandingSigns(text, '$', onlyQuoted)].reduce<{ readonly said: string; readonly from: number }>((done, at) => {
     VARIABLE_AT.lastIndex = at
     const [whole = '', bare, braced, modifier = ''] = VARIABLE_AT.exec(text) ?? []
     const value = held.get(bare ?? braced ?? '')

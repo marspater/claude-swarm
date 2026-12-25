@@ -43,7 +43,7 @@ export const POSTS_AS_ITSELF = 'Nothing ran: the coordinator posts under its own
 export const INIT_IS_THE_LEADERS = 'A new run is made by the user\'s conversation, never by this run\'s coordinator.'
 
 // What the leader may still ask of the board while an agent coordinates: the run's own stops, figures and goals, and views that mark nothing.
-const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'goals', 'show', 'status', 'plan', 'attention', 'export']
+const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'goals', 'show', 'status', 'plan', 'attention', 'export', 'ledger']
 export const LEADER_DENIAL = `Nothing ran: an agent coordinates this run, and the team is its to direct. You may post to it (text starting @coordinator), ${LEADER_ACTIONS.slice(1).join(', ')}. The user ends the run with /swarm-kill or /swarm-approve close.`
 /** LEADER_DENIAL with what each part of the refused command was, so the allowed ones are sent again in one call. */
 export function leaderDenial(parts: EngineParts | undefined): string {

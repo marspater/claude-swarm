@@ -49,6 +49,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
        board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time, tokens per accepted milestone and rework rate, then each member's context ledger (wakes, cold wakes, peak and mean held context, the tokens cold wakes read again), the peak-context distribution a cap is set under, and the run's cold steps by the band of context they re-read; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
+       board.py DIR ledger [--last N]             what repeats over the project's closed runs (all, or the last N): causes of findings, pieces that needed more than one cycle, refusals by rule, tokens by role
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
@@ -57,9 +58,9 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (every post has "ask", a coordinator's brief adds "brief", the member it is for,
 and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,sliced,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,sliced,mapped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "ceiling" marks a member whose context
+`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "mapped" the paths a brief listed the files of; "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired, and "leftover" holds what
 an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
@@ -116,6 +117,7 @@ from .commits import (
 )
 from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
+from .history import print_ledger, record_run
 from .journal import (
     ROSTER_FILE, STAMP,
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
@@ -144,7 +146,7 @@ from .roster import (
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
-from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, notes_line, write_slice
+from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, write_slice
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
@@ -169,7 +171,7 @@ ARG_COUNTS = {
     "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 2),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
-    "event": (1, 2), "checks": (0, 1), "goals": (0, None), "note": (1, None),
+    "event": (1, 2), "checks": (0, 1), "goals": (0, None), "note": (1, None), "ledger": (0, 2),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
     "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
 }
@@ -735,6 +737,7 @@ def close_by_policy(d):
         state.pop("paused_by", None)
         save(d, state)
         event(d, "transition", what="closed", by="engine")
+        record_run(d)
         print("closed: by the run's policy")
         return True
 
@@ -772,6 +775,8 @@ def main(argv):
         return
     if cmd == "prune":
         return prune(d, args)
+    if cmd == "ledger":
+        return print_ledger(d, args)
     if cmd == "agent-run":
         binding_file(d, args[0])
         ids = set(args[1:])
@@ -1116,6 +1121,7 @@ def main(argv):
             state.pop("paused_by", None)
             save(d, state)
             event(d, "transition", what="closed", by=by)
+            record_run(d)
             print("closed: by the user" if by == "user" else "closed: by the run's policy")
             if gaps:
                 print("note: closed with scope left at the context ceiling: %s"
@@ -3095,6 +3101,9 @@ def main(argv):
                              "NOT PASSED or NOT VERIFIED. Start the post with another word" % word)
                 field = " --uncovered='[]'" if owes_uncovered(sender, members) else ""
                 how = "ready %s%s (report on stdin)" % (sender, field) if word in {"READY", "FINDING"} else "revise %s <reason>" % sender
+                if word == "FINDING":  # seen 2026-12-25: eight interim findings of three investigators refused, each sent again
+                    sys.exit("a post that opens with FINDING reads as your final report, and a post records none. Nothing was "
+                             "posted. An interim finding: post it again opening with its id, such as F1. The final report: board.py DIR %s" % how)
                 sys.exit("this is a plain post, so it records no readiness. Use: board.py DIR %s" % how)
             # A pass counts only for the candidate verify.py tested and recorded as this verifier's pass.
             if word == "VERIFIED" and not given:
@@ -3158,6 +3167,13 @@ def main(argv):
                 text = "\n".join([text, *(line for _, line in cut)])
                 for name in briefs:  # the hooks refuse these members a Read of the whole document
                     members[name]["sliced"] = list(dict.fromkeys([*members[name].get("sliced", []), *(document for document, _ in cut)]))
+            # Once for the paths it has: a later brief to the same member repeats it only when they changed.
+            listed = ""
+            if cmd == "post" and len(briefs) == 1 and members[briefs[0]].get("mapped") != members[briefs[0]].get("paths"):
+                listed = file_map(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(members[briefs[0]]))
+                if listed:
+                    text += "\n" + listed
+                    members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
                 verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
@@ -3313,7 +3329,7 @@ def main(argv):
             # An asking post changes who is held: a verifier with a question open to it is woken for it.
             post = post_message(sender, text, recipients,
                                 save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask"))
-                                or bool(cmd == "post" and slices),
+                                or bool(cmd == "post" and slices) or bool(listed),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
@@ -4439,6 +4455,7 @@ def main(argv):
                 append_post(d, post)
                 del state["pending_post"]
                 save(d, state)
+                record_run(d)
             print("killed: %d member(s) retired, run closed" % len(retired))
             for name in retired:
                 if members[name].get("id"):
@@ -4476,6 +4493,7 @@ def main(argv):
             state.pop("paused", None)
             state.pop("paused_by", None)
             save(d, state)
+            record_run(d)
             pass_notes(candidate, stale)
 
         elif cmd == "export":
