@@ -6878,16 +6878,15 @@ function watchBand($: EngineInterface): void {
 
 
 export const register: Register = on => {
-  // Keep the SVG source stable while it is on screen. Only a different drawing or a remount needs a fresh offset.
-  // Non-interactive <img> animations (hiveArt, liveIndicator) pass continuous=true so Desktop's full-sibling redraws
-  // resume mid-cycle at `now - clock.start` instead of restarting from 0ms.
+  // Keep the SVG source stable while it is on screen: the app keeps an image whose source did not change, and loads a
+  // new one for every source that did. Only a different drawing or a remount needs a fresh offset.
   const clocks = new Map<string, { scene: string; view: string; start: number; offset: number; visible: boolean }>()
-  function phase(slot: string, scene: string, view: string, now: number, restart = false, continuous = false): number {
+  function phase(slot: string, scene: string, view: string, now: number, restart = false): number {
     let clock = clocks.get(slot)
     if (!clock || clock.scene !== scene || restart) {
       clock = { scene, view, start: now, offset: 0, visible: true }
       clocks.set(slot, clock)
-    } else if (continuous || clock.view !== view || !clock.visible) {
+    } else if (clock.view !== view || !clock.visible) {
       clock.view = view
       clock.offset = Math.max(0, now - clock.start)
       clock.visible = true
@@ -8637,13 +8636,11 @@ export const register: Register = on => {
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
-    // Desktop recreates non-interactive <Svg> <img> siblings on every Pane render: continuous=true advances
-    // hiveOffset to live wall-clock `now - clock.start` so recreated hive artwork resumes mid-animation.
     // The hive art is 44x22: a very narrow pane draws it at 1x, any other at 2x, never at a blurring fractional scale.
     const isCompactHive = columns < 36
     const hiveWidth = isCompactHive ? 44 : 88
     const hiveHeight = isCompactHive ? 22 : 44
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now, false, true)
+    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
@@ -9840,7 +9837,7 @@ export const register: Register = on => {
       const timelineRatio = (index + 1) / shown.posts.length
       const timelineBarWidth = Math.max(120, Math.min(2400, Math.round((columns - 3) * 8.5)))
       const timelineOffset = phase(slot('timeline'), shown.dir, `${progressUnits(timelineRatio)}/${playing}/${isLiveVisible}/${timelineBarWidth}`, now)
-      const liveOffset = isLiveVisible ? phase(slot('live'), shown.dir, 'live', now, false, true) : 0
+      const liveOffset = isLiveVisible ? phase(slot('live'), shown.dir, 'live', now) : 0
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
           {GraphControls($, e, {

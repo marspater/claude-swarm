@@ -1571,14 +1571,19 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
   await ui.redraw(PANE.props)
   expect(await ui.find({ type: 'Text', text: /Post 1 of 2/ })).toBeDefined()
 
-  // Bug 10: liveIndicator advances continuously on wall-clock redraws, and paused/closed runs keep 2.6s loop on latest post
+  // The live mark and the hive keep their source across a redraw: the app keeps an image whose source is unchanged
+  // and loads a new one for any other, so a source that moved with the clock was a new image at every draw.
+  // Paused and closed runs keep the 2.6s loop on the latest post.
   await ui.press({ key: 'replay-live' })
-  const liveSvg1 = String((await ui.findAll({ type: 'Svg' })).find(s => s.props.alt === 'Live activity')?.props.source)
+  const sourceOf = async (alt: RegExp): Promise<string> => String((await ui.findAll({ type: 'Svg' })).find(s => alt.test(String(s.props.alt)))?.props.source)
+  const liveSvg1 = await sourceOf(/^Live activity$/)
+  const hiveSvg1 = await sourceOf(/^Swarm hive/)
   expect(liveSvg1).toContain('animation:breath 2.4s')
+  expect(hiveSvg1).toContain('<svg')
   await clock.advance(350)
   await ui.redraw(PANE.props)
-  const liveSvg2 = String((await ui.findAll({ type: 'Svg' })).find(s => s.props.alt === 'Live activity')?.props.source)
-  expect(liveSvg2).not.toBe(liveSvg1)
+  expect(await sourceOf(/^Live activity$/)).toBe(liveSvg1)
+  expect(await sourceOf(/^Swarm hive/)).toBe(hiveSvg1)
 
   rosterState = { ...rosterState, paused: 'holding' }
   await clock.advance(2000)
