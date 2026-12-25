@@ -1118,8 +1118,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
     if (raised.some(one => !isRecord(one))) kept.raisedUnreadable = true
     kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
       ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }),
-        ...(isOwnWorkCause(one.cause) && { cause: one.cause }), ...(typeof one.path === 'string' && { path: clean(one.path) }),
-        ...(!!one.missed && { missed: true }) }] : [])
+        ...(isOwnWorkCause(one.cause) && { cause: one.cause }), ...(!!one.missed && { missed: true }) }] : [])
   }
   if (isMode(mode)) kept.mode = mode
   if (isRecord(rulings)) {

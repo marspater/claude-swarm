@@ -3193,11 +3193,12 @@ def main(argv):
                 # post at its next wake. Seen live: "@core: both fixes pass" in a NOT PASSED for another worker woke
                 # @core at 130k tokens to answer that no change was asked of it.
                 # As the verdict leaves it: a worker that depends on a rejected one is no longer ready, and hears.
-                standing = readiness(members, [*posts, {"seq": len(posts) + 1, "agent": sender, "text": text, "to": recipients, **verdict}])
+                after = [*posts, {"seq": len(posts) + 1, "agent": sender, "text": text, "to": recipients, **verdict}]
+                standing = readiness(members, after)
                 spared = [name for name in recipients if name not in verdict["rejects"] and name in standing
                           and members[name].get("role") == "worker" and members[name].get("consult") != "1"]
                 recipients = [name for name in recipients if name not in spared]
-                judged, earlier = judged_commits(d, answer, verdict["rejects"], members, posts), last_judged(state, posts)
+                judged, earlier = judged_commits(d, answer, verdict["rejects"], members, posts), last_judged(state, after)
                 try:
                     place_findings(d, given["raised"], {(earlier.get(name), judged.get(name)) for name in (
                         successor(one, members) for one in verdict["rejects"])})

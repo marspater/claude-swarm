@@ -136,7 +136,7 @@ export type Post = {
   kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
-  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause' | 'path' | 'missed'> & { id: string })[]
+  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause' | 'missed'> & { id: string })[]
   /** A `raised` list holding an entry no record could be read from: kept as evidence, since the board refuses the
    * whole list once one entry is unreadable and the wake must not be suppressed on what is left. */
   raisedUnreadable?: true

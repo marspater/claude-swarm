@@ -1190,8 +1190,8 @@ test('a verdict whose raised list holds an entry nobody can read keeps waking th
 })
 
 test('a post keeps the question, reply, coverage, verdict and answer fields the board recorded, each in its own shape', () => {
-  const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
-  expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }], rulings: { F0: 'resolved' } })
+  const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r', missed: true }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
+  expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r', missed: true }], rulings: { F0: 'resolved' } })
   const ready = { ask: false, re: [3, 'x', 0, 7], uncovered: ['the sheet', 2], answers: { F1: { status: 'fixed', evidence: 'e' }, F2: { status: 'later' } }, declares: ['rewrite: a.ts'] }
   expect(postFields(ready)).toEqual({ ask: false, re: [3, 7], uncovered: ['the sheet'], answers: { F1: { status: 'fixed', evidence: 'e' } }, declares: ['rewrite: a.ts'] })
   expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, answers: [], declares: 'x' })).toEqual({})

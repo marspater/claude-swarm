@@ -5957,8 +5957,8 @@ class ReviewRounds(unittest.TestCase):
     def _prepare(self, d):
         return json.loads(verified(d, self.project, "prepare", "isolated", "--check", "true"))["candidate"]
 
-    def _fail(self, d, ok=True, rulings=None, candidate=None, **finding):
-        code, out, err = engine.board(d, "verdict", "v", stdin=json.dumps({
+    def _fail(self, d, ok=True, rulings=None, candidate=None, by="v", **finding):
+        code, out, err = engine.board(d, "verdict", by, stdin=json.dumps({
             "outcome": "fail", "rejects": ["w"], **({"candidate": candidate} if candidate else {}), "rulings": rulings or {},
             "findings": [{"evidence": "it breaks", "cause": "review", **finding}]}))
         assert (code == 0) == ok, (out, err)
@@ -5985,6 +5985,23 @@ class ReviewRounds(unittest.TestCase):
             assert self._transitions(d)["rework-cap"] == 1
             items = [one["text"] for one in json.loads(run(d, "attention", "--json"))["items"] if one["kind"] == "rework"]
             assert "each time on something new" in items[0], items
+
+    def test_a_pass_the_other_verifier_withdraws_each_round_ends_no_count(self):
+        """Of two verifiers one passed each candidate and the other failed it: the pass started the count again every
+        round, so the piece went back for ever, and no finding was held to what had changed."""
+        for each in ("off", "on"):
+            d = self._run("rework_cap=2", "each_verifier=" + each)
+            enroll(d, "sec role=verifier id=s1")
+            for turn in (1, 2):
+                assert "paused" not in saved(d), (each, turn)
+                self._ready(d)
+                cand = self._prepare(d)
+                verified(d, self.project, "test", cand, "v")
+                verdict(d, "v", "pass", candidate=cand)
+                if turn > 1:
+                    assert "b.py is not among the files changed" in self._fail(d, ok=False, by="sec", candidate=cand, path="b.py")
+                self._fail(d, by="sec", candidate=cand, path="a.py", rulings={one: "resolved" for one in self.owed})
+            assert "@w failed verification 2 times since its last pass" in saved(d)["paused"], (each, saved(d))
 
     def test_the_cap_is_one_number_and_limit_changes_it(self):
         d = self._run()

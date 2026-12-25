@@ -345,10 +345,19 @@ def runnable(name, members, posts, ready, held=()):
                                 and p["agent"] == COORDINATOR and mentions(p["text"]) & {name, "verifiers"} for p in posts)
 
 
+def pass_lost(passed, members, posts):
+    """The workers whose pass PASSED, a VERIFIED, no longer stands: a later NOT PASSED on the same candidate rejects them.
+    With two verifiers at work one may pass what the other fails, each round anew: such a pass ends no count."""
+    if passed.get("candidate") is None:
+        return set()
+    return {successor(name, members) for post in posts if post["seq"] > passed["seq"] and verdict_word(post) == NOT_PASSED
+            and post.get("candidate") == passed["candidate"] for name in rejected(post)}
+
+
 def rework(state, posts):
     """The NOT PASSED posts each worker has received in a row, one for each candidate it failed in: a second
     verdict on the same candidate, such as test results added to a source review, is the same failure. A verifier's
-    VERIFIED covers every worker and starts the count again, as does an accepted candidate. A replacement carries its
+    VERIFIED covers every worker and starts the count again unless `pass_lost`, as does an accepted candidate. A replacement carries its
     predecessor's count: the piece failed, whoever held it, so replacing a worker never buys three more cycles."""
     members, failed, latest = state["members"], {}, {}
     for post in posts:
@@ -360,12 +369,12 @@ def rework(state, posts):
         word = verdict_word(post)
         if post["seq"] <= state.get("accepted_seq", 0) or not word:
             continue
-        if word == "VERIFIED" and post.get("partial"):  # a partial pass clears only the workers it held
-            for name in post.get("members", []):
-                failed.pop(successor(name, members), None)
-                latest.pop(successor(name, members), None)
-        elif word == "VERIFIED":
-            failed, latest = {}, {}
+        if word == "VERIFIED":
+            # A partial pass clears only the workers it held.
+            cleared = {successor(name, members) for name in post.get("members", [])} if post.get("partial") else {*failed, *latest}
+            for name in cleared - pass_lost(post, members, posts):
+                failed.pop(name, None)
+                latest.pop(name, None)
         elif word == NOT_PASSED:
             for name in dict.fromkeys(successor(name, members) for name in rejected(post)):
                 # A verdict made with no candidate on the table is counted on its own.
@@ -378,7 +387,8 @@ def rework(state, posts):
 def last_judged(state, posts):
     """{worker: the commit the verdict before its newest READY judged its work at} (`judged`, on the post), for each
     whose piece a verifier failed since its last pass: what a new finding of the next fail is placed against. A check's
-    or a gate's failure is no review of the piece, and a second verdict on the same work is the same review."""
+    or a gate's failure is no review of the piece, and a second verdict on the same work is the same review. The next
+    fail itself may be the last of POSTS: what it withdraws is no pass then (`pass_lost`)."""
     members, latest, before = state["members"], {}, {}
     for post in posts:
         if post["seq"] <= state.get("accepted_seq", 0):
@@ -388,7 +398,8 @@ def last_judged(state, posts):
             name = successor(post.get("subject", post["agent"]), members)
             before.update({name: latest[name]} if name in latest else {})
         elif word == "VERIFIED":
-            for name in [successor(one, members) for one in post.get("members", [])] if post.get("partial") else [*latest]:
+            cleared = {successor(one, members) for one in post.get("members", [])} if post.get("partial") else {*latest, *before}
+            for name in cleared - pass_lost(post, members, posts):
                 latest.pop(name, None)
                 before.pop(name, None)
         elif word == NOT_PASSED and not post.get("check") and not post.get("gate"):
