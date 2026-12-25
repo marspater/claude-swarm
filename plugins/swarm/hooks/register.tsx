@@ -5580,6 +5580,10 @@ const stepEnds = new Map<string, Promise<UsageReading>>()
  * Adds to an agent's own spending what the host billed it since its last step ended. An advisor answers inside a step, so
  * none of that is one's: it is auto mode's check of each tool call, or a compaction, on the member's own model. Seen live:
  * one call of 280k was charged 590k, 2.9M cached tokens of such checks with it. The budget holds them for no member.
+ * An advisor on the member's model that the host counted only after the step would be lost here. The host's types rule
+ * it out (`TurnStepServerToolUse.endedAt`: the API answers in the same response), and in two runs each of the 9 such
+ * calls that billed anything was in the step's own total. Growth is not given to an answered call that shows none: one
+ * past `max_uses` bills nothing, and would be charged the checks that follow it.
  * A total that could not be read leaves the sum short for good, as a step with no usage does.
  */
 async function noteBetween($: EngineInterface, agentId: string): Promise<void> {
@@ -5617,7 +5621,8 @@ function advisorOutcome(use: Consult): Readonly<Record<string, unknown>> {
  * the member's step, whose usage holds the member's tokens alone, so the advisor's are read off the agent's own
  * per-model usage and charged under the `advisor` wake. Seen live: 117k input and 18k output tokens of a Fable
  * advisor in a run limited to Sonnet, none of them in its budget or its summary. An agent that consulted once is
- * looked at again on its later steps: the usage of a call may reach the agent's total after the step that made it.
+ * looked at again on its later steps: a charge the board did not confirm is made up there, and so is a figure on a
+ * model of the advisor's own that came late. One on the member's model is not (`noteBetween`).
  */
 async function advised(
   $: EngineInterface, turnId: string, index: string | number, agentId: string,
