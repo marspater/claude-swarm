@@ -356,17 +356,22 @@ function programsOf(words: readonly string[], expand: (word: string) => readonly
 const PKILL_SCOPED = /^(?:-[Pg]|--(?:parent|pgroup)(?:=|$))/
 
 /** Whether a command ends processes by name (`killall NAME`, `pkill NAME`): whoever runs them, the user's own app and a
- * teammate's build among them. One held to a parent or a process group is the caller's own. */
+ * teammate's build among them. One held to a parent or a process group is the caller's own. Read off the words alone:
+ * the command's text may spell the name in pieces (`p'kill' node`, `P=pk; ${P}ill node`). */
 export function killsByName(command: string): boolean {
-  // Matches "pkill -f node" and "/usr/bin/killall Dock"; rejects "kill 123" and "pgrep node".
-  // https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Apkill%7Ckillall%29%5Cb&flags=gm&testString=pkill%20-f%20node%0A%2Fusr%2Fbin%2Fkillall%20Dock%0Akill%20123%0Apgrep%20node
-  if (!/\b(?:pkill|killall)\b/.test(command)) return false
   if (isOverlong(command)) return true
   const { statements, isCut, expand } = possibleCommands(command)
-  return isCut || statements.some(({ words }) => {
+  const kills = (words: readonly string[]): boolean => {
     const { at, names } = programsOf(words, expand)
-    return names.includes('killall') || (names.includes('pkill') && !words.slice(at + 1).some(word => PKILL_SCOPED.test(word)))
-  })
+    const options = words.slice(at + 1)
+    if (names.includes('killall') || (names.includes('pkill') && !options.some(word => PKILL_SCOPED.test(word)))) return true
+    if (!names.includes('rtk')) return false
+    const run = withoutRtk(['rtk', ...options])
+    // A form of rtk no reader can place may run any of its words, or one of them as a line (`rtk run -c 'pkill node'`).
+    if (run.unknown) return options.some(killsByName)
+    return run.words.length <= options.length && kills(run.words)
+  }
+  return isCut || statements.some(({ words }) => kills(words))
 }
 
 /**

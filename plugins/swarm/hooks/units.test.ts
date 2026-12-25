@@ -5174,5 +5174,12 @@ test('a kill by name is told from one of the caller\'s own processes', () => {
     ['sudo killall -9 Dock', true], ["bash -c 'pkill node'", true], ['stop(){ pkill node; }; stop', true],
     ['pkill -P $$ node', false], ['pkill -TERM -g 0 node', false], ['pkill --parent=12 node', false],
     ['kill 123', false], ['kill "$!"', false], ['grep -n killall build.sh', false], ['echo pkill node', false],
+    // the name spelled in pieces, as the shell joins it
+    ["p'kill' node", true], ['pk\\ill node', true], ["$'pk\\x69ll' node", true], ['P=pk; ${P}ill node', true], ["echo p'kill' node", false],
+    // behind rtk, however it is reached
+    ['rtk bypass killall node', true], ['rtk pkill node', true], ['rtk bypass rtk err pkill node', true], ['R=rtk; $R bypass pkill node', true],
+    ['sudo rtk bypass sudo pkill node', true], ['stop(){ rtk bypass pkill node; }; stop', true], ['echo node | rtk bypass xargs pkill', true],
+    ["rtk run -c 'pkill node'", true], ['rtk', false], ['rtk lint', false], ['rtk bypass kill "$!"', false], ['rtk bypass pkill -P $$ node', false],
+    ['rtk bypass echo pkill node', false], ['rtk grep -n killall build.sh', false],
   ] as const) expect([command, killsByName(command)]).toEqual([command, expected])
 })
