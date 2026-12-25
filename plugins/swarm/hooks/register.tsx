@@ -2288,6 +2288,8 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
   return inRepository ? `${worktree}/${inRepository}` : worktree
 }
 
+const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.'
+
 /**
  * Whether AGENT_ID belongs to a Swarm run by any identity this can read without that run's roster: a run kept for it
  * here, a member address saved for it, or its own `swarm:` profile. An agent list that failed answers from what this
@@ -6643,7 +6645,7 @@ export const register: Register = on => {
           // to report.
           const rosterReadable = Boolean(activeDir) && ownedRoster?.dir === activeDir && Boolean(ownedRoster.members)
           if (isMemberGuard && memberId !== undefined && !rosterReadable && await looksLikeMember($, memberId)) {
-            return { deny: 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.' }
+            return { deny: ROSTER_UNREAD }
           }
           if (activeDir && ownedRoster && ownedRoster.dir === activeDir && (memberId !== undefined || !ownedRoster.closed)) {
             if (memberId === undefined) {
@@ -6672,7 +6674,14 @@ export const register: Register = on => {
               // A member started since the roster was cached (its `started` is on disk, the poll that reads it is not
               // yet run) is no stranger: read the roster again before the guard decides it names nobody. Read once per
               // change of the roster file: an agent it still does not name is not read for again on every call.
-              if (!found && (agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed)) === activeDir) {
+              const placed = found ? '' : agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed).catch(async (error: unknown) => {
+                if (await looksLikeMember($, memberId)) return undefined
+                throw error
+              })
+              // A Swarm agent whose run could not be looked up (a board past its time) is unchecked, not a stranger: thrown
+              // on, the fallback would let its command through.
+              if (placed === undefined) return { deny: ROSTER_UNREAD }
+              if (!found && placed === activeDir) {
                 const stamp = await $.fs.stat(`${activeDir}/members.json`).then(st => `${st.size}:${st.mtimeMs}`, () => '')
                 const isKnownMiss = stamp !== '' && rosterMiss?.dir === activeDir && rosterMiss.stamp === stamp && rosterMiss.ids.has(memberId)
                 if (!isKnownMiss) {

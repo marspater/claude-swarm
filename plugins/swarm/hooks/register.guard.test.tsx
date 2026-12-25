@@ -1931,6 +1931,37 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
 })
 
+test('a board command is held to a time by what it does, and one that outlives it is refused in words', async ($, on) => {
+  const limits = new Map<string, number | undefined>()
+  // How long the board takes over each action: the host ends a command that is still running at its limit.
+  const takes: Record<string, number> = { 'agent-run': 6000 }
+  const HOST_MS = 30_000
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'Guard swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } } }) })
+  on('process.run', (_, e) => {
+    const action = e.argv[3] ?? ''
+    if (!e.argv[1]?.endsWith('/board.py')) return answer('')
+    limits.set(action, e.init?.timeoutMs)
+    if ((takes[action] ?? 0) > (e.init?.timeoutMs ?? HOST_MS)) throw new Error(`timed out: ${action}`)
+    return answer(action === 'attention' ? JSON.stringify({ items: [], members: {} }) : action === 'agent-run' ? OWNED : board(e))
+  })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const report = async () => (await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'Done.', uncovered: [], agentId: 'alice-1' })).deny
+  // A `ready` that prepares a candidate takes longer than the host's 30 s.
+  takes.ready = 45_000
+  expect(await report()).toBeUndefined()
+  takes.ready = 61_000
+  expect(await report()).toContain('The board tool failed')
+  // The guard asks which run an agent belongs to: no answer in time is no leave to run the command.
+  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
+  // `attention` reads every source file while a pass stands, so it keeps the host's own limit, as the writes do.
+  expect([limits.get('agent-run'), limits.get('ready'), limits.get('attention'), limits.get('bind')]).toEqual([5000, 60_000, undefined, undefined])
+})
+
 test('guard: a resume forgets no run driven before, a teammate is known by its address, and the coordinator is never a member', async ($, on) => {
   const NEXT = '/project/.swarm/next-20261122-100000'
   const stateA = { title: 'First swarm', members: {
