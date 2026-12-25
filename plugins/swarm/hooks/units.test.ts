@@ -17,7 +17,7 @@ import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator,
 import { shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
-import { questionArgs, sliceArgs, uncoveredFault } from './board-tool'
+import { TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -670,6 +670,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     causes?: string[]
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
+    limits: { note: number }
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
@@ -708,7 +709,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
@@ -753,6 +754,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.report ?? []) expect([one.post, reportOf(one.post)?.label ?? '']).toEqual([one.post, one.expect])
   if (parity.causes) expect([...CAUSES]).toEqual(parity.causes)
   // what a coordinator turn did is read off these lists alone: the hooks' own copies are the parity blocks
+  expect(TEXT_LIMIT).toBe(parity.limits.note)
   if (parity.decided_actions) expect(DECIDED_ACTIONS).toEqual(parity.decided_actions)
   if (parity.relayed_actions) expect(RELAYED_ACTIONS).toEqual(parity.relayed_actions)
   // `goals` that only lists them is a read: a turn that ran nothing else decided nothing

@@ -33,7 +33,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board.slices import extract  # noqa: E402
+from board.slices import NOTE_LIMIT, extract  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -5249,7 +5249,7 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
+                                "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
                                 "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
@@ -5294,6 +5294,7 @@ class BoardRegressions(unittest.TestCase):
             assert board.peeked_line(case["through"], case["new"], case["remaining"]) == case["line"], case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
         # the board actions the hooks sort a coordinator turn by are this board's own commands
+        self.assertEqual(NOTE_LIMIT, vectors["limits"]["note"])
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
             assert set(listed) <= set(board.ARG_COUNTS), sorted(set(listed) - set(board.ARG_COUNTS))
         # and the verify actions it lists are verify.py's own subcommands: argparse names them when asked for one that is not

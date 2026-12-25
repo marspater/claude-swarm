@@ -2194,5 +2194,6 @@
   {"name": "a_blank_item_from_a_reader", "writer": false, "given": ["   "], "accepted": false},
   {"name": "an_item_from_a_reader", "writer": false, "given": ["the settings sheet"], "accepted": true},
   {"name": "a_blank_beside_an_item_from_a_reader", "writer": false, "given": ["the settings sheet", " "], "accepted": false}
- ]
+ ],
+ "limits": {"note": 12000}
 }
