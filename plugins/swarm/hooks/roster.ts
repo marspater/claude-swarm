@@ -196,6 +196,13 @@ export function contextStop(kind: string, cap?: number): number | undefined {
   if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) stops.push(cap)
   return stops.length > 0 ? Math.min(...stops) : undefined
 }
+/** How long a prompt cache stays warm unread, in seconds (board/budget.py CACHE_TTL_SECONDS). */
+const CACHE_TTL_SECONDS = 300
+/** Whether MEMBER's last charged step is further back than its cache lasts at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake. */
+export function coldWake(member: { readonly last_step_at?: unknown }, now: number): boolean {
+  const last = member.last_step_at
+  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > CACHE_TTL_SECONDS
+}
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
