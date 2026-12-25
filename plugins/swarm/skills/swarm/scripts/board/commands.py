@@ -58,9 +58,9 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (every post has "ask", a coordinator's brief adds "brief", the member it is for,
 and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,sliced,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,sliced,mapped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "ceiling" marks a member whose context
+`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "mapped" the paths a brief listed the files of; "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired, and "leftover" holds what
 an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
@@ -146,7 +146,7 @@ from .roster import (
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
-from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, notes_line, write_slice
+from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, write_slice
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
@@ -3153,6 +3153,13 @@ def main(argv):
                 text = "\n".join([text, *(line for _, line in cut)])
                 for name in briefs:  # the hooks refuse these members a Read of the whole document
                     members[name]["sliced"] = list(dict.fromkeys([*members[name].get("sliced", []), *(document for document, _ in cut)]))
+            # Once for the paths it has: a later brief to the same member repeats it only when they changed.
+            listed = ""
+            if cmd == "post" and len(briefs) == 1 and members[briefs[0]].get("mapped") != members[briefs[0]].get("paths"):
+                listed = file_map(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(members[briefs[0]]))
+                if listed:
+                    text += "\n" + listed
+                    members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
                 verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
@@ -3283,7 +3290,7 @@ def main(argv):
             # An asking post changes who is held: a verifier with a question open to it is woken for it.
             post = post_message(sender, text, recipients,
                                 save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask"))
-                                or bool(cmd == "post" and slices),
+                                or bool(cmd == "post" and slices) or bool(listed),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:

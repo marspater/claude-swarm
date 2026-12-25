@@ -3,7 +3,7 @@ import hashlib
 import os
 import re
 
-from common import atomic_write
+from common import GitTimeout, atomic_write, git
 
 from .journal import run_file
 from .text import shown
@@ -148,6 +148,60 @@ def write_slice(d: str, flag: str) -> "tuple[str, str]":
     atomic_write(path, body)
     return document, "Your part of %s (%s) is in %s: %d of its %d lines. Read that file, not the document." % (
         document, ", ".join(keys), path, len(taken), len(lines))
+
+
+MAP_FILES = 40         # about 600 tokens, held at every step of the member's work
+MAP_BYTES = 1_000_000  # a longer file is data or generated, and is not read to be counted
+MAP_GIT_S = 5          # the board's lock is held meanwhile
+
+
+def files_under(project: str, claim: str) -> "list[str]":
+    """The files the claimed path CLAIM covers, as paths from PROJECT: a folder's as git lists them from inside it, so a
+    repository nested in the project lists its own. None for a folder outside any repository."""
+    if not os.path.isdir(os.path.join(project, claim)):
+        return [claim]
+    listed = git(os.path.join(project, claim), "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                 optional=True, timeout=MAP_GIT_S) or b""
+    return [os.path.normpath(os.path.join(claim, os.fsdecode(name))) for name in listed.split(b"\0") if name]
+
+
+def line_count(path: str) -> "int | None":
+    """How many lines the file PATH holds, or None for one that is not text or cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8192)
+            return None if b"\0" in head else len((head + f.read()).splitlines())
+    except OSError:
+        return None
+
+
+def file_map(project: str, claimed: "list[str]") -> str:
+    """The files under the CLAIMED paths with their line counts, a line per folder, the largest MAP_FILES of them; or ''
+    when there are none to name. A member given it does not list folders or measure files to find its way."""
+    sizes = {}
+    try:
+        for name in dict.fromkeys(name for claim in claimed for name in files_under(project, claim)):
+            path = os.path.join(project, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                sizes[name] = os.path.getsize(path)
+    except (GitTimeout, OSError):
+        return ""
+    counts = {}
+    for name in sorted((name for name in sizes if sizes[name] <= MAP_BYTES), key=lambda name: (-sizes[name], name)):
+        count = line_count(os.path.join(project, name))
+        if count is not None:
+            counts[name] = count
+        if len(counts) == MAP_FILES:
+            break
+    if not counts:
+        return ""
+    folders = {}
+    for name in sorted(counts):
+        folder, base = os.path.split(name)
+        folders.setdefault(folder, []).append("%s %d" % (shown(base), counts[name]))
+    which = "Files" if len(counts) == len(sizes) else "The %d largest text files of %d" % (len(counts), len(sizes))
+    return "\n".join(["%s under your paths, with their line counts:" % which,
+                      *("%s/ %s" % (shown(folder or "."), ", ".join(files)) for folder, files in folders.items())])
 
 
 def notes_path(d: str, name: str) -> str:

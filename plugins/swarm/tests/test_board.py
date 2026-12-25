@@ -33,7 +33,8 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board.slices import NOTE_LIMIT, extract  # noqa: E402
+from board import slices  # noqa: E402
+from board.slices import MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -13652,6 +13653,48 @@ class MemberReading(unittest.TestCase):
         run(d, "replace", "probe", "probe-2")
         self.assertIn(path, last_post(d, to=["probe-2"])["text"])
         self.assertEqual(saved(d)["members"]["probe-2"]["sliced"], [document])
+
+    def _brief(self, d, name):
+        run(d, "post", "coordinator", "--no-ask", "--brief=" + name, stdin="@%s BRIEF part %d" % (name, len(board_posts(d))))
+        return last_post(d)["text"].partition("\n")[2]
+
+    def test_a_brief_lists_the_files_under_its_members_paths_once(self):
+        project, d = self._run()
+        subprocess.run(["git", "init", "-q", project], check=True)
+        for name, text in (("src/a.py", "1\n2\n3"), ("src/sub/b.py", "1\n"), ("src/x.png", "\0\n"), ("src/out.log", "1\n"),
+                           ("other.py", "1\n"), ("dep/own.c", "1\n2\n"), (".gitignore", "*.log\n")):
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), text)
+        os.symlink(os.path.join(project, "other.py"), os.path.join(project, "src", "link.py"))
+        listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
+        self.assertEqual(self._brief(d, "w"), listed)
+        self.assertEqual(self._brief(d, "w"), "")
+        self.assertEqual(self._brief(d, "probe"), "")  # claims nothing
+        # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
+        subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
+        run(d, "member", "w", "paths=other.py,new.py,dep")
+        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1")
+        run(d, "replace", "w", "w-2")
+        self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
+
+    def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
+        project = os.path.realpath(engine.folder(self))
+        subprocess.run(["git", "init", "-q", project], check=True)
+        for number in range(MAP_FILES + 5):
+            write(os.path.join(project, "f%02d" % number), "x\n" * (number + 1))
+        write(os.path.join(project, "data"), "x\n" * MAP_BYTES)
+        head, files = file_map(project, ["."]).split("\n")
+        self.assertEqual(head, "The %d largest text files of %d under your paths, with their line counts:" % (MAP_FILES, MAP_FILES + 6))
+        self.assertEqual(files.split(", ")[0], "./ f05 6")
+        self.assertEqual(len(files.split(", ")), MAP_FILES)
+
+    def test_no_repository_and_a_git_that_hangs_leave_the_brief_without_a_list(self):
+        project, d = self._run()
+        os.makedirs(os.path.join(project, "src"))
+        write(os.path.join(project, "src", "a.py"), "1\n")
+        self.assertEqual(self._brief(d, "w"), "")
+        with mock.patch.object(slices, "git", side_effect=slices.GitTimeout("late")):
+            self.assertEqual(file_map(project, ["src"]), "")
 
     def test_a_slice_that_names_nothing_posts_nothing(self):
         project, d = self._run()
