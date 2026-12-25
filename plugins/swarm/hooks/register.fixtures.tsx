@@ -760,8 +760,9 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
   // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles.
+  // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void> } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -800,7 +801,7 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     if (action === 'post' && reach.printed) return engine.answer(reach.printed)
     if (action === 'attention') return engine.answer(JSON.stringify({ items: [], members: {}, ...report }))
     if (action === 'agent-run') return engine.answer(`${OWNED}\n`)
-    if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false }))
+    if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false, ...reach.charged?.() }))
     if (action === 'started' && args[0] === 'coordinator') {
       if (isRefusing.started) return { value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }
       delete lease.revoked

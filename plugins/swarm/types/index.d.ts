@@ -85,6 +85,8 @@ export type Policy = {
   auto_spawn?: 'on' | 'off'
   /** The fails a piece may get since its last pass, whatever they name, before the run pauses. */
   rework_cap?: '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+  /** The model steps a member may take with no post and no edit before it is asked where it stands, and held at twice that. */
+  stall_steps?: 'off' | '20' | '30' | '40' | '60' | '80' | '120' | '160'
   /** A candidate passes only when each verifier at work gave a pass of its own. */
   each_verifier?: 'on' | 'off'
   /** A verifier on a lower model family than a writer it reviews: said in attention, or its next slot is moved up too. */

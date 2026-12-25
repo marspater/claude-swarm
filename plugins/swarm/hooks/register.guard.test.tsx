@@ -4924,3 +4924,96 @@ test('a kill retires the agent that coordinates with its members: its hand-back 
   await killCommand($)
   for (const id of ['a1', 'c1']) expect([id, (await handedBack($, id)).drop]).toEqual([id, expect.stringContaining('/swarm-kill')])
 })
+
+/** One model step of a member's agent, and what it said. `sent`: the steps whose request went out. */
+const stepper = (on: Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]) => {
+  const sent: number[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.index)
+    yield { kind: 'text' as const, index: 0, text: 'from the model' }
+    return { turnId: e.turnId, index: e.index, answer: 'from the model', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
+  })
+  const step = async ($: Engine, index: number): Promise<string> => {
+    let said = ''
+    for await (const chunk of $.turn.step({ turnId: 'a1-loop', index, model: 'm', messageCount: 1, agentId: 'a1' })) if (chunk.kind === 'text') said += chunk.text
+    return said
+  }
+  return { sent, step }
+}
+const loopGuards = (commands: readonly string[]): Record<string, unknown>[] =>
+  commands.filter(command => command.startsWith('event loop-guard ')).map(command => JSON.parse(command.slice('event loop-guard '.length)) as Record<string, unknown>)
+
+test('a member\'s fourth identical command with the same result is refused until it changes something', async ($, on) => {
+  const led = await ledRun($, on, undefined, {}, () => ({ stdout: '2 failed' }))
+  const check = (label: string) => toolCall($, { tool: 'Bash', command: 'swift test', description: label, agentId: 'a1' })
+  for (const label of ['one', 'two', 'three']) expect([label, (await check(label)).deny]).toEqual([label, undefined])
+  expect((await check('four')).deny).toContain('ran three times with the same result')
+  expect(led.ran).toHaveLength(3)
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'same-result', member: 'parser', tool: 'Bash', times: 3 })])
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/parser.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })).deny).toBeUndefined()
+  expect((await check('after an edit')).deny).toBeUndefined()
+})
+
+test('a member that sends a refused call a third time unchanged has its turn ended with no request sent', async ($, on) => {
+  const { sent, step } = stepper(on)
+  const led = await ledRun($, on)
+  const refused = async () => (await toolCall($, { tool: 'Bash', command: 'pkill node', agentId: 'a1' })).deny ?? ''
+  await step($, 0)
+  const first = await refused()
+  expect(await refused()).toBe(first)  // in the same response: the member has not read the first yet
+  await step($, 1)
+  const second = await refused()
+  expect([second.startsWith(first), second.includes('it ends your turn')]).toEqual([true, true])
+  await step($, 2)
+  expect(await refused()).toContain('your turn ends here')
+  expect(await step($, 3)).toContain('Swarm ended this turn: the same Bash call was refused 3 times.')
+  expect(sent).toEqual([0, 1, 2])
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'same-refusal', member: 'parser', times: 3 })])
+  expect(await step($, 4)).toBe('from the model')  // a host that asks for the final report gets one
+})
+
+test('a member with nothing to show is asked with its next result, and held for the coordinator, not for the user', async ($, on) => {
+  const { step } = stepper(on)
+  const led = await ledRun($, on)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  const answers: Record<string, unknown>[] = [{}, { member_asked: 40 }, { member_paused: 'parser', member_held: '80 model steps with no post and no edit' }]
+  led.reach.charged = () => {
+    const more = answers.shift()
+    if (more?.member_held) Object.assign(led.state.members.parser!, { paused: more.member_held, paused_by: 'pause', held_for: 'coordinator', decision: { options: ['continue', 'narrow the brief', 'replace'] } })
+    return more
+  }
+  const charge = () => led.seen.commands.findLast(command => command.startsWith('account '))
+  const read = async () => await toolCall($, { tool: 'Read', file_path: '/project/src/parser.ts', agentId: 'a1' })
+  await toolCall($, { tool: 'Edit', file_path: '/project/src/parser.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })
+  await step($, 0)
+  await led.clock.advance(100)
+  expect(charge()).toContain('edited:1:0')
+  await read()
+  await step($, 1)
+  await led.clock.advance(100)
+  expect(charge()).not.toContain('edited')
+  expect((await read()).context?.join(' ')).toContain('40 model steps since your last post or edit')
+  expect((await read()).context?.join(' ') ?? '').not.toContain('model steps since')
+  await step($, 2)
+  await led.clock.advance(100)
+  expect((await read()).deny).toContain('paused')
+  for (let i = 0; i < 6 && !led.sends.length; i++) await led.clock.advance(2000)
+  expect(led.sends.map(send => send.text).join('\n')).toContain('@parser is held: 80 model steps with no post and no edit.')
+  expect(led.seen.prompts.join('\n')).not.toContain('@parser is held')
+})
+
+test('three coordinating turns in a row that do nothing pause the run for the user with what is owed', async ($, on) => {
+  const led = await ledRun($, on)
+  led.report.items = [{ kind: 'question', member: 'parser', seq: 2, text: '@parser has not answered @lexer' }]
+  await led.clock.advance(4000)
+  const paused = () => led.seen.commands.filter(command => command.startsWith('pause '))
+  await turnOf($, 'c1-a', 'c1')
+  await turnOf($, 'c1-b', 'c1')
+  expect(paused()).toEqual([])
+  await turnOf($, 'c1-c', 'c1')
+  expect(paused()).toEqual(['pause 3 coordinating turns in a row decided and relayed nothing. Owed: @parser has not answered @lexer --options=["continue","narrow the work","close the run"]'])
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'idle-turns', turns: 3, owed: 1 })])
+  await turnOf($, 'c1-d', 'c1')
+  expect(paused()).toHaveLength(1)
+})

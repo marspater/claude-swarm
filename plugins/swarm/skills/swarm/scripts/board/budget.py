@@ -116,6 +116,7 @@ def hold(entry: dict, reason: str, decision: dict) -> None:
     """Pause ENTRY, the run's state or a member, for REASON until `resume`, with the DECISION it waits for."""
     entry["paused"], entry["paused_by"] = reason, "pause"
     entry.pop("decision", None)
+    entry.pop("held_for", None)
     if decision:
         entry["decision"] = decision
 
@@ -266,6 +267,40 @@ def progress(state, member):
         return False
     usage.setdefault("marks", {})[key] = mark
     return True
+
+
+# The name the hooks add to a step's tool counts when one of its calls changed a file: `account` takes it out again, so no
+# figure of `stats` counts it. Mirrors hooks/text.ts EDIT_MARK (tests/parity.json `edit_mark`).
+EDIT_MARK = "edited"
+# What the coordinator chooses from when `stalled` holds a member.
+STALL_OPTIONS = ("continue", "narrow the brief", "replace")
+
+
+def showed(state: dict, member: dict) -> bool:
+    """Note that MEMBER posted or changed a file: `stalled` counts its steps from here. True when that changed."""
+    usage, key = state.get("usage", {}), usage_key(member)
+    mark = [usage.get("steps", {}).get(key, 0), 0]
+    if not member.get("id") or mark == usage.get("shown", {}).get(key, [0, 0]):
+        return False
+    usage.setdefault("shown", {})[key] = mark
+    return True
+
+
+def stalled(state: dict, member: dict) -> "tuple[str, int]":
+    """("ask" | "held" | "", steps) for a step of MEMBER just counted: at `stall_steps` with no post and no edit it is
+    asked once where it stands, and as many steps again hold it, with STALL_OPTIONS for the coordinator."""
+    limit, usage, key = policy_of(state)["stall_steps"], state["usage"], usage_key(member)
+    mark = usage.get("shown", {}).get(key, [0, 0])  # steps when it last posted or edited, and whether it was asked since
+    steps = usage.get("steps", {}).get(key, 0) - mark[0]
+    if limit == "off" or steps < int(limit) * (2 if mark[1] else 1):
+        return "", steps
+    if not mark[1]:
+        usage.setdefault("shown", {})[key] = [mark[0], 1]
+        return "ask", steps
+    showed(state, member)  # once resumed it has the whole stretch again
+    hold(member, "%d model steps with no post and no edit" % steps, {"options": list(STALL_OPTIONS)})
+    member["held_for"] = COORDINATOR
+    return "held", steps
 
 
 # What a report spent before weighting, and what started its turn: `<wake>:<fresh input>,<cache writes>,<cache reads>,<output>`.

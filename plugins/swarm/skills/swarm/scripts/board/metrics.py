@@ -218,6 +218,24 @@ def refusal_lines(log, cell):
         for (member, tool, why), count in counts.most_common()), ""]
 
 
+# What the hooks and `account` did about a member or a coordinator that went round in a circle, as their `loop-guard`
+# events name it (`guard`, and its `stage` when it has two), and how `stats` says it.
+LOOP_GUARDS = {
+    "same-result": "same call refused",
+    "same-refusal": "turns ended on a refusal repeated",
+    "nothing-shown ask": "members asked where they stand",
+    "nothing-shown held": "members held",
+    "idle-turns": "runs paused on empty coordinating turns",
+}
+
+
+def loop_guards(log: list) -> "dict[str, int]":
+    """How often each of LOOP_GUARDS stopped something in LOG."""
+    counts = Counter(" ".join(filter(None, (str(entry.get("guard", "")), str(entry.get("stage", "")))))
+                     for entry in log if entry["kind"] == "loop-guard")
+    return {key: counts[key] for key in LOOP_GUARDS}
+
+
 # Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
 # and the host keys usage by model id, so the two share one entry, which only hooks that saw every step of the member
 # can take apart: these did not (a reload, a restart, a step cut off).
@@ -887,6 +905,7 @@ def run_stats(path):
         "compactions_done": stage("done"), "compactions_failed": stage("failed"),
         "dropped_handbacks": sum(1 for e in log if e["kind"] == "turn-end" and e.get("dropped") is True),
         "refusals": sum(1 for e in log if e["kind"] == "refused"),
+        "loop_guards": loop_guards(log),
         "elapsed_seconds": round(max(seen) - min(seen)) if seen else None,
         "coordinator_steps": usage.get("steps", {}).get(COORDINATOR, 0) if isinstance(usage.get("steps"), dict) else 0,
         "wakes": [(e.get("wake"), e.get("charged")) if e["kind"] == "step" else (e.get("trigger"), None)
@@ -1216,6 +1235,8 @@ def stats(root, args):
                str(one["slowest"]), str(one["failures"]), str(one["timeouts"]), str(one["recovered"])]
               for row in rows if "checks" in row for command, one in row["checks"]["commands"].items()]))
     print("verifiers registered on their writer's model family (verifier_tier): %d" % sum(row.get("verifier_matches", 0) for row in rows))
+    stopped = [row["loop_guards"] for row in rows if "loop_guards" in row]
+    print("loop guards: %s" % ", ".join("%s %d" % (said, sum(one[key] for one in stopped)) for key, said in LOOP_GUARDS.items()))
     turns = result["turns"]
     print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"
           % (turns["turns"], f"{turns['tokens']:,}", turns["decided"], turns["relayed"], turns["noop"]))

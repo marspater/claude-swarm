@@ -9,7 +9,7 @@ import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterA
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
-import { ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -25,7 +25,8 @@ import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, r
 import { countRender, forgetRenders, invalidateRender, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
-import { turnActions, turnOutcome } from './turns'
+import { callText, EDIT_TOOLS, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
+import { IDLE_TURNS, idleTurns, turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, noteHookPost, partsOf, reportedPointer } from './handback'
 
 // A literal here, so `validate` reads the matchers on it; the type holds it to the one view.tsx opens.
@@ -648,6 +649,11 @@ function spendNotes(agentId: string): string[] {
   if (mention && mention.told !== mention.seq) {
     mention.told = mention.seq
     notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, it costs the coordinator a turn to pass on.`)
+  }
+  const quiet = stallAsks.get(agentId)
+  if (quiet !== undefined) {
+    stallAsks.delete(agentId)
+    notes.push(`Swarm: ${quiet} model steps since your last post or edit. Say now where you stand, with the board's post action: what you know, what is left and what is in your way. As many steps again without a post or an edit hold you until the coordinator decides.`)
   }
   if (aloneTold.get(agentId) === 'owed') {
     aloneTold.set(agentId, 'told')
@@ -1630,11 +1636,16 @@ const turnsOver = new Set<string>()
 // under a shared-checkout writer, a post the person made in its name from the pane.
 let notesOwed: string[] = []
 // Members that spent their own token budget, told once each as a paused run is: with the next tool call, or a prompt when idle.
-let memberPausesOwed: { name: string; read: number }[] = []
+let memberPausesOwed: { name: string; read: number; held?: string }[] = []
+/** The members the board asks where they stand, by agent id, and the steps it counted: said with the next tool result. */
+const stallAsks = new Map<string, number>()
 // Each read of the owned roster, numbered as it begins.
 let rosterReads = 0
 let memberPausesTold = new Set<string>()
-const memberPauseNotice = (name: string) => memberNamed(ownedRoster?.members ?? {}, name)?.paused_by === 'advisor'
+/** What the coordinator hears of the member the engine held for it (board/budget.py `stalled`), its choices each with their command. */
+const stallNotice = (name: string, reason: string): string =>
+  `@${name} is held: ${reason}. It was asked once where it stands. Its tool calls are refused, and the rest of the run goes on. Read its last post, then choose: continue (the board's resume ${name}), narrow the brief (post the smaller piece to @${name}, then resume ${name}), or replace it (replace ${name}).`
+const memberPauseNotice = ({ name, held }: Readonly<{ name: string; held?: string }>) => held !== undefined ? stallNotice(name, held) : memberNamed(ownedRoster?.members ?? {}, name)?.paused_by === 'advisor'
   ? `@${name} passed the run's limit on advisor calls and is paused: its tool calls are refused. Raise it with the board's limit advisor_calls=<count>, or lift it with limit advisor_calls=, and then run resume ${name}, or replace it.`
   : `@${name} has spent its own token budget and is paused: its tool calls are refused. With the user's word, raise its budget with the board's member ${name} budget=+<tokens> and then run resume ${name}, or replace it.`
 /** What lifts a member's own pause, before the `resume` that ends it. */
@@ -2149,6 +2160,10 @@ function resetMonitoring(): void {
   roleNotes = []
   commandOwners.clear()
   settledCommands.clear()
+  memberRepeats.clear()
+  turnEnds.clear()
+  stallAsks.clear()
+  idleRun = 0
   leadTold.clear()
   leadPause = ''
   leadHold = 0
@@ -3597,7 +3612,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) + offered(decisionOf(state)) }] : []),
-      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
+      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && one.held_for !== COORDINATOR && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
@@ -4098,9 +4113,9 @@ async function refresh($: EngineInterface): Promise<void> {
       // The clock is read first: between the last look at the revision and the prompt there is no wait.
       const pauseAt = (pauseOwed || memberPausesOwed.length > 0) && !isBusy() && now >= noticeHold ? await $.clock.now() : 0
       if (pauseAt && epoch === generation && isFresh() && (pauseOwed || memberPausesOwed.length > 0)) {
-        const what = pauseOwed ? `"${full.title}": ${reason}` : 'a member on its own token budget'
+        const what = pauseOwed ? `"${full.title}": ${reason}` : `@${memberPausesOwed.map(owed => owed.name).join(', @')}`
         const text = `Swarm: ${pauseOwed ? 'Run paused' : 'Member paused'}\n${[
-          ...(pauseOwed ? [pauseNotice(full.title.replace(/\s+/g, ' '), pauseOwed)] : []), ...memberPausesOwed.map(owed => memberPauseNotice(owed.name)), ...limitNews()].join('\n\n')}`
+          ...(pauseOwed ? [pauseNotice(full.title.replace(/\s+/g, ' '), pauseOwed) + offered(decisionOf(state))] : []), ...memberPausesOwed.map(memberPauseNotice), ...limitNews()].join('\n\n')}`
         const unheard = () => $.ui.toast(TOASTS.pausedUntold(what))
         // Logged once the prompt is taken: one dropped or refused woke nobody.
         const wake = { member: 'coordinator', trigger: 'pause', source: [...(pauseOwed ? ['run'] : []), ...memberPausesOwed.map(owed => `@${owed.name}`)].join(',') }
@@ -5680,6 +5695,88 @@ function logRefusal($: EngineInterface, agentId: string | undefined, tool: strin
   }
 }
 
+/** A member kept from going round in a circle, in the run's log: `stats` counts these by `guard` and `stage`. */
+const LOOP_GUARD = 'loop-guard'
+/** What each member repeats in the turn it is in, by agent id. */
+const memberRepeats = new Map<string, Repeats>()
+/** The members whose turn ends at their next step, by agent id, and the closing words it ends on. */
+const turnEnds = new Map<string, string>()
+/** AGENT's repeats while it is a member of the open run driven here, else undefined: no other agent is counted. */
+function repeatsOf(agentId: string | undefined): Repeats | undefined {
+  if (agentId === undefined || ownedRoster?.closed !== false || actsAsCoordinator({ agentId }) || !memberOfAgent(agentId)) return undefined
+  const repeats = memberRepeats.get(agentId) ?? new Repeats()
+  memberRepeats.set(agentId, repeats)
+  return repeats
+}
+// Enough of a call's digest to tell two calls of one run apart in its log.
+const CALL_ID_CHARS = 12
+const SAME_RESULT_DENIAL = 'Nothing ran: this same call ran three times with the same result, and you changed nothing in between. Change something first, or post a question on the board that says what you expected instead. If you wait for a command of yours, end your turn: its end wakes you.'
+/** Why a member's call is not run again, or undefined. One that cannot be compared is refused: the board tool stays open. */
+async function repeatedCall($: EngineInterface, e: { readonly agentId?: string; readonly tool: string }): Promise<string | undefined> {
+  try {
+    const repeats = repeatsOf(e.agentId)
+    if (!repeats || e.agentId === undefined) return undefined
+    const call = await digest(callText(e))
+    if (!repeats.isSpent(call)) return undefined
+    logEvent($, ownedRoster?.dir, LOOP_GUARD, { guard: 'same-result', member: memberOfAgent(e.agentId)?.[0], tool: e.tool, call: call.slice(0, CALL_ID_CHARS), times: SAME_RESULTS })
+    return SAME_RESULT_DENIAL
+  } catch (error) {
+    return `Swarm could not check whether this call repeats an earlier one (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator with the board tool.`
+  }
+}
+const SCRATCH_ROOTS = ['/dev/', '/tmp/', '/private/tmp/'] as const
+/**
+ * Whether a member's call changed a file outside the scratch folders: what `stall_steps` takes for an edit. A program that
+ * writes files its command does not name is not seen, so the board asks such a member before it holds it.
+ */
+function changedFile(e: { readonly tool: string; readonly command?: unknown }, answer: ToolCallResult): boolean {
+  if (answer.deny !== undefined || answer.isError === true || answer.isReadOnly === true) return false
+  if (e.tool !== 'Bash') return EDIT_TOOLS.has(e.tool)
+  try {
+    return bashWriteTargets(String(e.command ?? ''), '', '/tmp').targets.some(target => !SCRATCH_ROOTS.some(root => target.startsWith(root)))
+  } catch {
+    return false
+  }
+}
+/** Counts a member's call that ran. Never throws: the call has run, and its result is the member's whatever this does. */
+async function countRan(e: { readonly agentId?: string; readonly tool: string }, raw: ToolCallResult): Promise<void> {
+  try {
+    const repeats = repeatsOf(e.agentId)
+    if (!repeats || raw.deny !== undefined) return
+    const isError = raw.isError === true
+    const [call, result] = await Promise.all([digest(callText(e)), digest(JSON.stringify([isError, raw.text ?? raw.result]))])
+    repeats.ran(call, { tool: e.tool, result, isError, isReadOnly: raw.isReadOnly === true })
+  } catch {
+    // Not counted, so the next one like it is let through once more.
+  }
+}
+/**
+ * ANSWER to a call as the member reads it, logged when it is a refusal. One refused again says so, and the third ends
+ * the member's turn at its next step (`turn.step`). Counted once the checks have refused it, never in their place: a
+ * call that a grant or a resume let through since runs. The final report is not counted: REPORT_REFUSED asks for it again.
+ */
+async function refusedAgain<R extends ToolCallResult>($: EngineInterface, e: { readonly agentId?: string; readonly tool: string }, answer: R): Promise<R | { deny: string }> {
+  logRefusal($, e.agentId, e.tool, answer)
+  try {
+    const repeats = repeatsOf(e.agentId)
+    if (!repeats || e.agentId === undefined || e.tool === 'SubagentHandback') return answer
+    const call = await digest(callText(e))
+    if (answer.deny === undefined) {
+      repeats.allowed(call)
+      return answer
+    }
+    const times = repeats.refused(call)
+    if (times < 2) return answer
+    if (times < SAME_REFUSALS) return { deny: `${answer.deny}\n\nThis same call was refused before. Change what the reason names: sent once more as it is, it ends your turn.` }
+    turnEnds.set(e.agentId, `Swarm ended this turn: the same ${e.tool} call was refused ${times} times. The reason: ${clipPlain(answer.deny.split('\n')[0] ?? '', WHY_CHARS)} The piece is not finished.`)
+    logEvent($, ownedRoster?.dir, LOOP_GUARD, { guard: 'same-refusal', member: memberOfAgent(e.agentId)?.[0], tool: e.tool, call: call.slice(0, CALL_ID_CHARS), times })
+    return { deny: `${answer.deny}\n\nThis same call was refused ${times} times, so your turn ends here. When you are woken, change what the reason names, or post on the board what you need and why. Do not send this call again as it is.` }
+  } catch {
+    // Refused all the same, only uncounted.
+    return answer
+  }
+}
+
 // The agents that consulted the session's advisor, what the board has taken of its tokens, and the queue that charges them.
 const memberMessages = new Set<string>()
 const advisorFamilies = new Map<string, Set<string>>()
@@ -5849,7 +5946,7 @@ function haltForMilestone(dir: string, milestone: string, standing: { paused?: s
   appliedRev = ++rosterRev
   halted = { dir, why: `paused (${standing?.paused ?? `milestone ${milestone} budget spent`})` }
 }
-type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; milestone_paused?: unknown; accepted?: unknown; apart?: unknown }
+type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; member_held?: unknown; member_asked?: unknown; milestone_paused?: unknown; accepted?: unknown; apart?: unknown }
 /** board.py account's answer, or undefined when it printed no JSON object. */
 function parsedEntry(stdout: string): AccountEntry | undefined {
   try {
@@ -5962,6 +6059,7 @@ async function account(
   if (!entry) return amount
   const accepted = typeof entry.accepted === 'number' && Number.isFinite(entry.accepted) ? entry.accepted : amount
   if (entry.apart) stepped.tookOutside(turnId, accepted)
+  if (agentId !== undefined && typeof entry.member_asked === 'number') stallAsks.set(agentId, entry.member_asked)
   const pausedName = typeof entry.member_paused === 'string' ? entry.member_paused : ''
   const milestoneName = typeof entry.milestone_paused === 'string' ? entry.milestone_paused : ''
   // The answer is as old as the charge. The user may have raised the budget and resumed since: a pause the roster no
@@ -5995,7 +6093,7 @@ async function account(
     memberPaused = new Set([...memberPaused, ...(id ? [id] : []), ...(agentId && (!id || id === address) ? [agentId] : [])])
     if (!memberPausesTold.has(pausedName)) {
       memberPausesTold.add(pausedName)
-      memberPausesOwed.push({ name: pausedName, read: rosterReads })
+      memberPausesOwed.push({ name: pausedName, read: rosterReads, ...(typeof entry.member_held === 'string' && { held: clean(entry.member_held) }) })
     }
   }
   if (milestoneName && isHere) haltForMilestone(dir, milestoneName, standing)
@@ -6149,8 +6247,7 @@ async function toolCallFallback<E extends { readonly agentId?: string; readonly 
   }
   // The check failed, so whether the call read the board alone is unknown: any call but the final report is work.
   if (e.agentId !== undefined && (e.tool as string) !== 'SubagentHandback') boardReadsOnly.delete(e.agentId)
-  logRefusal($, e.agentId, e.tool, answer)
-  return answer
+  return refusedAgain($, e, answer)
 }
 /** True when a command, outside its quotes, opens a file to write: any `>` but a descriptor copy such as `2>&1`, or `<>`. */
 const writesFile = (command: string) =>
@@ -6277,7 +6374,7 @@ async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, ca
       pauseOwed = ''
     }
     if (dir && memberPausesOwed.length > 0) {
-      notices.push(...memberPausesOwed.map(owed => `Swarm: ${memberPauseNotice(owed.name)}`))
+      notices.push(...memberPausesOwed.map(owed => `Swarm: ${memberPauseNotice(owed)}`))
       memberPausesOwed = []
     }
     if (dir && notesOwed.length > 0) {
@@ -6341,11 +6438,41 @@ async function logCoordinatorTurn($: EngineInterface, ended: NonNullable<typeof 
   // A /clear while the run was read: the run read is the new session's, and the turn is not its.
   if (epoch !== sessionEpoch || isEnding) return
   const spent = stepped.of(turnId)
+  const actor = ended.agentId === undefined && isAgentLed(ownedRoster) ? LEAD : COORDINATOR
+  const outcome = turnOutcome(ended.calls.keys())
   logEvent($, dir, 'coordinator-turn', {
-    turn: turnId, actor: ended.agentId === undefined && isAgentLed(ownedRoster) ? LEAD : COORDINATOR,
+    turn: turnId, actor,
     wake: ended.wake, source: ended.source, charged: (spent?.charged ?? 0) - (spent?.outside ?? 0),
-    outcome: turnOutcome(ended.calls.keys()), actions: turnActions(ended.calls),
+    outcome, actions: turnActions(ended.calls),
   })
+  if (actor !== COORDINATOR || !dir || dir !== ownedRoster?.dir) return
+  idleRun = idleTurns(idleRun, ended.wake, outcome)
+  if (idleRun >= IDLE_TURNS) await pauseIdle($, dir)
+}
+
+/** The coordinating turns in a row that decided and relayed nothing (`idleTurns`). */
+let idleRun = 0
+// The most of what is owed that a pause names, and the length of each: the pane and the board hold the rest.
+const OWED_NAMED = 3
+const OWED_CHARS = 160
+const IDLE_OPTIONS = ['continue', 'narrow the work', 'close the run'] as const
+/**
+ * Pauses the run DIR for the user, in place of a fourth turn that does nothing: the reason names what the board says is
+ * owed. Awaited before the turn's end lets the next notice go. A pause the board refused is tried again at the next idle
+ * turn. A run already stopped, or that rests on a landed candidate, has nothing to pause.
+ */
+async function pauseIdle($: EngineInterface, dir: string): Promise<void> {
+  if (halted || ownedRoster?.closed !== false || snapshot?.isPaused || snapshot?.isResting) return
+  const items = lastReport?.dir === dir ? lastReport.report.items : []
+  const owing = items.slice(0, OWED_NAMED).map(item => clipPlain(clean(item.text), OWED_CHARS)).join('; ')
+  const reason = `${idleRun} coordinating turns in a row decided and relayed nothing. Owed: ${owing || 'nothing the board can name'}`
+  const paused = await boardCommand($, dir, ['pause', reason, `--options=${JSON.stringify(IDLE_OPTIONS)}`])
+  if (paused.exitCode !== 0) return
+  logEvent($, dir, LOOP_GUARD, { guard: 'idle-turns', member: COORDINATOR, turns: idleRun, owed: items.length })
+  idleRun = 0
+  // Known at once, as a budget's pause is: the poll that reads it tells the user.
+  appliedRev = ++rosterRev
+  halted = { dir, why: `paused (${reason})` }
 }
 
 /**
@@ -7336,13 +7463,11 @@ export const register: Register = on => {
       }
     })()
     if (answer.deny === undefined) recordToolCall(actor, BOARD_TOOL, toolResultBytes(answer))
-    logRefusal($, e.agentId, BOARD_TOOL, answer)
-    return answer
+    return refusedAgain($, e, answer)
   }).catch(($, e) => {
     // The hook is the whole tool: one that ran out of time is refused in words, never left unanswered.
     const answer = { deny: 'The board tool ran out of time. End your turn and report this sentence to the coordinator.' }
-    logRefusal($, e.agentId, BOARD_TOOL, answer)
-    return answer
+    return refusedAgain($, e, answer)
   })
 
   const pendingIncrements = new Map<string, PendingIncrement>()
@@ -7419,6 +7544,9 @@ export const register: Register = on => {
         return { deny: 'Nothing ran: this ends every process of that name, a teammate\'s and the user\'s own among them. End a process you started by its PID (`kill PID`; take it from `$!` when you start it), or your own children with `pkill -P $$ NAME`.' }
       }
       const calls = e.tool === 'Bash' ? boardCalls(command) : []
+      // Never the board's own: what a read of it answers is the others' to change, and it is the member's way to report.
+      const repeated = memberId === undefined || calls.length ? undefined : await repeatedCall($, e)
+      if (repeated) return { deny: repeated }
       // Refused to every agent, member or not: the board's checks waiter alone runs it, and it calls no tool. Only in
       // a conversation that has, had or may yet be given back a run: one with none has no checks to run by hand, and
       // the refusal there met every command that named verify.py beside a glob or a variable (seen 2026-12-07, in a
@@ -7614,6 +7742,7 @@ export const register: Register = on => {
         }
       })
       let result = raw
+      if (memberId !== undefined && !calls.length) await countRan(e, raw)
       if (actsAsCoordinator(e) && raw.deny === undefined && !raw.isError) {
         try {
           // Board and verify commands alike, in substitutions too, and none the shell skipped after `&&` or `||` (ranStatements).
@@ -7730,8 +7859,8 @@ export const register: Register = on => {
       (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
-    logRefusal($, e.agentId, e.tool, answer)
-    return answer
+    if (e.agentId !== undefined && memberId !== undefined && changedFile(e, answer)) recordToolCall(e.agentId, EDIT_MARK, 0)
+    return refusedAgain($, e, answer)
   }).catch(($, e, next) => toolCallFallback($, e, next, pendingIncrements))
 
   on('session.send', async ($, e, next) => {
@@ -7971,6 +8100,8 @@ export const register: Register = on => {
       boardReadsOnly.set(e.agentId, false)
       memberTurns.set(e.agentId, (memberTurns.get(e.agentId) ?? 0) + 1)
       turnsOver.delete(e.agentId)
+      memberRepeats.delete(e.agentId)
+      turnEnds.delete(e.agentId)
     }
     const agentWake = e.agentId !== undefined && wokenAgents.has(e.agentId) ? 'wake' : 'start'
     turnWakes.set(e.turnId, e.agentId === undefined ? wakeNext || 'user' : taken?.trigger ?? agentWake)
@@ -7985,6 +8116,16 @@ export const register: Register = on => {
   // until it ends. The response passes through untouched and never waits for the board; the turn's end does.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) refusedReports.delete(e.agentId)
+    if (e.agentId !== undefined) memberRepeats.get(e.agentId)?.stepped()
+    // A member's turn that a guard ends (`refusedAgain`): answered here, with no request sent and no tool asked for,
+    // which is the end of a turn. Once: a host that then asks for the final report gets the model's own answer.
+    const closing = e.agentId === undefined ? undefined : turnEnds.get(e.agentId)
+    if (e.agentId !== undefined && closing !== undefined) {
+      turnEnds.delete(e.agentId)
+      yield { kind: 'text', index: 0, text: closing }
+      yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+      return { turnId: e.turnId, index: e.index, answer: closing, toolUses: [], stopReason: 'end_turn', usage: null }
+    }
     const sEpoch = sessionEpoch
     const rGen = generation
     let owner = turnRuns.get(e.turnId)

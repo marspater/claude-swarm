@@ -34,7 +34,8 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
     - `snapshot.ts`, `settle.ts`, `render-log.ts`: whether two pane snapshots draw the same thing, the live graph's settle, and the `render` lines of the event log.
     - `goals.tsx`, `header.tsx`, `lead.tsx`: the Goals tab, the top of the pane, and the leader's and coordinator's cards, all drawn from props.
     - `pace.ts`: how much slower than a quiet machine this one runs, for the tests that hold a reader to a time.
-    - `turns.ts`: what a coordinator turn did (`decided`, `relayed`, `noop`) from the calls it ran, for the `coordinator-turn` event.
+    - `turns.ts`: what a coordinator turn did (`decided`, `relayed`, `noop`) from the calls it ran, for the `coordinator-turn` event, and how many idle ones stand in a row.
+    - `repeats.ts`: what one member repeats in a turn, the same result or the same refusal, by digest and count.
     - `graph.ts`, `hive.ts`, `palette.ts`, `motion.ts`: `@mention` graph SVG, member bee sprites, theme palette, and animation timing.
   - `types/index.d.ts`: shared TypeScript domain types (`Post`, `Member`, `Swarm`, verdicts, findings, attention).
 - **Agents & skills (`plugins/swarm/agents/`, `plugins/swarm/skills/`)**

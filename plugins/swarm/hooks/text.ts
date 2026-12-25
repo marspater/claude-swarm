@@ -709,6 +709,8 @@ export const PEEKED = /\npeeked through=(?<through>\d{1,9}) new=(?<shown>\d{1,9}
 // LAST line, and must be: a member's post could otherwise name a decision in its own words and be taken for the board's.
 export const NEXT_ACTION = /\nnext: (?<next>[^\n]{1,400})$/
 
+/** The name a step's tool counts carry when one of its calls changed a file (board/budget.py EDIT_MARK, which takes it out). */
+export const EDIT_MARK = 'edited'
 /** Format per-actor tool call counts and result bytes (`tools=Read:3:41200,Bash:1:900`), at most 12 entries, largest first. */
 export function formatToolCounts(counts: ReadonlyMap<string, readonly [number, number]>): string {
   const entries = [...counts.entries()]

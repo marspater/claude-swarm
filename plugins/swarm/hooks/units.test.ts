@@ -21,9 +21,10 @@ import { FINDING_FIELDS, TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } f
 import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
-import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
+import { callText, Repeats } from './repeats'
+import { DECIDED_ACTIONS, IDLE_TURNS, idleTurns, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
-import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { EDIT_MARK, asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
 
@@ -681,6 +682,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
+    edit_mark: string
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; policy: Partial<Policy>; stop: number | null }[]
@@ -789,6 +791,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
   for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
+  expect(EDIT_MARK).toBe(parity.edit_mark)
   for (const one of parity.tools ?? []) {
     if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)
   }
@@ -5196,4 +5199,33 @@ test('a kill by name is told from one of the caller\'s own processes', () => {
     ["rtk run -c 'pkill node'", true], ['rtk', false], ['rtk lint', false], ['rtk bypass kill "$!"', false], ['rtk bypass pkill -P $$ node', false],
     ['rtk bypass echo pkill node', false], ['rtk grep -n killall build.sh', false],
   ] as const) expect([command, killsByName(command)]).toEqual([command, expected])
+})
+
+test('a call repeats by its own arguments, and any change between starts its count again', () => {
+  expect(callText({ tool: 'Bash', command: 'ls', description: 'a', tool_use_id: '1' } as { tool: string })).toBe(callText({ tool: 'Bash', description: 'b', command: 'ls' } as { tool: string }))
+  expect(callText({ tool: 'Read', file_path: 'a' } as { tool: string })).not.toBe(callText({ tool: 'Read', file_path: 'b' } as { tool: string }))
+  const end = { tool: 'Bash', result: 'same', isError: false, isReadOnly: true }
+  const spentAfter = (between: Partial<typeof end>): boolean => {
+    const seen = new Repeats()
+    seen.ran('call', end)
+    seen.ran('call', end)
+    seen.ran('other', { ...end, ...between })
+    seen.ran('call', end)
+    return seen.isSpent('call')
+  }
+  expect([
+    ['a read between', spentAfter({ tool: 'Read' })], ['a command that may write', spentAfter({ isReadOnly: false })],
+    ['an edit', spentAfter({ tool: 'Edit', isReadOnly: false })], ['an edit that failed', spentAfter({ tool: 'Edit', isReadOnly: false, isError: true })],
+  ]).toEqual([['a read between', true], ['a command that may write', false], ['an edit', false], ['an edit that failed', true]])
+  const clicks = new Repeats()
+  for (const _ of [1, 2, 3]) clicks.ran('click', { tool: 'mcp__ui__click', result: 'ok', isError: false, isReadOnly: false })
+  expect(clicks.isSpent('click')).toBe(false)
+})
+
+test('only turns nobody asked for count toward an idle pause, and one that acts starts the count again', () => {
+  const run = (turns: readonly (readonly [string, 'decided' | 'relayed' | 'noop'])[]): number => turns.reduce((before, [wake, outcome]) => idleTurns(before, wake, outcome), 0)
+  expect([
+    run([['unread', 'noop'], ['wake', 'noop'], ['attention', 'noop']]), run([['unread', 'noop'], ['wake', 'relayed'], ['attention', 'noop']]),
+    run([['unread', 'noop'], ['user', 'noop']]), run([['unread', 'noop'], ['pause', 'noop'], ['unread', 'noop']]),
+  ]).toEqual([IDLE_TURNS, 1, 0, 2])
 })
