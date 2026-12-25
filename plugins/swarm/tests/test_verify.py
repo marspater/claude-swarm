@@ -7397,10 +7397,12 @@ class HeldRepositories(Folders):
             if len(calls) == 1:
                 raise OSError("no space left")
             return real(*args)
-        with mock.patch.object(verify, "save_candidate", full_disk):
-            code, out, err = engine.verify(*map(str, gate[2:]), "commit", cand, "--in=app", "-m", "land app")
-        assert code != 0, (out, err)
-        assert "landed in app, but the run could not record it" in out + err and "recover-index" in out + err, (out, err)
+        # Called here, not as a command: the suite may run each command as a process, where no patch reaches.
+        with mock.patch.object(verify, "save_candidate", full_disk), self.assertRaises(ValueError) as unrecorded, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(gate[2]).resolve(), Path(gate[3]).resolve(), cand, "land app", within="app")
+        assert "landed in app, but the run could not record it" in str(unrecorded.exception), unrecorded.exception
+        assert "recover-index" in str(unrecorded.exception), unrecorded.exception
         assert gits["app"]("log", "-1", "--format=%s") == "land app"
         again = attempt(*gate, "commit", cand, "--in=deps", "-m", "land deps")
         assert again.returncode != 0, again

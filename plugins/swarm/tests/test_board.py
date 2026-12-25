@@ -12511,9 +12511,10 @@ class TaskGoals(unittest.TestCase):
         def meanwhile(*args, **options):
             run(d, "confirm", "wa", seq, "assign=1:wb")  # between the two locks of `prepare`
             return real(*args, **options)
-        with mock.patch.object(verify, "candidate_record", meanwhile):
-            code, out, err = engine.verify(d, self.project, "prepare", "shared", "--check", "true")
-        assert code != 0 and "waiting for READY from the member that takes what @wa" in out + err, (code, out, err)
+        # Called here, not as a command: the suite may run each command as a process, where no patch reaches.
+        with mock.patch.object(verify, "candidate_record", meanwhile), self.assertRaises(ValueError) as refused:
+            verify.prepare(verify.Path(d).resolve(), verify.Path(self.project).resolve(), "shared", ["true"])
+        assert "waiting for READY from the member that takes what @wa" in str(refused.exception), refused.exception
         assert not os.path.exists(os.path.join(d, "verification.json"))
 
     def test_what_a_reader_leaves_out_is_noted_and_what_a_writer_leaves_is_undone(self):
