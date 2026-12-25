@@ -4,7 +4,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { AttentionItem, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, ownClaim, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
@@ -2617,7 +2617,7 @@ function holdsClaim(other: Roster[string]): boolean {
 function claimedBy(who: Writer, rel: string, isTree: boolean): { owner: string; claimed: string } | undefined {
   for (const [owner, other] of Object.entries(who.members)) {
     if (owner === who.name || owner === 'coordinator' || !holdsClaim(other)) continue
-    const claimed = parsePaths(other.paths).find(p => pathCovers(p, rel) || (isTree && (rel === '' || pathCovers(rel, p))))
+    const claimed = ownClaim(other, rel) ?? (isTree ? parsePaths(other.paths).find(p => rel === '' || pathCovers(rel, p)) : undefined)
     if (claimed) return { owner, claimed }
   }
   return undefined

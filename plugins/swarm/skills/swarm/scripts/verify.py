@@ -28,6 +28,7 @@ import uuid
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
 from board.goals import tied
+from board.roster import own_claim
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
@@ -1391,7 +1392,7 @@ def deletion_issues(deleted, project, members, reports, allowed):
     allowed, issues = declared({"declares": list(allowed)})["DELETED"], []
     for name in deleted:
         path = name[len(prefix):] if name.startswith(prefix) else name  # claims are named from the project folder
-        owners = [owner for owner in reports if any(path_covers(claim, path) for claim in claims(members.get(owner, {})))]
+        owners = [owner for owner in reports if own_claim(members.get(owner, {}), path)]
         if name in allowed | declared(*(reports[owner] for owner in owners or reports))["DELETED"]:
             continue
         issues.append("%s%s is a test file the candidate deletes (a renamed one counts): put it back, or declare it with "

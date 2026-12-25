@@ -8,7 +8,7 @@ import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
@@ -664,6 +664,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     rulings?: string[]
     answers?: string[]
     covers?: { claim: string; path: string; covers: boolean }[]
+    own_claim?: { paths: string; files: string; path: string; claim: string | null }[]
     context?: { stop: number }
     latest?: Record<string, string>
     report?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'kind' | 'outcome' | 'ask'>; expect: string }[]
@@ -710,7 +711,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'finding_fields', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
@@ -745,6 +746,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
   if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
   for (const one of parity.covers ?? []) expect([one.claim, one.path, pathCovers(one.claim, one.path)]).toEqual([one.claim, one.path, one.covers])
+  for (const one of parity.own_claim ?? []) expect([one, ownClaim(one, one.path) ?? null]).toEqual([one, one.claim])
   for (const one of parity.uncovered ?? []) expect([one.name, uncoveredFault(one.given, one.writer) === undefined]).toEqual([one.name, one.accepted])
   for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
   // what a run holds before anyone names a budget: board/budget.py's DEFAULT_BUDGET

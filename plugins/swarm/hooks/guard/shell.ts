@@ -306,6 +306,15 @@ export function parsePaths(raw?: string): string[] {
     .filter(Boolean)
 }
 
+/**
+ * The claim of a member's that covers REL: one the engine granted as a single file (`files`) covers itself alone, for
+ * its holder and against the others. The twin of board.py's `own_claim` (tests/parity.json `own_claim`).
+ */
+export function ownClaim(member: { readonly paths?: string; readonly files?: string }, rel: string): string | undefined {
+  const single = parsePaths(member.files)
+  return parsePaths(member.paths).find(p => pathCovers(p, rel) && (!single.includes(p) || pathCovers(rel, p)))
+}
+
 export function pathsOverlap(a: string[], b: string[]): boolean {
   return a.some(pa => b.some(pb => pathCovers(pa, pb) || pathCovers(pb, pa)))
 }

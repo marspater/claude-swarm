@@ -2892,12 +2892,13 @@ def main(argv):
                 if fault:
                     sys.exit("%s cannot be granted: it %s. Nothing was granted" % (path, GRANT_FAULTS[fault]))
             probe["paths"] = ",".join(dict.fromkeys([*existing, *added]))
+            probe["files"] = ",".join(p for p in single if p not in added)
             clash = claimed_twice(name, probe, members)
             if clash:
                 sys.exit("@%s and @%s both claim %s. Only one writer may claim a path; give it to one of them"
                          % (name, clash[0], clash[1]))
             member["paths"] = probe["paths"]
-            member["files"] = ",".join(p for p in single if p not in added)
+            member["files"] = probe["files"]
             if not member["files"]:
                 del member["files"]
             validate_member(name, member, {"paths": member["paths"]}, members)

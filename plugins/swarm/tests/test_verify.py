@@ -3488,11 +3488,14 @@ class DiffHygiene(Folders):
         members, reports = {"a": {"paths": "tests"}, "b": {}}, {"a": {}, "b": {}}
         said = verify.deletion_issues(["app/tests/test_a.py", "tests/test_a.py"], root / "app", members, reports, [])
         self.assertRegex(said[0], "^@a app/tests/test_a.py is a test file")
+        members["a"]["files"] = "tests"  # granted as one file: what lies under the name is anybody's
+        said = verify.deletion_issues(["app/tests/test_a.py"], root / "app", members, reports, [])
+        self.assertRegex(said[0], "^app/tests/test_a.py is a test file")
 
     def test_a_test_file_nobody_claims_may_be_declared_deleted_by_any_worker_whose_work_is_in(self):
         files: "dict[str, str | None]" = {"tests/logo.png": "\0a", "a.py": "x\n"}
         changes: "dict[str, str | None]" = {"tests/logo.png": None}
-        with mock.patch.object(verify, "claims", lambda member: []):
+        with mock.patch.object(verify, "own_claim", lambda member, path: None):
             refused = self._hygiene(files, changes)
             assert refused.returncode, refused
             assert "- tests/logo.png is a test file the candidate deletes" in refused.stderr, refused

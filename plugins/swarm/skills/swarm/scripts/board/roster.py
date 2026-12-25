@@ -369,7 +369,8 @@ def file_claims(member: dict) -> "list[str]":
 
 
 def own_claim(member: dict, path: str) -> "str | None":
-    """The claim of MEMBER's that covers PATH, or None: one granted as a single file covers itself alone."""
+    """The claim of MEMBER's that covers PATH, or None: one granted as a single file covers itself alone, for its holder
+    and against the others. The twin of the hooks' `ownClaim` (tests/parity.json `own_claim`)."""
     single = file_claims(member)
     return next((c for c in claims(member) if path_covers(c, path) and (c not in single or path_covers(path, c))), None)
 
@@ -400,7 +401,7 @@ def request_fault(project: str, name: str, raw: str, path: str, members: dict, p
     fault = "not-a-file" if raw.endswith("/") else grant_fault(project, path, policy)
     if fault:
         return fault
-    if any(other not in (name, COORDINATOR) and writes(entry) and any(path_covers(c, path) or path_covers(path, c) for c in claims(entry))
+    if any(other not in (name, COORDINATOR) and writes(entry) and (own_claim(entry, path) or any(path_covers(path, c) for c in claims(entry)))
            for other, entry in members.items()):
         return "claimed"
     return None if own_claim(members[name], path) is None else "covered"
@@ -574,7 +575,7 @@ def off_claims(name, member, members, files):
     for shown, path in files:
         other = None if path is None else next(((n, c) for n, e in members.items()
                                                  if n not in (name, COORDINATOR) and writes(e)
-                                                 for c in claims(e) if path_covers(c, path)), None)
+                                                 for c in [own_claim(e, path)] if c), None)
         if other:
             refused.append((shown, "claimed by @%s, paths=%s" % other))
         elif own and (path is None or own_claim(member, path) is None):
@@ -593,9 +594,10 @@ def claimed_twice(name, member, members):
             continue
         for mine in claims(member):
             for theirs in claims(entry):
-                # A folder claims everything under it.
+                # A folder claims everything under it, a claim granted as one file only itself (`own_claim`).
                 low, other_low = mine.casefold(), theirs.casefold()
-                if low == other_low or low.startswith(other_low + "/") or other_low.startswith(low + "/"):
+                if (low == other_low or (low.startswith(other_low + "/") and theirs not in file_claims(entry))
+                        or (other_low.startswith(low + "/") and mine not in file_claims(member))):
                     return other, mine if len(mine) >= len(theirs) else theirs
     return None
 

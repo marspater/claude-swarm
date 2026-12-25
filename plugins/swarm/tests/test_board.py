@@ -33,7 +33,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import triage, waiters  # noqa: E402
+from board import roster, triage, waiters  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
 from board.slices import NOTE_LIMIT, extract  # noqa: E402
@@ -5251,7 +5251,7 @@ class BoardRegressions(unittest.TestCase):
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
-                                "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
+                                "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
                                 "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
@@ -5310,6 +5310,8 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["report"]:  # a member's last report, as the pane's noteReport (hooks/roster.ts reportOf) labels it
             word = board.journal_view([dict(case["post"], to=[])])["reported"].get(case["post"]["agent"], {}).get("word", "")
             assert word == case["expect"], case
+        for case in vectors["own_claim"]:
+            assert roster.own_claim(case, case["path"]) == case["claim"], case
         for case in vectors["covers"]:  # `ready` holds a commit to the claims as the Edit guard (pathCovers) does
             assert board.path_covers(case["claim"], case["path"]) == case["covers"], case
         assert vectors["kinds"] == board.KIND_WORDS  # and the pane labels a report post by its kind (noteReport)
@@ -10227,6 +10229,36 @@ class M2BoardTests(unittest.TestCase):
         code, _, err = engine.board(d, "ready", "w1", commit("extra"), stdin="done")
         assert not code, err
 
+    def test_a_file_the_engine_granted_keeps_no_other_writer_out_of_what_lies_under_it(self):
+        """Seen in review 2026-12-25: its holder may write that one file, and everybody else was kept out of the folder."""
+        d, project, git = self._git_project()
+        enroll(d, "w1 paths=src/a.py", "w2 paths=lib")
+        assert self._asked(d, "extra,whole")[1] == []
+        run(d, "grant", "w1", "paths=whole")  # the coordinator's word: a folder, and all of it @w1's
+        run(d, "post", "w2", "--ask", "--needs=extra", stdin="need it")
+        run(d, "post", "w2", "--ask", "--needs=whole/child.py", stdin="need it")
+        assert saved(d)["members"]["w2"]["paths"] == "lib"
+        run(d, "post", "w2", "--ask", "--needs=extra/child.py", stdin="need it")
+        assert saved(d)["members"]["w2"]["paths"] == "lib,extra/child.py"
+        enroll(d, "w3 paths=extra/docs")
+        run(d, "grant", "w1", "paths=other")  # its single file stands beside what others hold under the name
+        assert saved(d)["members"]["w1"]["files"] == "extra"
+        assert "whole/docs" in engine.board(d, "member", "w4", "paths=whole/docs")[2]
+        assert engine.board(d, "member", "w4", "paths=extra")[0], "the file itself is @w1's"
+        assert engine.board(d, "grant", "w1", "paths=extra")[0], "no folder grant over what others hold under it"
+        # an unclaimed writer's commit is held to the same rule
+        run(d, "member", "free")
+        git("switch", "-q", "-c", "free")
+        for name in ("extra/other.py", "whole/other.py"):
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), "x\n")
+            git("add", name)
+        git("commit", "-q", "-m", "both")
+        code, _, err = engine.board(d, "ready", "free", git("rev-parse", "HEAD"), stdin="done")
+        assert code, err
+        assert "whole/other.py (claimed by @w1, paths=whole)" in err, err
+        assert "extra/other.py" not in err, err
+
     def test_auto_grant_takes_no_new_file_through_a_link_or_a_file(self):
         d, project, _ = self._git_project()
         enroll(d, "w1 paths=src/a.py", "w2 paths=lib/theirs")
@@ -14030,7 +14062,7 @@ class MemberReading(unittest.TestCase):
         document = os.path.join(project, "AUDIT.md")
         self.assertTrue(text.startswith("@probe BRIEF the retry\nYour part of %s (B3) is in " % document), text)
         self.assertIn("7 of its 26 lines", text)
-        path = re.findall(r" is in (\S+\.md): ", text)[0]
+        path = re.findall(r" is in (.+\.md): ", text)[0]
         self.assertEqual(os.path.dirname(path), os.path.join(os.path.realpath(d), "context"))
         self.assertTrue(os.path.basename(path).startswith("slice-"), path)
         with open(path, encoding="utf-8") as f:
@@ -14060,7 +14092,7 @@ class MemberReading(unittest.TestCase):
     def test_notes_add_up_in_the_members_own_file_and_its_successor_is_told_of_them(self):
         _, d = self._run()
         first = run(d, "note", "probe", stdin="seek: player.c:40\nno lock held")
-        path = re.findall(r"noted in (\S+), lines 1-2\.", first)[0]
+        path = re.findall(r"noted in (.+), lines 1-2\.", first)[0]
         self.assertEqual(path, os.path.join(os.path.realpath(d), "notes", "probe.md"))
         self.assertIn("lines 4-4.", run(d, "note", "probe", "queue: fine"))
         with open(path, encoding="utf-8") as f:
