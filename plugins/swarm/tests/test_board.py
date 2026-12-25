@@ -12258,7 +12258,11 @@ class M4BoardTests(unittest.TestCase):
                     assert re.fullmatch(r"[0-9a-f]{32}", said[1].strip()), said
                     continue
                 assert "@v-2 takes over" in said[2], said
-                assert "test %s v-2" % asked["requests"] in run(d, "read", "v-2")
+                given = run(d, "read", "v-2")
+                assert "test %s v-2" % asked["requests"] in given
+                # the finding it has to rule on, and the note its predecessor had read, which may be an order for this candidate
+                assert "F1" in given, given
+                assert "unread or unanswered, which are now yours to answer: #%d" % note in given, given
 
     def test_a_verifier_at_its_ceiling_files_every_owners_verdict_before_it_stops(self):
         d, _ = self._git_init("detached_checks=off")
@@ -14405,6 +14409,12 @@ class MemberReading(unittest.TestCase):
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
         self.assertEqual(self._brief(d, "probe"), owner.replace("w src", "w-2 other.py, new.py, dep"))
+        # A question to the owner an older brief named is turned to the one that holds the file now, or to the coordinator.
+        count = len(board_posts(d))
+        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        run(d, "member", "w-2", "killed=1")
+        self.assertIn("Ask @coordinator.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertEqual(len(board_posts(d)), count)
 
     def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
         project = os.path.realpath(engine.folder(self))
