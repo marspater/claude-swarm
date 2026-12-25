@@ -182,6 +182,8 @@ export type Post = {
   notice?: string
   /** Set on the team-completing READY when no plan is recorded. */
   owes_prepare?: true
+  /** The candidate whose verdict the post asks its verifier for. */
+  requests?: string
   /** Post's milestone transition info. */
   milestone?: { name: string; stage: 'accepted' | 'started'; next?: string | null; landed?: string; record?: string | null }
 }

@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DE
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
 import { ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -292,6 +292,17 @@ let noticeFailures = 0
 let noticeRetry = 0
 let activity = ''
 let isPolling = false
+// The poll that holds `isPolling`, and how many of the poller's ticks found it at work: a call the host never answers
+// would end every later poll. Counted in ticks, not read off the clock, which may be the call that hangs.
+let activePoll = 0
+let stuckTicks = 0
+const STUCK_TICKS = 15
+// The poll's own record in the run's log: why an owed wake is held back, once per change of reason, and a line every few
+// minutes of what it decides on. A run once stood 82 minutes and nothing said whether anybody had looked (2026-12-25).
+const HEARTBEAT_MS = 300_000
+let heldFor = ''
+let beat: { readonly at: number; readonly polls: number; readonly ticks: number } | undefined
+let ticks = 0
 // A refresh asked for while one runs is run after it: a board command's result is otherwise shown a poll late.
 let isRefreshOwed = false
 // Set when a session ended by /clear or a resume: no session.start follows, so the next poll looks for the new session's run.
@@ -1562,11 +1573,13 @@ let prompted = 0
 // `pausing` while their command runs, `pauseQuiet` until a poll that began after it has looked.
 let pauseSeen: string | undefined  // undefined until the first look at a run: the pause it starts with is not news
 let pauseOwed = ''
-// Members that stopped without reporting: when each was first seen so, and which the coordinator has been told of.
-// Told once per member and post, with no wake of its own.
+// Members whose turn ended with no report, by member and post: since when, the turn Swarm asked each of them in, and
+// whether the coordinator was told. The member is asked first, once: a coordinator's turn to ask cost 86k (seen 2026-12-25).
 const SILENT_GRACE_MS = 60_000
-let silentSince = new Map<string, number>()
-let silentTold = new Set<string>()
+interface Silence { readonly since: number | undefined; readonly asked?: { readonly turn: number; readonly at: number }; readonly isTold?: true }
+let silences = new Map<string, Silence>()
+// The agents whose turn the host itself reported over, until their next one starts: what waits on that needs no grace.
+const turnsOver = new Set<string>()
 // What the coordinator is owed with its next tool call, none of it worth a wake: a silent member, a HEAD that moved
 // under a shared-checkout writer, a post the person made in its name from the pane.
 let notesOwed: string[] = []
@@ -2070,8 +2083,10 @@ function resetMonitoring(): void {
   noticeHolds.clear()
   pauseSeen = undefined
   pauseOwed = ''
-  silentSince = new Map()
-  silentTold = new Set()
+  silences = new Map()
+  turnsOver.clear()
+  heldFor = ''
+  beat = undefined
   notesOwed = []
   memberPausesOwed = []
   memberPausesTold = new Set()
@@ -3315,7 +3330,7 @@ async function deliver(
       const told = member.told
       const agent = findAgent(agents, id)
       if (told && member.last_read_seq < told.seq && told.seq === member.last_nudged_seq && told.times < WAKE_ATTEMPTS &&
-          now - told.at * 1000 >= QUIET_MS && (!agent || !['running', 'pending', 'waiting', 'killed'].includes(agent.status))) {
+          now - told.at * 1000 >= QUIET_MS && (!agent || isHeldByOwnWork(agent) || !['running', 'pending', 'waiting', 'killed'].includes(agent.status))) {
         // A fast turn can end before the send is acknowledged. Recover a missed rearm once its loop is idle.
         await boardCommand($, dir, ['rearm', '0', id]).catch(() => undefined)
         results.pending = true
@@ -3570,6 +3585,55 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
   return Array.from(moods).reverse().find(([id]) => participants.has(id))?.[1] ?? 'forage'
 }
 
+/**
+ * Asks each member whose turn ended with no report where it stands, once, and tells whoever coordinates only when its
+ * next turn ended so too, or no wake reaches it. Gives whether one is still to be asked or to answer.
+ */
+async function heedSilence($: EngineInterface, dir: string, items: readonly AttentionItem[], roster: Roster, agents: AgentInfo[], now: number, mayAsk: boolean): Promise<boolean> {
+  const silent = new Map(items.filter(item => item.kind === 'silent').map(item => [`${item.member}#${item.seq}`, item]))
+  // One asked and at work again is kept: its next silence is the second.
+  silences = new Map([...silences].filter(([key, one]) => silent.has(key) || one.asked).map(([key, one]) => [key, silent.has(key) ? one : { ...one, since: undefined }]))
+  const tell = (key: string, one: Silence, text: string): void => {
+    silences.set(key, { ...one, isTold: true })
+    if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
+    else roleNotes.push(text)
+  }
+  for (const [key, item] of silent) {
+    const known = silences.get(key)
+    const one: Silence = { ...known, since: known?.since ?? now }
+    silences.set(key, one)
+    const member = memberNamed(roster, item.member)
+    if (one.isTold || !member?.id) continue
+    const agentId = findAgent(agents, member.id)?.id ?? member.id
+    const turn = memberTurns.get(agentId) ?? 0
+    // Asked and not started on it: the wake reached nobody once this has lasted as long as a silence may.
+    const isUnheard = one.asked?.turn === turn
+    const since = isUnheard ? one.asked?.at : one.since
+    // A turn that ends and the wake that starts the next one can be a poll apart, unless the host said it is over.
+    if (now - (since ?? now) < SILENT_GRACE_MS && (isUnheard || !turnsOver.has(agentId))) continue
+    if (one.asked) {
+      tell(key, one, `${item.text} Swarm asked it once already.`)
+      continue
+    }
+    // Claude skips this plugin's guards in a wake it sends these itself: whoever coordinates asks them.
+    if (SPECIALISTS.includes(member.profile ?? '')) {
+      tell(key, one, item.text)
+      continue
+    }
+    if (!mayAsk) continue
+    const asked: Silence = { ...one, asked: { turn, at: now } }
+    // Before the send: a poll that starts while it is answered asks nobody twice.
+    silences.set(key, asked)
+    const { isDelivered } = await $.session.send({ to: member.id.includes('@') ? teammateName(member.id) : { agentId: member.id }, text: silentAsk(item.seq) })
+      .catch(() => ({ isDelivered: false }))
+    if (isDelivered) logEvent($, dir, 'wake', { member: item.member, trigger: 'silent', source: `#${item.seq}` })
+    else tell(key, asked, item.text)
+  }
+  return [...silent.keys()].some(key => !silences.get(key)?.isTold)
+}
+const silentAsk = (seq: number): string =>
+  `Swarm: your turn ended and #${seq} still has no answer of yours on the board. If a command of your own still runs, wait for it inside this turn. Otherwise post where you stand, or your report if the work is done.`
+
 async function refresh($: EngineInterface): Promise<void> {
   if (isEnding) return
   noteRenderCause('poll')
@@ -3579,6 +3643,8 @@ async function refresh($: EngineInterface): Promise<void> {
   }
   isPolling = true
   const poll = ++polls
+  activePoll = poll
+  stuckTicks = 0
   const sEpoch = sessionEpoch
   if (isRestoreOwed) {
     isRestoreOwed = false
@@ -3702,7 +3768,7 @@ async function refresh($: EngineInterface): Promise<void> {
     windUp(dir, tokensUsed(state.usage?.tokens), budgetBound(state))
     // Never awaited: a figure for the run's log, and no poll waits on it.
     if (owned && !state.closed) void noteCacheLifetimes($, dir, state.policy?.coordinator === 'agent' ? LEAD : COORDINATOR, state.members, agents).catch(() => undefined)
-    const agentStates = JSON.stringify(agents.map(a => [a.id, a.teammateId, a.status]))
+    const agentStates = JSON.stringify(agents.map(a => [a.id, a.teammateId, a.status, isHeldByOwnWork(a)]))
     const progress = JSON.stringify([dir, board.length, agentStates, state.paused, state.closed,
       Object.entries(state.members).map(([name, m]) => [name, m.id, m.killed, m.last_read_seq, m.last_nudged_seq ?? 0, m.wake_claim?.attempts ?? 0, (m.wake_claim?.attempts ?? 0) >= WAKE_ATTEMPTS])])
     if (progress !== activity) {
@@ -3801,21 +3867,7 @@ async function refresh($: EngineInterface): Promise<void> {
       seenMoods = doing
       void $.ui.invalidate('ui.render')
     }
-    if (owned) {
-      const since = new Map<string, number>()
-      for (const item of full.attention) {
-        if (item.kind !== 'silent') continue
-        const key = `${item.member}#${item.seq}`
-        const first = silentSince.get(key) ?? now
-        since.set(key, first)
-        // A turn that ends and the wake that starts the next one can be a poll apart.
-        if (!silentTold.has(key) && now - first >= SILENT_GRACE_MS) {
-          silentTold.add(key)
-          notesOwed.push(item.text)
-        }
-      }
-      silentSince = since
-    }
+    const isSilenceOpen = owned !== '' && isFresh() && await heedSilence($, dir, full.attention, state.members, agents, now, !isSpent)
     if (epoch !== generation || isEnding) return
     const openCoordStatus = coordinating ? 'coordinating' : IDLE
     const nextCoordStatus = state.closed ? 'closed' : openCoordStatus
@@ -3884,6 +3936,13 @@ async function refresh($: EngineInterface): Promise<void> {
     }
     if (epoch !== generation || isEnding) return
     const isBusy = (): boolean => holder === undefined ? isCoordinatorBusy || isChanging : isHeld || isRoleBusy(agents, holder)
+    const isTeamAtWork = full.members.some(one => one.role !== COORDINATOR && one.status === 'working')
+    const team = Object.entries(state.members).filter(([name, one]) => name !== COORDINATOR && !one.killed && one.id !== undefined)
+      .map(([name, one]) => ({ name, agent: findAgent(agents, one.id) }))
+    // Nobody works, and the host said so of every member that took a turn here: what is owed now waits out no grace.
+    const isTeamOver = !isTeamAtWork && turnsOver.size > 0 && team.every(({ agent }) => agent === undefined || turnsOver.has(agent.id) || !memberTurns.has(agent.id))
+    // At rest on a command of its own, with work still to report: its end may bring the member back.
+    const heldByOwn = team.filter(({ name, agent }) => isHeldByOwnWork(agent) && !lastReport?.report.members[name]?.ready).map(({ name }) => name)
     // What the wakes below inline a phase reference from: the board's structured fields, and never a post's wording.
     const phaseSignal: PhaseSignal = {
       items: full.attention, checks: full.check, gates: full.gates, boundary: state.milestone_boundary,
@@ -3934,6 +3993,17 @@ async function refresh($: EngineInterface): Promise<void> {
         // wake, not two inspecting the same diff. One with no agent yet is the coordinator's to start, so it is not waited for.
         full.members.some(member => member.role === 'verifier' && member.id && AGENT_AT_REST.has(member.status) &&
           unread.some(post => post.to.includes(member.name) && post.seq > (state.members[member.name]?.last_read_seq ?? 0))))
+    const isQuietUntold = lastReport?.dir === dir && Boolean(lastReport.report.quiet) && lastReport.report.quiet?.key !== idleTold && !isTeamAtWork
+    if (owned && !state.closed) {
+      beat ??= { at: now, polls: poll, ticks }
+      if (now - beat.at >= HEARTBEAT_MS) {
+        logEvent($, dir, 'heartbeat', {
+          polls: poll - beat.polls, ticks: ticks - beat.ticks, busy: isBusy(), working: full.members.filter(one => one.status === 'working').map(one => one.name),
+          held_by_own: heldByOwn, unread: allUnread.at(-1)?.seq ?? 0, owed: owed.last, prompted, notes: roleNotes.length, quiet: isQuietUntold, silent: [...silences.keys()],
+        })
+        beat = { at: now, polls: poll, ticks }
+      }
+    }
     const closedBy = lastReport?.dir === dir ? lastReport.report.closed_by ?? null : undefined
     const isEndTold = policy.coordinator === 'agent' ? wakesLead({ on: 'closed', closed_by: closedBy ?? null, killed: Boolean(state.killed) }) !== null
       : closedBy === 'engine' && wakesCoordinator({ on: 'closed', closed_by: 'engine' }) === 'approval'
@@ -4096,7 +4166,18 @@ async function refresh($: EngineInterface): Promise<void> {
     // A pause left by a dropped notice holds the posts it carried, never one that came after them; any other pause
     // (a prompt the host refused) holds every notice.
     const isDroppedPause = noticeDroppedThrough !== 0 && owed.last <= noticeDroppedThrough
-    if (isBusy() || (now < noticeRetry && (noticeDroppedThrough === 0 || isDroppedPause)) || now < noticeHold) return
+    const waiting = [
+      owed.last > prompted && 'unread', keyToRelay !== '' && keyToRelay !== relayPrompted && 'relay',
+      holder !== undefined && roleNotes.length > 0 && 'notes', isQuietUntold && 'idle',
+    ].filter(one => one !== false)
+    const heldBy = ([
+      ['role-waits', isHeld], ['between-coordinators', isChanging], ['busy', isBusy()],
+      ['retry', now < noticeRetry && (noticeDroppedThrough === 0 || isDroppedPause)], ['hold', now < noticeHold],
+    ] as const).find(([, holds]) => holds)?.[0]
+    if (heldBy !== undefined) {
+      noteHeld($, dir, heldBy, waiting)
+      return
+    }
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
     // Before any member has an agent the coordinator may wait on the user's plan approval (no field records it): a
@@ -4123,7 +4204,8 @@ async function refresh($: EngineInterface): Promise<void> {
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
     // A wake sent anyway takes the unread posts along: the READY a piece changed hands at would be a second one.
     const routineGrace = owedHasFinding ? FINDING_GRACE_MS : ROUTINE_GRACE_MS
-    const mentionGrace = isOwedRoutine ? routineGrace : MENTION_GRACE_MS
+    const answerGrace = isTeamOver ? 0 : MENTION_GRACE_MS
+    const mentionGrace = isOwedRoutine ? routineGrace : answerGrace
     const answerThrough = owed.last > prompted && (askRelay || askSpawn || now - owed.since >= mentionGrace) ? owed.last : 0
     // What waits to be said to an agent in no post of the board; this conversation hears its own on its next tool call.
     const askNotes = holder !== undefined && Boolean(roleNotes.length)
@@ -4132,7 +4214,7 @@ async function refresh($: EngineInterface): Promise<void> {
     // as temporary waits five minutes for its retry and must never hold it, so the run is not left waiting on it.
     const isCooling = compactionRetry?.epoch === sessionEpoch && compactionRetry.isCooling
     const mayBeIdle = Boolean(
-      quietReport && isTeamStarted && !state.milestone_boundary && !full.members.some(m => m.role !== 'coordinator' && m.status === 'working') &&
+      quietReport && isTeamStarted && !state.milestone_boundary && !isTeamAtWork && !isSilenceOpen &&
       !isBusy() && !pending && !askRelay && owed.last <= prompted && !askSpawn && !askNotes && (!owedCompaction || isCooling) &&
       ![...ownStarts.values()].includes('starting'),
     )
@@ -4140,7 +4222,9 @@ async function refresh($: EngineInterface): Promise<void> {
     if (epoch !== generation || !isFresh()) return
     const isIdlePoll = mayBeIdle && !owesCompact
     const askIdle = Boolean(
-      isIdlePoll && idleSeen?.key === quietReport!.key && quietReport!.key !== idleTold,
+      isIdlePoll && (isTeamOver || idleSeen?.key === quietReport!.key) && quietReport!.key !== idleTold &&
+      // A command that runs on is waited for, but never without end: its finish may reach nobody.
+      (!heldByOwn.length || (idleSeen?.key === quietReport!.key && now - idleSeen.since >= ROUTINE_GRACE_MS)),
     )
     if (!isIdlePoll) idleSeen = undefined
     else if (idleSeen?.key !== quietReport!.key) idleSeen = { key: quietReport!.key, since: now }
@@ -4148,10 +4232,15 @@ async function refresh($: EngineInterface): Promise<void> {
     // moves, and before the clock: a slow peek must not leave the hold below set from a time already past. Never while
     // a compaction is owed or waits for its turn: its page would be marked read into a conversation it throws away, and
     // the posts would be lost from both (the notice names the read instead, and they stay unread on the board).
-    const carried = answerThrough && !compactionPending(dir) ? await peekUnread($, dir) : undefined
+    // Any wake takes them along, one that no rule wakes for included: a READY lay unread for 101 minutes beside two
+    // wakes that did not name it (seen 2026-12-25).
+    const beside = askRelay || askSpawn || askIdle || askNotes ? allUnread.findLast(post => post.agent !== LEAD)?.seq ?? 0 : 0
+    const carried = (answerThrough || beside) && !compactionPending(dir) ? await peekUnread($, dir) : undefined
     // As for the pause: the clock first, then the revision, then the prompt with no wait between them.
     const noticeAt = askRelay || answerThrough || askSpawn || askIdle || askNotes ? await $.clock.now() : 0
     if (epoch !== generation || !isFresh()) return
+    if (noticeAt) heldFor = ''
+    else noteHeld($, dir, ([['grace', owed.last > prompted], ['delivery', pending], ['silence', isSilenceOpen], ['own-command', heldByOwn.length > 0]] as const).find(([, holds]) => holds)?.[0] ?? '', waiting)
     // The gate above, again: a turn or a member's hand-back may have come during the peek or the clock read, and a
     // coordinator turn that began and ended meanwhile may have read the posts this notice is for (its read clears `owed`).
     if (noticeAt && (isBusy() || noticeAt < noticeHold || owed.last < answerThrough)) return
@@ -4170,8 +4259,9 @@ async function refresh($: EngineInterface): Promise<void> {
     })
     if (answerThrough) {
       prompted = answerThrough
-      notices.push(carried ? carriedNotice(carried) : unreadNotice($, dir))
     }
+    if (carried) notices.push(carriedNotice(carried))
+    else if (answerThrough) notices.push(unreadNotice($, dir))
     const prevSpawnTold = spawnTold
     if (askSpawn) {
       spawnTold = spawnKey
@@ -4179,12 +4269,12 @@ async function refresh($: EngineInterface): Promise<void> {
       notices.push(`${names.join(', ')}: each has a brief, nothing it waits for, and no agent yet. Start each once with Agent.`)
     }
     const prevIdleTold = idleTold
-    if (askIdle && quietReport && idleSeen) {
+    if (askIdle && quietReport) {
       idleTold = quietReport.key
       const items = quietReport.waiting_on.length ? `; open attention items: ${quietReport.waiting_on.join(', ')}` : ' and no attention item names a cause'
       const failures = exhausted.length ? ` Wake attempts exhausted for ${exhausted.join(', ')}.` : ''
       notices.push(`The run is idle${items}.${failures} Read the board and unblock it, or pause it for the user's decision.${IDLE_CLOSE[policy.close]}`)
-      logEvent($, dir, 'idle', { since: new Date(idleSeen.since).toISOString(), waiting_on: quietReport.waiting_on })
+      logEvent($, dir, 'idle', { since: new Date(idleSeen?.since ?? noticeAt).toISOString(), waiting_on: quietReport.waiting_on })
     }
     if (askNotes) {
       notices.push(...roleNotes)
@@ -4273,13 +4363,32 @@ async function refresh($: EngineInterface): Promise<void> {
       // Ignore store errors during teardown.
     }
   } finally {
-    isPolling = false
-    if (epoch === generation && !isEnding) await tellStanding($).catch(() => undefined)
-    if (isRefreshOwed) {
-      isRefreshOwed = false
-      $.clock.after(0, () => void refresh($))
+    // One the watchdog freed holds nothing any more: the poll that took its place lets go for itself.
+    if (activePoll === poll) {
+      isPolling = false
+      if (epoch === generation && !isEnding) await tellStanding($).catch(() => undefined)
+      if (isRefreshOwed) {
+        isRefreshOwed = false
+        void refresh($)
+      }
     }
   }
+}
+
+/** Lets the next poll run past one that has been at work for STUCK_TICKS of the poller's, and says so in the run's log. */
+function freeStuckPoll($: EngineInterface): void {
+  if (!isPolling || ++stuckTicks < STUCK_TICKS) return
+  logEvent($, ownedRoster?.dir, 'poll-stuck', { poll: activePoll, ticks: stuckTicks })
+  isPolling = false
+  activePoll = stuckTicks = 0
+}
+
+/** Logs why WAITING, what is owed to whoever coordinates, is not sent now, when the reason is another than before. */
+function noteHeld($: EngineInterface, dir: string, reason: string, waiting: readonly string[]): void {
+  const next = waiting.length ? reason : ''
+  if (next === heldFor) return
+  heldFor = next
+  if (next) logEvent($, dir, 'held', { reason, waiting })
 }
 
 // Under this many columns the band has room for its button alone.
@@ -7126,6 +7235,8 @@ export const register: Register = on => {
       isRestoreOwed = false
       await restore($, root)
       poller = $.clock.every(2000, () => {
+        ticks++
+        freeStuckPoll($)
         void refresh($)
         void refreshTalk($)
       })
@@ -7802,6 +7913,7 @@ export const register: Register = on => {
     if (e.agentId !== undefined && !isActing) {
       boardReadsOnly.set(e.agentId, false)
       memberTurns.set(e.agentId, (memberTurns.get(e.agentId) ?? 0) + 1)
+      turnsOver.delete(e.agentId)
     }
     const agentWake = e.agentId !== undefined && wokenAgents.has(e.agentId) ? 'wake' : 'start'
     turnWakes.set(e.turnId, e.agentId === undefined ? wakeNext || 'user' : taken?.trigger ?? agentWake)
@@ -8320,7 +8432,19 @@ export const register: Register = on => {
     // flags before any await. Its turn end starts such a poll itself (turn.complete).
     const held = from !== undefined && !isCoordinatorBusy && (origin === 'peer' || origin === 'task-notification') ? holdNotices($) : undefined
     // One that is dropped starts no turn: the notices the board owes come as if it had not arrived.
-    const dropped = <T,>(drop: T): T => { void held?.then(release => release()); return drop }
+    const dropped = <T,>(drop: T): T => {
+      void letGo()
+      return drop
+    }
+    // The host's own word that a member's turn is over: what it leaves owed is worked out now, on no timer. Seen
+    // 2026-12-25: a run stood 82 minutes after such an end, its next look left to the clock.
+    const letGo = async (): Promise<void> => {
+      const release = await held
+      release?.()
+      if (from === undefined || origin !== 'task-notification') return
+      turnsOver.add(from)
+      await refresh($)
+    }
     const away = from === undefined ? undefined : await turnedAway($, e, from)
     if (away !== undefined) return dropped({ drop: away })
     // A member's end that would start the coordinator's turn starts the agent's, by the next poll, and never the leader's.

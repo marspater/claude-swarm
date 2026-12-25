@@ -3525,7 +3525,9 @@ class BoardRegressions(unittest.TestCase):
                 ("advisor", {"member": "w", "model": "m", "seconds": 3, "reason": "host reported none", "usage": "not reported"}),
                 ("advisor", {"member": "w", "model": "m", "seconds": 2, "reason": "same model as the member"}),
                 # The pane's own count, one line a second while it is open: kept in the file, never in the report.
-                ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
+                ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}}),
+                # The poll's own: its heartbeat stays in the file too, why a wake is held is part of the story.
+                ("heartbeat", {"polls": 150, "busy": False}), ("held", {"reason": "busy", "waiting": ["unread"]})):
             run(d, "event", kind, json.dumps(fields))
         run(d, "account", "%064x" % 1, "coordinator", "900", "user:100,700,1000,0,180000", "claude-opus-5-6")
         report = exported(d)
@@ -3541,6 +3543,7 @@ class BoardRegressions(unittest.TestCase):
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
         assert "`render`" not in report, report
+        assert "`heartbeat`" not in report and "`held` reason=busy" in report, report
         assert "renders=" not in report, report
         quiet = self.init_run("quiet")
         text = exported(quiet)
