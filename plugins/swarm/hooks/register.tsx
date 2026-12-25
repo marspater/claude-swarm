@@ -9609,9 +9609,11 @@ export const register: Register = on => {
                   </Text>
                 ))}
                 {handoverFile && (
+                  // The link keeps its width and its one line; the path beside it gives way and is cut at its end.
+                  // Left to share the row, the path squeezed the link's two words onto two lines (seen 2026-12-25).
                   <Box key="handover" flexDirection="row" columnGap="xs" alignItems="center" minWidth={0}>
-                    <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
-                    <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
+                    <Box flexShrink={0}><Link href={`file://${encodeURI(handoverFile)}`} label={`handover\u00a0${member.handover}`} /></Box>
+                    <Box flexShrink={1} minWidth={0}><Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text></Box>
                   </Box>
                 )}
                 {Array.from({ length: padCount }, (_, idx) => (

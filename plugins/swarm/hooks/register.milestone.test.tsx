@@ -1105,7 +1105,12 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
   await ui.press({ key: 'tab-members' })
   await clock.advance(2000)
   // the test host draws a Link as a Text of its label, so the label alone says the Link is there
-  expect(await ui.find({ type: 'Text', text: /^handover 2$/ })).toBeDefined()
+  // The link's two words hold together on one line, and it is the path beside it that gives way.
+  const row = await ui.find({ key: 'handover' })
+  const [link, path] = (row?.children ?? []) as { props: { flexShrink?: number; minWidth?: number } }[]
+  expect((await ui.find({ type: 'Text', text: /^handover\s2$/ }))?.text).toBe('handover\u00a02')
+  expect(link?.props.flexShrink).toBe(0)
+  expect([path?.props.flexShrink, path?.props.minWidth]).toEqual([1, 0])
   expect(await ui.find({ type: 'Text', text: /\/handovers\/w-2\.json/ })).toBeDefined()
   expect(reads.some(p => p.includes('/handovers/'))).toBe(false)
   await ui.unmount()
