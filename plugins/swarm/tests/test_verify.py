@@ -7566,10 +7566,11 @@ class HeldRepositories(Folders):
         assert "waiting for READY from @w" in waiting.stderr, waiting  # what `run_plan` reads as nothing to prepare yet
         run(*post, "ready", "w", text="done")
         head = engine.git_in(proj / "app")("rev-parse", "HEAD").strip()
-        with mock.patch.object(verify, "inputs", lambda *args, **options: {"w": [1, head]}):
-            code, out, err = engine.verify(*map(str, gate[2:]), "prepare", "isolated", "--check=true")
-        assert code != 0, (out, err)
-        assert "Prepare a shared one instead" in out + err, (out, err)
+        # Called here, not as a command: the suite may run each command as a process, where no patch reaches.
+        with mock.patch.object(verify, "inputs", lambda *args, **options: {"w": [1, head]}), \
+                self.assertRaises(ValueError) as refused:
+            verify.prepare(Path(gate[2]).resolve(), Path(gate[3]).resolve(), "isolated", ["true"])
+        assert "Prepare a shared one instead" in str(refused.exception), refused.exception
 
     def test_no_check_is_measured_at_the_start_and_the_plan_says_what_to_do(self):
         proj, _, post, gate = self._held("Start")
