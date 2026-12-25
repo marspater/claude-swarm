@@ -258,7 +258,7 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // whether a post asks, and what it answers, are fields the board reads; a post that says neither is refused unrun
   const ranBoard = () => ran.filter(one => !one.args.startsWith('event ')).length
   const before = ranBoard()
-  expect((await tool({ action: 'post', text: '@parser which file?', ask: undefined })).deny).toBe('post takes text, ask, re (optional), brief (optional); ask missing.')
+  expect((await tool({ action: 'post', text: '@parser which file?', ask: undefined })).deny).toBe('post takes text, ask, re (optional), brief (optional), slice (optional); ask missing.')
   expect((await tool({ action: 'post', text: '@parser 3?', ask: true, re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await tool({ action: 'status', ask: true })).deny).toBe('status takes no fields; not ask.')
   expect(ranBoard()).toBe(before)
@@ -268,6 +268,10 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   await tool({ action: 'post', text: '@parser take the lexer', ask: false, brief: '@Parser' })
   expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser', stdin: '@parser take the lexer' })
   expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'two words' })).deny).toContain('member name')
+  await tool({ action: 'post', text: '@parser the audit', ask: false, brief: 'parser', slice: ['AUDIT.md:B7,B10'] })
+  expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser --slice=AUDIT.md:B7,B10', stdin: '@parser the audit' })
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, slice: ['A.md:B1'] })).deny).toContain('slice goes with brief')
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'parser', slice: ['/etc/hosts:L1-2'] })).deny).toContain('no path inside the project')
   // a shared brief names each member once, comma-joined; one bad name in the list refuses the whole post
   await tool({ action: 'post', text: '@parser @lexer the seam', ask: false, brief: '@Parser, lexer,parser' })
   expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser,lexer', stdin: '@parser @lexer the seam' })
@@ -367,6 +371,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] })).deny).toBeUndefined()
   // a member with no shell has the engine write a branch's changes to a file it can read
   expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
+  // and keeps its notes for a successor in a file, the text on stdin
+  expect((await as('inv-1', { action: 'note', text: ' seek: player.c:40 ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
   expect((await as('alice-1', { action: 'ready', text: 'Fixed.', answers: answered, declares: ['rewrite:a.ts'] })).deny).toBeUndefined()
   // whether it asks, what it answers and what it left out are fields too; [] is a report that left nothing out
@@ -383,6 +389,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
     { args: `${OWNED} diff inv origin/main`, stdin: undefined },
+    { args: `${OWNED} note inv`, stdin: 'seek: player.c:40' },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts --uncovered=[]`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
     { args: `${OWNED} post des --no-ask`, stdin: '@alice done' },
@@ -426,6 +433,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await as('alice-1', { action: 'post', text: 'hi', uncovered: [] })).deny).toBe('uncovered belongs to the ready action.')
   expect((await as('ver-1', { action: 'post', text: 'hi', unread: [] })).deny).toBe('unread belongs to the verdict action.')
+  expect((await as('inv-1', { action: 'note', text: ' ' })).deny).toContain('nonempty text')
+  expect((await as('inv-1', { action: 'post', text: 'hi', ask: false, slice: ['A.md:B1'] })).deny).toContain("coordinator's actions")
   expect((await as('inv-1', { action: 'diff' })).deny).toContain('diff needs base')
   expect((await as('inv-1', { action: 'read', base: 'main' })).deny).toBe('base belongs to the diff action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
@@ -4488,6 +4497,25 @@ test('the coordinator\'s agent reads pages of 16 KB, and a long Bash output keep
   const clipped = await output('c1')
   expect([clipped.length, clipped.startsWith('START'), clipped.endsWith('Error: the last line'), clipped.includes('left out here')]).toEqual([16_000, true, true, true])
   expect(await output() === long).toBe(true)
+})
+
+test('a member whose brief holds its part of a document reads that part, never the whole', async ($, on) => {
+  const roster = { title: 'Team', closed: false, members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1, sliced: ['/project/AUDIT.md'] },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+  } }
+  served(on, { board: () => '', roster: () => JSON.stringify(roster) })
+  idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
+  on('fs.stat', (_, e) => ({ value: { realPath: e.path === '/link.md' ? '/project/AUDIT.md' : e.path, kind: 'file', size: 10 } as never }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const read = async (agentId: string, input: object) => (await toolCall($, { tool: 'Read', agentId, ...input } as never)).deny ?? ''
+  expect(await read('alice-1', { file_path: '/project/AUDIT.md' })).toContain('your brief names the file')
+  expect(await read('alice-1', { file_path: '/link.md' })).toContain('your brief names the file')
+  expect(await read('alice-1', { file_path: '/project/AUDIT.md', offset: 40, limit: 20 })).toBe('')
+  expect(await read('alice-1', { file_path: '/project/OTHER.md' })).toBe('')
+  expect(await read('bob-1', { file_path: '/project/AUDIT.md' })).toBe('')
 })
 
 test('a member\'s long output is kept in the run folder and reaches it as one page, and no Read brings it back whole', async ($, on) => {

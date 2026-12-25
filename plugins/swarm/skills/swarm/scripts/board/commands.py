@@ -10,7 +10,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR attention [--json]            what needs someone: a paused run or member, unread posts, unanswered questions, findings to review, rework, disputed findings, heavy spend, loops, unstarted, unreachable, ignoring or blocked members, stale verification, conflicting commits
        board.py DIR retry NAME                    let delivery try an unreachable or unresponsive member again
        board.py DIR replace OLD NEW [key=value ...]  retire OLD and register NEW with its brief, dependencies and history
-       board.py DIR post FROM --ask|--no-ask [--re=N[,N]] [--handback] [--brief=NAME[,NAME]] [TEXT]  TEXT from stdin when omitted; --brief=NAME[,NAME] marks the coordinator's brief for each member named (a group or all for its members; several make a shared brief), the one thing that makes a post a brief; @all, @group, @verifiers and @dependents (of FROM) reach several. --ask when it asks its recipients something, --no-ask when not (one is required); --re names the posts it answers, and only it settles a question; --handback marks the post as FROM's closing report (a paused member's own, or the hooks' for it; no other action takes it)
+       board.py DIR post FROM --ask|--no-ask [--re=N[,N]] [--handback] [--brief=NAME[,NAME] [--slice=DOC:KEY[,KEY] ...]] [TEXT]  TEXT from stdin when omitted; --brief=NAME[,NAME] marks the coordinator's brief for each member named (a group or all for its members; several make a shared brief), the one thing that makes a post a brief; --slice=DOC:KEY[,KEY] writes the sections, table rows and list items of DOC that hold KEY (or its lines L40-95) to a file in DIR/context and names it in the brief; @all, @group, @verifiers and @dependents (of FROM) reach several. --ask when it asks its recipients something, --no-ask when not (one is required); --re names the posts it answers, and only it settles a question; --handback marks the post as FROM's closing report (a paused member's own, or the hooks' for it; no other action takes it)
        board.py DIR read ME                       print posts ME has not read, mark them read: posts that mention ME, and the current READYs ME works from, in full; others as one line
        board.py DIR read ME --all                 the same, every post in full
        board.py DIR read ME --headers             the same, every post as one line
@@ -24,6 +24,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ [assign=N[,N]:MEMBER ...] [accept=N[,N]:REASON ...]  accept an investigator finding and release its dependents. What the finding left uncovered stays open, in attention, until each item, by its number in the report, is given to a member or accepted uncovered with a reason: with the confirm or by the same command later
        board.py DIR diff NAME BASE                 for a read-only member, which has no shell: write what the project's HEAD changed since it parted from BASE, or what A..B changed, to a file in DIR/diffs, and print where each file is in it. A project folder that only holds repositories takes FOLDER:BASE
+       board.py DIR note NAME [TEXT]               add TEXT, or stdin, to NAME's own notes in DIR/notes and print the lines they take: what a successor's brief names
        board.py DIR revise NAME --ask|--no-ask [--re=N[,N]] [REASON]  withdraw readiness before starting a fix
        board.py DIR wake                          list pending wakes, including the post sequence
        board.py DIR claim NAME ID SEQ             claim delivery through SEQ and print its token
@@ -56,9 +57,9 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (every post has "ask", a coordinator's brief adds "brief", the member it is for,
 and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,sliced,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
+`read` has shown it in full ("clipped" those it could show only in part); "sliced" are the documents a brief gave it its part of; "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired, and "leftover" holds what
 an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
@@ -143,6 +144,7 @@ from .roster import (
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
+from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, notes_line, write_slice
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
@@ -167,7 +169,7 @@ ARG_COUNTS = {
     "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 2),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
-    "event": (1, 2), "checks": (0, 1), "goals": (0, None),
+    "event": (1, 2), "checks": (0, 1), "goals": (0, None), "note": (1, None),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
     "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
 }
@@ -2034,7 +2036,7 @@ def main(argv):
             post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. %sIts posts: %s. "
                          "Read %s before you start, with the show command for %s, and do not redo what they report as done.%s%s%s"
                          % (new, old, body, old, "".join(one + " " for one in work), history,
-                            "#%d" % done["seq"] if done else "them", "that post" if done else old, start_from,
+                            "#%d" % done["seq"] if done else "them", "that post" if done else old, notes_line(d, old) + start_from,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, told=not trigger, brief=new)
@@ -2961,7 +2963,12 @@ def main(argv):
                                 needs.append(tok)
                     if not needs:
                         sys.exit("--needs requires at least one path. Nothing was posted")
-                args = [arg for arg in args if arg != "--handback" and not arg.startswith(BRIEF_FLAG) and not arg.startswith(NEEDS_FLAG)]
+                slices = [arg[len(SLICE_FLAG):] for arg in args if arg.startswith(SLICE_FLAG)]
+                if slices and not brief_flags:
+                    sys.exit("--slice goes with --brief: it says what the briefed member reads. Nothing was posted")
+                if "--slice" in args:
+                    sys.exit(SLICE_USAGE + ". Nothing was posted")
+                args = [arg for arg in args if arg != "--handback" and not arg.startswith((BRIEF_FLAG, NEEDS_FLAG, SLICE_FLAG))]
                 question = {"ask": ask, **({"re": replies} if replies else {}), **({"handback": True} if handback else {}),
                             **({"needs": needs} if needs else {})}
                 if not args:
@@ -2976,7 +2983,7 @@ def main(argv):
                              "and the verdict itself is a JSON object on stdin. Nothing was posted")
             if cmd == "post" and args and leads(state, args[0]):
                 # The leader writes to the coordinator alone, whatever names its text holds: the team is the coordinator's.
-                if needs or handback or brief_flags not in ([], [COORDINATOR]):
+                if needs or handback or slices or brief_flags not in ([], [COORDINATOR]):
                     sys.exit("the leader's post takes --ask or --no-ask, --re and --brief=coordinator. Nothing was posted")
                 text = " ".join(args[1:]).strip()
                 if not text:
@@ -3126,6 +3133,14 @@ def main(argv):
                              % (" and ".join("@" + name for name in without) + (" has" if len(without) == 1 else " have"),
                                 ", ".join(sorted({kind_of(members[name]) + "s" for name in without})),
                                 "it" if len(without) == 1 else "them", next(part for part in order.groups() if part).strip()))
+            if cmd == "post" and slices:  # past every refusal of the brief itself, so none leaves a file nobody reads
+                try:
+                    cut = [write_slice(d, flag) for flag in slices]
+                except (OSError, ValueError) as error:
+                    sys.exit("%s. Nothing was posted" % error)
+                text = "\n".join([text, *(line for _, line in cut)])
+                for name in briefs:  # the hooks refuse these members a Read of the whole document
+                    members[name]["sliced"] = list(dict.fromkeys([*members[name].get("sliced", []), *(document for document, _ in cut)]))
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
                 verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
@@ -3255,7 +3270,8 @@ def main(argv):
                 members[sender]["rotating"] = len(posts) + 1
             # An asking post changes who is held: a verifier with a question open to it is woken for it.
             post = post_message(sender, text, recipients,
-                                save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask")),
+                                save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask"))
+                                or bool(cmd == "post" and slices),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
@@ -3768,6 +3784,26 @@ def main(argv):
                 print("\n".join(write_diff(d, name, args[1])))
             except (OSError, ValueError) as error:
                 sys.exit("no diff was written: %s" % error)
+
+        elif cmd == "note":
+            name = known(args[0])
+            if state.get("closed") or members[name].get("killed") or name == COORDINATOR:
+                sys.exit("note is for an active member of an open run")
+            text = " ".join(args[1:]).strip()
+            if not text:
+                member_id = members[name].get("id")
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                text = sys.stdin.read().strip()
+                state, posts = relocked()
+                members = state["members"]
+                if state.get("closed") or members.get(name, {}).get("killed") or members.get(name, {}).get("id") != member_id:
+                    sys.exit("@%s is no longer the member that wrote this note. Nothing was noted" % name)
+            if not text or len(text) > NOTE_LIMIT:
+                sys.exit("a note is a text of at most %d characters. Nothing was noted" % NOTE_LIMIT)
+            try:
+                print(add_note(d, name, text))
+            except OSError as error:
+                sys.exit("nothing was noted: %s" % error)
 
         elif cmd == "confirm":
             settling = [arg for arg in args if arg.startswith(("assign=", "accept="))]

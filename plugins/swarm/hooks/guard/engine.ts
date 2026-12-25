@@ -407,11 +407,11 @@ export function waitsOnLooseMatch(command: string): boolean {
 // The board commands a member may type in Bash: reading, and its own posts and reports, as the board tool takes
 // them. Those that name a member name itself.
 const MEMBER_READS = new Set(['show', 'status', 'plan', 'attention', 'tail'])
-const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync', 'handover'])
+const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync', 'handover', 'note'])
 // A verifier's own board writes, its posts and its verdicts, and the one of them no other member gives: readiness is
 // a worker's, a verdict a verifier's alone.
 const VERIFIER_ONLY = new Set(['verdict'])
-const VERIFIER_OWN = new Set(['read', 'post', 'handover', ...VERIFIER_ONLY])
+const VERIFIER_OWN = new Set(['read', 'post', 'handover', 'note', ...VERIFIER_ONLY])
 /** Whether WORD's last path part is a glob that FILE's name matches: `board.p?`, `boar*`, `[b]oard.py`. */
 const GLOB_WILDCARDS: Readonly<Record<string, string>> = { '*': '.*', '?': '.' }
 function globNames(word: string, file: string): boolean {

@@ -33,6 +33,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
+from board.slices import extract  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -10736,7 +10737,7 @@ class M3BoardTests(unittest.TestCase):
         # the hooks' and the pane's own bookkeeping, and a member's own report.
         read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
         not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
-                      "sync", "adopt", "approve"}
+                      "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
         # Each action is exactly one of the four: an overlap between any pair is two classifications for one command.
@@ -13440,6 +13441,121 @@ class WhatWasNotCovered(unittest.TestCase):
         self.assertIn("mine/a.py", patch)
         self.assertNotIn("secret", patch)
         self.assertNotIn("Change the other", patch)
+
+
+AUDIT = """# Audit
+
+Intro nobody needs.
+
+## Bugs
+
+- B1: the seek bar
+  jumps back
+
+  after a pause
+- B12: the menu flickers
+
+| Id | What |
+|---|---|
+| B2 | the queue |
+| B1 | see above |
+
+### B3 Network
+The retry runs twice.
+```sh
+# B3 is no heading here
+```
+Still B3's section.
+
+## Later
+Nothing."""
+
+
+class MemberReading(unittest.TestCase):
+    """What a member reads instead of a long document (`post --slice`), and the notes its successor reads (`note`)."""
+
+    def _run(self):
+        project = os.path.realpath(engine.folder(self))
+        write(os.path.join(project, "AUDIT.md"), AUDIT)
+        d = run(os.path.join(project, ".swarm", "r"), "init", "Reading").strip()
+        enroll(d, "probe profile=investigator writes=0 id=p1", "w paths=src id=w1")
+        return project, d
+
+    def _taken(self, *keys):
+        lines = AUDIT.split("\n")
+        return [lines[at] for at in extract(AUDIT, list(keys))]
+
+    def test_a_key_takes_the_block_that_holds_it_and_nothing_beside_it(self):
+        for key, expected in (
+            ("B1", ["- B1: the seek bar", "  jumps back", "", "  after a pause", "| Id | What |", "|---|---|", "| B1 | see above |"]),
+            ("B12", ["- B12: the menu flickers"]),
+            ("B2", ["| Id | What |", "|---|---|", "| B2 | the queue |"]),
+            ("B3", ["### B3 Network", "The retry runs twice.", "```sh", "# B3 is no heading here", "```", "Still B3's section.", ""]),
+            ("nobody", ["Intro nobody needs."]),
+            ("L3-5", ["Intro nobody needs.", "", "## Bugs"]),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self._taken(key), expected)
+        self.assertEqual(self._taken("B2", "B12"), ["- B12: the menu flickers", "| Id | What |", "|---|---|", "| B2 | the queue |"])
+
+    def test_a_brief_with_a_slice_names_the_file_that_holds_it(self):
+        project, d = self._run()
+        run(d, "post", "coordinator", "--no-ask", "--brief=probe", "--slice=AUDIT.md:B3", stdin="@probe BRIEF the retry")
+        text = last_post(d)["text"]
+        document = os.path.join(project, "AUDIT.md")
+        self.assertTrue(text.startswith("@probe BRIEF the retry\nYour part of %s (B3) is in " % document), text)
+        self.assertIn("7 of its 26 lines", text)
+        path = re.findall(r" is in (\S+\.md): ", text)[0]
+        self.assertEqual(os.path.dirname(path), os.path.join(os.path.realpath(d), "context"))
+        self.assertTrue(os.path.basename(path).startswith("slice-"), path)
+        with open(path, encoding="utf-8") as f:
+            part = f.read()
+        self.assertTrue(part.startswith("Lines 18-24 of %s:\n### B3 Network\n" % document), part)
+        self.assertNotIn("B12", part)
+        self.assertEqual(saved(d)["members"]["probe"]["sliced"], [document])
+        # The successor's brief quotes the line, and the hooks hold it to its part as they held the member before it.
+        run(d, "replace", "probe", "probe-2")
+        self.assertIn(path, last_post(d, to=["probe-2"])["text"])
+        self.assertEqual(saved(d)["members"]["probe-2"]["sliced"], [document])
+
+    def test_a_slice_that_names_nothing_posts_nothing(self):
+        project, d = self._run()
+        before = len(board_posts(d))
+        os.symlink(os.path.dirname(project), os.path.join(project, "up"))
+        for flag, why in (("AUDIT.md:B9", "it holds no B9"), ("AUDIT.md:L20-99", "outside its 26 lines"), ("AUDIT.md", "--slice takes a document"),
+                          ("gone.md:B1", "No such file"), ("../x.md:B1", "outside the project"), ("up/x.md:B1", "outside the project")):
+            with self.subTest(flag=flag):
+                said = engine.board(d, "post", "coordinator", "--no-ask", "--brief=probe", "--slice=" + flag, stdin="@probe BRIEF it")[2]
+                self.assertIn(why, said)
+                self.assertIn("Nothing was posted", said)
+        self.assertIn("goes with --brief", engine.board(d, "post", "coordinator", "--no-ask", "--slice=AUDIT.md:B1", stdin="@probe it")[2])
+        self.assertEqual(len(board_posts(d)), before)
+        self.assertNotIn("sliced", saved(d)["members"]["probe"])
+
+    def test_notes_add_up_in_the_members_own_file_and_its_successor_is_told_of_them(self):
+        _, d = self._run()
+        first = run(d, "note", "probe", stdin="seek: player.c:40\nno lock held")
+        path = re.findall(r"noted in (\S+), lines 1-2\.", first)[0]
+        self.assertEqual(path, os.path.join(os.path.realpath(d), "notes", "probe.md"))
+        self.assertIn("lines 4-4.", run(d, "note", "probe", "queue: fine"))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read().split("\n")[3], "queue: fine")
+        run(d, "replace", "w", "w-2")
+        self.assertNotIn("Its notes are in", last_post(d, to=["w-2"])["text"])
+        run(d, "replace", "probe", "probe-2")
+        self.assertIn("Its notes are in %s (5 lines)" % path, last_post(d, to=["probe-2"])["text"])
+
+    def test_a_note_is_refused_from_a_retired_member_and_through_a_link(self):
+        project, d = self._run()
+        elsewhere = os.path.join(project, "elsewhere")
+        os.mkdir(elsewhere)
+        os.symlink(elsewhere, os.path.join(d, "notes"))
+        self.assertIn("is a link", engine.board(d, "note", "probe", "x")[2])
+        self.assertEqual(os.listdir(elsewhere), [])
+        self.assertIn("at most 12000", engine.board(d, "note", "probe", stdin="x" * 12001)[2])
+        run(d, "member", "probe", "killed=1", "why=done")
+        self.assertIn("active member", engine.board(d, "note", "probe", "x")[2])
+        self.assertIn("active member", engine.board(d, "note", "coordinator", "x")[2])
 
 
 class AgentCoordinator(unittest.TestCase):

@@ -17,7 +17,7 @@ import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator,
 import { shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
-import { questionArgs, uncoveredFault } from './board-tool'
+import { questionArgs, sliceArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -3607,6 +3607,15 @@ test('bashWriteTargets: the folder `mktemp -d` makes is a temporary one, down th
 
 // The eight "cannot name" refusals of the reference run (2026-12-24), their paths and bodies shortened.
 const SCRATCH = '/tmp/T/scratchpad'
+test('sliceArgs takes documents inside the project alone', () => {
+  expect(sliceArgs(undefined)).toEqual([])
+  expect(sliceArgs(['AUDIT.md:B7,B10', ' docs/a..b.md:L4-9 '])).toEqual(['--slice=AUDIT.md:B7,B10', '--slice=docs/a..b.md:L4-9'])
+  for (const outside of ['/etc/hosts:L1-2', '../x.md:B1', 'docs/../../x.md:B1']) {
+    expect(sliceArgs(['AUDIT.md:B7', outside]), outside).toEqual({ deny: expect.stringContaining(`${outside} is no path inside the project`) })
+  }
+  for (const wrong of [[], [''], 'AUDIT.md:B7', [7]]) expect(sliceArgs(wrong)).toEqual({ deny: expect.stringContaining('slice is a list') })
+})
+
 test('clipToFile names the lines it leaves out, and cuts one long line where it must', () => {
   const lines = Array.from({ length: 100 }, (_, at) => `l${at + 1}`)
   const listing = lines.join('\n')

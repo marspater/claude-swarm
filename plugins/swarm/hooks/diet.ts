@@ -58,3 +58,18 @@ export function wholeOutputRead(e: { readonly file_path?: unknown; readonly limi
   if (limit > 0 && limit <= OUTPUT_LINES) return undefined
   return `Nothing was read: this file is an output kept out of your context. Read the lines you need with offset and limit, at most ${OUTPUT_LINES} at a time.`
 }
+
+/** Why a member's Read of a whole document is refused, or undefined: its brief gave it its part of each of SLICED. */
+export async function slicedRead($: EngineInterface, e: { readonly file_path?: unknown; readonly limit?: unknown; readonly offset?: unknown }, sliced: readonly string[] | undefined): Promise<string | undefined> {
+  if (!Array.isArray(sliced) || !sliced.length || e.limit !== undefined || e.offset !== undefined) return undefined
+  const path = String(e.file_path)
+  let real = path
+  try {
+    real = (await $.fs.stat(path, { resolve: true })).realPath ?? path
+  } catch {
+    // Compared as typed: the refusal saves tokens, it guards nothing.
+  }
+  return sliced.includes(real)
+    ? 'Nothing was read: your brief names the file that holds your part of this document. Read that file. For a line it lacks, Grep the document, then Read a range of it with offset and limit.'
+    : undefined
+}

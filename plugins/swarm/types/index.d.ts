@@ -312,7 +312,7 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' |
+      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' | 'note' |
         'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks' | 'goals'
       member?: string
       seq?: number
@@ -335,6 +335,8 @@ declare module 'claude-code' {
       re?: number[]
       /** post (the coordinator's): the member this post briefs, or several comma-separated for a shared brief. */
       brief?: string
+      /** post with brief: the parts of a long document the member needs, `DOC:KEY[,KEY]` each, a key a word in it or `L40-95`. */
+      slice?: string[]
       /** ready: what the report left out, [] when it covered everything. */
       uncovered?: string[]
       /** verdict: what the verifier did not read, [] when it read everything. */

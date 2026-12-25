@@ -464,8 +464,8 @@ LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budg
           *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone", "goals")
-# What a successor takes of its predecessor's entry: `files` is the engine's own record, no field `member` sets.
-HANDED_ON = (*INHERITED, "files")
+# What a successor takes of its predecessor's entry: `files` and `sliced` are the engine's own records, no field `member` sets.
+HANDED_ON = (*INHERITED, "files", "sliced")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.

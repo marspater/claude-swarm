@@ -844,6 +844,8 @@ export type Roster = Record<
     paths?: string
     /** The claims among `paths` the engine granted as single files: each covers that file alone. */
     files?: string
+    /** The documents a brief gave it its part of (`post --slice`): it reads that part, not the whole. */
+    sliced?: readonly string[]
     isolated?: string
     handover?: number
     ceiling?: string
