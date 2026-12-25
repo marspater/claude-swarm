@@ -1576,7 +1576,7 @@ function firstCommand(words: readonly string[]): number {
 // them, though its glob may name the script. Not tar, rsync, find or sed: each has a way to run a command.
 const READERS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'ls', 'stat', 'file', 'diff',
   'cmp', 'md5sum', 'sha256sum', 'shasum', 'mypy', 'echo', 'printf', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'touch', 'chmod', 'chown',
-  'ln', 'du', 'realpath', 'readlink', 'basename', 'dirname', 'sort', 'uniq', 'cut', 'tee'])
+  'ln', 'du', 'realpath', 'readlink', 'basename', 'dirname', 'sort', 'uniq', 'cut', 'tee', '[', '[[', 'test', 'otool', 'ffprobe'])
 function onlyReads(command: string, args: readonly string[]): boolean {
   return READERS.has(command) ||
       (command === 'rg' && !args.some(arg => arg.startsWith('--pre'))) ||

@@ -2392,6 +2392,15 @@ class BoardRegressions(unittest.TestCase):
         refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "x", "READY done"], capture_output=True, text=True)
         assert "Use: board.py DIR ready x --uncovered='[]' (report on stdin)" in refused.stderr, refused.stderr
 
+    def test_an_interim_finding_is_told_how_to_be_posted(self):
+        d = self.init_run()
+        run(d, "member", "scout", "profile=investigator", "writes=0")
+        refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "scout", "FINDING F1 stale cache"], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("An interim finding: post it again opening with its id", refused.stderr)
+        self.assertIn("The final report: board.py DIR ready scout", refused.stderr)
+        run(d, "post", "--no-ask", "scout", "F1: stale cache")
+
     def test_low_limits_pause_and_a_pending_post_are_validated(self):
         d = self.init_run()
         assert run(d, "limit", "--raise", "budget=0").startswith("limits: none")  # zero is no budget, and is not kept as one

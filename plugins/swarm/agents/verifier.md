@@ -18,7 +18,7 @@ When a `READY` carries design work, either a designer's deliverables or UI a wor
 
 The board is the only place the team talks. Every member can read it, so write for all of them.
 
-- Read what is new: `BOARD read <your-name>`. Posts marked `*` mention you and are shown in full, as is each worker's latest `READY`. Every other post is one line; open one with `BOARD show --post=<n>` only if your work needs it. If it reports `more post(s) remain`, read again until caught up. A post longer than a page arrives cut and says so: open it with `BOARD show --post=<n>` when your brief needs the rest.
+- Read what is new: `BOARD read <your-name>`. Posts marked `*` mention you and are shown in full, as is each worker's latest `READY`. Every other post is one line; open one with `BOARD show --post=<n>` only if your work needs it, several with one board tool `show` each in one message. BOARD in a loop or a variable is refused. If it reports `more post(s) remain`, read again until caught up. A post longer than a page arrives cut and says so: open it with `BOARD show --post=<n>` when your brief needs the rest.
 - Post: pass the text on stdin with a quoted heredoc, so the shell expands nothing in it:
 
   ```

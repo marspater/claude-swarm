@@ -3751,6 +3751,19 @@ test('bashWriteTargets: a literal name that may not hold, or not here, stays unr
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
 })
 
+test('actsAsAnother: only a glob the shell reads as one may name the board', () => {
+  const verdict = (command: string) => actsAsAnother(command, 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')
+  for (const command of [
+    'n=0; while kill -0 16745 2>/dev/null && [ $n -lt 50 ]; do sleep 10; n=$((n+1)); done; tail -c 500 /p/run.json', '[ -f x ] && ls', '[[ -f x ]] && ls',
+    'for f in *; do echo "== $f"; ffprobe -v error "$f"; done; footprint 21730 | head -40', 'A="/x/I.app"; otool -L "$A/MacOS/"* | grep -i tsan',
+    'python3 /p/ipc.py \'["playlist-play-index",5]\'; sleep 4', 'python3 /p/a.py "[a"',
+  ]) expect([command, verdict(command)]).toEqual([command, undefined])
+  for (const command of [
+    'python3 /p/boar* /p/.swarm/r close', 'python3 /p/[b]oard.py /p/.swarm/r close', 'python3 /p/[[:alpha:]]oard.py /p/.swarm/r close', 'python3 /p/[]b]oard.py /p/.swarm/r close',
+    'python3 /p/[z-ab]oard.py /p/.swarm/r close', 'python3 /p/*', 'f=*; ./run.sh "$f"',
+  ]) expect([command, verdict(command)]).toEqual([command, expect.stringContaining('typed plainly')])
+})
+
 test('bashWriteTargets: a value the line may split on its own IFS is spelled only in double quotes', () => {
   const read = (command: string) => writesOf(command, '/project', '/tmp/T')
   for (const command of [

@@ -441,22 +441,17 @@ function globNames(word: string, file: string): boolean {
   // A run of stars is one star to a glob, and each `.*` it would become backtracks against the others: two hundred
   // stars took seconds. "a**b" → "a*b"; "a*b" is unchanged.
   // https://regex101.com/?flavor=javascript&regex=%5C*%2B&flags=g&testString=a**b%0Aa*b
-  const base = word.replace(/^.*\//, '').replace(/\*+/g, '*')
+  const stars = word.replace(/^.*\//, '').replace(/\*+/g, '*')
+  // A named class inside a set, whose own bracket would end the set early: "[[:alpha:]_]" → "[a_]"; "[a:b]" is unchanged.
+  // https://regex101.com/?flavor=javascript&regex=%5C%5B%5B%3A.%3D%5D%5B%5Cw-%5D%2B%5B%3A.%3D%5D%5C%5D&flags=g&testString=%5B%5B%3Aalpha%3A%5D_%5D%0A%5Ba%3Ab%5D
+  const base = stars.replace(/\[[:.=][\w-]+[:.=]\]/g, 'a')
   if (!/[*?[]/.test(base)) return false
-  // A glob's parts: a bracket set (its body captured, `!` negating), a regex metacharacter, or a wildcard.
-  // "[!a-c]x.*?" → "[!a-c]" ("!a-c"), ".", "*", "?"; a plain "x" is no part.
-  // https://regex101.com/?flavor=javascript&regex=%5C%5B%28%5B%5E%5C%5D%5D%2A%29%5C%5D%7C%5B.%2B%5E%24%7B%7D%28%29%7C%5C%5C%5D%7C%5B%2A%3F%5D&flags=gm&testString=%5B%21a-c%5Dx.%2A%3F
-  const pattern = base.replace(/\[([^\]]*)\]|[.+^${}()|\\]|[*?]/g, (part, set: string | undefined) => {
-    // An empty set ("[]") is still a set: only an unmatched group is undefined.
-    if (set === undefined) return GLOB_WILDCARDS[part] ?? `\\${part}`
-    const negated = set.startsWith('!')
-    return `[${negated ? '^' : ''}${(negated ? set.slice(1) : set).replace(/\\/g, '\\\\')}]`
-  })
-  try {
-    return new RegExp(`^${pattern}$`).test(file)
-  } catch {
-    return true // a pattern this cannot read may name the file
-  }
+  // A glob's parts: a bracket set, read as any one character (never too few names), a wildcard, or a character a regex
+  // reads as its own. A bracket nothing closes is itself, as the shell has it: `[ -f x ]` was refused as a board command.
+  // "[!a-c]x.*?" → "[!a-c]", ".", "*", "?"; "[]b]oard" → "[]b]"; "[" → "["; a plain "x" is no part.
+  // https://regex101.com/?flavor=javascript&regex=%5C%5B%5B%21%5E%5D%3F%5C%5D%3F%5B%5E%5C%5D%5D*%5C%5D%7C%5B.%2B%5E%24%7B%7D%28%29%7C%5C%5C%5B%5C%5D%5D%7C%5B*%3F%5D&flags=gm&testString=%5B%21a-c%5Dx.*%3F%0A%5B%5Db%5Doard%0A%5B%0Ax
+  const pattern = base.replace(/\[[!^]?\]?[^\]]*\]|[.+^${}()|\\[\]]|[*?]/g, part => GLOB_WILDCARDS[part] ?? (part.length > 1 ? '.' : `\\${part}`))
+  return new RegExp(`^${pattern}$`).test(file)
 }
 
 // The shell's own folder, the one path a session knows: filled in where a run folder is typed from it.

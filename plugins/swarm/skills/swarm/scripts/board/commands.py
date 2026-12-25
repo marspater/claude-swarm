@@ -3090,6 +3090,9 @@ def main(argv):
                              "NOT PASSED or NOT VERIFIED. Start the post with another word" % word)
                 field = " --uncovered='[]'" if owes_uncovered(sender, members) else ""
                 how = "ready %s%s (report on stdin)" % (sender, field) if word in {"READY", "FINDING"} else "revise %s <reason>" % sender
+                if word == "FINDING":  # seen 2026-12-25: eight interim findings of three investigators refused, each sent again
+                    sys.exit("a post that opens with FINDING reads as your final report, and a post records none. Nothing was "
+                             "posted. An interim finding: post it again opening with its id, such as F1. The final report: board.py DIR %s" % how)
                 sys.exit("this is a plain post, so it records no readiness. Use: board.py DIR %s" % how)
             # A pass counts only for the candidate verify.py tested and recorded as this verifier's pass.
             if word == "VERIFIED" and not given:
