@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -37,7 +38,7 @@ from board import candidate, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
-from board.slices import MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
+from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -6230,7 +6231,8 @@ class ReviewRounds(unittest.TestCase):
             assert last_judged(state, [{"seq": 1, **failed}, ready, {"seq": 3, "agent": "v", "outcome": "pass", **passed}]) == {}
 
     def test_path_and_missed_are_checked_for_shape(self):
-        for wrong, said in (({"path": "/etc/hosts"}, "path is one file"), ({"path": "../x"}, "path is one file"), ({"path": " "}, "path is one file"),
+        for wrong, said in (({"path": "/etc/hosts"}, "path is one file"), ({"path": "../x"}, "path is one file"),
+                            ({"path": " /etc/hosts"}, "path is one file"), ({"path": " ../x"}, "path is one file"), ({"path": " "}, "path is one file"),
                             ({"path": 3}, "path is one file"), ({"missed": "yes"}, "missed is true or false"),
                             ({"id": "F1", "path": "a.py"}, "only a new finding"), ({"id": "F1", "missed": True}, "only a new finding")):
             with self.assertRaisesRegex(ValueError, said):
@@ -8774,7 +8776,7 @@ class DetachedChecks(unittest.TestCase):
         flags = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, flags, True)
         once = os.path.join(flags, "flaky.flag")
-        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
+        flaky = "test -f %s || { touch %s; exit 3; }" % (shlex.quote(once), shlex.quote(once))
         self._prepare(d, project, "shared", "--check", flaky)
         self._check(d, "queued")
         self._waiter(d)
@@ -8787,7 +8789,7 @@ class DetachedChecks(unittest.TestCase):
         assert len(green) == 1, board_posts(d)
         # Twice is the coordinator's to hear, once, and the post says it.
         twice = os.path.join(flags, "twice.flag")
-        broken = "sh -c 'touch %s; exit 3'" % twice
+        broken = "touch %s; exit 3" % shlex.quote(twice)
         self._prepare(d, project, "shared", "--check", broken)
         self._check(d, "queued")
         self._waiter(d)
@@ -8806,14 +8808,14 @@ class DetachedChecks(unittest.TestCase):
         flags = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, flags, True)
         once, count = os.path.join(flags, "once"), os.path.join(flags, "count")
-        steady = "echo ran >> " + count
-        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
-        cand = self._prepare(d, project, "shared", "--check", steady, "--check", "unit:" + flaky, "--check", steady + "2")
+        steady, other = ("echo ran >> " + shlex.quote(path) for path in (count, count + "2"))
+        flaky = "test -f %s || { touch %s; exit 3; }" % (shlex.quote(once), shlex.quote(once))
+        cand = self._prepare(d, project, "shared", "--check", steady, "--check", "unit:" + flaky, "--check", other)
         self._check(d, "queued")
         self._waiter(d)
         done = table(d)["check"]
         assert (done["state"], done["tries"]) == ("green", 2), done
-        assert [one["command"] for one in done["results"]] == [steady, flaky, steady + "2"], done
+        assert [one["command"] for one in done["results"]] == [steady, flaky, other], done
         assert "kept" not in done, done
         for path in (count, count + "2"):
             with open(path, encoding="utf-8") as f:
@@ -8829,6 +8831,26 @@ class DetachedChecks(unittest.TestCase):
         assert "coordinator" in said["to"], said
         assert "Failed, then passed when run again on the same files: `%s`" % flaky in said["text"], said["text"]
 
+    def test_a_check_run_again_finds_what_an_earlier_one_left_in_the_output_folder(self):
+        """Seen in review 2026-12-25: the rerun has an output folder of its own, and the check that fills it had passed and
+        was not run again, so the one that reads it failed for good."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once, count = (shlex.quote(os.path.join(flags, name)) for name in ("once", "count"))
+        steady = "echo ran >> " + count
+        makes = 'echo built > "$SWARM_VERIFY_OUTPUT_DIR/token"'
+        reads = 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token" && { test -f %s || { touch %s; exit 3; }; }' % (once, once)
+        self._prepare(d, project, "shared", "--check", steady, "--check", makes, "--check", reads)
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        with open(os.path.join(flags, "count"), encoding="utf-8") as f:
+            assert f.read() == "ran\n", "a check that left nothing for a later one ran again"
+
     def test_a_failure_the_coordinator_has_run_again_stays_on_record_and_everything_runs(self):
         table_was = {"check": {"state": "code-failure", "results": [
             {"command": "a", "class": "unit", "reason": None}, {"command": "b", "class": "unit", "reason": "exit"}]}}
@@ -8839,6 +8861,28 @@ class DetachedChecks(unittest.TestCase):
         assert [one["command"] for one in came_and_went({"check": green})] == ["b"]
         assert came_and_went({"check": {**green, "results": [{"command": "b", "reason": "exit"}]}}) == []
         assert "failed_before" not in waiters.new_check({"check": {**table_was["check"], "state": "infrastructure"}})
+
+    def test_the_checks_start_in_the_runs_own_project_and_only_for_an_id_prepare_makes(self):
+        d, project = self._fresh()
+        started = []
+        with mock.patch.object(waiters.subprocess, "run", lambda args, **_: started.append(args)):
+            for name in ("--help", "abc", None, "0123456789abcdef\n"):
+                waiters.run_verify_checks(d, {"candidate": name, "project": project}, "t", 0)
+            assert started == [], started
+            waiters.run_verify_checks(d, {"candidate": "0123456789abcdef", "project": "/elsewhere"}, "t", 0)
+        assert [os.path.realpath(one) for one in started[0][3:5]] == [os.path.realpath(one) for one in (d, project)], started
+        assert started[0][5:] == ["checks", "0123456789abcdef", "--token=t"], started
+
+    def test_a_kept_result_names_a_log_of_its_own_run_or_is_run_again(self):
+        """A baseline comparison writes beside the log a result names, and a kept one comes from the run's own record."""
+        with tempfile.TemporaryDirectory() as folder:
+            logs = verify.Path(folder) / "checks"
+            logs.mkdir()
+            write(str(logs / "one.log"), "ok")
+            write(os.path.join(folder, "two.log"), "ok")
+            kept = [{"command": "a", "log": "/elsewhere/one.log"}, {"command": "b", "log": os.path.join(folder, "two.log")}, None, {"command": "c", "log": None}]
+            assert verify.kept_results({"kept": kept}, logs) == [{"command": "a", "log": str(logs / "one.log")}, None, None, None]
+            assert verify.kept_results({}, logs) == []
 
     def _waiter(self, d):
         """Serve this run's queued checks as its waiter does, to the end."""
@@ -13155,6 +13199,21 @@ class TaskGoals(unittest.TestCase):
         enroll(d, "late role=verifier id=l-1")
         assert self._goals(d)["tests"][1], "one enrolled after the acceptance owes this candidate nothing"
 
+    def test_a_goal_given_after_a_pass_is_reviewed_by_none_until_its_verifier_passes_again(self):
+        """Seen in review 2026-12-25: a goal added to the roster entry of a verifier that had passed went to its successor
+        as reviewed; and a goal its verifier then did review was never credited, so it stayed at work."""
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "pass", candidate=cand)
+        run(d, "goals", "fast=It is fast")
+        run(d, "member", "sec", "goals=safe,fast")
+        assert [self._goals(d)[one][0] for one in ("safe", "fast")] == ["verified", "work"]
+        run(d, "replace", "sec", "sec-2", "id=s-2")
+        assert self._to_accept(d) is None, "nobody reviewed the goal it took over"
+        verdict(d, "sec-2", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+        assert [self._goals(d)[one][0] for one in ("safe", "fast")] == ["verified", "verified"]
+
     def test_each_verifier_holds_green_detached_checks_and_a_preapproved_landing(self):
         d, cand = self._two_verifiers("accept=preapproved", run_checks=False)
         put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})
@@ -14367,13 +14426,15 @@ class MemberReading(unittest.TestCase):
             write(os.path.join(project, name), text)
         os.symlink(os.path.join(project, "other.py"), os.path.join(project, "src", "link.py"))
         listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
-        self.assertEqual(self._brief(d, "w"), listed)
+        self.assertEqual(self._brief(d, "w"), listed + "\n" + LEAN_TESTS)
         self.assertEqual(self._brief(d, "w"), "")
         self.assertEqual(self._brief(d, "probe"), "")  # claims nothing
         # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
         subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
         run(d, "member", "w", "paths=other.py,new.py,dep")
-        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1")
+        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1\n" + LEAN_TESTS)
+        run(d, "member", "probe", "writes=0", "paths=other.py")
+        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1", "it runs no test")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
 
@@ -14387,6 +14448,18 @@ class MemberReading(unittest.TestCase):
         self.assertEqual(head, "The %d largest text files of %d under your paths, with their line counts:" % (MAP_FILES, MAP_FILES + 6))
         self.assertEqual(files.split(", ")[0], "./ f05 6")
         self.assertEqual(len(files.split(", ")), MAP_FILES)
+
+    def test_a_claim_that_leaves_the_project_is_not_listed(self):
+        project, outside = os.path.realpath(engine.folder(self)), os.path.realpath(engine.folder(self))
+        subprocess.run(["git", "init", "-q", outside], check=True)
+        write(os.path.join(outside, "own.py"), "1\n2\n")
+        os.symlink(outside, os.path.join(project, "out"))
+        for claim in ("out", "out/own.py", os.path.relpath(outside, project), outside):
+            with self.subTest(claim=claim):
+                self.assertEqual(file_map(project, [claim]), "")
+        # A folder git listed may have become a link since: each file is looked at again before it is opened.
+        with mock.patch.object(slices, "files_under", return_value=["out/own.py"]):
+            self.assertEqual(file_map(project, ["src"]), "")
 
     def test_no_repository_and_a_git_that_hangs_leave_the_brief_without_a_list(self):
         project, d = self._run()
@@ -14445,6 +14518,33 @@ class MembersAdvisor(unittest.TestCase):
             with self.subTest(agent=name), open(os.path.join(agents, name + ".md"), encoding="utf-8") as file:
                 paragraphs = file.read().split("\n\n")
                 self.assertIn("**Send `advisor` alone**: beside another tool call it never runs.", [one.strip() for one in paragraphs])
+
+
+class LeanTests(unittest.TestCase):
+    """Seen in a run of 2026-12-25: checks took 75 of 319 minutes, a worker ran all 940 tests for a change of two files,
+    and the verifier built again a candidate whose checks had just run."""
+
+    def _says(self, agent, *rules):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents", agent + ".md")
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        for rule in rules:
+            self.assertIn(rule, text)
+
+    def test_a_worker_runs_the_tests_of_its_change_and_never_the_suite(self):
+        self._says("worker", "Run only the tests that cover your change, the narrowest that exist, and lint or types on the files you changed.",
+                   "Never run the whole suite: it is the candidate's check", "Do not rerun a test that passed unless the code under it changed.")
+
+    def test_a_verifier_reads_the_candidates_checks_and_reruns_none(self):
+        self._says("verifier", "The candidate's checks ran on this exact candidate", "and rerun none of them.",
+                   "Run a command only for what no check covers, and then the narrowest one.")
+
+    def test_an_investigator_asks_for_the_one_failing_test(self):
+        self._says("investigator", "ask for the one failing test or the smallest command that shows it, never the suite.")
+
+    def test_a_coordinator_puts_the_suite_in_the_checks_once_and_in_no_brief(self):
+        self._says("coordinator", "The whole suite belongs in these checks, once: leave out a check that only repeats another.",
+                   "Never ask a member to run the whole suite.")
 
 
 class AgentCoordinator(unittest.TestCase):
@@ -14773,6 +14873,19 @@ class RunLedger(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(saved(d)["closed"])
         self.assertIn("the run is closed, but ledger.jsonl holds no line for it", err)
+
+    def test_a_run_closed_again_keeps_its_one_line_and_gets_one_it_never_had(self):
+        d = self._open("r", "close=coordinator")
+        os.mkdir(self.path)
+        run(d, "close")
+        os.rmdir(self.path)
+        run(d, "close")  # the first could not write it
+        self.assertEqual([line["run"] for line in self._lines()], [os.path.basename(d)])
+        with open(self.path, "rb") as f:
+            first = f.read()
+        run(d, "close")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), first)
 
     def test_a_ledger_that_is_a_link_is_not_followed(self):
         d = self._open("r", "close=coordinator")

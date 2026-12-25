@@ -1,6 +1,7 @@
 """The detached processes that run checks and gates: started, recovered after a crash, and stopped."""
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from .store import save
 BOARD_SCRIPT = os.path.join(SCRIPTS, "board.py")  # the entry point: the guards know the engine by this name
 VERIFY_SCRIPT = os.path.join(SCRIPTS, "verify.py")
 STOP_WAIT_S, STOP_POLL_S = 5, 0.1
+CANDIDATE_ID = re.compile(r"[0-9a-f]{16}")  # as `prepare` makes one: "6f072f77ca764315", never "--help"
 
 
 def spawn_gate(d, name):
@@ -49,12 +51,15 @@ def end_gate(d, state, name, reason, persist=True):
 def new_check(table, tries=1, reason=None):
     """The queued check of the candidate TABLE. What failed in the run before it stays on record (`failed_before`): the
     files are the same, so a pass now says the check comes and goes, not that it is right. The engine's own rerun
-    (REASON "rerun") keeps the results that passed (`kept`, by place) and runs only the others."""
+    (REASON "rerun") keeps the results that passed (`kept`, by place) and runs only the others, and before them each that
+    wrote in the output folder (`output`): the rerun has a new one, and a check still to run may read what it left."""
     last = table.get("check") or {}
     results = last.get("results") or []
     failed = [*(last.get("failed_before") or []),
               *(one for one in results if last.get("state") == "code-failure" and one.get("reason") in FAILING)]
-    kept = [one if one.get("reason") is None else None for one in results] if reason == "rerun" else []
+    last_bad = max((at for at, one in enumerate(results) if one.get("reason") is not None), default=-1)
+    kept = [one if one.get("reason") is None and not (one.get("output") and at < last_bad) else None
+            for at, one in enumerate(results)] if reason == "rerun" else []
     return {**({"failed_before": failed} if failed else {}), **({"kept": kept} if any(kept) else {}), "state": "queued", "token": uuid.uuid4().hex, "digest": table.get("digest"), "exact": table.get("exact"),
             "queued": time.time(), "started": None, "finished": None, "tries": tries, "reason": reason, "results": []}
 
@@ -373,8 +378,12 @@ def stop_gates(d, state, reason):
 
 
 def run_verify_checks(d, table, token, fd):
-    """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD."""
+    """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD. In the
+    project that holds the run, whatever the table names; an id `prepare` never made starts nothing, as an option would be."""
+    run_dir, named = os.path.abspath(d), CANDIDATE_ID.fullmatch(str(table.get("candidate")))
+    if not named:
+        return
     with contextlib.suppress(OSError):  # one that cannot start leaves the check as it was: the caller ends it, crashed
-        subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, os.path.abspath(d), str(table.get("project")), "checks",
-                        str(table.get("candidate")), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
+        subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, os.path.dirname(os.path.dirname(run_dir)), "checks",
+                        named.group(), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

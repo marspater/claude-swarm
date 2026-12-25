@@ -652,6 +652,39 @@ test('a pressed tab is changed first, and what the visit left behind is cleared 
   await ui.unmount()
 })
 
+// Review of 0.10.1: the tab now shows before the clean-up's answers are back, so a post opened on it at once was
+// closed again by the answer that came late.
+test('a post opened on the new tab while the press still clears up stays open', async ($, on) => {
+  const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
+  demoPane(on, () => long, () => ROSTER)
+  on('agent.list', () => ({ value: [] as never }))
+  let release: (() => void) | undefined
+  let isHolding = false
+  on('state.get', async (_, e, next) => {
+    if (isHolding && String(e.key) === 'expanded') {
+      isHolding = false
+      await new Promise<void>(resolve => { release = resolve })
+    }
+    return next(e)
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  // The press back to Board is held on one of its clean-up answers, the tab already drawn.
+  isHolding = true
+  const pressed = ui.press({ key: 'tab-board' })
+  await clock.advance(0)
+  expect(['held', typeof release]).toEqual(['held', 'function'])
+  await ui.press({ key: 'more-1' })
+  release?.()
+  await pressed
+  await clock.advance(0)
+  expect(await ui.find({ key: 'more-1' })).toMatchObject({ props: { label: '▴ Show less' } })
+  await ui.unmount()
+})
+
 // A session started in a subfolder finds the project's `.swarm` under its root, as the restore after /clear does.
 test('a session started in a subfolder restores its run under the project\'s root', async ($, on) => {
   const { answer } = owning(on, {

@@ -521,9 +521,10 @@ def finding_place(entry, what):
         raise ValueError("%s is raised again, and only a new finding takes path and missed" % what)
     if path is None:
         return {"missed": True} if missed else {}
-    if not isinstance(path, str) or not path.strip() or path.startswith("/") or ".." in path.split("/"):
+    path = path.strip() if isinstance(path, str) else ""  # first: a blank before it would hide an outside path from the checks
+    if not path or path.startswith("/") or ".." in path.split("/"):
         raise ValueError("%s's path is one file from the project folder, such as src/a.py" % what)
-    path = os.path.normpath(plain(path.strip(), what + "'s path", PATH_MAX))
+    path = os.path.normpath(plain(path, what + "'s path", PATH_MAX))
     return {"path": path, **({"missed": True} if missed else {})}
 
 

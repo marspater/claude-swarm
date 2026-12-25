@@ -147,7 +147,7 @@ from .roster import (
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
-from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, write_slice
+from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, write_slice
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
@@ -3193,7 +3193,7 @@ def main(argv):
             if cmd == "post" and len(briefs) == 1 and members[briefs[0]].get("mapped") != members[briefs[0]].get("paths"):
                 listed = file_map(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(members[briefs[0]]))
                 if listed:
-                    text += "\n" + listed
+                    text += "\n" + listed + ("\n" + LEAN_TESTS if writes(members[briefs[0]]) else "")
                     members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
@@ -3324,6 +3324,7 @@ def main(argv):
             owed = []
             if passed:  # the run's pass waits for each verifier's own: the ones left are told, and the acceptor reads why
                 import verify  # late: verify.py imports this module
+                verdict["reviewed"] = tied(members[sender])  # what this pass speaks for, whatever the roster says later
                 owed = verify.owed_passes(members, posts + [{"seq": len(posts) + 1, "agent": sender, **verdict}], passed, policy_of(state))
                 if owed:
                     text += "\n\nNot the run's pass yet: %s." % verify.owed_note(owed)

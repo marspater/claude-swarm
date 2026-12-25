@@ -1616,18 +1616,26 @@ def is_guarded(post, policy):
     return policy.get("require_guarded") != "on" or post.get("unguarded") == []
 
 
+def goals_reviewed(post, candidate):
+    """The goals its verifier had when it gave the pass POST files (`reviewed`), or, of one posted before that field, when
+    the checks passed. Never what the roster says now: a goal given since was not reviewed."""
+    kept, named = post.get("reviewed"), candidate.get("verifiers")
+    if isinstance(kept, list):
+        return {goal for goal in kept if isinstance(goal, str)}
+    return set(tied({"goals": named.get(post["agent"])})) if isinstance(named, dict) else set()
+
+
 def own_passes(members, posts, candidate, policy):
-    """Who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now: a successor given
-    a goal the giver did not have has a review of its own to make."""
-    cutoff, own = verdict_cutoff(posts, candidate), set()
+    """{who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now: the goals those
+    passes reviewed}. A successor with a goal none of them did has a review of its own to make."""
+    cutoff, own, givers = verdict_cutoff(posts, candidate), {}, set()
     for post in posts:
         giver = post["agent"]
         if post["seq"] > cutoff and files_pass(post, giver, candidate) and is_guarded(post, policy):
-            holder = successor(giver, members)
-            goals = [set(tied(members.get(name) or {})) for name in (holder, giver)]
-            if holder == giver or goals[0] <= goals[1]:
-                own.add(holder)
-    return own
+            givers.add(giver)
+            own.setdefault(successor(giver, members), set()).update(goals_reviewed(post, candidate))
+    return {holder: goals for holder, goals in own.items()
+            if holder in givers or set(tied(members.get(holder) or {})) <= goals}
 
 
 def owed_passes(members, posts, candidate, policy):
@@ -1638,7 +1646,7 @@ def owed_passes(members, posts, candidate, policy):
         return []
     owing = {name for name, member in members.items() if member.get("id")}
     owing |= {successor(name, members) for name in candidate.get("verifiers") or ()}
-    owing -= own_passes(members, posts, candidate, policy)
+    owing.difference_update(own_passes(members, posts, candidate, policy))
     return sorted(name for name in owing if name in members and members[name].get("role") == "verifier"
                   and not members[name].get("killed"))
 
@@ -1941,6 +1949,25 @@ def supersede(run, project, mode, previous, candidate, entries):
     return {}
 
 
+def unfinished(run, project, candidate):
+    """What is left to do before the accepted CANDIDATE may be replaced, or "": its delivery has begun and can still be
+    finished, which only the candidate on the table can be. One whose files or reports changed since takes no commit
+    any more, and a recovery whose HEAD moved on is refused too: the next candidate delivers what those left."""
+    identifier = candidate["candidate"]
+    recovery = recovery_file(run, identifier)
+    if recovery.is_file():
+        record = json.loads(recovery.read_text(encoding="utf-8"))
+        found = repository(project / (record.get("within") or ""))
+        if found is not None and ref_state(found[0]) in ((record["revision"], record["ref"]), (record["parent"], record["ref"])):
+            return "a commit of it may have landed unrecorded. Run `recover-index %s` first" % identifier
+    held = candidate.get("landed_in") or {}
+    left = [folder for folder in candidate.get("lands_in") or () if folder not in held]
+    if held and left and stands(run, candidate):
+        return "it has landed in %s and not yet in %s. Finish it first with `commit %s --in=<folder> -m <message>`" % (
+            ", ".join(map(shown, held)), ", ".join(map(shown, left)), identifier)
+    return ""
+
+
 def record_candidate(run, identifier, entries, candidate):
     """Write the new candidate's source entries, then the candidate itself."""
     # Apart from the candidate's record, which each verifier attempt rewrites: this never changes. Only the
@@ -1974,6 +2001,9 @@ def settle_candidate(run, project, mode, subset, keep_standing, identifier, cand
     # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
     # late is the board's to tell from a verdict on this one.
     elif isinstance(previous, dict) and isinstance(previous.get("candidate"), str):
+        owed = unfinished(run, project, previous) if landed else ""
+        if owed:
+            raise ValueError("candidate %s is still being delivered: %s" % (previous["candidate"], owed))
         comparison = supersede(run, project, mode, previous, candidate, entries)
     if standing is None:
         if subset is None:  # again, as `prepare` asked before the slow steps: a `confirm` may have given a part out since
@@ -3932,13 +3962,29 @@ def skipped_checks(commands, classes):
             for command, cls in zip(commands, classes)]
 
 
+def files_in(folder):
+    """(name, size, last change) of everything under FOLDER: two of them differ once something was written there."""
+    found = set()
+    for home, folders, files in os.walk(folder):
+        for name in (*folders, *files):
+            path = os.path.join(home, name)
+            try:
+                info = os.lstat(path)
+            except OSError:  # gone since it was listed
+                continue
+            found.add((path, info.st_size, info.st_ctime_ns))
+    return found
+
+
 def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None, kept=()):
     """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
-    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
+    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    `output` when the check wrote in OUTPUT_DIR, which a later one may read and no other run has. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one.
     KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
     results, aborted = [], {}
     commands, classes = candidate["checks"], candidate["classes"]
+    held = set()  # the output folder is new to this run
     for index, command in enumerate(commands):
         if index < len(kept) and kept[index]:
             results.append(kept[index])
@@ -3964,6 +4010,8 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
             show_check(log, returncode, note, elapsed)
         results.append({"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
                         "log": str(log) if log.exists() else None, "reason": reason})
+        if detached and (now := files_in(output_dir)) != held:
+            results[-1]["output"], held = True, now
     return results, aborted
 
 
@@ -4428,6 +4476,16 @@ def superseded(run, candidate):
         return True
 
 
+def kept_results(check, logs):
+    """The results CHECK keeps from the run before it (`kept`), each with its log as the file of that name in LOGS: a
+    path the record gives is not followed, for a baseline comparison writes beside it. None, so run again, without one."""
+    found = []
+    for one in check.get("kept") or ():
+        log = logs / os.path.basename(str(one.get("log"))) if one else None
+        found.append({**one, "log": str(log)} if log is not None and log.is_file() else None)
+    return found
+
+
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
     timeout, attempt_timeout = check_timeouts()
@@ -4462,7 +4520,7 @@ def detached_checks(run, project, identifier, token):
         step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
 
     results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step,
-                            kept=candidate["check"].get("kept") or ())
+                            kept=kept_results(candidate["check"], logs))
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)

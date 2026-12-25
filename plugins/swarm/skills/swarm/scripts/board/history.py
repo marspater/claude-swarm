@@ -70,9 +70,12 @@ def run_record(d: str) -> dict:
 
 
 def record_run(d: str) -> None:
-    """Append the run in D, closed and saved by the caller, to the project's ledger. The caller holds the run's lock.
+    """Append the run in D, closed and saved by the caller, to the project's ledger, once: a run closed again keeps the
+    line it has, and one whose line was never written gets it. The caller holds the run's lock.
     The run is over whatever happens here: a line that cannot be written is told of, never the reason a close fails."""
     try:
+        if any(record["run"] == os.path.basename(os.path.abspath(d)) for record in ledger_lines(d)[0]):
+            return
         line = json.dumps(run_record(d), ensure_ascii=False)
         handle = os.open(os.path.join(swarm_folder(d), LEDGER_FILE),
                          os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)

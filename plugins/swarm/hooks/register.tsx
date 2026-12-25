@@ -10118,7 +10118,8 @@ export const register: Register = on => {
             hue: hueOf(post.agent),
             isCoordinator: memberOf(post.agent)?.role === 'coordinator',
             onOpenAgent: async () => { if (!(await viewAgent($, memberOf(post.agent)))) await feedOf(post.agent) },
-            onToggleDetails: () => update($, expanded, seq => seq === post.seq ? 0 : post.seq).then(() => undefined),
+            // Counted as a move, so a tab press still clearing up behind it leaves the post open.
+            onToggleDetails: async () => { boardNavigation++; await update($, expanded, seq => seq === post.seq ? 0 : post.seq) },
           })}
         </Box>
       )
@@ -10257,19 +10258,23 @@ export const register: Register = on => {
                 tabPress = { name, at: $.clock.now().catch(() => 0) }
                 // A diff or an older page still loading from this visit is dropped: it would open on a tab the user
                 // left. A page that loaded before stays.
-                diffAsked++
                 loadingDiffSeq = 0
-                boardNavigation++
+                const asked = ++diffAsked
+                const navigation = ++boardNavigation
+                // A post or a diff opened on the new tab while these answers are out is newer than this press: the
+                // clean-up leaves it, checking after every answer and again where the value is written.
+                const isCurrent = () => navigation === boardNavigation
+                const isDiffCurrent = () => asked === diffAsked
                 // The tab first, and what the visit leaves behind beside it, not before it: asked one after another,
                 // the tab waited for up to a dozen answers from the app, each one a draw of the tab being left.
                 await Promise.all([
-                  update($, tab, () => name),
+                  update($, tab, was => isCurrent() ? name : was),
                   stop($),
                   stopLive($),
                   // A post opened from another tab belongs to that visit: it is not kept selected behind the next tab.
-                  (async () => { if ((await read($, inspected)) !== null) await update($, inspected, () => null) })(),
-                  (async () => { if ((await read($, expanded)) !== 0) await update($, expanded, () => 0) })(),
-                  (async () => { if ((await read($, diff)).seq !== 0) await update($, diff, () => NO_DIFF) })(),
+                  (async () => { if ((await read($, inspected)) !== null && isCurrent()) await update($, inspected, was => isCurrent() ? null : was) })(),
+                  (async () => { if ((await read($, expanded)) !== 0 && isCurrent()) await update($, expanded, was => isCurrent() ? 0 : was) })(),
+                  (async () => { if ((await read($, diff)).seq !== 0 && isDiffCurrent()) await update($, diff, was => isDiffCurrent() ? NO_DIFF : was) })(),
                 ])
               }
               void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined)
