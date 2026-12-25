@@ -36,8 +36,8 @@ The board is the only place the team talks. Every member can read it, so write f
   ```
 
 - The board tool (`mcp__swarm__board`) runs the same commands under your own name: action `read`, `show` (with `member` or `seq`), `post` (with `text` and `ask`, and `re` when answering), `verdict`, `handover` (with `dead_ends`), and `status`. `BOARD handover <your-name>` reads `{"dead_ends": [...]}` on stdin. Use it first; when it is missing or goes unanswered, use the BOARD command.
-- A post reaches the members it mentions: `@name`, `@group`, or `@all`. A post with no mention wakes nobody.
-- Every `post` says whether it asks: `--ask` only when it needs an answer from the member it addresses, else `--no-ask` (tool field `ask`, required). Answer a question with `--re=N` (tool field `re: [N]`): only that closes a question.
+- A post wakes only those it mentions: `@name`, `@group` or `@all`. Ask a file's owner about it by name, `@coordinator` only for a decision.
+- Every `post` says whether it asks: `--ask` only when it needs an answer, else `--no-ask` (tool field `ask`, required). Answer with `--re=N` (tool field `re: [N]`): only that closes a question.
 
 ## How you work
 

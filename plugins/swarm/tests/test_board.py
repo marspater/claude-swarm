@@ -14393,13 +14393,18 @@ class MemberReading(unittest.TestCase):
         listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
         self.assertEqual(self._brief(d, "w"), listed)
         self.assertEqual(self._brief(d, "w"), "")
-        self.assertEqual(self._brief(d, "probe"), "")  # claims nothing
+        # One that claims nothing is told who owns what, once, and by a name that wakes nobody.
+        owner = "Other members own (ask the owner about its file, in a post that mentions it): w src"
+        self.assertEqual(self._brief(d, "probe"), owner)
+        self.assertEqual(last_post(d)["to"], ["probe"])
+        self.assertEqual(self._brief(d, "probe"), "")
         # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
         subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
         run(d, "member", "w", "paths=other.py,new.py,dep")
         self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
+        self.assertEqual(self._brief(d, "probe"), owner.replace("w src", "w-2 other.py, new.py, dep"))
 
     def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
         project = os.path.realpath(engine.folder(self))

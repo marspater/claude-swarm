@@ -147,7 +147,7 @@ from .roster import (
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
-from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, write_slice
+from .slices import NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, owners_line, write_slice
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
@@ -3195,6 +3195,11 @@ def main(argv):
                 if listed:
                     text += "\n" + listed
                     members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
+            if cmd == "post" and len(briefs) == 1 and briefs[0] != COORDINATOR:
+                owners = owners_line(briefs[0], {name: claims(member) for name, member in members.items() if writes(member)})
+                # Once as it stands: a later brief to the same member says it only when the owners changed.
+                if owners and not any(post.get("brief") == briefs[0] and owners in post["text"].split("\n") for post in posts):
+                    text += "\n" + owners
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
                 verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}

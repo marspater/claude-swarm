@@ -171,6 +171,7 @@ def write_slice(d: str, flag: str) -> "tuple[str, str]":
 
 
 MAP_FILES = 40         # about 600 tokens, held at every step of the member's work
+OWNER_PATHS = 6  # the most paths of one owner a brief names
 MAP_BYTES = 1_000_000  # a longer file is data or generated, and is not read to be counted
 MAP_GIT_S = 5          # the board's lock is held meanwhile
 
@@ -231,6 +232,15 @@ def file_map(project: str, claimed: "list[str]") -> str:
     which = "Files" if len(counts) == len(sizes) else "The %d largest text files of %d" % (len(counts), len(sizes))
     return "\n".join(["%s under your paths, with their line counts:" % which,
                       *("%s/ %s" % (shown(folder or "."), ", ".join(files)) for folder, files in folders.items())])
+
+
+def owners_line(name: str, held: "dict[str, list[str]]") -> str:
+    """The line of @NAME's brief that says who owns what NAME does not, HELD being each writer's claims by its name, or ''.
+    The names stand without `@`: a mention would wake every one of them."""
+    said = ["%s %s%s" % (other, ", ".join(shown(path) for path in paths[:OWNER_PATHS]),
+                         " and %d more" % (len(paths) - OWNER_PATHS) if len(paths) > OWNER_PATHS else "")
+            for other, paths in held.items() if other != name and paths]
+    return "Other members own (ask the owner about its file, in a post that mentions it): %s" % "; ".join(said) if said else ""
 
 
 def notes_path(d: str, name: str) -> str:
