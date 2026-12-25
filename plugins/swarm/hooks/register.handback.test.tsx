@@ -674,7 +674,7 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
   expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'base', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'slice', 'text', 'title', 'uncovered', 'unguarded', 'unread'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(27)
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(28)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   // the board refuses a field its FINDING_FIELDS do not name, and the schema drops one it does not list (parity `finding_fields`)

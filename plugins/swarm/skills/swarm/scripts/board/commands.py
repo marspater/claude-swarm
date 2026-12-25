@@ -3300,14 +3300,14 @@ def main(argv):
                 # A retired one counts by its own name, or when the mentions reach nobody else: @all asks the living.
                 asked = {*recipients, *(mentions(text) & members.keys() if recipients else
                                         targets(text, members, include_killed=True, sender=sender))} - {sender, COORDINATOR}
-                spent = [name for name in members if name in asked and (
+                departed = [name for name in members if name in asked and (
                     members[name].get("killed") or members[name].get("role") == "worker" and is_spent(state, posts, name))]
-                recipients = [name for name in recipients if name not in spent]
-                records = "; ".join("@%s: %s" % (name, record_of(d, state, posts, name)) for name in spent)
-                if spent:
-                    heirs = sorted({heir for heir in (successor(name, members) for name in spent)
-                                    if heir not in (*spent, sender) and not is_spent(state, posts, heir)})
-                    gone = " and ".join("@%s %s" % (name, "is retired" if members[name].get("killed") else "has its context spent") for name in spent)
+                recipients = [name for name in recipients if name not in departed]
+                records = "; ".join("@%s: %s" % (name, record_of(d, state, posts, name)) for name in departed)
+                if departed:
+                    heirs = sorted({heir for heir in (successor(name, members) for name in departed)
+                                    if heir not in (*departed, sender) and not is_spent(state, posts, heir)})
+                    gone = " and ".join("@%s %s" % (name, "is retired" if members[name].get("killed") else "has its context spent") for name in departed)
                     if not recipients:
                         sys.exit("%s, so this question would reach nobody. Ask %s. %s. Nothing was posted"
                                  % (gone, " or ".join("@" + name for name in heirs) or "@coordinator", records))

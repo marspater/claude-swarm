@@ -2340,7 +2340,7 @@ async function invoke($: EngineInterface): Promise<void> {
     if (isInvoked || isStale()) return
     const registered: BoardRegistration = await $.tool.register({
       name: 'board',
-      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, who (the team; paths: who handled a file, or @name for its notes), post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
+      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, who, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
         'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
       isDeferred: false,
       inputSchema: {
@@ -2350,7 +2350,7 @@ async function invoke($: EngineInterface): Promise<void> {
           action: { enum: ['read', 'show', 'who', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'diff', 'note', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks', 'goals'] },
           member: { type: 'string', description: 'show: member filter.' },
           seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
-          text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
+          text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: why a scope stays unfinished.' },
           commit: { type: 'string', description: 'ready: full 40/64-char commit SHA (not HEAD).' },
           base: { type: 'string' },
           outcome: { enum: Object.keys(OUTCOME_WORDS) },
@@ -2373,7 +2373,7 @@ async function invoke($: EngineInterface): Promise<void> {
           newName: { type: 'string', description: 'replace: successor name.' },
           options: { type: 'array', items: { type: 'string' }, description: 'key=value; pause: options=["a","b"], recommend=a' },
           out: { type: 'string', description: 'export: path (default summary.md).' },
-          paths: { type: 'string', description: 'grant, who: paths; who: also @name' },
+          paths: { type: 'string', description: 'grant: paths; who: files or @name' },
           needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
           dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
         },

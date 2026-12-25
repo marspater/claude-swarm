@@ -1986,7 +1986,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "parser", "@api which port?")
         assert asked() == []
         # an uncited post leaves the question to the successor
-        q = seq(run(d, "post", "parser", "--ask", "@api the port, please."))
+        # asked by @currency: a fourth question from @parser to @api with no READY between goes to the coordinator instead
+        q = seq(run(d, "post", "currency", "--ask", "@api the port, please."))
         run(d, "read", "api")  # read, so only the open question carries it over
         run(d, "post", "api", "@parser starting")
         run(d, "replace", "api", "api-2")
@@ -2617,7 +2618,7 @@ class BoardRegressions(unittest.TestCase):
         assert saved(d)["members"]["b"]["paused"] == "token budget of 5000 spent"
 
     def test_spend_of_a_pair_and_loops(self):
-        d = self.init_run()
+        d = run(os.path.join(self.swarm, "loops"), "init", "Regression", "stall_steps=off").strip()  # the hold at 80 steps would come first
         enroll(d, "a id=agent-a", "b id=agent-b")
         self.account(d, "agent-a", 140_000)
         self.account(d, "agent-b", 60_000)
@@ -11574,7 +11575,7 @@ class M3BoardTests(unittest.TestCase):
         decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
-        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run", "ledger"}
+        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run", "ledger", "who"}
         not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "start-failed", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
@@ -13129,7 +13130,7 @@ class TaskGoals(unittest.TestCase):
         assert report["landed"] == {"candidate": cand, "commit": self.git("rev-parse", "HEAD"), "at": table(d)["landed_at"], "final": True}, report["landed"]
         assert "3 of 3 done" in run(d, "goals", "done=push:https://example.test/pull/7")
         # Work asked for after the landing: the run is at work again, whoever reads it.
-        run(d, "post", "coordinator", "@wa one more case")
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa BRIEF one more case")  # on call since the landing: a brief puts it back to work
         assert json.loads(run(d, "attention", "--json"))["landed"]["final"] is False
         write(os.path.join(self.project, "a.py"), "two\n")
         run(d, "ready", "wa", stdin="the case too")
@@ -13763,7 +13764,7 @@ class TaskGoals(unittest.TestCase):
         assert not final(), "a finding waits for the coordinator's word"
         run(d, "confirm", "look", str(len(board_posts(d))))
         assert final(), "a confirmed finding has nothing to land"
-        run(d, "post", "coordinator", "@wa one more case")
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa BRIEF one more case")  # on call since the landing: a brief puts it back to work
         assert not final(), "a member is still to be woken for more"
         run(d, "read", "wa")
         assert final(), "awake, it shows by its agent: the hooks see that it works"
