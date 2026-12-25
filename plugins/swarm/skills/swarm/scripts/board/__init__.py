@@ -21,6 +21,7 @@ from .candidate import (
 )
 from .commands import ARG_COUNTS, close_by_policy, main, peeked_line
 from .commits import commit_before, is_ancestor, predecessor_work, project_is_repo, withdrawn_in, work_apart
+from .goals import unsettled
 from .handover import handover_due, handover_next_check, land_milestone, retire_milestone_members, write_handover
 from .journal import (
     COORDINATOR, EVENTS_FILE, LEAD, RUN_NAME, SHARED_LOCK, append_post, event, events_of, is_post, load_state, lock_held, private,
@@ -64,7 +65,7 @@ __all__ = [
     "record_suppressed", "rejected", "rejects_ready", "rerun_no_owner", "resting", "retire_milestone_members",
     "rework", "route_of", "rulings_in", "running_record", "sameness_measured", "save", "shown", "sized_effort",
     "start_note", "stop_gate", "successor", "superseded_checks", "suppression_of", "table_of", "targets",
-    "unaddressed_gaps", "unfenced", "unquoted", "coverage_note", "usage_key", "validate_member", "verdict_word", "verifier_gone",
+    "unaddressed_gaps", "unfenced", "unquoted", "unsettled", "coverage_note", "usage_key", "validate_member", "verdict_word", "verifier_gone",
     "verifier_rework", "waiter_running", "wakes_coordinator", "wakes_lead", "warm_over_ttl", "withdrawn_in", "work_apart",
     "write_handover", "writes",
 ]

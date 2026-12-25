@@ -573,6 +573,12 @@ def init_args(args):
             sys.exit("init: %s takes %s" % (key, "/".join(allowed)))
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
+    # A limit written after the title is no part of it, and `init` sets none: refused, since a title that kept it would
+    # show the figure in the pane while the run held the default (seen 2026-12-24: "… proposals budget=10000000").
+    limit = re.search(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(sorted(LIMITS - {"budget_envelope"})), title)
+    if limit:
+        sys.exit("init: %s is a limit, and init takes none. Run init without it, then limit %s%s"
+                 % (limit[0], "--raise " if limit[1] == "budget" else "", limit[0]))
     policy = {key: found.get(key, default) for key, (_allowed, default) in POLICY.items() if key != "context_cap"}
     # A new run gets a coordinator agent unless its init says `coordinator=session`. POLICY keeps `session` for a roster
     # that names none: a run made before this default, or one written by hand, is not handed to an agent nobody started.
@@ -3803,6 +3809,9 @@ def main(argv):
                         ". Brief %s on its part with re=%d: only a report after that brief counts for it" % (
                             ", ".join("@" + to for to in given), member["leftover"]["seq"])) if given else ""))
             held = member.get("leftover")
+            # What a writer left is work undone: its READY's own list is settled by the numbers too, and stays the
+            # writer's until then. Accepted, the candidate goes ahead without the part and its goal stays open.
+            is_own_list = writes(member) and bool(settling)
             if settling and isinstance(held, dict) and str(held.get("seq")) == args[1]:  # confirmed before
                 if state.get("closed"):
                     sys.exit(RUN_CLOSED)
@@ -3814,12 +3823,16 @@ def main(argv):
             uncovered = [{"text": " ".join(str(one).split()), "status": "open"}
                          for one in (latest["uncovered"] if isinstance(latest.get("uncovered"), list) else [])]
             if (settling and uncovered and latest.get("kind") == "ready" and str(latest["seq"]) == args[1] and not state.get("closed")
-                    and member.get("role") == "worker" and not member.get("killed") and not writes(member)):
-                # An architect's or a report writer's READY is no finding to confirm, yet what it left out is settled the same way.
+                    and member.get("role") == "worker" and not member.get("killed")):
+                # An architect's, a report writer's or a writer's READY is no finding to confirm, yet what it left out is
+                # settled the same way (seen 2026-12-24: a writer's part another member did held two goals open for good).
                 member["leftover"] = {"seq": latest["seq"], "items": settle(uncovered)}
                 save(d, state)
                 say_open()
                 return
+            if is_own_list and latest.get("kind") == "ready":
+                sys.exit("@%s's READY #%s is settled by the numbers of what it left uncovered, and %s. Nothing was changed" % (
+                    name, latest.get("seq"), "it left nothing" if not uncovered else "confirm names #%s" % args[1]))
             if state.get("closed") or member.get("role") != "worker" or member.get("killed") or kind_of(member) != "investigator":
                 sys.exit("only findings from active investigators on an open run can be confirmed")
             if latest.get("kind") != "finding" or str(latest["seq"]) != args[1]:

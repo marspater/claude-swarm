@@ -84,6 +84,22 @@ def project_is_repo(d):
     return git(project, "rev-parse", "--git-dir", optional=True) is not None
 
 
+def commit_follows(d, candidate=None):
+    """Whether a shared candidate's acceptance leaves a commit to make: the run's project is a repository, or is none
+    and holds some (`verify.held_repositories`). An accepted CANDIDATE says which of those it changed (`lands_in`):
+    with none, its work lies in the folder and nothing follows. Unreadable, one is taken to follow: `accept` prints
+    what is true, and a run told nothing would rest on work no commit holds."""
+    if project_is_repo(d):
+        return True
+    if isinstance(candidate, dict) and candidate.get("accepted"):
+        return bool(candidate.get("lands_in"))
+    import verify  # late: verify.py imports this module
+    try:
+        return bool(verify.held_repositories(os.path.dirname(os.path.dirname(os.path.abspath(d)))))
+    except (OSError, ValueError):
+        return True
+
+
 def project_base(d, repo):
     """The project repository's HEAD commit ID when valid and present in REPO, else None."""
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))

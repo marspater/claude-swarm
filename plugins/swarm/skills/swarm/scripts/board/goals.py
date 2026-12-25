@@ -65,12 +65,11 @@ def goal_of(goal_id: str) -> str:
     return goal_id.partition(".")[0] if "." in goal_id else ""
 
 
-def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
-    """What REPORT did not cover and no other member has, and those of it still to be decided on: only these hold a goal
-    open. `confirm` keeps the list on the roster as `leftover`, where a part given to another member is that member's, or
-    its successor's, and one accepted is settled. One given to a member retired since, with nobody in its place and no
-    report after it, is open again. No command settles the list of a member's own READY: what a writer left there is work
-    undone, and what a reader left is the limit of its report."""
+def left_items(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What REPORT did not cover and no other member has, each {"text", "status", "n"}: "open" until the coordinator
+    decides on it, "accepted" once it did, N its number in the report. `confirm` keeps the list on the roster as `leftover`, where a part given to another
+    member is that member's, or its successor's. One given to a member retired since, with nobody in its place and no
+    report after it, is open again. With no such record a writer's parts are open and a reader's the limit of its report."""
     def is_taken(item: dict[str, Any]) -> bool:
         holder = successor(str(item.get("to")), members)
         entry = members.get(holder)
@@ -79,11 +78,36 @@ def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, 
 
     kept, found = member.get("leftover"), report.get("uncovered")
     if isinstance(kept, dict) and kept.get("seq") == report.get("seq") and isinstance(kept.get("items"), list):
-        items = [item for item in kept["items"] if isinstance(item, dict) and not is_taken(item)]
-    else:
-        fate = "open" if writes({**member, "killed": None}) else "accepted"
-        items = [{"text": text, "status": fate} for text in (found if isinstance(found, list) else ())]
-    return [str(item.get("text")) for item in items], [str(item.get("text")) for item in items if item.get("status") != "accepted"]
+        return [{**item, "n": number} for number, item in enumerate(kept["items"], 1) if isinstance(item, dict) and not is_taken(item)]
+    fate = "open" if writes({**member, "killed": None}) else "accepted"
+    return [{"text": text, "status": fate, "n": number} for number, text in enumerate(found if isinstance(found, list) else (), 1)]
+
+
+def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """The texts of `left_items`, and those of them that hold a goal open: the ones not accepted, and for a writer the
+    accepted ones too. What a writer left is work undone: accepting it lets the candidate go ahead without it, and the
+    goal says so until a member does it."""
+    items, is_undone = left_items(member, report, members, posts), writes({**member, "killed": None})
+    return [str(item.get("text")) for item in items], [str(item.get("text")) for item in items if is_undone or item.get("status") != "accepted"]
+
+
+def unsettled(members: dict[str, Any], posts: list[dict[str, Any]], ready: dict[str, Any]) -> list[tuple[str, int, list[tuple[int, str]]]]:
+    """(writer, its report's number, the (number, text) of each part still to decide on) for each active writer whose
+    READY left a part uncovered that the coordinator has not decided on, or gave to a member that has not reported since
+    it was briefed on it (then nothing is left to decide). No candidate is prepared meanwhile (`verify.prepare`): the
+    verifier would pass a piece its goal can never count, as @player's line for @hist's part did (seen 2026-12-24)."""
+    found = []
+    for name, counted in ready.items():
+        member = members.get(name)
+        if not isinstance(member, dict) or not writes(member) or counted.get("kind") != "ready":
+            continue
+        report = own_report(name, assigned(member, posts))
+        if not report:
+            continue
+        undecided = [(item["n"], str(item.get("text"))) for item in left_items(member, report, members, posts) if item.get("status") != "accepted"]
+        if undecided or is_part_awaited(member, report, members, posts):
+            found.append((name, report["seq"], undecided))
+    return found
 
 
 def in_short(texts: list[str]) -> str:
@@ -289,6 +313,15 @@ def goals_view(state: dict[str, Any], posts: list[dict[str, Any]], ready: dict[s
                  and (not member.get("killed") or member.get("last_landed_seq"))]
     owners = dict.fromkeys(name for item in items for name in item["owners"])
     return {"registered": bool(goals), "items": items, "left": {name: left for name in owners if (left := board.uncovered(name))}}
+
+
+def unowned_goals(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """The goals and parts of VIEW (`goals_view`) that no member owns and no command recorded: each stays at `todo`
+    until `goals done=` or `goals open=` says otherwise. A goal with parts is settled by them, so its parts are read."""
+    if not view["registered"]:
+        return []
+    leaves = [part for goal in view["items"] for part in ([one for one in goal["parts"] if goal_of(one["id"])] or [goal])]
+    return [leaf for leaf in leaves if leaf["state"] == "todo" and not leaf["owners"]]
 
 
 def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through: int, startable: Container[str]) -> bool:

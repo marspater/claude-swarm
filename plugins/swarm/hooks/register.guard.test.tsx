@@ -4478,7 +4478,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(led.seen.commands.find(command => command.startsWith('event turn-end'))).toContain('"kept":"The lexer is next."')
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
-  expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'claude-sonnet-5-6'])
+  expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'sonnet'])  // the family: the host refuses a full id on a plugin's own spawn
   for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
   }
@@ -4570,6 +4570,19 @@ test('a coordinator past its restart size is not replaced while a candidate is a
   for (let i = 0; i < 10; i++) await led.clock.advance(2000)
   expect([rolesOf(led), led.sends, started]).toEqual([[], [], []])
   led.report.landing = null
+  led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
+  for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+  expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
+})
+
+test('a coordinator past its restart size is not replaced in a run at rest', async ($, on) => {
+  const started = successors(on)
+  const led = await ledRun($, on, HEAVY)
+  led.report.resting = true
+  await restRole($, led)
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([rolesOf(led), led.sends, started]).toEqual([[], [], []])
+  led.report.resting = false
   led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
   for (let i = 0; i < 3; i++) await led.clock.advance(2000)
   expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])

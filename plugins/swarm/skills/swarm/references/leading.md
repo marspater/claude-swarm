@@ -7,7 +7,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 ## The start
 
 1. **Plan with the user**, as the skill's steps 1 to 4 say: whether a swarm fits, the limits they named, the split, the verifier's checks, shared or isolated work. Read what the split needs now: the coordinator never reads source, so what you leave out of the charter it cannot look up.
-2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
+2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`: `init` refuses one written after the title (`budget=`, `max_workers=`), so it never ends up in the run's name.
 3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. In the same message, one `goals` call before it registers what the user will check off: each "done means" a goal, and each subtask they named a part of its goal, as `options: ["parser=Dates parse", "parser.iso=ISO dates", "push=Pushed to the PR"]`. A label is a few words, 48 characters at most: the detail belongs in the charter. The board derives where each stands and shows the user, at no cost. A successor coordinator starts from this post, so it has to stand alone:
 
    ```text

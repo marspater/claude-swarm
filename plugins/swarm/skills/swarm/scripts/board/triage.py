@@ -11,8 +11,8 @@ from .candidate import (
     QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
-from .commits import project_is_repo
-from .goals import finished_view, goals_view, landed_view
+from .commits import commit_follows
+from .goals import finished_view, goals_view, landed_view, unowned_goals, unsettled
 from .handover import handover_path
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
@@ -141,6 +141,14 @@ def attention(state, posts, d=None):
         items.append({"kind": "uncovered", "member": name, "seq": entry["seq"],
                       "text": "@%s's confirmed report left %d item(s) uncovered that nobody has settled: %s. %s" % (
                           name, len(entry["items"]), leftover_list(open_leftovers(name, members, posts)), LEFTOVER_HOW % ((name, entry["seq"]) * 2))})
+    # A writer's own READY, which no `confirm` has taken yet: nobody holds what it left, and no candidate is prepared.
+    for name, seq, undecided in unsettled(members, posts, ready):
+        if undecided and not open_leftovers(name, members, posts):
+            items.append({"kind": "uncovered", "member": name, "seq": seq,
+                          "text": "@%s's READY #%d left %d part(s) uncovered that no member holds, and no candidate is prepared "
+                                  "meanwhile: %s. %s (the candidate then goes ahead without it, and its goal stays open); or "
+                                  "@%s finishes it and reports again with --uncovered='[]'" % (
+                                      name, seq, len(undecided), leftover_list(undecided), LEFTOVER_HOW % ((name, seq) * 2), name)})
     # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
     # the wake rules read the same answer (see `can_receive_turn`).
     startable = set()
@@ -215,10 +223,20 @@ def attention(state, posts, d=None):
                           "the lock was free")})
     closed = bool(state.get("closed"))
     is_accepted = isinstance(candidate, dict) and bool(candidate.get("accepted"))
-    # A project that is no Git work tree has no commit to wait for.
-    is_landed = is_accepted and bool(landed_commit(candidate) or not project_is_repo(d))
+    # A project that is no Git work tree and holds none the candidate changed has no commit to wait for.
+    is_landed = is_accepted and bool(landed_commit(candidate) or not commit_follows(d, candidate))
     holds = not any(item["kind"] == "stale" for item in items) and not (closed and isinstance(candidate, dict) and candidate.get("stale"))
     goals = goals_view(state, posts, ready, candidate, holds, is_landed)
+    # A goal no member owns moves only by a command, and nothing ever asked for one (seen 2026-12-24: "tests pass" sat
+    # at todo beside the passed checks, and the run paused at 2 of 6). Asked once the work is in: a candidate accepted,
+    # or every worker reported in a run that prepared none. By the goal's fields, never by what a post says was done.
+    is_reported = all(name in ready for name, member in team.items()
+                      if member.get("role", "worker") == "worker" and member.get("consult") != "1" and not member.get("killed"))
+    for goal in unowned_goals(goals) if (is_accepted or (candidate is None and is_reported and ready)) and not closed else ():
+        items.append({"kind": "goal", "member": COORDINATOR, "seq": 0,
+                      "text": "No member owns goal %s (%s), so only a command says where it stands. Record it: `goals "
+                              "done=%s:<what shows it>` once it is done, or `goals open=%s:<reason>` when it is left for "
+                              "later" % (goal["id"], goal["label"], goal["id"], goal["id"])})
     finished = finished_view(state, posts, items, goals, ready, candidate, has_pending_milestones(state), startable)
     if closed:  # a finished run asks for nothing: what was left open is history
         items, asked = [], {}
@@ -292,7 +310,7 @@ def attention(state, posts, d=None):
     # A project that is no Git work tree has no commit to make: verify.py would refuse the one the step named.
     commit_owed = (cand_table or {}).get("candidate") if (
         isinstance(cand_table, dict) and cand_table.get("accepted") and not cand_table.get("landed")
-        and cand_table.get("mode") == "shared" and project_is_repo(d)) else None
+        and cand_table.get("mode") == "shared" and commit_follows(d, cand_table)) else None
     rests = not commit_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
@@ -333,7 +351,7 @@ def attention(state, posts, d=None):
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.
-              "repository": project_is_repo(d) if rta else None}
+              "repository": commit_follows(d) if rta else None}
     # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
     report["next_action"] = next_action(report)
     return report
@@ -378,8 +396,8 @@ def accept_step(report, candidate):
         return ("accept candidate %s with verify and land it as its accept prints: this project is no Git repository, "
                 "so no commit follows" % candidate)
     if report.get("candidate_mode") == "shared":
-        return ("accept candidate %s with verify, then commit it by the command its accept prints: a shared candidate "
-                "lands on that commit" % candidate)
+        return ("accept candidate %s with verify, then commit it by each command its accept prints: a shared candidate "
+                "lands on that commit, or on one in each repository its project folder holds" % candidate)
     return "accept candidate %s with verify, then report it landed" % candidate
 
 
@@ -396,8 +414,8 @@ def next_action(report):
         owed = report.get("commit_owed")
         if owed:
             return {"kind": "commit", "member": COORDINATOR, "seq": 0,
-                    "text": "commit the accepted candidate %s by the command its acceptance printed: the checkout holds "
-                            "it uncommitted until then" % owed}
+                    "text": "commit the accepted candidate %s by each command its acceptance printed (accept again "
+                            "prints what is left): the checkout holds it uncommitted until then" % owed}
         return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
     seq = item.get("seq") or 0
     who = str(item.get("member") or COORDINATOR)

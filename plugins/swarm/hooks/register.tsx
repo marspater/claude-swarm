@@ -1204,8 +1204,12 @@ async function loseRole($: EngineInterface, dir: string, holder: string, why: st
   $.clock.after(0, () => void refresh($))
   return true
 }
-/** Whether the board's report allows a fresh coordinator now: none while a candidate is about to land, and none on a board that did not answer. */
-const mayReplaceRole = (dir: string): boolean => lastReport?.dir === dir && !lastReport.report.landing
+/**
+ * Whether the board's report allows a fresh coordinator now: none while a candidate is about to land, none on a board
+ * that did not answer, and none for a run at rest, where a successor would start only to wait for the user (seen
+ * 2026-12-24: a handover, a failed start and a new coordinator, all after the last piece of work).
+ */
+const mayReplaceRole = (dir: string): boolean => lastReport?.dir === dir && !lastReport.report.landing && !lastReport.report.resting
 /** Whether the agent that coordinates is given nothing more in this poll: a wake of its is under way or sent again now, or it lost the role. */
 async function roleWaits($: EngineInterface, dir: string, holder: string, entry: Roster[string] | undefined, now: number, through: number, mayRestart: boolean): Promise<boolean> {
   if (entry?.handing) {
@@ -1261,7 +1265,9 @@ async function succeed($: EngineInterface, dir: string, state: CoordinatorState,
     // What the host answered, kept apart: `startRole` answers the same for an agent it stopped and for none.
     let launched: AgentSpawnResult | undefined
     const launch = async (): Promise<AgentSpawnResult> => {
-      launched = await $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: COORDINATOR_MODEL })
+      // The family, as a call takes it: the host refuses a full model id here. Its alias then decides the model, since
+      // no `agent.spawn` hook of this plugin sees its own call: the newest of the family, which COORDINATOR_MODEL is.
+      launched = await $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
       return launched
     }
     const started = await startRole($, dir, launch)
@@ -2950,7 +2956,7 @@ function nameTurn(holder: string | undefined, trigger: string, source: string): 
 const closesOf = (posts: readonly Post[], policy: Policy): readonly Post[] => posts.filter(post => wakesLead({ on: 'post', post, policy }) === 'approval')
 // The attention kinds the Attention tab draws as an error, and as a warning.
 const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'])
-const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch', 'uncovered'])
+const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'dispatch', 'uncovered', 'goal'])
 /** The states of a member, or of the coordinator, that is in a turn. */
 const MID_TURN: ReadonlySet<string> = new Set(['working', 'coordinating'])
 /** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. CLOSES are the posts whose close is the user's. */

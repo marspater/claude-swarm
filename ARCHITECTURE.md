@@ -1,12 +1,12 @@
 # Swarm architecture
 
-How the plugin works as of `main` at `07c277c0` (0.8.0). Written to be assessed: each claim names the symbol that proves it, and the last sections list the rules that must hold and the known weak spots.
+How the plugin works as of 0.9.0. Written to be assessed: each claim names the symbol that proves it, and the last sections list the rules that must hold and the known weak spots.
 
 Paths are relative to `plugins/swarm/`. `board.py`, the `board/` package it starts, `verify.py` and `common.py` are in `skills/swarm/scripts/`.
 
 ## In one paragraph
 
-A coordinator (the user's conversation) runs a team of named agents through one shared message board. Models do the work and make the judgements. A Python engine owns all state and decides everything that can be decided from recorded fields. TypeScript hooks sit between Claude Code and the models: they refuse unsafe tool calls, wake whoever has something to act on, and draw the pane. Nothing lands until an independent verifier has passed the exact candidate.
+A coordinator runs a team of named agents through one shared message board. In a new run it is an agent the user's conversation starts and leads (`coordinator=agent`); with `coordinator=session` it is that conversation itself. Models do the work and make the judgements. A Python engine owns all state and decides everything that can be decided from recorded fields. TypeScript hooks sit between Claude Code and the models: they refuse unsafe tool calls, wake whoever has something to act on, and draw the pane. Nothing lands until an independent verifier has passed the exact candidate.
 
 ## Layers
 
@@ -48,7 +48,7 @@ flowchart TB
 |---|---|---|
 | Coordinator | scope, briefs, starting agents, disputes, budget questions | edit project files while its run is open (`coordinatorEdit`, `coordinatorBashWrite` in `hooks/guard.ts`) |
 | Members | the work in their `paths=`, their reports | run in the background unseen: every report is a post |
-| Hooks | tool guards, wake delivery, pane, token accounting calls | decide or start a handover |
+| Hooks | tool guards, wake delivery, pane, token accounting calls, the coordinator agent's own replacement (`askRecord`, `succeed`) | decide or start a member's handover |
 | Engine | all persisted state and every rule on it | start agents |
 
 Agent profiles are `agents/*.md`. Nothing of the plugin is offered to a model before the user types `/swarm:swarm`; `isInvoked` in `hooks/register.tsx` is the switch.
@@ -76,7 +76,7 @@ stateDiagram-v2
 3. **Candidate.** When every worker's READY counts (`readiness`), `run_plan` prepares one candidate from all of them: the shared checkout as it stands, or the exact commits merged in a separate checkout (isolated).
 4. **Checks.** With `detached_checks=on` they run outside any model turn. A code failure in one owner's files goes straight to that owner. A timeout or a machine problem rejects nobody.
 5. **Verdict.** The verifier reviews and answers `pass`, `fail` or `blocked`. It gives one `fail` per owner and stays registered through its verdicts and landings.
-6. **Landing.** `accept` rechecks readiness and the source fingerprint. Isolated runs fast-forward the user's checkout to the tested commit. Shared runs then need `verify.py commit`.
+6. **Landing.** `accept` rechecks readiness and the source fingerprint. Isolated runs fast-forward the user's checkout to the tested commit. Shared runs then need `verify.py commit`, once in each repository a folder that is none itself holds (`commit --in=<folder>`).
 
 A worker's third `fail` in a row with the first defect still open pauses the run (`skills/swarm/references/rework.md`).
 
@@ -152,8 +152,10 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `auto_handover` | on | the engine replaces members by itself |
 | `context_cap` | unset | a context limit for non-verifiers, on the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
+| `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
+| `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |
 
-`accept` and `close` cannot change after `init`. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
+`accept`, `close` and `coordinator` cannot change after `init`. A limit (`budget=`, `max_workers=`) is no policy: `init` refuses one, and `limit` sets it. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
 
 ## State on disk
 
@@ -165,8 +167,10 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `board.jsonl` | every post, append-only | `board.py` |
 | `verification.json` | the one candidate on the table and its checks | `verify.py`; `board.py` queues and ends checks |
 | `verification-plan.json` | the recorded `--when-ready` plan | `verify.py` |
+| `candidate-sources.json` | the files the candidate's fingerprint read, each with its digest | `verify.py` |
+| `check-output/` | what each check attempt printed and wrote | `verify.py` |
 | `events.jsonl` | debug log, source of `stats` | both, plus the hooks through `board.py event` |
-| `handovers/` | handover records, never read back by code | `write_handover` |
+| `handovers/` | handover records, named to a successor by path | `write_handover`; `close_record` adds a coordinator's closing words |
 | `handbacks/` | members' closing words | hooks |
 
 Two locks matter: the board lock for the run, and `<git dir>/.verification.lock` for the checkout. Detached waiters hold a lock while they live, so a lock and not a process id says one is running.
@@ -179,7 +183,7 @@ Check these first when assessing a change.
 |---|---|
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
 | Only `replace_member` changes who holds a piece | `replace_member`, `hand_over` |
-| Neither engine nor hooks start a member; the coordinator does | no `$.agent.spawn(` call in `hooks/register.tsx` |
+| Neither engine nor hooks start a member; the coordinator does | the one `$.agent.spawn(` call in `hooks/register.tsx` is `succeed`, which starts a coordinator's successor |
 | Guards refuse when they cannot read a command | `hooks/guard.ts`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |
 | A member's commit changes only files in its `paths=` | `ready` in `board/commands.py`, `path_covers` in `common.py` |
@@ -188,7 +192,7 @@ Check these first when assessing a change.
 | A module of `board/` imports only from those before it in the order `board/__init__.py` gives | the import lines of each |
 | Only `board.py` runs a board command: the guards know the engine by that name | `test_only_the_entry_point_runs_a_command` |
 
-From `plugins/swarm`, this confirms the symbols above still exist and that no hook starts an agent:
+From `plugins/swarm`, this confirms the symbols above still exist and that the hooks start no agent but a coordinator's successor:
 
 ```sh
 cd plugins/swarm
@@ -196,7 +200,7 @@ for s in replace_member hand_over handover_due at_rest predecessor_work foreign_
          readiness wakes_coordinator policy_of heavy cold_wake run_plan write_handover; do
   grep -rq --include="*.py" "def $s(" skills/swarm/scripts/board/ || echo "missing: $s"
 done
-grep -nF '$.agent.spawn(' hooks/register.tsx && echo "a hook starts an agent"
+[ "$(grep -cF '$.agent.spawn(' hooks/register.tsx)" = 1 ] || echo "a hook starts an agent other than the coordinator's successor"
 python3 -B tests/check.py --all
 ```
 
@@ -204,7 +208,7 @@ python3 -B tests/check.py --all
 
 - **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session.
 - **Thin measurements.** The handover figures come from one run with 15 cold steps. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
-- **Large files.** `board/commands.py` is about 4,000 lines, some 3,400 of them `main`, and `hooks/register.tsx` about 8,700. `replace_member` is a closure inside `main`, so it can only be tested through commands.
+- **Large files.** `board/commands.py` is about 4,500 lines, some 3,800 of them `main`, and `hooks/register.tsx` about 9,900. `replace_member` is a closure inside `main`, so it can only be tested through commands.
 - **Two languages.** Wake, policy and context rules exist in both Python and TypeScript. Only a parity vector shows when they drift.
 - **Verifier past its stop.** One that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held.
 - **A 2-second gap.** Hooks learn of a retirement at the next poll, so a retired member can finish a call it already began.

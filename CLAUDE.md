@@ -20,4 +20,4 @@ The plugin lives in `plugins/swarm`; run everything below from there. This file 
 - Never run a swarm in this checkout: the commit after `accept` would take every uncommitted change.
 
 ## Shipping
-- Two commits on `main`: the fixes, then `Swarm plugin X.Y.Z` bumping `.claude-plugin/plugin.json`; push, then `claude plugin update swarm@swarm-local`.
+- Two commits on a branch that reaches `main` by pull request: the fixes, then `Swarm plugin X.Y.Z` bumping `.claude-plugin/plugin.json`; once merged, `claude plugin update swarm@swarm-local`.

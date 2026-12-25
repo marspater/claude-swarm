@@ -10,12 +10,12 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
 
 - **Python engine (`plugins/swarm/skills/swarm/scripts/`)**
   - `board.py`: the entry point, `python3 board.py DIR ACTION …`, the name the guards know the engine by. It only starts the `board/` package, and no module of the package runs a command itself.
-  - `board/`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes (`wakes_coordinator`), policy (`POLICY`, `policy_of`, `accept_policy`), `milestone` / `land_milestone` / `hold_milestones` (`milestone_held` derived in `save()`, `paused_by` `"milestone-budget"` and `"milestone-boundary"`, `bind` takeover while `milestone_boundary` is set, `milestone_compact` defaulting `off`, `plan` excluded from `NO_RECOVERY` recovery), `grant`, hooks-only `approve`, `close_by_policy`, `handover` / `write_handover` (writes `<run>/handovers/<member>-<n>.json`, never read back; `member.handover` is the latest `n`; `handovers/` is distinct from `<run>/handbacks/` closing-words files), `context_stop` (`ceiling` can now be set on any non-verifier member by `context_cap`; a verifier has its own `VERIFIER_STOP`), verdicts, attention (`attention --json` with `quiet`, `ready_to_accept`, `coordinator_wake`, `policy`, `closed_by`), export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included; also causes, coordinator turns (decided/relayed/noop), candidates, verifier starts, READY-to-verdict seconds, replaced members, widened claims, `grants`, `transitions`, `idle_wakes`, `policy`, `handovers`, `workers`, `milestones`, the context ledger (`context_ledger`: per member `wakes`, `cold_wakes`, `peak_held`, `avg_held`, `charged` and a derived `reread_tax`; `cold_steps` by the context they re-read; `warm_over_ttl`; `verifier_rework`; the `peak_held` percentiles; `tokens_per_accepted_milestone` and `rework_rate`), and `reconstruction` — per `replaced_by`, summing `charged` over the successor's `step` events in `events.jsonl` in file order before the first `command` event in `{post, ready, revise, verdict}` whose first non-`--` arg is the successor without `--handback`, beside `shed` from the predecessor's last `step` `held`).
-    Its modules, each importing only from those before it: `text`, `journal`, `roster`, `budget`, `posts`, `commits`, `wakes`, `candidate`, `store`, `waiters`, `handover`, `triage`, `metrics`, `commands` (`main`, every action). `engine.md` says what each holds.
+  - `board/`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes (`wakes_coordinator`), policy (`POLICY`, `policy_of`, `accept_policy`), `milestone` / `land_milestone` / `hold_milestones` (`milestone_held` derived in `save()`, `paused_by` `"milestone-budget"` and `"milestone-boundary"`, `bind` takeover while `milestone_boundary` is set, `milestone_compact` defaulting `off`, `plan` excluded from `NO_RECOVERY` recovery), `grant`, hooks-only `approve`, `close_by_policy`, `handover` / `write_handover` (writes `<run>/handovers/<member>-<n>.json`, read back only by `close_record`, which adds an outgoing coordinator's closing words; `member.handover` is the latest `n`; `handovers/` is distinct from `<run>/handbacks/` closing-words files), `context_stop` (`ceiling` is set on any non-verifier member by `context_cap`; a verifier has its own `VERIFIER_STOP`), verdicts, attention (`attention --json` with `quiet`, `ready_to_accept`, `coordinator_wake`, `policy`, `closed_by`), export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included; also causes, coordinator turns (decided/relayed/noop), candidates, verifier starts, READY-to-verdict seconds, replaced members, widened claims, `grants`, `transitions`, `idle_wakes`, `policy`, `handovers`, `workers`, `milestones`, the context ledger (`context_ledger`: per member `wakes`, `cold_wakes`, `peak_held`, `avg_held`, `charged` and a derived `reread_tax`; `cold_steps` by the context they re-read; `warm_over_ttl`; `verifier_rework`; the `peak_held` percentiles; `tokens_per_accepted_milestone` and `rework_rate`), and `reconstruction` — per `replaced_by`, summing `charged` over the successor's `step` events in `events.jsonl` in file order before the first `command` event in `{post, ready, revise, verdict}` whose first non-`--` arg is the successor without `--handback`, beside `shed` from the predecessor's last `step` `held`).
+    Its modules, each importing only from those before it: `text`, `journal`, `roster`, `lease`, `budget`, `posts`, `commits`, `wakes`, `candidate`, `store`, `waiters`, `handover`, `goals`, `triage`, `metrics`, `commands` (`main`, every action). `engine.md` says what each holds.
   - `common.py`: what the package and `verify.py` both use and neither owns (`git`, `clean_env`, `atomic_write`); it imports neither.
   - `verify.py`: integrated candidate preparation (`inputs` skipping `milestone_held`), detached checks (`verify.py … checks`, run by the `board.py checks --owed` waiter holding `<run>/.checks-waiter`; the `check` record in `verification.json`, `.checks-running.json`, restart recovery after `load`, `stop_checks` from `kill`/`close`/supersede; no `policy` in `members.json` reads as `detached_checks=on`), start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance (`accept=user` gate on `approved.accept`; isolated `accept` and shared `commit` calling `board.land_milestone`), `commit` calling `board.close_by_policy`, and integration checkout cleanup.
 - **TypeScript hooks & live pane (`plugins/swarm/hooks/`, `plugins/swarm/types/`)**
-  - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, `/swarm-approve`, `/swarm-kill`, and `idle` wake (replacing `stall`).
+  - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, `/swarm-approve`, `/swarm-kill`, and the `idle` wake.
   - Pure helpers (keep policy, parsing, and derivation here so `bun test` covers them directly):
     - `command.ts`: shell parsing, board/verify command detection, wake messages.
     - `guard.ts`: fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks, hooks-only `approve` refusal, `capAllows` for capped writers, `milestone --next` compaction guard, `--raise` budget figure check, `milestone_held` spawn deny).
@@ -27,6 +27,12 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
     - `view.tsx`: pane pieces drawn from props (including the `handover` record link, never reading `handovers/`, and `MilestoneLine`) and the band shortcut; holds no atom.
     - `models.ts`: agent types, `LATEST` model table, effort sizing, and advisor restrictions.
     - `advisor.ts`: outgoing Messages advisor filtering.
+    - `lease.ts`: who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (`board/lease.py` writes it).
+    - `status.ts`: where a run stands in the person's words, one source for the status line, the band's badge, the header and the notices.
+    - `phases.ts`: the later phases of a run and the reference inlined into the wake that opens each.
+    - `snapshot.ts`, `settle.ts`, `render-log.ts`: whether two pane snapshots draw the same thing, the live graph's settle, and the `render` lines of the event log.
+    - `goals.tsx`, `header.tsx`, `lead.tsx`: the Goals tab, the top of the pane, and the leader's and coordinator's cards, all drawn from props.
+    - `pace.ts`: how much slower than a quiet machine this one runs, for the tests that hold a reader to a time.
     - `turns.ts`: what a coordinator turn did (`decided`, `relayed`, `noop`) from the calls it ran, for the `coordinator-turn` event.
     - `graph.ts`, `hive.ts`, `palette.ts`, `motion.ts`: `@mention` graph SVG, member bee sprites, theme palette, and animation timing.
   - `types/index.d.ts`: shared TypeScript domain types (`Post`, `Member`, `Swarm`, verdicts, findings, attention).
@@ -41,8 +47,8 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - `tests/engine.py`: in-process `board.py` and `verify.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI, save inside `engine.patched`), and `engine.patched`, which patches an engine name in every module that holds it.
   - `tests/pyright-baseline.json`: the type errors the engine and its tests already had; `check.py` fails on any other.
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
-  - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
-  - `hooks/register.*.test.tsx`, `hooks/ledger.test.ts`: host integration and ledger tests run via `claude plugin test .`.
+  - `hooks/units.test.ts`, `hooks/graph.test.tsx`, `hooks/advisor.test.ts`, `hooks/phases.test.ts`, `hooks/handback.test.ts`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`); `UNITS` in `tests/check.py` is the list.
+  - `hooks/register.*.test.tsx` (on `hooks/register.fixtures.tsx`), `hooks/lead.test.tsx`, `hooks/ledger.test.ts`: host integration and ledger tests run via `claude plugin test .`.
   - `plugins/swarm/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.github/workflows/swarm-checks.yml`.
 
 ## Checks & Iteration Workflow
@@ -61,7 +67,7 @@ python3 -B tests/check.py --only ts
 # Single Python test or pure TS tests directly
 python3 -B -m unittest tests.test_board.<Class>.<test_name>
 bunx -p typescript@7.1.2 tsc --noEmit
-bun test hooks/units.test.ts hooks/graph.test.tsx
+bun test hooks/units.test.ts hooks/graph.test.tsx hooks/advisor.test.ts hooks/phases.test.ts hooks/handback.test.ts
 
 # Host integration & strict validation
 claude plugin test .
@@ -127,5 +133,5 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 - **Parallel plugin work**: The coordinator owns shared contracts (`types/index.d.ts`, `tests/parity.json`, cross-cutting rules). Workers edit in separate Git worktrees. Use one orchestrator per task.
 - **Shipping a release**:
   1. Run `python3 -B tests/check.py --all` (and `SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py` for engine/lock changes) and confirm CI parity.
-  2. Use two commits on `main`: the fix commit(s), then a dedicated `Swarm plugin X.Y.Z` commit bumping `plugins/swarm/.claude-plugin/plugin.json`.
-  3. Push to `origin/main`, then run `claude plugin update swarm@swarm-local`.
+  2. Use two commits on a branch: the fix commit(s), then a dedicated `Swarm plugin X.Y.Z` commit bumping `plugins/swarm/.claude-plugin/plugin.json`.
+  3. Land the branch on `main` by pull request, then run `claude plugin update swarm@swarm-local`.

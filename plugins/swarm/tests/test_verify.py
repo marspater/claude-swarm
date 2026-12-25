@@ -7282,5 +7282,71 @@ class M4VerifyTests(Folders):
             self.assertIsNone(verify._stat_follow(dep / "missing.txt", dep))
 
 
+class HeldRepositories(Folders):
+    """A project folder that is no repository and holds some: each is read as Git lists it and takes a commit of its own."""
+
+    def _held(self, title):
+        """Such a folder with `app` and `deps`, each ignoring `build/`, a file outside both, and a run with @w and @v."""
+        proj, gits = self._folder(), {}
+        for name in ("app", "deps"):
+            (proj / name).mkdir()
+            gits[name] = engine.repository(proj / name, {".gitignore": "build/\n", "file.txt": "v1"})
+        (proj / "notes.md").write_text("in no repository")
+        board, post, gate = started(proj, title)
+        run(*post, "member", "w", "paths=app,deps,notes.md")
+        run(*post, "member", "v", "role=verifier")
+        return proj, gits, post, gate
+
+    def _attention(self, post):
+        return json.loads(run(*post, "attention", "--json"))
+
+    def test_a_candidate_lands_with_one_commit_in_each_repository_it_changed(self):
+        """Seen 2026-12-24: a project of two repositories under a folder that is none. The engine could commit in
+        neither, the leader's own commit was refused while the run was open, and the pane said Landed over 100
+        uncommitted files. Now `accept` prints one commit a repository, the pass holds across them, and the candidate
+        has landed once the last is made."""
+        proj, gits, post, gate = self._held("Held")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 2 and "--in=app" in accepted and "--in=deps" in accepted, accepted
+        assert "notes.md" in accepted, accepted  # claimed, and in no repository: nothing commits it
+        owed = self._attention(post)
+        assert owed["commit_owed"] == cand and owed["landed"] is None, owed
+        assert [goal["state"] for goal in owed["goals"]["items"]] == ["verified"], owed["goals"]
+        unnamed = attempt(*gate, "commit", cand, "-m", "land")
+        assert unnamed.returncode != 0 and "--in=<folder>" in unnamed.stderr, unnamed
+        first = run(*gate, "commit", cand, "--in=app", "-m", "land app")
+        assert "COMMITTED" in first and "--in=deps" in first and "--in=app" not in first, first
+        assert (gits["app"]("show", "HEAD:file.txt"), gits["app"]("log", "-1", "--format=%s")) == ("v2", "land app")
+        between = self._attention(post)  # the first commit moved a HEAD, and voided nothing
+        assert between["commit_owed"] == cand and between["landed"] is None, between
+        assert [goal["state"] for goal in between["goals"]["items"]] == ["verified"], between["goals"]
+        assert not [item for item in between["items"] if item["kind"] == "stale"], between["items"]
+        assert "Already committed in app" in run(*gate, "commit", cand, "--in=app", "-m", "again")
+        last = run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert "COMMITTED" in last and "Commit with:" not in last, last
+        assert gits["deps"]("log", "-1", "--format=%s") == "land deps"
+        landed = self._attention(post)
+        assert landed["commit_owed"] is None and landed["landed"]["candidate"] == cand, landed
+        assert [goal["state"] for goal in landed["goals"]["items"]] == ["landed"], landed["goals"]
+        assert not [item for item in landed["items"] if item["kind"] == "stale"], landed["items"]
+
+    def test_what_a_held_repository_ignores_is_no_source(self):
+        """Seen 2026-12-24: build output under a folder the nested repository ignores was fingerprinted file by file, so
+        six green checks ended dirty and ran again from cold."""
+        proj, gits, post, gate = self._held("Ignored")
+        (proj / "app" / "file.txt").write_text("v2")
+        cand = passed(post, gate, "mkdir -p app/build && date > app/build/out.o")  # the check writes where Git ignores
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 1 and "--in=app" in accepted and "--in=deps" not in accepted, accepted
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=app", "-m", "land")
+        assert gits["app"]("ls-files") == ".gitignore\nfile.txt"
+        entries = {}
+        verify.source_digest(proj, entries=entries)
+        assert "app/file.txt" in entries and "notes.md" in entries and not [name for name in entries if "build" in name], entries
+
+
 if __name__ == "__main__":
     unittest.main()

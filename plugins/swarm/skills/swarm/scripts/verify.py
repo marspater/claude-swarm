@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -193,15 +193,28 @@ def _hash_dir(update, root_dir):
 ALL_SUBMODULES = "--ignore-submodules=none"
 
 
-def _walked_files(root, nested):
-    """Every file and linked folder under ROOT, a folder Git does not hold, each named from it."""
-    files = []
+def held_repositories(project: "Path | str") -> "list[str]":
+    """The repositories a project folder that is none itself holds directly in it, by folder name: where its work is
+    committed, one commit a repository (`commit --in`). Read by the fingerprint, `accept`, `commit` and the board alike.
+    shortcut: direct children only, one deeper is fingerprinted file by file and takes no commit; walk further when a
+    project nests them."""
+    with os.scandir(project) as entries:
+        names = sorted(entry.name for entry in entries if entry.name != ".swarm" and entry.is_dir(follow_symlinks=False)
+                       and os.path.exists(os.path.join(entry.path, ".git")))
+    return [name for name in names if checked_out(Path(project, name))]
+
+
+def _walked_files(root, nested, held=()):
+    """Every file and linked folder under ROOT, a folder Git does not hold, each named from it. A repository in HELD
+    is one name: Git lists its files, so its ignore rules hold (seen 2026-12-24: a build folder a nested repository
+    ignores was fingerprinted file by file, and green checks ended dirty)."""
+    files = [os.fsencode(name) for name in held]
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)
         rel_dir = here.relative_to(root)
         dirnames[:] = [
             d for d in dirnames
-            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm")
+            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm") and (rel_dir != Path(".") or d not in held)
         ]
         files.extend(os.fsencode((here / d).relative_to(root)) for d in dirnames if (here / d).is_symlink())
         files.extend(os.fsencode((here / fn).relative_to(root)) for fn in filenames)
@@ -461,7 +474,7 @@ def _into(digest, entry):
 
 
 def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=(),
-                  link_from=None, besides=()):
+                  link_from=None, besides=(), heads=None):
     """Fingerprint the sources. The project's own .swarm folder holds run data and is left out; a folder of that
     name anywhere else, a nested repository's included, is the user's and counts as source.
     With POINTERS, as for an isolated candidate, a clean checked-out submodule stands for its commit, as an empty one
@@ -471,16 +484,20 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     ENTRIES, when supplied, collects each source entry's fingerprint for comparing candidates.
     SKIP_UNTRACKED names the --symlink links of a candidate's checkout, made from LINK_FROM: one is left out only while
     it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left.
-    BESIDES names untracked files to fingerprint the sources without, as `git ls-files` names them."""
+    BESIDES names untracked files to fingerprint the sources without, as `git ls-files` names them.
+    A folder that is no repository and holds some (`held_repositories`) fingerprints each as Git lists it, its entries
+    named from the project; HEADS gives the commit one of them is read as of, by folder, as HEAD does for a checkout."""
     resolved_project = project.resolve()
     seen_roots = seen_roots or set()
     if resolved_project in seen_roots:
         raise ValueError(f"cyclic repository at {project}")
     seen_roots = seen_roots | {resolved_project}
     found = repository(project)
+    held = set()
     if found is None:
         root, head = resolved_project, b"non-git"
-        files, tracked, gitlinks, gone = _walked_files(root, nested), {}, {}, []
+        held = {os.fsencode(name) for name in held_repositories(root)} if not nested else set()
+        files, tracked, gitlinks, gone = _walked_files(root, nested, [os.fsdecode(name) for name in held]), {}, {}, []
     else:
         root = found[0]
         rel_prefix = resolved_project.relative_to(root.resolve())
@@ -494,6 +511,15 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         digest.update(b"link-gone\0" + name + b"\0")
     for name in sorted(set(files)):
         path = root / os.fsdecode(name)
+        if name in held:
+            # As `_hash_repository` feeds it, with each of its files an entry of its own: a commit there moves its HEAD,
+            # never the entries, which is what a landed candidate is compared by.
+            inner = None if entries is None else {}
+            digest.update(len(name).to_bytes(8, "big") + name + b"repo\0" + bytes.fromhex(source_digest(
+                path, nested=True, seen_roots=seen_roots, pointers=pointers, entries=inner, head=(heads or {}).get(os.fsdecode(name)))))
+            if entries is not None and inner is not None:
+                entries.update({"%s/%s" % (os.fsdecode(name), key): value for key, value in inner.items()})
+            continue
         mode = _source_mode(path, name, tracked, gitlinks)
         if mode is None:
             continue
@@ -1382,6 +1408,15 @@ def landed_files_stand(candidate):
     `accept` or a `commit` after the landing, which moved HEAD past the commit the candidate was prepared on. The
     fingerprint holds HEAD, so the as-of-commit digest is the one that answers for a landed candidate."""
     landed, project = candidate.get("landed"), Path(candidate["project"])
+    held = candidate.get("landed_in")
+    if candidate["mode"] == "shared" and isinstance(held, dict) and held:
+        # One commit a repository the project holds: each is read as of the commit its own was made on.
+        if (all((git(project / folder, "rev-parse", "HEAD", optional=True) or b"").decode().strip() == made["commit"]
+                for folder, made in held.items())
+                and source_digest(project, heads={folder: (made["base"] + "\n").encode() if made["base"] else b"unborn"
+                                                  for folder, made in held.items()}) == candidate["digest"]):
+            return
+        raise ValueError("source files changed after acceptance")
     before = git(project, "rev-parse", "--verify", "-q", landed + "^", optional=True) if landed else None
     if (candidate["mode"] == "shared" and landed and git(project, "rev-parse", "HEAD").decode().strip() == landed
             and source_digest(project, head=before or b"unborn") == candidate["digest"]):
@@ -1733,7 +1768,7 @@ def stands_again(previous, candidate, recorded, landed=False):
 def awaits_commit(candidate, project):
     """Whether shared CANDIDATE was accepted in a repository and its commit not made: its work is not in the project."""
     return bool(candidate.get("accepted") and candidate.get("mode") == "shared" and not candidate.get("landed")
-                and repository(project) is not None)
+                and (repository(project) is not None or candidate.get("lands_in")))
 
 
 def supersede(run, project, mode, previous, candidate, entries):
@@ -1901,6 +1936,19 @@ def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, 
         os.symlink(str(project / name), str(target))
 
 
+def refuse_unsettled(run):
+    """Raises while a writer's READY leaves a part uncovered that nobody holds, or that is with a member not reported
+    since (`unsettled`): worded as an unready team, which the board reads as nothing to prepare yet. Only for a new
+    candidate: one prepared before the part was named keeps its pass."""
+    state, posts = load(run)
+    held = unsettled(state["members"], posts, readiness(state["members"], posts))
+    if held:
+        raise ValueError("waiting for READY from %s" % "; ".join(
+            "the member that takes what @%s's report #%d left uncovered (%s)" % (name, seq, (
+                "settle it: confirm %s %d assign=<n>:<member>, or accept=<n>:<reason> to go ahead without it" % (name, seq)
+                if undecided else "given to a member that has not reported since it was briefed on it")) for name, seq, undecided in held))
+
+
 def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", onto: "str | None" = None,
             subset: "list[str] | None" = None, baseline: bool = False, allowed: "list[str] | tuple[str, ...]" = (),
             keep_standing: bool = False, classes: "list[str] | None" = None, symlinks: "tuple[str, ...]" = ()) -> None:
@@ -1912,6 +1960,8 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
     identifier = uuid.uuid4().hex[:16]
     with board_lock(run):
         recorded = inputs(run, mode, subset)
+        if subset is None:
+            refuse_unsettled(run)
         if checks is None:
             check_no_checks(run, recorded)
     # After the team's readiness: the board reads a refusal for an unready team as "nothing to prepare yet".
@@ -4533,13 +4583,14 @@ def stray_submodules(root):
     return strays
 
 
-def landing_guards(found):
+def landing_guards(found, skip=None):
     """Raises while the index or the checkout holds something the one commit after a shared `accept` would take unread
     or leave out. What is merely staged apart from the verified files is no matter: `commit` stages them anew. FOUND is
-    what `repository` returns."""
+    what `repository` returns; SKIP is what the fingerprint leaves out of it when that is not `not_source(FOUND)`, as
+    in a repository the project holds, whose own .swarm folder is the user's."""
     # The one commit after a shared acceptance takes the index. Run data or a linked worktree staged already
     # would go into it unread: the fingerprint, and so the status read below, leave both out.
-    skip = not_source(found)
+    skip = not_source(found) if skip is None else skip
     # Without --no-renames a staged rename out of run data names only its new path.
     staged = [os.fsdecode(name) for name in git(found[0], "diff", "--cached", "--name-only", "--no-renames", "-z")
               .split(b"\0") if name and in_worktree(name, skip)]
@@ -4620,10 +4671,41 @@ def landing_guards(found):
                          "it or move it out, then prepare and test a new candidate" % ", ".join(map(shown, nested)))
 
 
-def landing(run, project, identifier):
-    """The command that makes the one commit after a shared acceptance."""
-    return "Commit with: python3 %s %s %s commit %s -m '<message>'" % (
+def landing(run, project, identifier, folders=()):
+    """The command that makes the one commit after a shared acceptance, or one for each of FOLDERS: the repositories a
+    project that is none itself holds, which the candidate changed."""
+    command = "python3 %s %s %s commit %s" % (
         shlex.quote(os.path.abspath(__file__)), shlex.quote(str(run)), shlex.quote(str(project)), identifier)
+    if not folders:
+        return "Commit with: %s -m '<message>'" % command
+    return "\n".join(["The project folder is no Git repository and holds %d the candidate changed: one commit each, with a "
+                      "message of its own. The candidate has landed once every one is made." % len(folders),
+                      *("Commit with: %s --in=%s -m '<message>'" % (command, shlex.quote(folder)) for folder in folders)])
+
+
+def changed_repositories(project):
+    """The repositories PROJECT holds (`held_repositories`) with a change to commit, by folder."""
+    return [folder for folder in held_repositories(project)
+            if git(project / folder, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", ALL_SUBMODULES)]
+
+
+def unheld_claims(run, project):
+    """The paths the roster's writers claim (`paths=`) that lie in no repository PROJECT holds: no commit takes them.
+    Read off the roster, so it names what a member may have written there, not what one did."""
+    held = held_repositories(project)
+    claimed = [path.strip().strip("/") for member in load_state(run)["members"].values() if isinstance(member, dict)
+               for path in str(member.get("paths") or "").split(",")]
+    return sorted({path for path in claimed if path and path.split("/")[0] not in held})
+
+
+def held_landing(run, project, identifier, candidate):
+    """What `accept` prints for a shared candidate in a project that is no repository: the commits still to make, or None."""
+    left = [folder for folder in candidate.get("lands_in") or () if folder not in (candidate.get("landed_in") or {})]
+    if not left:
+        return None
+    outside = unheld_claims(run, project)
+    return landing(run, project, identifier, left) + ("\nNo commit holds what lies outside them: tell the user of %s" % (
+        ", ".join(map(shown, outside[:10])) + (" and more" if len(outside) > 10 else "")) if outside else "")
 
 
 def ref_state(root):
@@ -4675,7 +4757,7 @@ def stale_lock(lock, owner):
     return False
 
 
-def publish_index(root, live, original, private, parent, ref, revision, owner, recovery=None):
+def publish_index(root, live, original, private, parent, ref, revision, owner, recovery=None, within=None):
     # Respect Git's index lock. A concurrently staged change takes precedence over publishing our staging area.
     lock = live.with_name(live.name + ".lock")
     try:
@@ -4702,7 +4784,8 @@ def publish_index(root, live, original, private, parent, ref, revision, owner, r
         if index_snapshot(live) != original or ref_state(root) != (parent, ref):
             raise ValueError("the Git index or HEAD changed during the commit; inspect it and retry")
         if revision:
-            atomic_write(recovery, json.dumps({"revision": revision, "parent": parent, "ref": ref, "index": index_digest(original)}))
+            atomic_write(recovery, json.dumps({"revision": revision, "parent": parent, "ref": ref, "index": index_digest(original),
+                                               **({} if within is None else {"within": within})}))
             args = ("--no-deref",) if ref == "HEAD" else ()
             try:
                 git(root, "update-ref", "-m", "commit: verified Swarm candidate", *args,
@@ -4805,7 +4888,8 @@ def recover_index(run, project, identifier):
         if not recovery.is_file():
             raise ValueError("there is no pending index recovery for this candidate")
         record = json.loads(recovery.read_text(encoding="utf-8"))
-        found = repository(project)
+        within = record.get("within")  # the repository a project that is none itself holds, which the commit was made in
+        found = repository(project if within is None else project / within)
         if found is None:
             raise ValueError("the project is no longer a Git repository")
         root, _ = found
@@ -4829,9 +4913,10 @@ def recover_index(run, project, identifier):
             git(root, "-c", "core.splitIndex=false", "read-tree", revision, index=private)
             publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery)
         # The commit that stopped before this landed the candidate: noted as it would have.
-        note_landing(run, candidate, revision)
+        landed = note_landing(run, candidate, revision, within, record["parent"])
     print(f"RECOVERED INDEX {revision}")
-    close_landed(run)
+    if landed:
+        close_landed(run)
 
 
 def close_landed(run):
@@ -4844,8 +4929,19 @@ def close_landed(run):
               f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", file=sys.stderr)
 
 
-def note_landing(run, candidate, revision):
-    """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
+def note_landing(run, candidate, revision, within=None, base=""):
+    """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock.
+    WITHIN names the repository a project that is none itself holds, which REVISION was made in on BASE: the candidate
+    has landed once each one it changed has its commit. Whether it has."""
+    if within is not None:
+        candidate["landed_in"] = {**(candidate.get("landed_in") or {}), within: {"commit": revision, "base": base}}
+        if any(folder not in candidate["landed_in"] for folder in candidate.get("lands_in") or ()):
+            try:
+                save_candidate(run, candidate)
+            except (OSError, ValueError) as error:
+                # Unrecorded, the commit reads as a change after the acceptance: the next dispatch prepares anew.
+                print(f"note: the commit landed, but could not be noted on the candidate ({error})", file=sys.stderr)
+            return False
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
     # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
     if candidate.get("landed") != revision or not candidate.get("landed_at"):
@@ -4860,17 +4956,41 @@ def note_landing(run, candidate, revision):
     try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
-        state["start"] = revision
-        save(run, state)
+        if within is None:  # a project that is no repository has no commit of its own to start from
+            state["start"] = revision
+            save(run, state)
         land_milestone(run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
         print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
               "its milestone when the candidate holds it", file=sys.stderr)
+    return True
 
 
-def commit(run, project, identifier, message):
-    """Land the immutable verified tree, and publish its index only after the ref update succeeds."""
-    nothing_to_commit = False
+def commit_home(project, candidate, within):
+    """(what `repository` returns, what the fingerprint leaves out of it) for the commit of CANDIDATE: the project's
+    own repository, or the one named WITHIN among those a project that is none itself holds."""
+    found = repository(project)
+    if found is not None:
+        if within is not None:
+            raise ValueError("--in names a repository inside a project folder that is none itself: this project is one, "
+                             "so commit without it")
+        return found, not_source(found)
+    owed = [folder for folder in candidate.get("lands_in") or ()]
+    if not owed:
+        raise ValueError("the project is not a Git repository, so there is nothing to commit")
+    if within not in owed:
+        raise ValueError("the project folder is no Git repository and holds %d the candidate changed: commit each with "
+                         "--in=<folder> and a message of its own. They are: %s" % (len(owed), ", ".join(map(shown, owed))))
+    home = repository(project / within)
+    if home is None or not checked_out(project / within):
+        raise ValueError("%s is no longer a Git repository of its own" % shown(within))
+    return home, not_source(home)[1:]  # its own .swarm folder is the user's, as the fingerprint reads it
+
+
+def commit(run, project, identifier, message, within=None):
+    """Land the immutable verified tree, and publish its index only after the ref update succeeds. WITHIN names the
+    repository to commit in when the project folder is none itself and holds some (`held_repositories`)."""
+    nothing_to_commit = landed = False
     with tempfile.TemporaryDirectory() as scratch:
         with board_lock(run):
             candidate = candidate_for(run, project, identifier)
@@ -4881,9 +5001,10 @@ def commit(run, project, identifier, message):
             recovery = recovery_file(run, identifier)
             if recovery.exists():
                 raise ValueError(f"a commit may already have landed; run `recover-index {identifier}` for this run")
-            found = repository(project)
-            if found is None:
-                raise ValueError("the project is not a Git repository, so there is nothing to commit")
+            found, skip = commit_home(project, candidate, within)
+            if within is not None and within in (candidate.get("landed_in") or {}):
+                print("Already committed in %s: %s" % (shown(within), candidate["landed_in"][within]["commit"]))
+                return
             root = found[0]
             parent, ref = ref_state(root)
             for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
@@ -4891,8 +5012,7 @@ def commit(run, project, identifier, message):
                 if Path(os.fsdecode(path.rstrip(b"\n"))).exists():
                     raise ValueError("finish the Git operation already in progress before committing")
             check_current(run, candidate, allow_closed=True)
-            landing_guards(found)
-            skip = not_source(found)
+            landing_guards(found, skip)
             live = Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip(b"\n")))
             original = index_snapshot(live)
             private = os.path.join(scratch, "index")
@@ -4971,8 +5091,8 @@ def commit(run, project, identifier, message):
                                                                              else "-x"), "--", ":(top,literal)" + path])
                                      for path in flipped), ". The run could not record at its start which bits already "
                                  "differed, so every one that differs is held to the checks" if unknown else ""))
-            left = [shown(os.fsdecode(path)) for code, path in pending_changes(project, codes=True, git_index=private)
-                    if code[1:] != b" "]
+            left = [shown(os.fsdecode(path)) for code, path in pending_changes(
+                project if within is None else project / within, codes=True, git_index=private) if code[1:] != b" "]
             if left:
                 raise ValueError("staging left %s apart from the index, so the commit would not hold the verified files; "
                                  "prepare and test a new candidate" % ", ".join(left[:5]))
@@ -4981,10 +5101,13 @@ def commit(run, project, identifier, message):
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
                 print("Nothing to commit: HEAD already holds the verified files")
-                note_landing(run, candidate, parent)
+                landed = note_landing(run, candidate, parent, within, parent)
                 nothing_to_commit = True
         if nothing_to_commit:
-            close_landed(run)
+            if landed:
+                close_landed(run)
+            else:
+                print(held_landing(run, project, identifier, candidate))
             return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
@@ -4999,20 +5122,23 @@ def commit(run, project, identifier, message):
                 raise ValueError("the accepted candidate changed during the commit")
             check_current(run, candidate, allow_closed=True)
             try:
-                publish_index(root, live, original, private, parent, ref, revision, lock_owner(run), recovery)
+                publish_index(root, live, original, private, parent, ref, revision, lock_owner(run), recovery, within)
             except ValueError as error:
                 if not recovery.is_file():
                     raise
                 command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
                                       "recover-index", identifier])
                 raise ValueError(f"{error}\nRecover the index with: {command}") from error
-            note_landing(run, candidate, revision)
-        print(f"COMMITTED {identifier} {revision}", flush=True)
+            landed = note_landing(run, candidate, revision, within, parent)
+        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
             print(f"Post-commit hook failed: {error}", file=sys.stderr)
-        close_landed(run)
+        if landed:
+            close_landed(run)
+        else:
+            print(held_landing(run, project, identifier, candidate))
 
 
 def mark_accepted(state: dict, posts: list, candidate: dict) -> None:
@@ -5051,6 +5177,8 @@ def _accept_locked(run, project, identifier):
         print(f"Already accepted {identifier}")
         if found is not None:
             print(landing(run, project, identifier))
+        elif candidate["mode"] != "isolated" and (owed := held_landing(run, project, identifier, candidate)):
+            print(owed)
         return candidate, None, "", True
     passing_verifier(run, candidate)
     check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too
@@ -5105,6 +5233,15 @@ def _accept_locked(run, project, identifier):
         # Built before the candidate is saved as accepted: a retry after that takes the "already accepted" path.
         landing_guards(found)
         guidance = landing(run, project, identifier)
+    elif (changed := changed_repositories(project)):
+        # No repository itself, and it holds some with the candidate's work in them: one commit each (`commit --in`).
+        for folder in changed:
+            home = repository(project / folder)
+            if home is None:
+                raise ValueError("%s is no longer a Git repository of its own" % shown(folder))
+            landing_guards(home, not_source(home)[1:])
+        candidate["lands_in"] = changed
+        guidance = held_landing(run, project, identifier, candidate)
     state, posts = load(run)
     if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
@@ -5210,6 +5347,8 @@ def main():
     landed = actions.add_parser("commit", allow_abbrev=False)
     landed.add_argument("candidate")
     landed.add_argument("-m", "--message", required=True)
+    landed.add_argument("--in", dest="within", metavar="FOLDER",
+                        help="the repository to commit in, for a project folder that is none itself and holds some")
     actions.add_parser("recover-index", allow_abbrev=False).add_argument("candidate")
     args = parser.parse_args()
     project = args.project.resolve(strict=True)
@@ -5351,7 +5490,7 @@ def main():
         elif args.action == "commit":
             if not args.message.strip():
                 raise ValueError("the commit needs a message")
-            commit(run, project, args.candidate, args.message)
+            commit(run, project, args.candidate, args.message, args.within)
         elif args.action == "recover-index":
             recover_index(run, project, args.candidate)
         else:

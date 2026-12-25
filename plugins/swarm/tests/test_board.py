@@ -4948,6 +4948,16 @@ class BoardRegressions(unittest.TestCase):
             assert "budget_envelope" in err, (figures, err)
         assert sorted(os.listdir(self.swarm)) == before  # refused before any folder was made
 
+    def test_a_limit_written_after_the_title_is_refused_and_never_kept_in_it(self):
+        # Only at the end: the same word inside a title is prose.
+        assert saved(run(os.path.join(self.swarm, "env"), "init", "Why budget=0 pauses a run").strip())["title"] == "Why budget=0 pauses a run"
+        before = sorted(os.listdir(self.swarm))
+        for words, command in ((["budget=10000000"], "limit --raise budget=10000000"),
+                               (["advisor=off", "close=coordinator"], "limit advisor=off")):
+            code, _, err = engine.board(os.path.join(self.swarm, "env"), "init", "Regression", *words)
+            assert code == 1 and command in err, (words, err)
+        assert sorted(os.listdir(self.swarm)) == before
+
     def test_a_spent_budget_rises_once_to_the_envelope_and_the_run_pauses_there(self):
         d = self.enveloped()
         under = self.charge(d, 1, 2_999_999)
@@ -10667,8 +10677,8 @@ class M3BoardTests(unittest.TestCase):
         # An accepted shared candidate is not a rest until its commit is made: the step names it, and only then nothing.
         owed = {"items": [], "ready_to_accept": None, "quiet": None, "commit_owed": "c0ffee"}
         assert next_action(owed) == {"kind": "commit", "member": "coordinator", "seq": 0,
-                                     "text": "commit the accepted candidate c0ffee by the command its acceptance printed: "
-                                             "the checkout holds it uncommitted until then"}
+                                     "text": "commit the accepted candidate c0ffee by each command its acceptance printed "
+                                             "(accept again prints what is left): the checkout holds it uncommitted until then"}
         assert next_action(dict(owed, commit_owed=None))["kind"] == "none"
         paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
         assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
@@ -12288,6 +12298,60 @@ class TaskGoals(unittest.TestCase):
         assert (items["report"]["state"], items["report"]["why"]) == ("done", ""), items
         assert items["code"]["state"] == "open", items
         assert items["code"]["why"] == "not covered: the " + "x" * 56 + "… and 1 more", items
+
+    def test_a_writers_part_is_given_to_a_member_before_any_candidate_is_prepared(self):
+        """Seen 2026-12-24: @hist left one line in @player's file uncovered, @player wrote it and said so in prose, and
+        the candidate passed with two goals open for good: nothing asked for a decision, and no command took one."""
+        d = self._run()
+        run(d, "goals", "code=The code works")
+        enroll(d, "wa paths=a.py goals=code", "wb paths=b.py goals=code", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call in b.py", "the old data"]), stdin="mine is in")
+        seq = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]["seq"]  # the open goal names the report
+        run(d, "ready", "wb", "--uncovered=[]", stdin="done")
+
+        def asked():
+            return [item["text"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "uncovered"]
+
+        def refused():
+            code, _, err = engine.verify(d, self.project, "prepare", "shared", "--check", "true")
+            assert code, err
+            return err
+        assert len(asked()) == 1 and "confirm wa %d assign=" % seq in asked()[0] and "1. the call in b.py; 2. the old data" in asked()[0], asked()
+        assert "waiting for READY from" in refused() and "confirm wa %d assign=" % seq in refused(), refused()
+        run(d, "confirm", "wa", str(seq), "assign=1:wb", "accept=2:no such data exists")
+        assert not asked(), asked()  # decided: the part is @wb's now, which has not reported since
+        assert "has not reported since it was briefed" in refused(), refused()
+        run(d, "post", "coordinator", "--brief=wb", "--re=%d" % seq, stdin="@wb BRIEF the call in b.py is yours")
+        write(os.path.join(self.project, "b.py"), "one\n")
+        run(d, "ready", "wb", "--uncovered=[]", stdin="the call is in")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        goal = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
+        # What a writer left and the coordinator went ahead without is still undone: the goal says so.
+        assert (goal["state"], goal["why"]) == ("open", "not covered: the old data"), goal
+        code, _, err = engine.board(d, "confirm", "wb", "99", "assign=1:wa")
+        assert code and "it left nothing" in err, err
+
+    def test_a_goal_nobody_owns_is_asked_for_once_the_work_is_accepted(self):
+        """Seen 2026-12-24: a verifier may hold no goal, so "tests pass" had no owner, no command recorded it, and the
+        run paused at 2 of 6 with every check green. Nothing had asked."""
+        d = self._run()
+        run(d, "goals", "code=The code works", "check=Tests pass", "later=Measured", "later.a=On the Mac")
+        enroll(d, "wa paths=a.py goals=code", "v role=verifier")
+
+        def asked():
+            return [item["text"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "goal"]
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        cand = self._pass(d)
+        assert not asked(), "nothing shows it before the work is accepted"
+        verified(d, self.project, "accept", cand)
+        assert len(asked()) == 2 and "goals done=check:" in asked()[0] and "goals open=later.a:" in asked()[1], asked()
+        run(d, "goals", "done=check:candidate %s passed its checks" % cand, "open=later.a:needs the user's Mac")
+        assert not asked(), asked()
+        assert self._goals(d)["check"][0] == "done" and self._goals(d)["later"][0] == "open", self._goals(d)
 
     def test_a_run_with_nothing_to_land_is_finished_once_its_goals_are_settled(self):
         """An audit lands nothing, so its coordinator paused it to wait for the user, and it read as paused for good."""
