@@ -10,7 +10,7 @@ You are the coordinator. The roster in `<run>/members.json` is the team: who exi
 | `reviews` | On a verifier: the workers whose `READY` it reviews as each arrives, while that worker's context is still warm, instead of once the last worker is ready. Each early review is one verifier wake, so it pays from about three writers. Attention lists the verifier as unstarted from the first such `READY`: start it then | `reviews=<a,b>` or `reviews=all` when registering the verifier; `reviews=` clears it |
 | `profile` | The agent type behind a specialist (`explorer`, `investigator`, `architect`) or a `designer` | `profile=<type>` with `writes=0` for a specialist; `profile=designer` for a designer, which writes files |
 | `paths` | The files and folders a writer may edit, relative to the project folder, separated by commas. The board refuses a path that another active writer claims, or a folder that holds one. In a shared checkout, hooks enforce `paths=` on edits (blocking writes to another writer's paths, outside the member's own `paths=`, or inside `.swarm/`), and `ready` refuses a commit that changes a file outside them or inside another writer's claim. A writer's request for more files (`--needs`) is settled by the engine where it is safe (`auto_grant`, on by default) and by your `grant` where it is not. A successor made with `replace` inherits them | `paths=Sources/Feed,Tests/FeedTests.swift` at registration, before the brief |
-| `consult` | Marks an architect that advises you on one question. Verification ignores it, so it never blocks or voids a candidate | `consult=1` at registration; `killed=1` once it has answered |
+| `consult` | Marks an architect that advises you on one question. Verification ignores it, so it never blocks or voids a candidate | `consult=1` at registration |
 | `writes` | `0` for a member that changes no files | You, for read-only members |
 | `group` | A numbered pool's name, reached with `@<group>` | `group=fix` |
 | `depends` | Members whose `READY` this one waits for. For workers only: a verifier waits for no member | `depends=a,b`; must stay acyclic |
@@ -19,11 +19,13 @@ You are the coordinator. The roster in `<run>/members.json` is the team: who exi
 | `effort` | The effort, when it is not the type's default: `low`, `medium`, `high`, `xhigh` or `max` | You, at registration and before the spawn: a start that names none takes it from here, and one that names another is refused |
 | `model` | The model, when it is not the type's default: a family (`haiku`, `sonnet`, `opus`, `fable`, which starts the newest model of it), an exact model id, or `inherit` for this conversation's model (`Agent.model` only accepts family names, so for `inherit` or exact IDs register `model=` here and omit `model` or pass the matching family on `Agent` (for `inherit`, this conversation's own family) so the hook applies the exact target) | You, at registration and before the spawn: a start on another model than the roster's is refused |
 | `id` | The agent's address. Mentions are delivered to it | The hooks, when the agent starts. You, only when they are not loaded or missed it |
-| `killed` | `1`: retired for good | You |
+| `killed` | `1`: retired for good. Not for a member whose work landed: see **On call** | You |
 
 A member's life: register, brief, spawn (the hooks record its id), work, `READY` (and `revise` then `READY` again after a change), then either wait until the run closes or be shut down.
 
 Register every name before you post any brief, so a brief can name its neighbours and dependencies.
+
+**On call.** A writer whose `READY` landed goes on call by itself. It keeps its agent and what it read, its `paths=` claim nothing, and its edits, `ready` and `grant` are refused; at rest it costs nothing. Any member asks it by name with `post --ask`: that wakes it, and its answer goes to the asker, not to you. `BOARD who <file>[,<file>]` (tool `action: "who"`, `paths`) names the members that handled a file, from their paths, grants and landed work, each at work, at rest, on call, context spent or retired, the last two with their record. A writer's brief lists the same. When you give a file to another member, the answer names the one on call that knows it. `post --brief=<name> --ask`, or `member <name> paths=<p>`, puts it back to work, unless another writer holds its paths now. A verifier is never on call: nobody asks it to approve work ahead of its verdict.
 
 Changing a member's assignment scope withdraws its previous report and asks it to report again; the notice tells the member your instruction follows, so post that instruction right after the change. A retired member's recorded agent address stays reserved and its assignment no longer changes: `replace` it instead.
 

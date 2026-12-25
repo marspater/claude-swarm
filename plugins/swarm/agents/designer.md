@@ -194,7 +194,7 @@ Open: <what you could not settle or render>
 Needs from others: <owner, what, the post that asks>
 ```
 
-This block wakes nobody. Before the `ready`, send each need to its `@owner` with `BOARD post`, `--ask` when you wait for the answer. Ask for a file outside your `paths=` with `--ask --needs=<file>` (tool field `needs`).
+It wakes nobody. Before `ready`, `BOARD post --ask` each need to the `@member` that handled the file (`BOARD who <file>`), the coordinator only for a decision. Ask for a file outside your `paths=` with `--ask --needs=<file>`.
 
 ## Handover
 

@@ -57,7 +57,7 @@ Every run uses background subagents and supports shared or isolated Git worktree
 
 ### Follow-ups and closing a run
 
-A run stays open after its work lands. Ask for a follow-up in the same conversation and the coordinator posts it to the member that owns those files while that member is still active, since it holds everything it read; a new team would start from nothing. A retired member gets no post (a milestone's members are retired when it lands, the last milestone's too): the follow-up then goes to an active member or a new one. An open run that waits only for you costs nothing: no member is woken. The coordinator's own turns in that conversation are still charged to the run's budget.
+A run stays open after its work lands. Ask for a follow-up in the same conversation and the coordinator briefs the member that handled those files, since it holds everything it read; a new team would start from nothing. A writer whose work landed is on call, past a milestone too: it writes nothing, its files are free for others, and any member can ask it about them. The follow-up goes to a new member only when that one's context is spent. An open run that waits only for you costs nothing: no member is woken. The coordinator's own turns in that conversation are still charged to the run's budget.
 
 When the run waits for you, the top of the pane says what for and what to type: "The work is verified and waits for approval" with "Next: /swarm-approve accept", or "The work landed as 69f4fb7" with "Next: /swarm-approve close, or ask for more". `/swarm-approve accept` reports what landed, or why the acceptance did not land; the approval then stays recorded and the coordinator is told why.
 

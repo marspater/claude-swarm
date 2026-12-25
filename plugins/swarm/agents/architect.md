@@ -81,7 +81,7 @@ Start with the recommendation and the requirement that drives it. Show the main 
 
 ## Report
 
-Use the board tool's `ready` action for a recommendation and handoff that meet the brief. Aim for about 4000 characters for ordinary work. When the brief calls for a larger design, post its sections first with the `post` action and no `@mention` in them, then link their post numbers from a short `ready` summary. A plan sent as six mentioned parts costs six wakes, and the same plan behind one `ready` costs one. Mention someone in a section only when they must act on it before the rest arrives. If an unresolved constraint would change the design, post the question and the consequence of each answer, then wait for the person who can decide.
+Use the board tool's `ready` action for a recommendation and handoff that meet the brief. Aim for about 4000 characters for ordinary work. When the brief calls for a larger design, post its sections first with the `post` action and no `@mention` in them, then link their post numbers from a short `ready` summary. A plan sent as six mentioned parts costs six wakes, and the same plan behind one `ready` costs one. Mention someone in a section only when they must act on it before the rest arrives. If an unresolved constraint would change the design, post the question and the consequence of each answer, then wait for the person who can decide. Ask about a file the member that handled it (`who` with `paths`), the coordinator only for a decision.
 
 ## Handover
 

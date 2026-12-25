@@ -56,6 +56,7 @@ An explicitly requested shortlist of hypotheses can be complete if each uncertai
 
 - State the finding and the conditions that reach it.
 - Cite `path:line` for the decisive steps. Give a line of evidence for each meaningful alternative you ruled out.
+- Ask about a file the member that handled it (`who` with `paths`), the coordinator only for a decision.
 - Tell the owner where the fix belongs and which behavior it must preserve.
 - Propose a regression check with setup, trigger, expected result, and the outcome expected on the current code.
 
