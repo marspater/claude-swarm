@@ -1257,7 +1257,8 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
     policy: Record<string, string>
     milestones: { name: string; scope: string; stage: string; budget?: number }[]
     milestone_boundary: { accepted: string; next: string; record: string; landed: string } | null
-    members: Record<string, { role: string; id?: string; milestone?: string; milestone_held?: string; last_read_seq: number }>
+    limits?: Record<string, string>
+    members: Record<string, { role: string; id?: string; milestone?: string; milestone_held?: string; on_call?: string; last_read_seq: number }>
   } = {
     policy: { milestone_compact: 'on', handover: 'on' },
     milestones: [
@@ -1283,6 +1284,7 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
   })
   on('tool.call', () => ({ result: {} }))
   on('agent.list', () => ({ value: [{ id: 'agent-wb', type: 'swarm:worker', status: 'idle' }] as never }))
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
   mock.clock(on)
   await drives($)
 
@@ -1321,6 +1323,14 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
     resume: { agentId: 'agent-wb' },
   } as never)
   expect(resumeDenied.deny).toContain('belongs to milestone b')
+
+  // 5. one on call is resumed whatever its milestone, and takes no place in the team
+  state.limits = { max_workers: '1' }
+  state.members.wb = { ...state.members.wb!, on_call: '1' }
+  state.members.core = { role: 'worker', last_read_seq: 0 }
+  const spawned = { tool_use_id: 'sp-call', subagentType: 'swarm:worker', prompt: 'Use the board.', provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false }
+  expect((await $.agent.spawn({ ...spawned, description: '@wb: answer', resume: { agentId: 'agent-wb' } } as never)).deny).toBeUndefined()
+  expect((await $.agent.spawn({ ...spawned, tool_use_id: 'sp-core', description: '@core: the next piece' } as never)).deny).toBeUndefined()
 })
 
 test('M2: a pass under a milestone that narrows a preapproved run wakes the coordinator, and an approval post wakes it naming its candidate', async ($, on) => {

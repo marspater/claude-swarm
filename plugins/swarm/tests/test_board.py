@@ -15033,6 +15033,38 @@ class OnCallTests(unittest.TestCase):
         d = self._landed("solo id=s-1")
         assert run(d, "who", "solo.py").strip() == "solo.py: @solo (on call)"
 
+    def test_a_project_without_git_puts_its_writer_on_call_too(self):
+        d = self._landed("solo id=s-1")
+        state, posts = saved(d), board_posts(d)
+        del state["members"]["solo"]["on_call"]
+        with tempfile.TemporaryDirectory() as bare:
+            verify.mark_accepted(state, posts, {"inputs": {"solo": [state["members"]["solo"]["last_landed_seq"], ""]}, "mode": "shared"}, verify.Path(bare))
+        assert state["members"]["solo"]["on_call"] == "1"
+
+    def test_a_verdict_that_rejects_a_member_on_call_puts_it_back_to_work(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        run(d, "member", "core", "id=c-1", "paths=wc.py")
+        write(os.path.join(self.project, "wc.py"), "two\n")
+        run(d, "ready", "core", "--uncovered=[]", stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        verdict(d, "v", "fail", note="broken together", candidate=cand, rejects=["wa", "wc"])
+        members = saved(d)["members"]
+        assert "on_call" not in members["wa"]
+        run(d, "ready", "wa", "--uncovered=[]", stdin="fixed")
+        # @core holds the other one's file: it stays on call, and the coordinator is told why
+        assert members["wc"]["on_call"] == "1"
+        said = next(post for post in reversed(board_posts(d)) if post["agent"] == "v")
+        assert "@core holds wc.py now" in said["text"], said
+        assert "coordinator" in said["to"], said
+
+    def test_the_coordinator_is_told_a_member_is_on_call_however_it_posts_and_when_it_retires_it(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "limit", "auto_handover=on")
+        for asks in ("--no-ask", "--ask"):
+            assert "note: @wa is on call" in run(d, "post", "coordinator", asks, "@wa and the empty case")
+        assert "note: @wb was on call" in run(d, "member", "wb", "killed=1", "why=done")
+
     def test_an_answer_reaches_the_member_that_asked_and_wakes_no_coordinator(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
         run(d, "member", "core", "id=c-1", "paths=wa.py")

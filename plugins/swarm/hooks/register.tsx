@@ -2670,6 +2670,8 @@ function worktreeScope(who: Writer, found: Located): Scope {
 
 // The profiles whose members claim no path, as the board's claimed_twice has it.
 const CLAIMLESS_PROFILES: ReadonlySet<string> = new Set(['explorer', 'investigator', 'architect'])
+/** The states of `handlers` in which a member still answers a question. */
+const CAN_ANSWER: ReadonlySet<string> = new Set(['active', 'on call'])
 /** Whether OTHER is registered to write, retired, on call or not (board.py `is_writer`). */
 function isWriter(other: Roster[string]): boolean {
   return other.role === 'worker' && other.writes !== '0' && other.consult !== '1' && !CLAIMLESS_PROFILES.has(other.profile ?? '')
@@ -2770,7 +2772,7 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
   if (foreign) return foreign
   // No file the member means: asking for it would only widen its claim over a file that was meant for another folder.
   const strayHint = ' The command also runs where the `cd` before it failed, and then writes here: name the file by its full path, or join it to the `cd` with `&&`.'
-  const knowing = isOutside ? [] : handlers(who.members, rel).filter(([other, state]) => other !== name && state !== 'retired' && state !== 'context spent')
+  const knowing = isOutside ? [] : handlers(who.members, rel).filter(([other, state]) => other !== name && CAN_ANSWER.has(state))
   const handledHint = knowing.length ? ` ${knowing.map(([other]) => `@${other}`).join(' and ')} handled it: ask there what you need to know of it.` : ''
   const askHint = target.isStray ? strayHint : viaBash ? ` Ask for the file with \`BOARD post ${name} --ask --needs=${rel}\`.` : ''
   const taken = isOutside ? undefined : claimedBy(who, rel, Boolean(target.isTree))

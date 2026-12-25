@@ -333,7 +333,7 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' | 'note' |
+      action: 'read' | 'show' | 'who' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' | 'note' |
         'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks' | 'goals'
       member?: string
       seq?: number
@@ -370,7 +370,7 @@ declare module 'claude-code' {
       /** member, limit, replace: `key=value` settings; goals: `id=label`, `done=id:evidence`, `open=id:reason`. */
       options?: string[]
       out?: string
-      /** grant: comma-separated paths. */
+      /** grant, who: comma-separated paths. */
       paths?: string
       /** post with ask=true: files needed beyond paths=. */
       needs?: string[]

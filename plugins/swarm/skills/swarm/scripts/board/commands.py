@@ -82,6 +82,7 @@ and "base" and "except": the files the reporter's own work changes are those `gi
 REVISION also holds otherwise than each of EXCEPT. BASE is never before the run's "start", the project's HEAD at `init`.
 """
 import contextlib
+import copy
 import hashlib
 import fcntl  # ponytail: POSIX only; swap in msvcrt.locking if Windows support is needed
 import json
@@ -2316,6 +2317,8 @@ def main(argv):
             if errors:
                 sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
             member_log["widened"] = widens(previous, member, changes)  # once nothing above can refuse it
+            if member.get("killed") and previous.get("on_call") == "1" and not previous.get("killed"):
+                print("note: @%s was on call at no cost, and nobody can ask it now: `who` on its files gives its record" % name)
             if "paths" in changes and writes(member):
                 if notice := on_call_notice(state, name, [path for path in claims(member) if path not in claims(previous)]):
                     print(notice)
@@ -3396,6 +3399,18 @@ def main(argv):
                            and policy_of(state)["fresh_verifier"] == "on")
             if rotates:
                 members[sender]["rotating"] = len(posts) + 1
+            # Work sent back is work again: a rejected member left on call could neither fix it nor report.
+            for name in dict.fromkeys(successor(one, members) for one in verdict.get("rejects") or ()):
+                if name not in members or members[name].get("on_call") != "1":
+                    continue
+                recalled.append(name)
+                refusal = back_to_work(copy.deepcopy(state), name)
+                if not refusal:
+                    back_to_work(state, name)
+                    continue
+                text += "\n\n%s. Until then it can neither fix this nor report." % refusal
+                if COORDINATOR not in recipients:
+                    recipients.append(COORDINATOR)
             # An asking post changes who is held: a verifier with a question open to it is woken for it.
             post = post_message(sender, text, recipients,
                                 save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask"))
@@ -3455,13 +3470,15 @@ def main(argv):
                       "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))
             if stuck:
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
+            if cmd == "post" and sender == COORDINATOR:
+                for name in post["to"]:
+                    if members.get(name, {}).get("on_call") == "1":
+                        print("note: @%s is on call: it answers this and writes nothing. More work for it goes in post --brief=%s --ask" % (name, name))
             if cmd == "post" and sender == COORDINATOR and post.get("ask") and policy_of(state)["auto_handover"] != "on":
                 # With the policy on, the board hands the piece on at the wake. Off, the coordinator is told here, at the
                 # one moment it decides who gets the task, and with the figures: a line in a guide was passed over in
                 # every recorded run.
                 for name in post["to"]:
-                    if members.get(name, {}).get("on_call") == "1":
-                        print("note: @%s is on call: it answers this and writes nothing. More work for it goes in post --brief=%s --ask" % (name, name))
                     cause = "" if name == COORDINATOR else handover_cause(state, posts, name, time.time())
                     if cause not in ("heavy", "cold"):
                         continue

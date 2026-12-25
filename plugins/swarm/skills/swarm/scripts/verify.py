@@ -5545,9 +5545,13 @@ def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> N
         if (not writes(member) or not member.get("id") or name not in ready or not landed_ready(state, posts, name)
                 or any(post["seq"] > member["last_landed_seq"] and name in briefed(post) for post in posts)):
             continue
-        # A writer that claims no path handled what landed under nobody else's claim.
-        own = [] if claims(member) else [path for path in changed_names(project, candidate)
-                                         if not any(path_covers(claim, path) for claim in claimed)]
+        # A writer that claims no path handled what landed under nobody else's claim. A project Git cannot read lists
+        # nothing: who handled a file is worth no refused acceptance.
+        try:
+            own = [] if claims(member) else [path for path in changed_names(project, candidate)
+                                             if not any(path_covers(claim, path) for claim in claimed)]
+        except ValueError:
+            own = []
         put_on_call(member, own)
 
 
