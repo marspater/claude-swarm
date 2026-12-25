@@ -138,7 +138,7 @@ from .roster import (
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault,
-    has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of,
+    has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
     reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
@@ -1004,6 +1004,12 @@ def main(argv):
         ONE_VERDICT = ("You give one verdict and end your turn: after a fail or a blocked verdict the board retires you "
                        "too and registers a fresh verifier.")
 
+        def tell_match(new, above):
+            """Log and print that verifier NEW was registered on the family of the writer ABOVE (`match_writer`), if it was."""
+            if above:
+                event(d, "verifier-tier", member=new, writer=above[0], model=above[1])
+                print("@%s is registered on %s, as @%s is (verifier_tier=match)" % (new, above[1].capitalize(), above[0]))
+
         def successor_verifier(old):
             """Retire verifier OLD once the verdict its `rotating` names is on the board and register its successor with the findings still
             open to rule on: a fresh verifier per candidate, in the engine (Mode B), so the spawn stays the
@@ -1036,6 +1042,7 @@ def main(argv):
                 # Released onto it while it stands (`hold_checks`): one that holds only some of the workers was reviewed
                 # before the rest were ready, and is to be again.
                 entry["start_on"] = after
+            above = match_writer(state, entry)
             members[new] = entry
             members[old]["killed"] = "1"
             members[old]["replaced_by"] = new
@@ -1088,6 +1095,7 @@ def main(argv):
                 % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + sent + held),
                 [new], save_roster=True, brief=new))
             save(d, state)
+            tell_match(new, above)
             if again:
                 start_waiter()
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,
@@ -1916,6 +1924,7 @@ def main(argv):
                 entry.pop("group", None)
             if "depends" in given:
                 entry["depends"] = ",".join(dependencies(entry))
+            above = None if "model" in given else match_writer(state, entry)
             members[new] = entry
             # Resolved through the chain: a question put to an earlier, already retired member is the successor's too.
             open_questions = [seq for seq, _, recip in unanswered(members, posts) if successor(recip, members) == new]
@@ -2043,6 +2052,7 @@ def main(argv):
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, told=not trigger, brief=new)
+            tell_match(new, above)
             if not trigger:
                 print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
                       "shows none)" % (new, kind_of(entry), new))

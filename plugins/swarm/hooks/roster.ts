@@ -103,6 +103,7 @@ export const DEFAULT_POLICY: Policy = {
   fresh_verifier: 'off',
   require_guarded: 'off',
   auto_spawn: 'off',
+  verifier_tier: 'warn',
   coordinator: 'session',
 }
 
@@ -149,6 +150,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
     auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
+    verifier_tier: raw?.verifier_tier === 'match' ? 'match' : 'warn',
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')

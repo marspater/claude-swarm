@@ -157,6 +157,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
 | `auto_spawn` | off | the hooks start a plain worker that can act, instead of waking the coordinator to |
+| `verifier_tier` | warn | a verifier on a lower model family than a writer it reviews is named in attention; `match` also registers its next slot on that family |
 | `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |
 
 `accept`, `close` and `coordinator` cannot change after `init`. A limit (`budget=`, `max_workers=`) is no policy: `init` refuses one, and `limit` sets it. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).

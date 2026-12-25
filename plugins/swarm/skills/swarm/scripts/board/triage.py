@@ -20,8 +20,8 @@ from .posts import (
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, dependencies, effort_of, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, model_of, open_leftovers, policy_of,
-    successor, team_of,
+    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, model_of,
+    open_leftovers, policy_of, successor, team_of, writer_above,
 )
 from .wakes import (
     WAKE_ATTEMPTS, ignored, ready_successor, record_suppressed, rejects_ready, suppression_of, unreachable,
@@ -117,6 +117,19 @@ def attention(state, posts, d=None):
                                       name, f"{int(member['held']):,}", report, rec_note,
                                       "For any candidate still without a pass" if member.get("role") == "verifier"
                                       else "For more work on its piece", name, name)})
+    for name, member in team.items():
+        above = writer_above(state, member) if member.get("role") == "verifier" and not state.get("closed") else None
+        if above:
+            step = above[1].capitalize()
+            if not family_allowed(state, above[1], "verifier"):
+                follows = "The run's limits keep a verifier off %s" % step
+            elif policy["verifier_tier"] == "match":
+                follows = "Its next slot is registered on %s (verifier_tier=match)" % step
+            else:
+                follows = "Its next slot stays where it is unless you name model=%s or set verifier_tier=match" % above[1]
+            items.append({"kind": "tier", "member": name, "seq": 0,
+                          "text": "@%s is on %s and reviews the work of @%s, which is on %s. %s" % (
+                              name, family(model_of(member)).capitalize(), above[0], step, follows)})
     for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,

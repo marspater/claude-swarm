@@ -71,6 +71,8 @@ export type Policy = {
   require_guarded?: 'on' | 'off'
   /** The hooks start a plain worker that can act (board.py `hooks_start`) instead of waking the coordinator to. */
   auto_spawn?: 'on' | 'off'
+  /** A verifier on a lower model family than a writer it reviews: said in attention, or its next slot is moved up too. */
+  verifier_tier?: 'warn' | 'match'
   /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
   coordinator?: 'session' | 'agent'
 }

@@ -6,7 +6,7 @@ The verifier's verdict names the defects; the owner fixes them and reports `READ
 
 After two failed verification cycles on the same defect, read the `rework` item in `BOARD attention`.
 
-- **"Replace it once."** Do it yourself, without asking the user, and tell them in one line: stop the worker's agent, run the `replace` it names with the stronger model, run `BOARD resume` if the run is paused (a paused run starts no member), then spawn the successor. The board offers this once per piece, to a worker below Opus where the run's limits allow the stronger model for workers; a replacement on the same model uses nothing up. The failures count for the piece, so the successor's next `NOT PASSED` pauses the run, and a `budget=` you set stays on the piece.
+- **"Replace it once."** Do it yourself, without asking the user, and tell them in one line: stop the worker's agent, run the `replace` it names with the stronger model, run `BOARD resume` if the run is paused (a paused run starts no member), then spawn the successor. The board offers this once per piece, to a worker below Opus where the run's limits allow the stronger model for workers; a replacement on the same model uses nothing up. The failures count for the piece, so the successor's next `NOT PASSED` pauses the run, and a `budget=` you set stays on the piece. A verifier left on the weaker family is named in a `tier` item (`verifier_tier`, `orchestrating.md`).
 - **"Stop the rework."** Run `BOARD pause <reason>` and ask the user.
 
 The board pauses the run itself when one worker gets a third `NOT PASSED` in a row with a defect from the first still open; a verdict whose `rulings` close every earlier defect (`"rulings": {"F1": "resolved"}`) and that raises a new one starts the count again.

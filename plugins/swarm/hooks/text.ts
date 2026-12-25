@@ -510,6 +510,7 @@ const ATTENTION_VIEWS = {
   dispute: { label: 'DISPUTE', say: who => `${who} disputes a finding the verifier keeps open. The coordinator settles it.` },
   spend: { label: 'HIGH SPEND', say: who => `${who} has used a large share of the run's tokens.` },
   heavy: { label: 'CONTEXT CEILING', say: who => `${who} reached its context ceiling and is woken no more. More work on its piece goes to a successor.` },
+  tier: { label: 'WEAKER REVIEWER', say: who => `${who} reviews work written on a stronger model than its own.` },
   member_paused: { label: 'MEMBER PAUSED', say: who => `${who} spent its own token budget and is paused. Press +250k & resume, or type a new budget for it in the chat.` },
   loop: { label: 'NO PROGRESS', say: who => `${who} has worked a long time without posting or reading the board.` },
   question: { label: 'UNANSWERED', say: who => `${who} has not answered a question put to it.` },

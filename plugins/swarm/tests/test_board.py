@@ -6718,6 +6718,63 @@ class PieceHandover(unittest.TestCase):
         reports.append(json.loads(run(d, "attention", "--json")))
         assert reports[0] == reports[1]
 
+    def test_a_verifier_on_a_lower_family_than_a_writer_it_reviews_is_named(self):
+        opus = {"model": "opus"}
+        cases = (("a stronger writer", (), opus, {}, "stays where it is unless you name model=opus"),
+                 ("one whose limits allow no verifier", ("opus=worker",), opus, {}, "limits keep a verifier off Opus"),
+                 ("under match", ("verifier_tier=match",), opus, {}, "is registered on Opus"),
+                 ("an exact model", (), {"model": "claude-opus-5-6"}, {}, "model=opus"),
+                 ("a designer on its own default", (), {"profile": "designer", "model": ""}, {}, "model=opus"),
+                 ("the same family", (), {}, {}, None),
+                 ("a stronger verifier", (), opus, {"model": "fable"}, None),
+                 ("a writer that only reads", (), {**opus, "writes": "0"}, {}, None),
+                 ("a consultant", (), {**opus, "consult": "1"}, {}, None),
+                 ("a retired writer", (), {**opus, "killed": "1"}, {}, None),
+                 ("a writer held for a later milestone", (), {**opus, "milestone_held": "1"}, {}, None),
+                 ("another milestone's writer", (), {**opus, "milestone": "b"}, {"milestone": "a"}, None),
+                 ("a model of no known family", (), opus, {"model": "inherit"}, None))
+        for name, limits, writer, verifier, expect in cases:
+            d = self.crew()
+            run(d, "member", "v", "role=verifier")
+            for limit in limits:
+                run(d, "limit", limit)
+            state = saved(d)
+            state["members"]["w"].update(writer)
+            state["members"]["v"].update(verifier)
+            report = board.attention(state, board_posts(d), d)
+            found = [one for one in report["items"] if one["kind"] == "tier"]
+            assert [one["member"] for one in found] == (["v"] if expect else []), (name, found)
+            assert not expect or expect in found[0]["text"], (name, found)
+            assert report["next_action"]["kind"] != "tier", (name, report["next_action"])
+
+    def test_verifier_tier_match_registers_the_next_verifier_on_the_writers_family(self):
+        cases = (("match", ("verifier_tier=match",), (), "opus"),
+                 ("the default", (), (), None),
+                 ("a model the command names", ("verifier_tier=match",), ("model=sonnet",), "sonnet"),
+                 ("limits that keep verifiers off it", ("verifier_tier=match", "opus=worker"), (), None))
+        for name, limits, typed, expect in cases:
+            d = self.crew(model="opus")
+            run(d, "member", "v", "role=verifier")
+            for limit in limits:
+                run(d, "limit", limit)
+            out = run(d, "replace", "v", "v-2", *typed)
+            assert saved(d)["members"]["v-2"].get("model") == expect, name
+            matched = [(one["member"], one["writer"], one["model"]) for one in board_events(d) if one["kind"] == "verifier-tier"]
+            assert matched == ([("v-2", "w", "opus")] if expect == "opus" else []), name
+            assert ("@v-2 is registered on Opus, as @w is" in out) is bool(matched), (name, out)
+        # a member that is no verifier keeps its model
+        d = self.crew("verifier_tier=match", model="opus")
+        run(d, "member", "n", "paths=docs")
+        run(d, "replace", "n", "n-2")
+        assert "model" not in saved(d)["members"]["n-2"]
+
+    def test_stats_counts_the_verifiers_registered_on_their_writers_family(self):
+        d = self.crew("verifier_tier=match", model="opus")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "v", "v-2")
+        assert json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["verifier_matches"] == 1
+        assert "verifiers registered on their writer's model family (verifier_tier): 1" in run(os.path.dirname(d), "stats")
+
     def test_stats_counts_the_starts_the_hooks_made(self):
         d = self.crew("auto_spawn=on")
         run(d, "event", "auto-spawn", json.dumps({"member": "n", "started": True}))
@@ -12904,6 +12961,15 @@ class FreshVerifier(unittest.TestCase):
         fail(d, "v", ["w"], "the retry sends two fetches")
         brief = board_posts(d)[-1]["text"]
         assert "read its briefs first (#%d)" % asked in brief, brief
+
+    def test_verifier_tier_match_moves_a_fresh_verifiers_slot_up_to_its_writer(self):
+        for policy, expect in (("verifier_tier=match", "opus"), ("verifier_tier=warn", "sonnet")):
+            d, _ = self._fresh()
+            run(d, "limit", policy)
+            run(d, "member", "w", "model=opus")
+            run(d, "member", "v", "model=sonnet")
+            fail(d, "v", ["w"], "the retry sends two fetches")
+            assert self._successor(d)["model"] == expect, policy
 
     def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
         members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}

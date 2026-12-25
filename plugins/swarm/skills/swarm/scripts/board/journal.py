@@ -121,7 +121,7 @@ def wait_for_gate(d, gate, deadline):
 
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
-INFORMATIONAL = ("spend", "heavy")
+INFORMATIONAL = ("spend", "heavy", "tier")
 # Attention items idle_complete may see and still call a run done: those two, and the coordinator's own review of a
 # report already on the board. The name says what the set is for: these are the items that ask nothing of anyone, and a
 # review item is advisory. `attention()` appends one for every member whose latest post is a FINDING with no later post
