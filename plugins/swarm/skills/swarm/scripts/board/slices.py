@@ -203,6 +203,10 @@ def line_count(path: str) -> "int | None":
         return None
 
 
+# Under the file list of a writer's brief. Its agent file holds the rule; here it stands beside the files it is about.
+LEAN_TESTS = "Run only the tests that cover these files. The whole suite is the candidate's check, never yours."
+
+
 def file_map(project: str, claimed: "list[str]") -> str:
     """The files under the CLAIMED paths with their line counts, a line per folder, the largest MAP_FILES of them; or ''
     when there are none to name. A member given it does not list folders or measure files to find its way."""

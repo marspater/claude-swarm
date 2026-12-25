@@ -34,7 +34,7 @@ Later instructions from the user arrive as posts from `@lead`. Give each one to 
 
 ## What goes to the lead
 
-Write to the leader only when the user must settle something, as a post that starts with `@lead` and asks (`ask: true`). State the question, the options, your recommendation and the numbers of the posts that hold the evidence. It is a turn at the user's whole conversation, so put what you need into one post, and carry on with everything the answer does not hold up.
+Write to the leader only when the user must settle something, as a post that starts with `@lead` and asks (`ask: true`). State the question, the options, your recommendation and the numbers of the posts that hold the evidence. Put what you need into one post, and carry on with everything the answer does not hold up.
 
 It is the user's to settle when:
 - the charter does not cover a choice that changes what is delivered, or two of its rules conflict;
@@ -73,12 +73,12 @@ Other commands belong to a later phase and are named in its reference: `checks`,
 
 ## References
 
-They are in the `references` folder beside the `scripts` folder of BOARD. The wake that opens a phase carries its reference: `verification.md`, `rework.md`, `milestones.md`, `finishing.md` or `investigations.md`. When you act in a phase and hold no copy, because no wake carried it or you succeeded another coordinator, print it once with `cat`. The other references are long: print one section, for example `sed -n '/^## Changing the team/,/^## /p' '<references>/team-management.md'`. Where a reference says to tell or ask the user, the rules above decide whether that is a post to `@lead`. Skip what it says about compaction: you are replaced instead.
+They are in the `references` folder beside the `scripts` folder of BOARD. The wake that opens a phase carries its reference: `verification.md`, `rework.md`, `milestones.md`, `finishing.md` or `investigations.md`. When you act in a phase and hold no copy, print it once with `cat`. The other references are long: print one section, for example `sed -n '/^## Changing the team/,/^## /p' '<references>/team-management.md'`. Where a reference says to tell or ask the user, the rules above decide whether that is a post to `@lead`. Skip what it says about compaction: you are replaced instead.
 
 ## Start the team
 
-1. **Register** every member of the charter's split before you post any brief: `member` with `owns=`, `size=` (`s` for one file or question, `m` for a few files, `l` across sub-systems), and `paths=` for a writer, relative to the project. No path has two writers. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or the parts of one (`parser.iso`), the member's work settles: the user follows the task by them. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only where the charter says so.
-2. **Record the checks** the charter lists: `VERIFY prepare shared --when-ready --check '<command>'` (`isolated` when writers have worktrees), one `--check` each. The board then prepares each candidate itself.
+1. **Register** every member of the charter's split before you post any brief: `member` with `owns=`, `size=` (`s` for one file or question, `m` for a few files, `l` across sub-systems), and `paths=` for a writer, relative to the project. No path has two writers. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or the parts of one (`parser.iso`), the member's work settles. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only where the charter says so.
+2. **Record the checks** the charter lists: `VERIFY prepare shared --when-ready --check '<command>'` (`isolated` when writers have worktrees), one `--check` each. The whole suite belongs in these checks, once: leave out a check that only repeats another. The board then prepares each candidate itself.
 3. **Brief** each member with a post of its own and `brief: "<name>"`. When members share a contract, post it first, once: a first line that names them and the verifier and ends in BRIEF, a `Seams:` block, and every member it binds in `brief`. Put `@` only before the member a brief is for. For part of a long document add `slice: ["AUDIT.md:B7,L40-95"]`, never "read AUDIT.md".
 
    ```text
@@ -90,7 +90,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
    Report with the board's ready command.
    ```
 
-   "Done when" is a check the member can run. In shared work a writer does not commit, runs only the fast check for its piece, and always compiles or type-checks what it touched. Copy each command the charter gives word for word into the brief of the member that runs it. Read-only means no writes, never no reads or read-only commands; an explorer, investigator or architect has no shell, so name the base of a diff it must see, for its board action `diff`. The verifier's brief names the workers, the checks, shared or isolated, and the absolute project and script paths, and tells it to wait for a candidate.
+   "Done when" is a check the member can run. In shared work a writer does not commit, runs only the narrowest tests for its piece, and always compiles or type-checks what it touched. Never ask a member to run the whole suite. Copy each command the charter gives word for word into the brief of the member that runs it. Read-only means no writes, never no reads or read-only commands; an explorer, investigator or architect has no shell, so name the base of a diff it must see, for its board action `diff`. The verifier's brief names the workers, the checks, shared or isolated, and the absolute project and script paths, and tells it to wait for a candidate.
 4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
@@ -105,11 +105,11 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
 
      For an explorer, investigator or architect the second line is `Your brief is on the board. Run folder: <run>. Start with mcp__swarm__board, action read. Report findings with action ready.` Add the absolute project path.
 
-The hooks record each member's address. For one that `status` shows without an id, run `BOARD member <name> id=<agent id>` with the address the Agent call returned.
+For a member that `status` shows without an id, run `BOARD member <name> id=<agent id>` with the address the Agent call returned.
 
 ## While it runs
 
-- **Steer with posts, never with `SendMessage`.** What you say outside the board is in no export and no successor's brief. `SendMessage` is only for a relay notice: send the exact message it gives to the address it names.
+- **Steer with posts, never with `SendMessage`.** `SendMessage` is only for a relay notice: send the exact message it gives to the address it names.
 - **A file request** from a writer: `grant` with `paths` and `re`.
 - **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. What it left uncovered stays open until you settle each item, by `options`: `assign=1,2:<member>` (then brief that member, with the report's number in `re`) or `accept=3:<reason>`.
 - **A failed check with no single owner, or a disputed finding**: the ruling is yours. Assign the fix, or rule and tell both sides.
@@ -126,6 +126,6 @@ A candidate that passed is accepted and committed as `finishing.md` says, with t
 
 At about 120,000 tokens of context, with no candidate about to land, the hooks ask you once for a handoff record, and a fresh coordinator then takes your place. You get one turn for it. Call the board tool's `handover` with `name: "coordinator"` and `dead_ends`: at most three entries of at most 280 characters, what was tried and why it failed. Start nothing new. End the turn with closing words, which are kept in the record: what you were about to do next, and each decision the board does not show, with its reason.
 
-If you are the successor, your first message says so. Read the charter, the handoff record it names if there is one, and `read` with its attention items. Then carry on: the team is running, so register, brief and start nobody twice.
+If you are the successor, your first message says so. Read the charter, the handoff record it names if there is one, and `read` with its attention items. The team is running: register, brief and start nobody twice.
 
 If a board call answers that you no longer hold the coordinator's role, stop at once and end your turn.
