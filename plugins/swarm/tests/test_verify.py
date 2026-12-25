@@ -7684,6 +7684,30 @@ class HeldRepositories(Folders):
         assert "RECOVERED INDEX" in run(*gate, "recover-index", cand)
         assert self._attention(post)["landed"]["candidate"] == cand
 
+    def test_no_candidate_replaces_one_whose_delivery_has_begun_and_can_still_be_finished(self):
+        """Seen in review 2026-12-25: a `prepare` between the commits of two repositories, or before `recover-index`, took
+        the candidate off the table, and neither command could finish it."""
+        proj, gits, post, gate = self._held("Begun")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        again = (*gate, "prepare", "shared", "--check", "false")  # other checks: never the standing one
+        with mock.patch.object(verify, "save_candidate", side_effect=OSError("no space left")), \
+                self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(gate[2]).resolve(), Path(gate[3]).resolve(), cand, "land app", within="app")
+        pending = attempt(*again)
+        assert pending.returncode != 0, pending
+        assert "Run `recover-index %s` first" % cand in pending.stderr, pending
+        run(*gate, "recover-index", cand)
+        between = attempt(*again)
+        assert between.returncode != 0, between
+        assert "it has landed in app and not yet in deps" in between.stderr, between
+        # A report since then ends what the accepted one can take: with `prepare` refused too, the run could go nowhere.
+        run(*post, "ready", "w", text="more")
+        assert "worker readiness changed" in attempt(*gate, "commit", cand, "--in=deps", "-m", "land deps").stderr
+        assert json.loads(run(*again))["previous_candidate"] == cand
+
     def test_an_edit_staged_before_its_index_mark_is_no_hidden_one(self):
         """Seen in review 2026-12-25: the commit takes it, and `accept` refused it as one no commit would take."""
         proj, gits, post, gate = self._held("Staged")

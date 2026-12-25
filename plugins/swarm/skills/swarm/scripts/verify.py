@@ -1949,6 +1949,25 @@ def supersede(run, project, mode, previous, candidate, entries):
     return {}
 
 
+def unfinished(run, project, candidate):
+    """What is left to do before the accepted CANDIDATE may be replaced, or "": its delivery has begun and can still be
+    finished, which only the candidate on the table can be. One whose files or reports changed since takes no commit
+    any more, and a recovery whose HEAD moved on is refused too: the next candidate delivers what those left."""
+    identifier = candidate["candidate"]
+    recovery = recovery_file(run, identifier)
+    if recovery.is_file():
+        record = json.loads(recovery.read_text(encoding="utf-8"))
+        found = repository(project / (record.get("within") or ""))
+        if found is not None and ref_state(found[0]) in ((record["revision"], record["ref"]), (record["parent"], record["ref"])):
+            return "a commit of it may have landed unrecorded. Run `recover-index %s` first" % identifier
+    held = candidate.get("landed_in") or {}
+    left = [folder for folder in candidate.get("lands_in") or () if folder not in held]
+    if held and left and stands(run, candidate):
+        return "it has landed in %s and not yet in %s. Finish it first with `commit %s --in=<folder> -m <message>`" % (
+            ", ".join(map(shown, held)), ", ".join(map(shown, left)), identifier)
+    return ""
+
+
 def record_candidate(run, identifier, entries, candidate):
     """Write the new candidate's source entries, then the candidate itself."""
     # Apart from the candidate's record, which each verifier attempt rewrites: this never changes. Only the
@@ -1982,6 +2001,9 @@ def settle_candidate(run, project, mode, subset, keep_standing, identifier, cand
     # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
     # late is the board's to tell from a verdict on this one.
     elif isinstance(previous, dict) and isinstance(previous.get("candidate"), str):
+        owed = unfinished(run, project, previous) if landed else ""
+        if owed:
+            raise ValueError("candidate %s is still being delivered: %s" % (previous["candidate"], owed))
         comparison = supersede(run, project, mode, previous, candidate, entries)
     if standing is None:
         if subset is None:  # again, as `prepare` asked before the slow steps: a `confirm` may have given a part out since
