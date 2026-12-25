@@ -1084,6 +1084,13 @@ export const NOT_IN_SESSION = 'not in session'
 /** Statuses of a member with an agent that is not at work: `waiting` once its agent ended, `not in session` when none is listed. */
 export const AGENT_AT_REST: ReadonlySet<string> = new Set(['waiting', NOT_IN_SESSION])
 
+/**
+ * Whether AGENT's turn is over while background work of its own still runs. The host lists both as `waiting`; the
+ * task's own status tells it from an agent inside an Agent call, whose task is still `running`.
+ */
+export const isHeldByOwnWork = (agent: Pick<AgentInfo, 'status' | 'taskStatus'> | undefined): boolean =>
+  agent?.status === 'waiting' && agent.taskStatus === 'completed'
+
 export function statusOf(
   role: string,
   member: Roster[string],
@@ -1094,6 +1101,9 @@ export function statusOf(
   if (!member.id) return 'not started'
   const agent = findAgent(agents, member.id)
   if (agent === undefined) return NOT_IN_SESSION
+  // Held by a command of its own, its turn over: nobody is at work until something wakes it. Read as working, it kept
+  // every silence note and idle wake back for 10 and 82 minutes (seen 2026-12-25).
+  if (isHeldByOwnWork(agent)) return 'waiting'
   if (agent.status === 'running' || agent.status === 'pending' || agent.status === 'waiting') return 'working'
 
   // `killed` is the roster's word for a retired member. One still on the roster whose agent someone stopped is
@@ -1104,7 +1114,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone' | 'requests'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -1118,7 +1128,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone, requests } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -1186,6 +1196,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   }
   if (typeof notice === 'string' && notice) kept.notice = clean(notice)
   if (owes_prepare === true) kept.owes_prepare = true
+  if (typeof requests === 'string' && requests) kept.requests = clean(requests)
   if (milestone && typeof milestone === 'object' && typeof (milestone as { name?: unknown }).name === 'string' && ((milestone as { stage?: unknown }).stage === 'accepted' || (milestone as { stage?: unknown }).stage === 'started')) {
     kept.milestone = milestone as Post['milestone']
   }
@@ -1242,6 +1253,7 @@ export function parse(
     started_at?: unknown
     members?: Roster
     milestones?: unknown
+    accepted_seq?: unknown
   } & BudgetState
   // A roster cut short or edited by hand still draws what it holds: an entry that is no object is left out.
   const roster: Roster = Object.fromEntries(entriesOf(state.members).filter(([, member]) => member && typeof member === 'object'))
@@ -1259,6 +1271,10 @@ export function parse(
   const said = new Map<string, number>()
   const heard = new Map<string, number>()
   // The last report each member made, for a closed run's roster.
+  // Each verifier's last verdict, and the last post to each name that asks it something or requests a verdict.
+  const judged = new Map<string, number>()
+  const asked = new Map<string, number>()
+  const requested = new Map<string, Post>()
   const reported = new Map<string, string>()
   const noteReport = (name: string, seq: number, kind: ReturnType<typeof verdictOf>) => {
     if (!kind) return
@@ -1279,13 +1295,28 @@ export function parse(
   for (const post of posts) {
     counts(post.agent).sent++
     said.set(post.agent, post.seq)
+    if (post.outcome) judged.set(post.agent, post.seq)
     // A post the coordinator wrote about another member (a confirmed finding's READY, an assignment's REVISE) is no
     // report of its writer's.
     if (post.subject === undefined || post.subject === post.agent) noteReport(post.agent, post.seq, reportOf(post))
     for (const name of post.to) {
       heard.set(name, post.seq)
+      if (post.ask) asked.set(name, post.seq)
+      if (post.requests) requested.set(name, post)
       if (post.seq > (memberNamed(roster, name)?.last_read_seq ?? Infinity)) counts(name).unread++
     }
+  }
+  // The last post to NAME that a report of its own should have followed, 0 when one did or none is owed. A verifier owes a
+  // verdict on the candidate it was sent, while that is the one on the table, and an answer to what asked it something:
+  // a worker's READY or a brief it reads on its way to a candidate asks nothing yet.
+  const tabled = checkOf(report?.check)?.candidate
+  const unanswered = (name: string, member: Roster[string]): number => {
+    const spoke = said.get(name) ?? 0
+    const newer = (seq: number, than: number): number => seq > than ? seq : 0
+    if (member.role !== 'verifier') return newer(heard.get(name) ?? 0, spoke)
+    const request = requested.get(name)
+    const isStanding = request !== undefined && request.seq > Number(state.accepted_seq ?? 0) && (tabled === undefined || tabled === request.requests)
+    return newer(isStanding ? request.seq : 0, judged.get(name) ?? 0) || newer(asked.get(name) ?? 0, spoke)
   }
   const isClosed = state.closed === true
   const liveAgents = isClosed ? [] : agents
@@ -1307,21 +1338,23 @@ export function parse(
       })
     }
 
-    // Its agent ended, it has read everything addressed to it, and it answered none of it: no report, no question,
-    // nothing it waits for. While others work nobody notices, and whoever depends on it waits for good.
-    const lastHeard = heard.get(name) ?? 0
+    // Its turn ended, it has read everything addressed to it, and it answered none of it: no report, no question,
+    // nothing it waits for. While others work nobody notices, and whoever depends on it waits for good. An explorer's,
+    // an architect's and a consultant's closing words are their report, which the hooks put on the board themselves.
+    const lastHeard = unanswered(name, member)
     const unreadCount = report?.unread ? countIn(report.unread, name) : counts(name).unread
     const isInvestigatorReview = member.profile === 'investigator' && Boolean(report?.items?.some(item => item.kind === 'review' && item.member === name))
-    if (!isClosed && !state.paused && !member.paused && (member.role ?? 'worker') === 'worker' &&
+    if (!isClosed && !state.paused && !member.paused && member.role !== 'coordinator' &&
+        member.milestone_held !== '1' && member.checks_held !== '1' &&
         member.profile !== 'explorer' && member.profile !== 'architect' && member.consult !== '1' &&
         member.id !== undefined && AGENT_AT_REST.has(status) &&
         hint !== undefined && !hint.ready && !hint.asked && !hint.paused && !hint.heavy && !hint.blocked_on?.length &&
-        !isInvestigatorReview && unreadCount === 0 && lastHeard > 0 && (said.get(name) ?? 0) < lastHeard) {
+        !isInvestigatorReview && unreadCount === 0 && lastHeard > 0) {
       zombieAttention.push({
         kind: 'silent',
         member: name,
         seq: lastHeard,
-        text: `@${name} stopped without reporting: its agent ended after reading #${lastHeard} and it has posted nothing since. Ask it where it stands in a post that mentions it, or replace it.`,
+        text: `@${name} stopped without reporting: its turn ended after reading #${lastHeard}, which still waits for its answer. Ask it where it stands in a post that mentions it, or replace it.`,
       })
     }
 

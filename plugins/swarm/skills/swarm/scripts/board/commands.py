@@ -4669,9 +4669,9 @@ def main(argv):
                 lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d step charge(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
                     # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
-                    # own count, one line a second, read in the file and never part of the run's story. `turn-over` is
-                    # beside the `rearm` that wrote it.
-                    if entry["kind"] not in {"step", "refused", "render", "turn-over"}:
+                    # own count, one line a second, read in the file and never part of the run's story, as `heartbeat` is the
+                    # poll's. `turn-over` is beside the `rearm` that wrote it.
+                    if entry["kind"] not in {"step", "refused", "render", "heartbeat", "turn-over"}:
                         rest = {key: value for key, value in entry.items() if key not in {"time", "kind"} and value not in ("", None, [])}
                         lines.append("- %s `%s` %s" % (entry["time"][11:19], entry["kind"], cell(", ".join(
                             "%s=%s" % (key, value if isinstance(value, (str, int, float)) else json.dumps(value)) for key, value in rest.items()))))

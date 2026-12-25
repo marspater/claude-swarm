@@ -4364,8 +4364,9 @@ test('a member whose agent ended without a report is flagged while others work, 
   expect(seen.prompts.at(-1)).toContain('@quiet stopped without reporting')
   await ui.unmount()
   await clock.advance(62_000)
+  // asked itself first (register.liveness.test.tsx); a wake the host does not deliver leaves it to the coordinator
   const notice = await told()
-  expect(notice).toContain('@quiet stopped without reporting: its agent ended after reading #1')
+  expect(notice).toContain('@quiet stopped without reporting: its turn ended after reading #1')
   // a member that asked, one that is still working and one that reported are not flagged
   expect(notice).not.toMatch(/@(asker|busy|done) stopped/)
   await clock.advance(62_000)
