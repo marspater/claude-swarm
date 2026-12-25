@@ -5173,6 +5173,8 @@ test('a kill by name is told from one of the caller\'s own processes', () => {
     ['killall node', true], ['pkill node', true], ['pkill -x iina', true], ['cd app && /usr/bin/pkill -9 -f "npm test"', true],
     ['sudo killall -9 Dock', true], ["bash -c 'pkill node'", true], ['stop(){ pkill node; }; stop', true],
     ['pkill -P $$ node', false], ['pkill -TERM -g 0 node', false], ['pkill --parent=12 node', false],
+    // an inverted match with a scope spares that scope and signals everything else
+    ['pkill -v node', true], ['pkill -v -P $$ node', true], ['pkill --inverse -P $$ node', true], ['pkill -fvg 0 node', true], ['O=-v; pkill $O -P 1 node', true], ['pkill -i -P $$ node', false],
     ['kill 123', false], ['kill "$!"', false], ['grep -n killall build.sh', false], ['echo pkill node', false],
     // the name spelled in pieces, as the shell joins it
     ["p'kill' node", true], ['pk\\ill node', true], ["$'pk\\x69ll' node", true], ['P=pk; ${P}ill node', true], ["echo p'kill' node", false],
