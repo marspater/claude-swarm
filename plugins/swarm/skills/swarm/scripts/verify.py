@@ -1293,12 +1293,12 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
     return issues
 
 
-def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None):
+def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None, prefix=""):
     """What is wrong with the shape of the candidate's change against BASE, one line for each defect: a file rewritten
     whole, a trailing newline lost, formatting mixed with real changes, a removed public symbol something still
     imports. COMMIT is the candidate's, or None when the candidate is the checkout's own files. REPORTS are the READY
     posts and the coordinator's allowances, which declare a case as meant (see `declared`). SKIP is what `not_source`
-    returns."""
+    returns. PREFIX leads each path of ROOT as a member names it, for a repository the project folder holds (`app/`)."""
     revisions = [base, commit] if commit else [base]
     excluded = [":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip]
 
@@ -1330,8 +1330,9 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
     blank = {name for name, (added, deleted) in changed.items() if added + deleted and not sum(unspaced.get(name, (0, 0)))}
     allowed, issues, paths = declared(*reports), [], set(changed) | new
     if paths_out is not None:
-        paths_out.update(paths)
-    rewritten, unended, respaced = (allowed[kind] & paths for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
+        paths_out.update(prefix + path for path in paths)
+    rewritten, unended, respaced = ({path for path in paths if prefix + path in allowed[kind]}
+                                    for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
     for name, (_, deleted) in sorted(changed.items()):
         if name in new:
             continue
@@ -1344,19 +1345,21 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
             issues.append("%s lost %d of its %d lines (%d%%): that is a rewrite. Restore the file and make only the intended "
                           "change with targeted edits, or declare it with `--declare=rewrite:%s` on the BOARD ready command (the board tool's `declares`) if the task is "
                           "to rewrite it"
-                          % (name, deleted, lines, round(100 * deleted / lines), name))
+                          % (prefix + name, deleted, lines, round(100 * deleted / lines), prefix + name))
         if (old.endswith(b"\n") and now and b"\0" not in now and not now.endswith(b"\n")
                 and name not in unended):
             issues.append("%s lost the newline at its end: put it back, or declare it with `--declare=newline:%s` on the BOARD ready command (the board "
-                          "tool's `declares`) if the file is meant to end without one" % (name, name))
+                          "tool's `declares`) if the file is meant to end without one" % (prefix + name, prefix + name))
     reformatted = sorted(name for name in blank if not INDENT_SENSITIVE.search(name) and not GENERATED.search(name)
                          and name not in respaced)
     real = sorted({name for name in changed if name not in blank or INDENT_SENSITIVE.search(name)} | new)
     if reformatted and real:
         issues.append("%s changed in whitespace only, beside real changes (%s): revert the formatting there, or declare "
                       "each with `--declare=reformat:<path>` on the BOARD ready command (the board tool's `declares`) if it is meant"
-                      % (", ".join(reformatted), ", ".join(real[:5]) + (" and more" if len(real) > 5 else "")))
-    return issues + caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)
+                      % (", ".join(prefix + name for name in reformatted),
+                         ", ".join(prefix + name for name in real[:5]) + (" and more" if len(real) > 5 else "")))
+    where = "in %s: " % prefix.rstrip("/") if prefix else ""
+    return issues + [where + issue for issue in caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)]
 
 
 def allowances(given):
@@ -1373,9 +1376,11 @@ def allowances(given):
     return list(dict.fromkeys(lines))
 
 
-def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
+def check_hygiene(run, homes, base, commit, recorded, allowed=()):
     """Raise when the candidate's change has a hygiene defect that neither its workers declared in their READY reports
-    nor the coordinator allowed (ALLOWED, what `allowances` returns)."""
+    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, what the fingerprint leaves out,
+    what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
+    root = homes[0][0]
     state, posts = read_board(run)
     reports = {seq for seq, _ in recorded.values()}
     if commit:
@@ -1387,7 +1392,8 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
     sources = [*(post for post in posts if post["seq"] in reports), {"declares": list(allowed)}]
     removed, paths = {}, set()
-    issues = hygiene_issues(root, base, commit, sources, skip, removed, paths)
+    issues = [issue for home, skip, prefix in homes
+              for issue in hygiene_issues(home, base, commit, sources, skip, removed, paths, prefix)]
     # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
     for line in allowed:
         kind, _, target = line.partition(": ")
@@ -1718,7 +1724,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     work = integration / project.relative_to(root)
     if not work.is_dir():
         raise ValueError("the requested project directory is missing in the candidate")
-    check_hygiene(run, integration, base, commit, recorded, [run_data], allowed)
+    check_hygiene(run, [(integration, [run_data], "")], base, commit, recorded, allowed)
     return commit, work
 
 
@@ -1751,13 +1757,17 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
 
 
 def shared_hygiene(run, project, recorded, allowed):
-    """Check a shared candidate's files against the checkout's HEAD, when there is one."""
-    # A shared candidate is the checkout's own files, compared with its HEAD. Outside a repository, or in one
+    """Check a shared candidate's files against the checkout's HEAD, when there is one: in a project folder that is no
+    repository, those of each repository it holds against that one's."""
+    # A shared candidate is the checkout's own files, compared with its HEAD. Outside every repository, or in one
     # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    if found is not None and git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True):
-        check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
+    homes = [(found[0], not_source(found), "")] if found is not None else [
+        (project / folder, held_skip(project / folder), folder + "/") for folder in held_repositories(project)]
+    homes = [home for home in homes if git(home[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)]
+    if homes:
+        check_hygiene(run, homes, "HEAD", None, recorded, allowed)
 
 
 def read_previous(run):

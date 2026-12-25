@@ -3069,7 +3069,7 @@ class DiffHygiene(Folders):
             allowed = verify.allowances(list(flags[1::2]) or None)
             recorded = verify.inputs(board, mode)
             if mode == "isolated":
-                verify.check_hygiene(board, proj, base, commit[0], recorded, [verify.repository(proj)[1]], allowed)
+                verify.check_hygiene(board, [(proj, [verify.repository(proj)[1]], "")], base, commit[0], recorded, allowed)
             else:
                 verify.shared_hygiene(board, proj, recorded, allowed)
         except ValueError as error:
@@ -4491,7 +4491,7 @@ class LandingDataLoss(Folders):
             raise Read()
 
         with mock.patch.object(verify, "load", spy), self.assertRaises(Read):
-            verify.check_hygiene(board, proj, "HEAD", None, {}, [])
+            verify.check_hygiene(board, [(proj, [], "")], "HEAD", None, {})
         assert seen == ["held"], seen
 
     def test_a_commit_refuses_a_file_the_index_still_holds_as_a_link(self):
@@ -7566,6 +7566,31 @@ class HeldRepositories(Folders):
         assert not (proj / "app" / "new.txt").exists()
         with self.assertRaisesRegex(ValueError, "has no one commit to run the check on"):
             verify.base_checkout(proj, {"path": str(proj), "mode": "shared"})
+
+    def test_the_diff_guards_read_each_held_repository(self):
+        """They compared the project folder's own HEAD, so in a folder that is no repository none of them ever ran."""
+        proj = self._folder()
+        for name in ("app", "deps", "unborn"):
+            (proj / name).mkdir()
+            engine.repository(proj / name, {"a.py": "def gone():\n    pass\n", "b.py": "from a import gone\n",
+                                            "long.txt": "".join("line %d\n" % at for at in range(40))})
+        engine.git_in(proj / "unborn")("update-ref", "-d", "HEAD")  # nothing to compare its files with
+        _, post, gate = started(proj, "Guards")
+        run(*post, "member", "w", "paths=app,deps")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "app" / "long.txt").write_text("rewritten\n")
+        (proj / "deps" / "a.py").write_text("")
+        run(*post, "ready", "w", text="done")
+        refused = attempt(*gate, "prepare", "shared", "--check=true")
+        assert refused.returncode != 0, refused
+        assert "app/long.txt lost 40 of its 40 lines" in refused.stderr, refused
+        assert "--declare=rewrite:app/long.txt" in refused.stderr, refused
+        assert "in deps: " in refused.stderr, refused
+        assert "unborn" not in refused.stderr, refused
+        unnamed = attempt(*gate, "prepare", "shared", "--check=true", "--allow=rewrite:long.txt", "--allow=removed:gone")
+        assert "--allow rewrite:long.txt names nothing" in unnamed.stderr, unnamed
+        allowed = attempt(*gate, "prepare", "shared", "--check=true", "--allow=rewrite:app/long.txt", "--allow=removed:gone")
+        assert allowed.returncode == 0, allowed
 
     def test_what_changed_outside_every_repository_is_named_whoever_claimed_it(self):
         """Only the claimed paths were named: a file nobody claimed changed there, and the candidate landed in silence."""
