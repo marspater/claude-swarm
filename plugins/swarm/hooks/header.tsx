@@ -7,7 +7,7 @@ import { COORDINATOR } from './lease'
 import { coordinatorRow, holderOf, meterText, meterWidth, phaseOf, type ContextRoom, type CoordinatorState, type RunStage } from './lead'
 import { progressBar, semanticIcon, type BarTone } from './palette'
 import { AGENT_AT_REST } from './roster'
-import { PAUSE_KEY, budgetSplit, goalCount, headLines, readyCount, runPhase, uncoveredText, userWaits, type RunTone } from './status'
+import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, readyCount, runPhase, uncoveredText, userWaits, type RunTone } from './status'
 import { compact, counted } from './text'
 import { STEP_ROW, disclosure, imageSlot, pillButton, type AnyRenderEvent } from './view'
 
@@ -125,7 +125,8 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
         </Text>
       </Box>
     )],
-    ['Checks', checks !== '' && phase.on !== 'checks' && <Text size="caption" tabular wrap="wrap">{checks}</Text>],
+    // While a step runs its command stands here, whole: the line above names the step and never the command.
+    ['Checks', (checkDetail(shown) !== '' || (checks !== '' && phase.on !== 'checks')) && <Text size="caption" tabular wrap="wrap">{checkDetail(shown) || checks}</Text>],
     ['Milestone', milestone],
     ['Team', <Text key="run-team" size="caption" tabular wrap="wrap">{team}</Text>],
   ]

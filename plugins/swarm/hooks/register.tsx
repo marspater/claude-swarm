@@ -3666,7 +3666,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const key = JSON.stringify([dir, rosterText, agentStates, verification, liveClaims])
     let full = snapshot
     // While detached checks work, every poll asks again though no file changed: `attention` restarts a dead waiter or
-    // says none runs them, and the pane redraws, so its `checks running <age>` keeps time. Also re-ask when
+    // says none runs them, and the pane redraws, so its `checking the work, <age>` keeps time. Also re-ask when
     // `.verification.lock` or `.dispatch-waiter` may have been acquired or released without any file edit.
     const mayChangeLocks = owned && !state.closed && !state.paused && lastReport?.dir === dir &&
       ((lastReport.report.quiet === null && !lastReport.report.ready_to_accept && liveClaims.length === 0) || idleSeen !== undefined)
@@ -4230,6 +4230,8 @@ async function refresh($: EngineInterface): Promise<void> {
 
 // Under this many columns the band has room for its button alone.
 const BAND_LINE_COLUMNS = 50
+// What the band's button and its badge take of the band, in columns: the line beside them has the rest.
+const BAND_BUTTON_COLUMNS = 28
 // How long a notice that needs the person stays up: a toast's own four seconds pass unseen beside other work.
 const WAIT_TOAST_MS = 20_000
 
@@ -8397,7 +8399,7 @@ export const register: Register = on => {
     const now = await $.clock.now().catch(() => 0)
     const offset = e.surface !== 'terminal' ? phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), now) : 0
     // The terminal has the pinned status line for this; the app may draw none. A narrow band leaves it to the button's badge.
-    const line = e.props.bodyColumns >= BAND_LINE_COLUMNS && shown.dir && shown.dir === await read($, run) ? bandLine(shown, now) : ''
+    const line = e.props.bodyColumns >= BAND_LINE_COLUMNS && shown.dir && shown.dir === await read($, run) ? bandLine(shown, now, e.props.bodyColumns - BAND_BUTTON_COLUMNS) : ''
     return shortcut($, e, isFrosted, false, shown, offset, false, line)
   })
 

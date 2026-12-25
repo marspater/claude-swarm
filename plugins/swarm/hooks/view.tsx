@@ -2,7 +2,7 @@
 import type { EngineInterface, ResolveInput } from 'claude-code'
 
 import type { Milestone, MilestoneBoundary, Post, Swarm } from '../types'
-import { CLIP, counted, formatMarkdown, verdictOf } from './text'
+import { CHECK_LINES, CLIP, counted, formatMarkdown, verdictOf } from './text'
 import { acceptPolicy, isChecking, isGating } from './roster'
 import { SWITCH_PX, chevron, emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, toggleSwitch, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
@@ -95,7 +95,7 @@ export interface RunStanding { readonly text: string; readonly color: ShortcutBa
  * them, for the band's badge and the minimised pane. IS_DRIVEN: this conversation drives the run, so its person is `you`.
  * CHECKS are the running checks' own words, with their age, where the caller has them.
  */
-export function runStanding(shown: Swarm, isDriven = true, checks = 'checks running'): RunStanding | undefined {
+export function runStanding(shown: Swarm, isDriven = true, checks = 'checking the work'): RunStanding | undefined {
   const working = shown.members.filter(m => m.status === 'working').length
   const coordinating = shown.members.filter(m => m.status === 'coordinating').length
   const waits = userWaits(shown)
@@ -109,7 +109,7 @@ export function runStanding(shown: Swarm, isDriven = true, checks = 'checks runn
     [coordinating > 0, `${coordinating} coordinating`, 'claude'],
     // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
     [isChecking(shown), checks, 'success'],
-    [isGating(shown), 'checks running', 'success'],
+    [isGating(shown), CHECK_LINES.gate, 'success'],
     [waitsForAcceptance(shown), isDriven ? 'waiting for you' : needs, 'warning'],
     [waits.some(wait => wait.kind === 'close'), `${shown.landed?.final ? 'landed' : 'finished'}, ${needs}`, 'warning'],
     [shown.isResting === true, 'landed', 'success'],

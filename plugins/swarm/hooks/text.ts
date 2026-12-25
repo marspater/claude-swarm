@@ -574,6 +574,30 @@ const AGENT_PAUSE_LINES = {
 export const pauseLine = (key: PauseLineKey, context: PauseContext, isAgentCoordinated = false): string =>
   (isAgentCoordinated ? AGENT_PAUSE_LINES : PAUSE_LINES)[key](context)
 
+/**
+ * The checks of the team's work while they wait or run, for a person: what is being done, which step of how many, and
+ * for how long. The command a step runs is never in a line, where it would be cut: the header's Details show it whole.
+ */
+export const CHECK_LINES = Object.freeze({
+  queued: (age: string): string => `waiting to check the work, ${age}`,
+  running: (age: string): string => `checking the work, ${age}`,
+  step: (index: number, count: number, age: string): string => `checking the work: step ${index} of ${count}, ${age}`,
+  /** The step in full, for a place with room for all of it. */
+  detail: (index: number, count: number, command: string): string => `step ${index} of ${count}: ${command}`,
+  gate: "checking a member's commit",
+} as const)
+
+const JOINT = ' · '
+/**
+ * PARTS as one line of at most LIMIT characters: a part that does not fit is left out whole, the last first, and none
+ * is cut. The first part always stays.
+ */
+export function fitParts(parts: readonly string[], limit: number): string {
+  const said = parts.filter(Boolean)
+  const fits = said.findLastIndex((_, index) => said.slice(0, index + 1).join(JOINT).length <= limit)
+  return said.slice(0, Math.max(1, fits + 1)).join(JOINT)
+}
+
 /** The one voice every toast speaks in: who says it, then what is so. */
 const told = (said: string): string => `Swarm: ${said}`
 // Every toast Swarm shows, but the notice of a wait, which `status.ts` builds from the wait. A figure, a path or a reason

@@ -3,6 +3,7 @@ import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Dra
 import { GOAL_VIEWS } from './goals'
 import { RESTART_AT } from './lease'
 import { toggleSwitch } from './palette'
+import { checkDetail } from './status'
 import { compact } from './text'
 
 const LANDED_AT = 1_798_113_286
@@ -157,12 +158,17 @@ test('the pinned line follows the run through its checks and goes with it', asyn
   const check = (state: string, more: Record<string, unknown> = {}) => ({ candidate: 'c1', token: 't1', state, queued: now, started: null, finished: null, reason: null, class: null, tries: 1, ...more })
   run.rest()
   await run.next(() => { run.report.check = check('queued') })
-  expect(line()).toContain('checks queued <1m')
-  await run.next(() => { run.report.check = check('running', { started: now, step: { index: 2, count: 5, command: 'swift test', started: now } }) })
-  expect(line()).toContain('checks running <1m (2 of 5: swift test)')
+  expect(line()).toContain('waiting to check the work, <1m')
+  // Seen in a run on 0.10.0: the line held the step's shell command, cut mid-word. It names the step, never the command.
+  const command = "cd app && IINA_APP='/private/tmp/claude-501/build/IINA.app' scripts/verify.sh --app --sanitize=thread"
+  await run.next(() => { run.report.check = check('running', { started: now, step: { index: 2, count: 5, command, started: now } }) })
+  expect(line()).toContain('checking the work: step 2 of 5, <1m · ')
+  expect(line()).not.toContain('cd app')
+  expect(checkDetail({ isClosed: false, check: check('running', { started: now, step: { index: 2, count: 5, command, started: now } }) as never })).toBe(`step 2 of 5: ${command}`)
+  expect(checkDetail({ isClosed: false, check: check('queued') as never })).toBe('')
   // Its age alone moves the line, with nothing on the board changed.
   await run.clock.advance(61_000)
-  expect(line()).toContain('checks running 1m (2 of 5')
+  expect(line()).toContain('checking the work: step 2 of 5, 1m · ')
   await run.next(() => { run.report.check = check('code-failure') })
   expect(line()).toContain('checks failed')
   await run.next(() => { run.report.check = check('green'); run.report.ready_to_accept = 'c1' })

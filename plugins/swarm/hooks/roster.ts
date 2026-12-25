@@ -5,7 +5,7 @@ import type { AgentInfo } from 'claude-code'
 import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
-import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
+import { ANSWER_STATUSES, CHECK_LINES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
 
 export { mentions }
 
@@ -463,12 +463,12 @@ export const ageOf = (elapsed: number): string => {
   return `${Math.floor(whole / SECONDS_PER_HOUR)}h ${Math.floor((whole % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE)}m`
 }
 
-/** The pane's words for the checks: `checks running 3m` while they work (aged from their start, else their queueing), else `checks green`. */
+/** The pane's words for the checks: `checking the work, 3m` while they work (aged from their start, else their queueing), else `checks passed`. */
 export function checkLabel(swarm: Pick<Swarm, 'check' | 'isClosed'>, nowMs: number): string {
   const check = swarm.check
   if (!check || swarm.isClosed) return ''
   if (!isChecking(swarm)) return `checks ${CHECK_WORDS[check.state]}`
-  return `checks ${check.state} ${ageOf(nowMs / 1000 - (check.started ?? check.queued))}`
+  return CHECK_LINES[check.state === 'queued' ? 'queued' : 'running'](ageOf(nowMs / 1000 - (check.started ?? check.queued)))
 }
 
 /**

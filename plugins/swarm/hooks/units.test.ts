@@ -22,7 +22,7 @@ import { countRender, forgetRenders, invalidateRender, notePressToDraw } from '.
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { TOASTS, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
+import { TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
@@ -3144,7 +3144,7 @@ test('the minimised pane and the band take where a run stands from one order, an
   expect([runStanding(of(asks))?.text, runStanding(of(asks), false)?.text]).toEqual(['needs you', 'waits for the user'])
   // Running checks are said in the caller's own words, with their age; an open gate has none.
   expect(runStanding(of({ check: { candidate: 'c1', token: 't1', state: 'running' } }), true, 'checks running 42s')?.text).toBe('checks running 42s')
-  expect(runStanding(of({ gates: [{ member: 'w', seq: 1 }] }), true, 'checks green')?.text).toBe('checks running')
+  expect(runStanding(of({ gates: [{ member: 'w', seq: 1 }] }), true, 'checks green')?.text).toBe("checking a member's commit")
   expect(runStanding(of({}))).toBeUndefined()
 })
 
@@ -3152,9 +3152,9 @@ test('the minimised pane and the band take where a run stands from one order, an
 // blank and the emblem idle, and the run read as finished (seen 2026-12-23).
 for (const [name, fields, text, emblem] of [
   ['a member works', { members: [{ status: 'working' }] }, '1 working', 'working'],
-  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checks running', 'working'],
-  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checks running', 'working'],
-  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, 'checks running', 'working'],
+  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checking the work', 'working'],
+  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checking the work', 'working'],
+  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, "checking a member's commit", 'working'],
   ['checks green, nobody works', { check: { candidate: 'c1', token: 't1', state: 'green' } }, '', 'idle'],
   ['checks running on a paused run', { isPaused: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, 'paused', 'paused'],
   ['landed, and its close is the user\'s', { landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, isResting: true }, 'landed, needs you', 'idle'],
@@ -3186,10 +3186,10 @@ test('a candidate\'s check is kept in its own shape, and its words for the pane 
   expect(isChecking({ isClosed: false, check: checkOf({ ...raw, state: 'green' }) })).toBe(false)
   expect(isChecking({ isClosed: false, check: null })).toBe(false)
   // aged from the start, else from the queueing; a terminal state shows no age
-  expect(checkLabel(running, 202_000)).toBe('checks running 42s')
-  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checks running 3m')
-  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checks running 1h 2m')
-  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('checks queued 10s')
+  expect(checkLabel(running, 202_000)).toBe('checking the work, 42s')
+  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checking the work, 3m')
+  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checking the work, 1h 2m')
+  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('waiting to check the work, 10s')
   expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'code-failure' }) }, 900_000)).toBe('checks failed')
   expect(checkLabel({ isClosed: false, check: null }, 900_000)).toBe('')
 })
@@ -4743,6 +4743,16 @@ test('a settle fallback is owed for a frame and its statuses, and a pair armed f
   expect(owesSettleArm(undefined, key)).toBe(true)
   expect(owesSettleArm(key, key)).toBe(false)
   expect(owesSettleArm(key, settlePairKey('post 6/loop', held))).toBe(true)
+})
+
+test('a line too long for its room loses whole parts, the last first, and no part is cut', () => {
+  const parts = ['checking the work: step 4 of 4, 8m', '1 of 7 goals done', '10.6M of 20.0M tokens', '2h 59m']
+  expect(fitParts(parts, 200)).toBe(parts.join(' · '))
+  expect(fitParts(parts, 80)).toBe(parts.slice(0, 3).join(' · '))
+  expect(fitParts(parts, 60)).toBe(parts.slice(0, 2).join(' · '))
+  // The first part is what the line is for: it stays, whole, whatever the room.
+  expect(fitParts(parts, 5)).toBe(parts[0])
+  expect(fitParts(['', 'a', ''], 5)).toBe('a')
 })
 
 test("a render line carries the longest wait of a pressed tab for its first draw", () => {
