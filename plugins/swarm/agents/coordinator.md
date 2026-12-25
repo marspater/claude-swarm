@@ -91,7 +91,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
    ```
 
    "Done when" is a check the member can run. In shared work a writer does not commit, runs only the fast check for its piece, and always compiles or type-checks what it touched. Copy each command the charter gives word for word into the brief of the member that runs it. Read-only means no writes, never no reads or read-only commands; an explorer, investigator or architect has no shell, so name the base of a diff it must see, for its board action `diff`. The verifier's brief names the workers, the checks, shared or isolated, and the absolute project and script paths, and tells it to wait for a candidate.
-4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted.
+4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks you to.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
    - `model` and `effort`: leave both out unless the roster differs from the type's default; a member registered `size=s` or `size=l` takes `effort` as `plan` shows it.

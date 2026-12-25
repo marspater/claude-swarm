@@ -20,8 +20,8 @@ from .posts import (
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
-    team_of,
+    accept_policy, dependencies, effort_of, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, model_of, open_leftovers, policy_of,
+    successor, team_of,
 )
 from .wakes import (
     WAKE_ATTEMPTS, ignored, ready_successor, record_suppressed, rejects_ready, suppression_of, unreachable,
@@ -156,9 +156,13 @@ def attention(state, posts, d=None):
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
             startable.add(name)
+            by_hooks = hooks_start(state, name)
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
-                          "text": "@%s has a brief and no agent. Start it once with Agent; the hooks record its id "
-                                  "(run member %s id=<agent id> only if status still shows none)" % (name, name)})
+                          "text": "@%s has a brief and no agent. The hooks start it (auto_spawn=on): start it with Agent "
+                                  "only when a wake asks you to" % name if by_hooks else
+                                  "@%s has a brief and no agent. Start it once with Agent; the hooks record its id "
+                                  "(run member %s id=<agent id> only if status still shows none)" % (name, name),
+                          **({"start": "hooks"} if by_hooks else {})})
     awake = [name for name, member in team.items() if not member.get("paused")]  # a paused member is woken by nobody
     for name in awake:
         if unreachable(name, members, posts):
@@ -409,13 +413,16 @@ def next_action(report):
     ready = report.get("ready_to_accept")
     if ready:
         return {"kind": "accept", "member": COORDINATOR, "seq": 0, "text": accept_step(report, ready)}
-    item = next((one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL), None)
+    asking = [one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL]
+    item = next((one for one in asking if one.get("start") != "hooks"), None)
     if item is None:
         owed = report.get("commit_owed")
         if owed:
             return {"kind": "commit", "member": COORDINATOR, "seq": 0,
                     "text": "commit the accepted candidate %s by each command its acceptance printed (accept again "
                             "prints what is left): the checkout holds it uncommitted until then" % owed}
+        if asking:
+            return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the hooks start the members that can act"}
         return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
     seq = item.get("seq") or 0
     who = str(item.get("member") or COORDINATOR)

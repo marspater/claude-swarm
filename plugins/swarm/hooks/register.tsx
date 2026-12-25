@@ -2,7 +2,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
-import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
+import type { AttentionItem, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
@@ -13,7 +13,7 @@ import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, 
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt } from './lease'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt, workerPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -1266,6 +1266,61 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
     if (pendingStarts.get(key) === pending) pendingStarts.delete(key)
   }
 }
+
+// The starts the hooks made themselves under `auto_spawn`, by run, member and the post it is owed: one attempt each, and
+// one that failed is the coordinator's to make.
+const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
+const WORKER_TYPE = 'swarm:worker'
+/**
+ * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
+ * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
+ * another model than the roster's is stopped here, before the board records it.
+ */
+async function launchWorker($: EngineInterface, name: string, start: AgentSpawnInput): Promise<AgentSpawnResult> {
+  const before = new Set((await $.agent.list()).map(agent => agent.id))
+  const expected = start.model ?? ''
+  const { prompt, description, subagentType, parentAgentId } = start
+  const launched = await $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
+  if (launched.deny !== undefined) return launched
+  // The agent is at work by now: a list that fails must not lose the id it answered with.
+  const listed = await $.agent.list().catch(() => [])
+  // Where the answer has no id the list says which agent it made: one left outside the roster would be nobody's.
+  const mine = launched.agentId ? listed.filter(agent => agent.id === launched.agentId)
+    : listed.filter(agent => !before.has(agent.id) && agent.spawnedBy === $.plugin.name && agent.type === subagentType && parseDescribedName(agent.description) === name)
+  const model = mine[0]?.model ?? launched.model
+  const ids = launched.agentId ? [launched.agentId] : mine.map(agent => agent.id)
+  // A host may set a prefix or a suffix around the id: "us.anthropic.claude-sonnet-5-6-v1".
+  if (ids.length === 1 && expected && model.toLowerCase().includes(expected.toLowerCase())) return { model, agentId: ids[0]! }
+  await Promise.all(ids.map(id => retireLateSpawn($, id)))
+  return { deny: ids.length === 1 ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
+}
+/** Starts NAME's worker for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
+async function startWorker($: EngineInterface, dir: string, title: string, name: string, member: Roster[string], key: string): Promise<void> {
+  ownStarts.set(key, 'starting')
+  const epoch = generation
+  const id = `auto:${key}`
+  // As the coordinator's own call with no `isolation`: the board records the shared checkout.
+  spawnIsolations.set(id, undefined)
+  let answer: AgentSpawnResult
+  try {
+    const parentAgentId = holderOf(ownedRoster)
+    answer = await memberSpawn($, {
+      tool_use_id: id, prompt: workerPrompt(name, title, `${$.plugin.root}/skills/swarm/scripts`, dir),
+      description: `@${name}: ${clean(member.paths || 'its piece')}`, subagentType: WORKER_TYPE,
+      provider: { plugin: $.plugin.name, tier: 'user' }, parentModel: '', background: true, fork: false, ...(parentAgentId && { parentAgentId }),
+    }, start => launchWorker($, name, start))
+  } catch (error) {
+    answer = { deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }
+  } finally {
+    spawnIsolations.delete(id)
+  }
+  if (epoch !== generation || isEnding) return
+  // No agent and no reason: `memberSpawn` stopped one the run changed under, or the board did not record.
+  ownStarts.set(key, answer.agentId ? 'started' : 'failed')
+  logEvent($, dir, 'auto-spawn', answer.agentId ? { member: name, started: true }
+    : { member: name, started: false, why: clipPlain(answer.deny ?? 'The run changed while it started, so it was stopped.', WHY_CHARS) })
+  if (!answer.agentId) $.clock.after(0, () => void refresh($))
+}
 const actorTools = new Map<string, Map<string, [number, number]>>()
 const stepTools = new Map<string, string>()
 
@@ -1981,6 +2036,7 @@ function resetMonitoring(): void {
   unaddressed = []
   specialistWakes = []
   startupReads.clear()
+  ownStarts.clear()
   mentionHolds.clear()
   relayRun = relayHinted = relayPrompted = ''
   roleWake = roleTaken = undefined
@@ -3996,9 +4052,18 @@ async function refresh($: EngineInterface): Promise<void> {
     // Its start is refused while the member it takes over from still ends the turn it handed over in.
     const isHandingOver = (name: string) => Object.values(state.members).some(one => one.handed_over && one.replaced_by === name &&
       ['running', 'pending', 'waiting'].includes(findAgent(agents, one.id)?.status ?? ''))
-    const unstartedItems = isTeamStarted && wakesCoordinator({ on: 'unstarted', policy }) === 'spawn'
+    const canStart = isTeamStarted
       ? full.attention.filter(item => item.kind === 'unstarted' && !isHandingOver(item.member)).sort((a, b) => a.member.localeCompare(b.member) || a.seq - b.seq)
       : []
+    const ownKey = (item: AttentionItem): string => `${dir}/${item.member}#${item.seq}`
+    // Whose start it is: the hooks' own only where the run's policy and the board's item both say so.
+    const startOf = (item: AttentionItem): { start?: 'hooks' | 'failed' } => policy.auto_spawn !== 'on' || item.start !== 'hooks' ? {}
+      : { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : 'hooks' }
+    for (const item of canStart) {
+      const member = memberNamed(state.members, item.member)
+      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item.member, member, ownKey(item))
+    }
+    const unstartedItems = canStart.filter(item => wakesCoordinator({ on: 'unstarted', ...startOf(item), policy }) === 'spawn')
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
     // A wake sent anyway takes the unread posts along: the READY a piece changed hands at would be a second one.
@@ -4012,7 +4077,8 @@ async function refresh($: EngineInterface): Promise<void> {
     const isCooling = compactionRetry?.epoch === sessionEpoch && compactionRetry.isCooling
     const mayBeIdle = Boolean(
       quietReport && isTeamStarted && !state.milestone_boundary && !full.members.some(m => m.role !== 'coordinator' && m.status === 'working') &&
-      !isBusy() && !pending && !askRelay && owed.last <= prompted && !askSpawn && !askNotes && (!owedCompaction || isCooling),
+      !isBusy() && !pending && !askRelay && owed.last <= prompted && !askSpawn && !askNotes && (!owedCompaction || isCooling) &&
+      ![...ownStarts.values()].includes('starting'),
     )
     const owesCompact = mayBeIdle ? await owesRunCompaction($, dir) : false
     if (epoch !== generation || !isFresh()) return

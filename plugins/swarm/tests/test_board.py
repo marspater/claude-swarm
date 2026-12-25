@@ -6668,6 +6668,61 @@ class PieceHandover(unittest.TestCase):
             moved = [event for event in board_events(d) if event.get("what") == "handover"]
             assert [(event["member"], event["successor"], event["trigger"]) for event in moved] == [("w", "w-2", "ready")]
 
+    def test_auto_spawn_leaves_a_plain_shared_worker_to_the_hooks_and_every_other_start_to_the_coordinator(self):
+        shared, on = {"isolated": "0"}, "auto_spawn=on"
+        cases = (("a shared worker", (on,), shared, {}, "hooks"),
+                 ("the key off", ("auto_spawn=off",), shared, {}, None),
+                 ("no such key", (), shared, {}, None),
+                 ("its type's own effort and model, named", (on,), shared, {"model": "sonnet", "effort": "medium", "size": "m"}, "hooks"),
+                 ("an exact model", (on,), shared, {"model": "claude-sonnet-5-5"}, None),
+                 ("another model", (on,), shared, {"model": "opus"}, None),
+                 ("another effort", (on,), shared, {"effort": "high"}, None),
+                 ("a size", (on,), shared, {"size": "l"}, None),
+                 ("a consultant", (on,), shared, {"consult": "1"}, None),
+                 ("a designer", (on,), shared, {"profile": "designer", "model": "sonnet", "effort": "medium"}, None),
+                 ("a verifier", (on,), shared, {"role": "verifier", "start_now": "1"}, None),
+                 ("a member paused on its own budget", (on,), shared, {"paused": "budget"}, None),
+                 ("an isolated run", (on,), {"isolated": "1"}, {}, None),
+                 ("one isolated member beside a shared one", (on,), shared, {}, None),
+                 ("a run no start has shown to be shared", (on,), {}, {}, None))
+        for name, policy, started, fields, expect in cases:
+            d = self.crew(*policy, **started)
+            if name.startswith("one isolated member"):
+                run(d, "member", "b", "id=b1", "paths=lib")
+                self.hold(d, "b", isolated="1")
+            run(d, "member", "n", "paths=docs")
+            run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+            self.hold(d, "n", **fields)
+            report = json.loads(run(d, "attention", "--json"))
+            item = next(one for one in report["items"] if one["kind"] == "unstarted")
+            assert item.get("start") == expect, (name, item)
+            assert ("The hooks start it" in item["text"]) is bool(expect), (name, item)
+            assert (report["next_action"]["kind"] == "none") is bool(expect), (name, report["next_action"])
+
+    def test_auto_spawn_starts_the_successor_of_a_piece_that_changed_hands(self):
+        d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+        items = json.loads(run(d, "attention", "--json"))["items"]
+        assert [(one["member"], one.get("start")) for one in items if one["kind"] == "unstarted"] == [("w-2", "hooks")], items
+
+    def test_auto_spawn_off_reports_what_a_roster_without_the_key_does(self):
+        d = self.crew("auto_spawn=off", isolated="0")
+        run(d, "member", "n", "paths=docs")
+        run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+        reports = [json.loads(run(d, "attention", "--json"))]
+        state = saved(d)
+        del state["policy"]["auto_spawn"]
+        put_saved(d, state)
+        reports.append(json.loads(run(d, "attention", "--json")))
+        assert reports[0] == reports[1]
+
+    def test_stats_counts_the_starts_the_hooks_made(self):
+        d = self.crew("auto_spawn=on")
+        run(d, "event", "auto-spawn", json.dumps({"member": "n", "started": True}))
+        run(d, "event", "auto-spawn", json.dumps({"member": "m", "started": False, "why": "limit"}))
+        assert json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["auto_spawn"] == {"started": 1, "failed": 1}
+        assert "members the hooks started (auto_spawn): 1, handed back to the coordinator: 1" in run(os.path.dirname(d), "stats")
+
     def test_a_cold_wake_becomes_a_handover_once(self):
         d = self.crew(held=100_000)
         run(d, "ready", "w", stdin="done")

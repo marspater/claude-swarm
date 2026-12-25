@@ -27,6 +27,9 @@ def wakes_coordinator(occasion):
     if on == "turn-end":
         return turn_end_wake(occasion, policy)
     if on == "unstarted":
+        # Under auto_spawn: a start the hooks make asks nothing of the coordinator, and one they could not make asks once.
+        if occasion.get("start"):
+            return "spawn" if occasion["start"] == "failed" else None
         # With auto_handover the engine itself registers members nobody else tells the coordinator of.
         return "spawn" if policy.get("wake_on_ready") == "off" or policy.get("auto_handover") == "on" else None
     if on == "idle":

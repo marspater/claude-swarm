@@ -102,6 +102,7 @@ export const DEFAULT_POLICY: Policy = {
   compact_at: '',
   fresh_verifier: 'off',
   require_guarded: 'off',
+  auto_spawn: 'off',
   coordinator: 'session',
 }
 
@@ -147,6 +148,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
+    auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
@@ -226,7 +228,8 @@ export type WakeOccasion =
     rejects_ready?: boolean;
     policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
-  | { on: 'unstarted'; policy: Policy }
+  /** `start`, under `auto_spawn`: the hooks start the member, or tried once and could not. */
+  | { on: 'unstarted'; start?: 'hooks' | 'failed'; policy: Policy }
   | { on: 'idle' }
   | { on: 'pause' }
   | { on: 'closed'; closed_by: string | null }
@@ -411,6 +414,8 @@ export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, 
 export function wakesCoordinator(occasion: WakeOccasion): string | null {
   if (occasion.on === 'post') return postWake(occasion)
   if (occasion.on === 'turn-end') return turnEndWake(occasion)
+  // Under auto_spawn: a start the hooks make asks nothing of the coordinator, and one they could not make asks once.
+  if (occasion.on === 'unstarted' && occasion.start) return occasion.start === 'failed' ? 'spawn' : null
   // With auto_handover the engine itself registers members nobody else tells the coordinator of.
   if (occasion.on === 'unstarted') return occasion.policy.wake_on_ready === 'off' || occasion.policy.auto_handover === 'on' ? 'spawn' : null
   if (occasion.on === 'idle') return 'idle'
