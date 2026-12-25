@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { gate, ledRun, OWNED, type On } from './register.fixtures'
+import { agent, drivenRun, gate, ledRun, OWNED, type On } from './register.fixtures'
 
 type Engine = Parameters<typeof ledRun>[0]
 type Led = Awaited<ReturnType<typeof ledRun>>
@@ -150,3 +150,37 @@ test('auto_spawn on: nobody is started before the team is, while the user may st
   expect(asked).toEqual([])
   expect(spawnWakes(led)).toBe(0)
 })
+
+/** A run this conversation coordinates itself, at rest, with @ui left to the hooks: what the host was asked and what this conversation heard. */
+async function ownRun($: Engine, on: On, isRefused: boolean) {
+  const members: Record<string, Record<string, unknown>> = {
+    coordinator: { role: 'coordinator', last_read_seq: 9 },
+    lexer: { role: 'worker', id: 'a1', isolated: '0', last_read_seq: 9 }, ui: { role: 'worker', last_read_seq: 0 },
+  }
+  const agents: unknown[] = [agent('a1', 'lexer')]
+  const asked: Record<string, unknown>[] = []
+  on('agent.spawn', (_, e) => {
+    asked.push({ ...e })
+    if (isRefused) return { deny: 'Concurrent subagent limit reached' }
+    agents.push({ id: 'u1', description: e.description, type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
+    return { model: e.model ?? '' }
+  })
+  const { seen, clock } = await drivenRun($, on, {
+    roster: () => ({ title: 'Own swarm', policy: { auto_spawn: 'on' }, members }), agents,
+    report: () => ({ items: [{ ...ITEM, start: 'hooks' }], members: {}, policy: { auto_spawn: 'on' } }),
+  })
+  for (let i = 0; i < 4; i++) await clock.advance(2000)
+  return { asked, recorded: seen.commands.filter(command => command.startsWith('started ')), wakes: seen.prompts.filter(text => text.includes('Members ready to start')) }
+}
+for (const { name, isRefused, recorded, wakes } of [
+  { name: 'starts it as this conversation\'s own agent and prompts nobody', isRefused: false, recorded: ['started ui u1  isolated=0'], wakes: 0 },
+  { name: 'refused by the host, prompts this conversation once', isRefused: true, recorded: [], wakes: 1 },
+]) {
+  test(`auto_spawn on, in a run this conversation coordinates: ${name}`, async ($, on) => {
+    const own = await ownRun($, on, isRefused)
+    expect(own.asked).toHaveLength(1)
+    expect(own.asked[0]!.parentAgentId ?? own.asked[0]!.parent_agent_id).toBeUndefined()
+    expect(own.recorded).toEqual(recorded)
+    expect(own.wakes).toHaveLength(wakes)
+  })
+}

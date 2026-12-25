@@ -13,7 +13,7 @@ import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, 
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt, workerPrompt } from './lease'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -1271,6 +1271,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
 const WORKER_TYPE = 'swarm:worker'
+// The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
+const PIECE_CHARS = 60
 /**
  * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
@@ -1284,15 +1286,10 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   if (launched.deny !== undefined) return launched
   // The agent is at work by now: a list that fails must not lose the id it answered with.
   const listed = await $.agent.list().catch(() => [])
-  // Where the answer has no id the list says which agent it made: one left outside the roster would be nobody's.
-  const mine = launched.agentId ? listed.filter(agent => agent.id === launched.agentId)
-    : listed.filter(agent => !before.has(agent.id) && agent.spawnedBy === $.plugin.name && agent.type === subagentType && parseDescribedName(agent.description) === name)
-  const model = mine[0]?.model ?? launched.model
-  const ids = launched.agentId ? [launched.agentId] : mine.map(agent => agent.id)
-  // A host may set a prefix or a suffix around the id: "us.anthropic.claude-sonnet-5-6-v1".
-  if (ids.length === 1 && expected && model.toLowerCase().includes(expected.toLowerCase())) return { model, agentId: ids[0]! }
+  const { ids, model, isRight } = startedWorker(launched, listed, before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
+  if (isRight) return { model, agentId: ids[0]! }
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
-  return { deny: ids.length === 1 ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
+  return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
 /** Starts NAME's worker for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
 async function startWorker($: EngineInterface, dir: string, title: string, name: string, member: Roster[string], key: string): Promise<void> {
@@ -1306,7 +1303,7 @@ async function startWorker($: EngineInterface, dir: string, title: string, name:
     const parentAgentId = holderOf(ownedRoster)
     answer = await memberSpawn($, {
       tool_use_id: id, prompt: workerPrompt(name, title, `${$.plugin.root}/skills/swarm/scripts`, dir),
-      description: `@${name}: ${clean(member.paths || 'its piece')}`, subagentType: WORKER_TYPE,
+      description: `@${name}: ${head(clean(member.paths || 'its piece'), PIECE_CHARS)}`, subagentType: WORKER_TYPE,
       provider: { plugin: $.plugin.name, tier: 'user' }, parentModel: '', background: true, fork: false, ...(parentAgentId && { parentAgentId }),
     }, start => launchWorker($, name, start))
   } catch (error) {
@@ -4057,8 +4054,10 @@ async function refresh($: EngineInterface): Promise<void> {
       : []
     const ownKey = (item: AttentionItem): string => `${dir}/${item.member}#${item.seq}`
     // Whose start it is: the hooks' own only where the run's policy and the board's item both say so.
-    const startOf = (item: AttentionItem): { start?: 'hooks' | 'failed' } => policy.auto_spawn !== 'on' || item.start !== 'hooks' ? {}
-      : { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : 'hooks' }
+    const startOf = (item: AttentionItem): { start?: 'hooks' | 'failed' } => {
+      if (policy.auto_spawn !== 'on' || item.start !== 'hooks') return {}
+      return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : 'hooks' }
+    }
     for (const item of canStart) {
       const member = memberNamed(state.members, item.member)
       if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item.member, member, ownKey(item))

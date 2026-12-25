@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, workerPrompt } from './lease'
+import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, startedWorker, workerPrompt } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
@@ -3151,6 +3151,29 @@ const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
   const end = text.indexOf('\n}', at)
   return at < 0 || end < 0 ? [] : [...text.slice(at, end).matchAll(key)].map(match => match[1]!).sort()
 }
+
+test('a start of the hooks\' own is right only as one agent on the model asked for', () => {
+  const want = { name: 'ui', type: 'swarm:worker', plugin: 'swarm', model: 'claude-sonnet-5-6' }
+  const made = { id: 'u1', description: '@ui: src', type: 'swarm:worker', spawnedBy: 'swarm', model: 'claude-sonnet-5-6' }
+  const cases: readonly [string, Parameters<typeof startedWorker>[0], Parameters<typeof startedWorker>[1], readonly string[], boolean][] = [
+    ['an answered id, listed', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [made], ['u1'], true],
+    ['an answered id, the list unread', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [], ['u1'], true],
+    ['an answered id on an older model, the list unread', { model: 'claude-sonnet-5-5', agentId: 'u1' }, [], ['u1'], false],
+    ['the list says an older model', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [{ ...made, model: 'claude-sonnet-5-5' }], ['u1'], false],
+    ['an alias alone proves no model', { model: 'sonnet', agentId: 'u1' }, [], ['u1'], false],
+    ['a host\'s own form of the id', { model: 'us.anthropic.claude-sonnet-5-6-v1', agentId: 'u1' }, [], ['u1'], true],
+    ['no id, known by the list', { model: 'sonnet' }, [made], ['u1'], true],
+    ['no id, listed before the start', { model: 'sonnet' }, [{ ...made, id: 'old' }], [], false],
+    ['no id, another\'s agent', { model: 'sonnet' }, [{ ...made, spawnedBy: 'other' }], [], false],
+    ['no id, another member', { model: 'sonnet' }, [{ ...made, description: '@ui-2: src' }], [], false],
+    ['no id, two agents', { model: 'sonnet' }, [made, { ...made, id: 'u2' }], ['u1', 'u2'], false],
+  ]
+  for (const [name, answer, listed, ids, isRight] of cases) {
+    const got = startedWorker(answer, listed, new Set(['old']), want)
+    expect([name, got.ids]).toEqual([name, ids])
+    expect([name, got.isRight]).toEqual([name, isRight])
+  }
+})
 
 test('the hooks start a worker with the prompt the coordinator is told to give one', async () => {
   const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string> } } }).Bun
