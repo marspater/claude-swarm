@@ -4260,7 +4260,18 @@ async function tellStanding($: EngineInterface): Promise<void> {
 function pinStatus($: EngineInterface, line: string): void {
   if (line === statusShown) return
   statusShown = line
-  $.ui.status(line || undefined)
+  if (!isStatusHeld) $.ui.status(line || undefined)
+}
+
+// In the app the pane's header says the line while the pane is in view. Pinned as well, Crab Buddy takes the line into
+// its own row and counts it as company: it then lays no ground, and stood on the app's gray card (seen 2026-12-25).
+// So the pin is held back for as long as the pane shows the line, and pinned again when the pane goes.
+let isStatusHeld = false
+function holdStatus($: EngineInterface, isHeld: boolean): void {
+  if (isHeld === isStatusHeld) return
+  isStatusHeld = isHeld
+  // A draw may not change what is shown: the pin is changed a moment later, from the clock.
+  $.clock.after(0, () => $.ui.status(isStatusHeld ? undefined : statusShown || undefined))
 }
 
 function tellWaits($: EngineInterface, shown: Swarm): void {
@@ -6965,6 +6976,7 @@ export const register: Register = on => {
     pluginBoardScript = normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`)
     forgetKills()
     talk = browsed = undefined
+    isStatusHeld = false
     pinStatus($, '')
     statusSeen = undefined
     waitsRun = ''
@@ -8376,9 +8388,11 @@ export const register: Register = on => {
     // The terminal shows the shortcut for the run this conversation drives; Desktop from /swarm:swarm on.
     if (!(await read($, run)) && (e.surface !== 'desktop' || !isInvoked)) return next(e)
     if (e.surface === 'desktop' && (await $.ui.panes().catch(() => [])).some(p => p.id === PANE && p.isShown && p.isPlaced)) {
+      holdStatus($, true)
       watchBand($)
       return next(e)
     }
+    holdStatus($, false)
     const shown = await read($, swarm)
     const now = await $.clock.now().catch(() => 0)
     const offset = e.surface !== 'terminal' ? phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), now) : 0

@@ -62,6 +62,35 @@ const opened = async ($: Engine, run: ReturnType<typeof ledRun>): Promise<void> 
 }
 const landing = (over: Record<string, unknown> = {}) => ({ candidate: 'b2f6e0ad987541bd', commit: COMMIT, at: LANDED_AT, final: true, ...over })
 
+// Seen 2026-12-25: with the pane open the pinned line went into Crab Buddy's row, which then dropped its own ground
+// and left the crab on the app's gray card.
+test('the app pins no line while the pane shows it, and pins it again when the pane goes', async ($, on) => {
+  const run = ledRun(on)
+  let isPaneShown = false
+  on('ui.panes', () => ({ value: isPaneShown ? [{ id: 'swarm', title: 'Swarm Board', isShown: true, isPlaced: true, isFocused: false }] : [] }))
+  await opened($, run)
+  const line = run.told.status.at(-1)
+  expect(line).toContain('1 member working')
+  const band = { component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop', props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} } } as const
+  const drawn = async (): Promise<void> => {
+    await (await $.ui.mount(band)).unmount()
+    await run.clock.advance(1)
+  }
+  await drawn()
+  expect(run.told.status.at(-1)).toBe(line)
+
+  isPaneShown = true
+  await drawn()
+  expect(run.told.status.at(-1)).toBeUndefined()
+  // A line that changes behind the open pane stays unpinned.
+  await run.next(() => { run.state.usage.tokens.w = 1_900_000 })
+  expect(run.told.status.at(-1)).toBeUndefined()
+
+  isPaneShown = false
+  await drawn()
+  expect(run.told.status.at(-1)).toContain('3.1M of 5.0M tokens')
+})
+
 // The analysed run of 2026-12-24: a shared candidate landed by `commit`, so no post on the board carries an approval,
 // the coordinator's agent ended, and nobody told the user.
 test('a landing that no post announces is told once by the plugin, with no prompt and no model step', async ($, on) => {
