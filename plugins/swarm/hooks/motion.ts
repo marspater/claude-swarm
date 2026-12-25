@@ -1,6 +1,30 @@
 export const easeInOut = 'cubic-bezier(.4,0,.6,1)'
 export const easeOut = 'cubic-bezier(.22,1,.36,1)'
 
+// easeInOut's control points on the time axis; its other two are 0 and 1.
+const IN_OUT_X1 = 0.4
+const IN_OUT_X2 = 0.6
+const HALVINGS = 24
+/**
+ * How much of a move easeInOut has made once the share T (0 to 1) of its time has passed: the value the CSS shows then.
+ * A move cut short starts the next from here, so what is on screen never jumps.
+ */
+export function easeInOutAt(t: number): number {
+  if (!(t > 0)) return 0
+  if (t >= 1) return 1
+  // The curve's time rises with its parameter: halve the span until the parameter gives T.
+  let low = 0
+  let high = 1
+  for (let i = 0; i < HALVINGS; i++) {
+    const mid = (low + high) / 2
+    const time = 3 * (1 - mid) * (1 - mid) * mid * IN_OUT_X1 + 3 * (1 - mid) * mid * mid * IN_OUT_X2 + mid * mid * mid
+    if (time < t) low = mid
+    else high = mid
+  }
+  const at = (low + high) / 2
+  return 3 * at * at - 2 * at * at * at
+}
+
 export const elapsedMs = (elapsed: number): number =>
   Number.isFinite(elapsed) && elapsed > 0 ? Math.floor(elapsed) : 0
 

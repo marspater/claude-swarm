@@ -2696,6 +2696,13 @@ test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill 
   expect(relaySvg).toContain('<g transform="translate(9 1)"><g class="prop">')
 })
 
+test('a waiting bee ends its bob on the frame it starts on', () => {
+  const bobbing = ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map(seed => memberBee('#9a5b7a', 'waiting', 0, seed)).filter(svg => svg.includes('w-bob'))
+  expect(bobbing.length).toBeGreaterThan(0)
+  // An eased loop with no last frame runs on to the element's own place and jumps back a pixel at every wrap.
+  for (const svg of bobbing) expect(svg).toContain('@keyframes w-bob{0%,100%{transform:translateY(1px)}')
+})
+
 test('memberBee sprites stay on a crisp pixel grid with clean badge clearance and seamless stepped loops', () => {
   const coord = memberBee('#c26952', 'coordinating', 0, 'coordinator', false, true)
   expect(coord).toContain('d="M10 8h10v2H10z"')

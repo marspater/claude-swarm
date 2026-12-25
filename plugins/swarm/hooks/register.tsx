@@ -17,7 +17,7 @@ import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, L
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
+import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
@@ -8462,7 +8462,7 @@ export const register: Register = on => {
           <Box flexDirection="row" alignItems="center" columnGap="sm" flexShrink={1} minWidth={0}>
             {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
             <Box flexDirection="column" flexShrink={1} minWidth={0}>
-              <Text weight="semibold" color={shown.isClosed ? undefined : 'claude'} wrap="truncate-end">Swarm Board</Text>
+              <Text weight="semibold" color={shown.isClosed ? undefined : nameInk(e.surface, 'claude')} wrap="truncate-end">Swarm Board</Text>
               <Text size="caption" dimColor wrap="truncate-end">{subtitle}</Text>
             </Box>
           </Box>
@@ -8491,7 +8491,7 @@ export const register: Register = on => {
           {Emblem && imageSlot($, e, { source: swarmEmblem('coordinating'), alt: 'Swarm', width: 16, height: 16 })}
           <Box flexShrink={1} minWidth={0}>
             <Text dimColor wrap="truncate-end">
-              <Text weight="semibold" color="claude">Swarm</Text>
+              <Text weight="semibold" color={nameInk(e.surface, 'claude')}>Swarm</Text>
               {` · ${heading}`}
               {!e.props.isExpanded && body.length > 0 && ` (${counted(body.length, 'more line')})`}
             </Text>
@@ -8537,7 +8537,7 @@ export const register: Register = on => {
           {Emblem && imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
           <Box flexDirection="column" flexShrink={1} minWidth={0}>
             <Text wrap="truncate-end">
-              <Text weight="semibold" color={isShown && !shown.isClosed ? 'claude' : undefined}>Swarm Board</Text>
+              <Text weight="semibold" color={isShown && !shown.isClosed ? nameInk(e.surface, 'claude') : undefined}>Swarm Board</Text>
               {isShown && <Text weight="medium">{` · ${shown.title}`}</Text>}
             </Text>
             {isShown ? (
@@ -9119,7 +9119,7 @@ export const register: Register = on => {
                         label={`@${post.agent}`}
                         onPress={async () => { if (!(await viewAgent($, memberOf(post.agent)))) await feedOf(post.agent) }}
                       >
-                        <Text weight="semibold" color={hueOf(post.agent)}>@{post.agent}</Text>
+                        <Text weight="semibold" color={nameInk(e.surface, hueOf(post.agent))}>@{post.agent}</Text>
                       </Button>
                       {post.to.length > 0 && (
                         <Text size="caption" dimColor>{`→ ${(isOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}`}</Text>
@@ -9364,7 +9364,7 @@ export const register: Register = on => {
         </Box>
       ) : (
         <Box key={`talk-${index}`} flexDirection="column" gap="xs" minWidth={0}>
-          <Text size="caption" weight="semibold" color={hueOf(open.name)}>@{open.name}</Text>
+          <Text size="caption" weight="semibold" color={nameInk(e.surface, hueOf(open.name))}>@{open.name}</Text>
           <Box flexShrink={1} minWidth={0}>
             <Markdown text={formatMarkdown(row.text)} />
           </Box>
@@ -9398,7 +9398,7 @@ export const register: Register = on => {
               )}
               <Box flexShrink={1} minWidth={0}>
                 <Text wrap="truncate-end">
-                  <Text weight="semibold" color={hueOf(open.name)}>@{open.name}</Text>
+                  <Text weight="semibold" color={nameInk(e.surface, hueOf(open.name))}>@{open.name}</Text>
                   <Text dimColor>{`  conversation${member ? ` · ${talkStatus}` : ''}`}</Text>
                 </Text>
               </Box>
@@ -9519,7 +9519,7 @@ export const register: Register = on => {
         const detailIcon = own?.icon ?? (isStateLine ? statusIcon(effectiveStatus) : detailIconOf(detail, member.status, isBroken))
         const identity = (
           <Text wrap="truncate-end">
-            <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
+            <Text weight="semibold" color={nameInk(e.surface, hue)} strikethrough={member.status === 'killed'}>@{member.name}</Text>
             {!stackIdentity && meta && <Text size="caption" dimColor>{`  ${meta}`}</Text>}
           </Text>
         )
@@ -10042,10 +10042,13 @@ export const register: Register = on => {
               }
               void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined)
             }
-            return hasAlert && name !== current ? (
-              <Button key={`tab-${name}`} hotkey={String(tabIdx + 1)} variant="secondary" label={tabLabel} onPress={onTabPress}>
+            // One shape whether or not the tab is the open one, so opening it moves no tab. The open tab's pill is
+            // inverted: there the count keeps the pill's own ink, which a status colour would not be read on.
+            const countInk = hasUrgent ? 'error' : 'warning'
+            return hasAlert ? (
+              <Button key={`tab-${name}`} hotkey={String(tabIdx + 1)} variant={name === current ? 'primary' : 'secondary'} label={tabLabel} onPress={onTabPress}>
                 Attention
-                <Text size="caption" weight="semibold" color={hasUrgent ? 'error' : 'warning'} tabular>{` ${shown.attention.length}`}</Text>
+                <Text size="caption" weight="semibold" color={name === current ? undefined : countInk} tabular>{` ${shown.attention.length}`}</Text>
               </Button>
             ) : (
               <Button

@@ -17,6 +17,12 @@ const SHORT_COMMIT = 7
 
 // Roster order picks the member's hue across the board and cards.
 export const HUES = ['claude', 'suggestion', 'planMode', 'ide', 'merged', 'permission', 'remember', 'autoAccept'] as const
+/**
+ * The ink of a name or a title that has a hue. A terminal draws each colour name as its own. The app gives four of the
+ * eight one blue, and its brand ink is under 4.5:1 on its dark surfaces: there the text keeps the default ink, and the
+ * hexagon, the card's border and the bee carry the hue.
+ */
+export const nameInk = <THue extends string>(surface: string, hue: THue): THue | undefined => (surface === 'terminal' ? hue : undefined)
 
 type Node = { type?: string; props?: { key?: unknown }; children?: unknown[] }
 
@@ -275,7 +281,7 @@ export function GraphMembersStrip(
               <Text color={hue}>{isCoord ? '⬢' : '⬡'}</Text>
             )}
             <Button key={`graph-feed-${member.name}`} plain label={`@${member.name}`} onPress={() => onFeed(member.name)}>
-              <Text size="caption" weight="medium" color={hue}>@{member.name}</Text>
+              <Text size="caption" weight="medium" color={nameInk(e.surface, hue)}>@{member.name}</Text>
             </Button>
           </Box>
         )
@@ -324,7 +330,7 @@ export function GraphPostCard(
             label={`@${post.agent}`}
             onPress={onOpenAgent}
           >
-            <Text weight="semibold" color={hue}>@{post.agent}</Text>
+            <Text weight="semibold" color={nameInk(e.surface, hue)}>@{post.agent}</Text>
           </Button>
           <Text size="caption" dimColor>{post.to.length ? `→ ${(detailsOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}` : '· no mentions'}</Text>
           {post.to.length > 2 && !(detailsOpen && strippedGraphBody.length > CLIP) && (

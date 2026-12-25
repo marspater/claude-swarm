@@ -1140,6 +1140,22 @@ test('attention items open their post, members say what they wait for, and a spe
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // the tab carries the count, and each item names what happened
+  // The tab is one shape closed and open, so opening it moves no tab: the same words at the same size and weight.
+  // The count's status ink is dropped on the open tab's inverted pill, where it would not be read.
+  const tabShape = async (): Promise<unknown> => {
+    const button = await ui.find({ key: 'tab-attention' })
+    const [word, count] = (button?.children ?? []) as { text?: string; props?: { size?: string; weight?: string; color?: string } }[]
+    return { variant: button?.props.variant, word, text: count?.text, size: count?.props?.size, weight: count?.props?.weight, isInked: count?.props?.color !== undefined }
+  }
+  const closedTab = await tabShape()
+  expect(closedTab).toMatchObject({ variant: 'secondary', word: 'Attention', size: 'caption', weight: 'semibold', isInked: true })
+  await ui.press({ key: 'tab-attention' })
+  expect(await tabShape()).toEqual({ ...(closedTab as object), variant: 'primary', isInked: false })
+  // A name is in the default ink in the app, where four of the eight hues are one blue: the hexagon carries the hue.
+  await ui.press({ key: 'tab-members' })
+  const names = await ui.findAll({ type: 'Text', text: /^@[a-z0-9-]+$/ })
+  expect(names.length).toBeGreaterThan(1)
+  expect(names.filter(name => name.props.color !== undefined)).toEqual([])
   await ui.press({ key: 'tab-attention' })
   expect(await ui.find({ type: 'Text', text: /UNANSWERED/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /could not be woken/ })).toBeDefined()

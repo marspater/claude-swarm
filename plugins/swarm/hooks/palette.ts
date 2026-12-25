@@ -35,6 +35,13 @@ export const beehivePalette = {
     dark: '#f0b74f',
     darkP3: 'color(display-p3 .9068 .7265 .3816)',
   },
+  honeyBurnt: {
+    // A bar's warning fill: between the honey and the failed red in hue, 3.9:1 on waxTrack light and 5.2:1 dark.
+    light: '#b84a12',
+    lightP3: 'color(display-p3 .67 .3173 .1458)',
+    dark: '#fa8f45',
+    darkP3: 'color(display-p3 .9237 .5814 .3325)',
+  },
   honeySpark: {
     light: '#f5cc66',
     lightP3: 'color(display-p3 .9349 .8060 .4617)',
@@ -477,8 +484,8 @@ function playOnce(target: string, name: string, ms: number, elapsed: number | un
 }
 /**
  * Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion
- * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades. GROWTH takes
- * the used part from the ratio it had to RATIO once, then rests.
+ * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades. GROWTH slides
+ * the used part, comb and all, from the ratio it had to RATIO once, then rests: nothing in it is stretched.
  */
 export function progressBar(
   ratio: number,
@@ -493,18 +500,24 @@ export function progressBar(
   const w = Number.isFinite(width) && width > 0 ? Math.min(MAX_BAR_WIDTH, Math.max(24, Math.round(width))) : 200
   const clamped = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0
   const fillW = Math.round(clamped * w * 10) / 10
+  const grownFrom = growth ? Math.max(0, Math.min(1, growth.from)) : clamped
+  const fromW = Math.round(grownFrom * w * 10) / 10
+  // A bar emptied has no used part to slide: for the length of the move the one it had is drawn, and slides out.
+  const isEmptying = !fillW && fromW > 0
+  const drawW = isEmptying ? fromW : fillW
+  const growCss = fromW !== fillW
+    ? playOnce('.grow', 'sw-grow', GROW_MS, growth?.elapsed, `transform:translateX(${Math.round((fromW - drawW) * 10) / 10}px)`)
+    : ''
+  // A used part that slides back is longer on the left than the track for as long as it moves.
+  const lead = growCss && fromW > drawW ? Math.round((fromW - drawW) * 10) / 10 : 0
+  const shownW = growCss ? drawW : fillW
   const glowing = animate && fillW > 12
   const breathing = breathe && fillW > 0
   const shineW = Math.round(Math.max(18, Math.min(54, fillW * 0.45)))
-  const grownFrom = growth ? Math.max(0, Math.min(1, growth.from)) : clamped
-  const growCss = fillW > 0 && grownFrom !== clamped
-    ? playOnce('.grow', 'sw-grow', GROW_MS, growth?.elapsed, `transform:scaleX(${(grownFrom / clamped).toFixed(3)})`)
-    : ''
-
   const fillToken: Record<BarTone, PaletteToken> = {
     accent: beehivePalette.honeyDeep,
     success: statusTokens.working,
-    warning: statusTokens.waiting,
+    warning: beehivePalette.honeyBurnt,
     error: statusTokens.failed,
   }
 
@@ -524,12 +537,14 @@ export function progressBar(
         '@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}' +
         '@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}'
       : '') +
+    // The emptied part rests out of the track, so with no motion wanted the bar is simply empty.
+    (growCss && isEmptying ? `.grow{transform:translateX(-${drawW}px)}` : '') +
     growCss
 
   const defs =
     `<defs><clipPath id="bt"><rect x="0" y="0" width="${w}" height="6" rx="3"/></clipPath>` +
-    (fillW > 0
-      ? `<clipPath id="bf"><rect x="0" y="0" width="${fillW}" height="6" rx="3"/></clipPath>`
+    (shownW > 0
+      ? `<clipPath id="bf"><rect x="${-lead}" y="0" width="${shownW + lead}" height="6" rx="3"/></clipPath>`
       : '') +
     (glowing
       ? '<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#fff" stop-opacity="0"/><stop offset="28%" stop-color="#fff" stop-opacity=".22"/><stop offset="52%" stop-color="#fff" stop-opacity=".62"/><stop offset="76%" stop-color="#fff" stop-opacity=".2"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/></linearGradient>'
@@ -537,17 +552,18 @@ export function progressBar(
     '</defs>'
 
   let notches = ''
-  if (fillW >= 8) {
+  if (shownW >= 8) {
     const segs: string[] = []
-    // Every 10 units, spread wider past MAX_NOTCHES: an exported helper may be handed any width.
-    const step = Math.max(10, Math.ceil(fillW / MAX_NOTCHES))
-    for (let x = 8; x < fillW; x += step) segs.push(`M${x} 0L${x - 3} 6`)
+    // Every 10 units, spread wider past MAX_NOTCHES: an exported helper may be handed any width. A part that slides
+    // back carries its comb on to the left by whole steps, so the comb stands where the settled drawing has it.
+    const step = Math.max(10, Math.ceil(shownW / MAX_NOTCHES))
+    for (let x = 8 - Math.ceil(lead / step) * step; x < shownW; x += step) segs.push(`M${x} 0L${x - 3} 6`)
     if (segs.length > 0) {
       notches = `<path d="${segs.join('')}" fill="none" stroke="#fff" stroke-width="1.15" opacity=".2"/>`
     }
   }
 
-  const sheen = fillW > 2 ? `<rect x="0" y="1" width="${fillW}" height="1" fill="#fff" opacity=".18"/>` : ''
+  const sheen = shownW > 2 ? `<rect x="${-lead}" y="1" width="${shownW + lead}" height="1" fill="#fff" opacity=".18"/>` : ''
   const shimmer = glowing
     ? `<rect class="shimmer" x="0" y="0" width="${shineW}" height="6" fill="url(#sg)"/>`
     : ''
@@ -556,7 +572,7 @@ export function progressBar(
   const breath = breathing ? `<rect class="breath" x="0" y="0" width="${fillW}" height="6" fill="#fff"/>` : ''
   const fillOverlay = `${breath}${sheen}${notches}${shimmer}`
   const clippedOverlay = fillOverlay ? `<g clip-path="url(#bf)">${fillOverlay}</g>` : ''
-  const fill = fillW > 0 ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
+  const fill = shownW > 0 ? `<rect x="${-lead}" y="0" width="${shownW + lead}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
   const fillGroup = growCss ? `<g class="grow">${fill}</g>` : fill
 
   return (
