@@ -627,14 +627,15 @@ export function mayRebind(stmt: Statement, name: string): boolean {
   return stmt.text.includes(ARITHMETIC) && new RegExp(String.raw`(?<![\w$])${name}(?!\w)`).test(stmt.text)
 }
 
-// An `IFS=` that lasts one `read` alone, as in `while IFS= read -r line`: it splits nothing else on the line.
-// Matches "IFS= read", "IFS=, read" and "IFS=$'\t' read"; rejects "IFS=/ rm", "IFS=/; read x" and "XIFS= read".
-// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24-%5D%29IFS%3D%28%3F%3A%5C%24%3F%27%5B%5E%27%5D%2A%27%7C%22%5B%5E%22%24%60%5C%5C%5D%2A%22%7C%5B%5Cw%2C%3A%5C%2F.%5D%2A%29%5B%20%5Ct%5D%2B%28%3F%3Dread%5Cb%29&flags=gm&testString=IFS%3D%20read%0AIFS%3D%2C%20read%0AIFS%3D%24%27%5Ct%27%20read%0AIFS%3D%2F%20rm%0AIFS%3D%2F%3B%20read%20x%0AXIFS%3D%20read
-const READS_OWN_IFS = /(?<![\w$-])IFS=(?:\$?'[^']*'|"[^"$`\\]*"|[\w,:\/.]*)[ \t]+(?=read\b)/g
+// An `IFS=` that lasts one `read` alone, as in `while IFS= read -r line`: it splits nothing else on the line. Only where
+// the command starts: `export IFS=/ read` sets it for good. Matches "IFS= read", "while IFS=, read" and "IFS=$'\t' read";
+// rejects "IFS=/ rm", "export IFS=/ read" and "X=1 IFS= read".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%28%3F%3A%28%3F%3Awhile%7Cuntil%7Cif%7C%21%7Cdo%7Cthen%29%5B%20%5Ct%5D%2B%29%2A%29IFS%3D%28%3F%3A%5C%24%3F%27%5B%5E%27%5D%2A%27%7C%22%5B%5E%22%24%60%5C%5C%5D%2A%22%7C%5B%5Cw%2C%3A%5C%2F.%5D%2A%29%5B%20%5Ct%5D%2B%28%3F%3Dread%5Cb%29&flags=gm&testString=IFS%3D%20read%0Awhile%20IFS%3D%2C%20read%0AIFS%3D%24%27%5Ct%27%20read%0AIFS%3D%2F%20rm%0Aexport%20IFS%3D%2F%20read%0AX%3D1%20IFS%3D%20read
+const READS_OWN_IFS = /^((?:(?:while|until|if|!|do|then)[ \t]+)*)IFS=(?:\$?'[^']*'|"[^"$`\\]*"|[\w,:\/.]*)[ \t]+(?=read\b)/
 /** Whether a statement of a line may change what the shell splits an unquoted value on: its pieces are then words, and
  * paths, that no reader here spells (`O=/tmp/x; IFS=/; rm $O` removes `tmp` and `x`). */
 export const mayResplit = (statements: readonly Statement[]): boolean =>
-  statements.some(stmt => mayRebind({ ...stmt, text: stmt.text.replace(READS_OWN_IFS, '') }, 'IFS'))
+  statements.some(stmt => mayRebind({ ...stmt, text: stmt.text.trimStart().replace(READS_OWN_IFS, '$1') }, 'IFS'))
 
 /**
  * TOP without the assignments that lead it, each `$f` and `${f}` they name replaced by the `$TMPDIR` path it holds

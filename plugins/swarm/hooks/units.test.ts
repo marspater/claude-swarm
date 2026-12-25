@@ -3768,7 +3768,7 @@ test('bashWriteTargets: a value the line may split on its own IFS is spelled onl
   const read = (command: string) => writesOf(command, '/project', '/tmp/T')
   for (const command of [
     'O=/tmp/T; IFS=/; rm $O', 'IFS=/; O=/tmp/T; rm -rf $O/src', 'IFS=/\nO=/tmp/T; rm ${O}', 'O=/tmp/T; read IFS < f; rm $O', 'O=/tmp/T; export IFS=/; rm $O',
-    'O=/tmp/T; eval "IFS=/"; rm $O', 'O=/tmp/T; IFS=, read IFS; rm $O', 'O=/tmp/T; IFS=/ eval "x"; rm $O', 'f=$TMPDIR/src; IFS=/; rm $f', 'IFS=/; rm $TMPDIR/src',
+    'O=/tmp/T; eval "IFS=/"; rm $O', 'O=/tmp/T; IFS=, read IFS; rm $O', 'O=/tmp/T; export IFS=/ read; rm $O', 'O=/tmp/T; typeset IFS=/ read x; rm $O', 'O=/tmp/T; IFS=/ eval "x"; rm $O', 'f=$TMPDIR/src; IFS=/; rm $f', 'IFS=/; rm $TMPDIR/src',
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
   for (const [command, target] of [
     ['O=/tmp/T; IFS=/; rm "$O/a"', '/tmp/T/a'], ['O=/tmp/T; while IFS= read -r l; do echo "$l"; done > $O/a', '/tmp/T/a'], ['IFS=/; rm "$TMPDIR/a"', '/tmp/T/a'],
