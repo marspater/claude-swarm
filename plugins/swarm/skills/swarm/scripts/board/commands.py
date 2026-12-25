@@ -9,7 +9,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
        board.py DIR attention [--json]            what needs someone: a paused run or member, unread posts, unanswered questions, findings to review, rework, disputed findings, heavy spend, loops, unstarted, unreachable, ignoring or blocked members, stale verification, conflicting commits
        board.py DIR retry NAME                    let delivery try an unreachable or unresponsive member again
-       board.py DIR replace OLD NEW [key=value ...]  retire OLD and register NEW with its brief, dependencies and history; takeover=<why> on member, replace or grant gives a path to one member though another, on call, handled it
+       board.py DIR replace OLD NEW [key=value ...]  retire OLD and register NEW with its brief, dependencies and history; takeover=<why> on member, replace or grant gives a path to one member though another, on call, handled it, or removes the one on call
        board.py DIR post FROM --ask|--no-ask [--re=N[,N]] [--handback] [--brief=NAME[,NAME] [--slice=DOC:KEY[,KEY] ...]] [TEXT]  TEXT from stdin when omitted; --brief=NAME[,NAME] marks the coordinator's brief for each member named (a group or all for its members; several make a shared brief), the one thing that makes a post a brief; --slice=DOC:KEY[,KEY] writes the sections, table rows and list items of DOC that hold KEY (or its lines L40-95) to a file in DIR/context and names it in the brief; @all, @group, @verifiers and @dependents (of FROM) reach several. --ask when it asks its recipients something, --no-ask when not (one is required); --re names the posts it answers, and only it settles a question; --handback marks the post as FROM's closing report (a paused member's own, or the hooks' for it; no other action takes it)
        board.py DIR read ME                       print posts ME has not read, mark them read: posts that mention ME, and the current READYs ME works from, in full; others as one line
        board.py DIR read ME --all                 the same, every post in full
@@ -155,7 +155,7 @@ from .roster import (
 )
 from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, notes_path, write_slice
 from .store import load, save
-from .team import ROW_HEAD, add_touch, circling, cold_takeover, record_takeover, team_lines, team_rows, who_handled
+from .team import ROW_HEAD, add_touch, circling, cold_removal, cold_takeover, record_takeover, team_lines, team_rows, who_handled
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
@@ -1876,6 +1876,9 @@ def main(argv):
             entry["generation"] = member_generation(members[old]) + 1
             given = assignments(typed, (MEMBER_FIELDS | {"takeover"}) - {"killed", "why"})
             over = given.pop("takeover", "").strip()
+            if refusal := cold_removal(state, posts, old, over or trigger):
+                sys.exit(refusal + NOTHING_CHANGED)
+            was_on_call = members[old].get("on_call") == "1"
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
                 entry["budget"] = members[old]["budget"]
             entry.update(given)
@@ -1946,12 +1949,12 @@ def main(argv):
                 entry.pop("group", None)
             if "depends" in given:
                 entry["depends"] = ",".join(dependencies(entry))
+            new_paths = []
             if "paths" in given and writes(entry):
                 new_paths = [path for path in claims(entry) if not any(path_covers(one, path) for one in claims(members[old]))]
                 refusal, notice = cold_takeover(d, state, posts, new, new_paths, over)
                 if refusal:
                     sys.exit(refusal + NOTHING_CHANGED)
-                record_takeover(d, state, new, new_paths, over)
                 if notice:
                     print(notice)
             above = None if "model" in given else match_writer(state, entry)
@@ -1991,6 +1994,7 @@ def main(argv):
             errors = added_limit_errors(state, before_counts, before_family)
             if errors:
                 sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
+            record_takeover(d, state, new, new_paths, over, old if was_on_call else "")  # past every refusal
             stop_gate(d, state, old, "killed", persist=False)
             if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
                 print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
@@ -2337,6 +2341,9 @@ def main(argv):
                 sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
             member_log["widened"] = widens(previous, member, changes)  # once nothing above can refuse it
             if member.get("killed") and previous.get("on_call") == "1" and not previous.get("killed"):
+                if refusal := cold_removal({**state, "members": {**members, name: previous}}, posts, name, over):
+                    sys.exit(refusal + NOTHING_CHANGED)
+                record_takeover(d, state, name, [], over, name)
                 print("note: @%s was on call at no cost, and nobody can ask it now: `who` on its files gives its record" % name)
             if "paths" in changes and writes(member):
                 new_paths = [path for path in claims(member) if path not in claims(previous)]
@@ -3250,7 +3257,9 @@ def main(argv):
             # A question to a member that can answer nothing more would stay open for good: its asker gets the member that
             # has the piece now, and the record. One named in the text alone counts too, as a retired member is no recipient.
             if cmd == "post" and sender != COORDINATOR and question["ask"] and not needs:
-                asked = {*recipients, *targets(text, members, include_killed=True, sender=sender)} - {sender, COORDINATOR}
+                # A retired one counts by its own name, or when the mentions reach nobody else: @all asks the living.
+                asked = {*recipients, *(mentions(text) & members.keys() if recipients else
+                                        targets(text, members, include_killed=True, sender=sender))} - {sender, COORDINATOR}
                 spent = [name for name in members if name in asked and (
                     members[name].get("killed") or members[name].get("role") == "worker" and is_spent(state, posts, name))]
                 recipients = [name for name in recipients if name not in spent]
@@ -3264,9 +3273,11 @@ def main(argv):
                                  % (gone, " or ".join("@" + name for name in heirs) or "@coordinator", records))
                     spent_note = "%s and will not answer. %s" % (gone, records)
             # Two members that only ask each other get no further by a next question: the coordinator settles it.
+            settles = []
             if cmd == "post" and sender != COORDINATOR and question["ask"]:
                 for name, seqs in [(name, circling(d, posts, sender, name)) for name in recipients if name != COORDINATOR]:
                     if seqs:
+                        settles.append(sorted((sender, name)))
                         recipients = [one for one in recipients if one != name]
                         recipients += [COORDINATOR] if COORDINATOR not in recipients else []
                         text += "\n\nSent to the coordinator to settle: %s and %s asked each other in %s, with no READY or edit between." % (
@@ -3285,7 +3296,8 @@ def main(argv):
                 if listed:
                     text += "\n" + listed + ("\n" + LEAN_TESTS if writes(members[briefs[0]]) else "")
                     members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
-            told_to = [name for name in briefs if name != COORDINATOR]
+            # A verifier is told of nobody to ask about the work it judges, so a brief it shares carries no rows either.
+            told_to = [] if any(members[name].get("role") == "verifier" for name in briefs) else [name for name in briefs if name != COORDINATOR]
             if cmd == "post" and told_to:
                 marks, lines = team_lines(d, state, posts, told_to)
                 if lines:
@@ -3462,7 +3474,8 @@ def main(argv):
             post = post_message(sender, text, recipients,
                                 save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask"))
                                 or bool(cmd == "post" and slices) or bool(listed) or bool(recalled),
-                                void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
+                                void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question,
+                                **({"settles": settles} if settles else {}))
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if spent_note:
                 print("note: " + spent_note)
@@ -4303,6 +4316,9 @@ def main(argv):
             asked = [part.strip() for part in ",".join(args).split(",")]
             paths, team = [part for part in asked if not part.startswith("@")], team_rows(d, state, posts)
             for name in [known(part[1:]) for part in asked if part.startswith("@")]:
+                if members[name].get("role") == "verifier":
+                    print("@%s is a verifier: its notes are its own until its verdict, and nobody asks it about work it judges" % name)
+                    continue
                 print("@%s (%s): %s" % (name, *team[name]) if name in team else "@%s has handled no file" % name)
                 if os.path.isfile(notes_path(d, name)):
                     with open(notes_path(d, name), encoding="utf-8", errors="replace") as f:

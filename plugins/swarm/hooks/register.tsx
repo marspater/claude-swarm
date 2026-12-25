@@ -15,7 +15,7 @@ import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Moo
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
-import { UNDER_WORKTREE, forgetEdits, holdersToAsk, touch } from './touched'
+import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from './touched'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
@@ -639,7 +639,6 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   return `${lead} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 const INVESTIGATOR = 'investigator'
-const TOUCHING: ReadonlySet<string> = new Set(['Read', 'Grep', 'Edit', 'Write', 'NotebookEdit'])
 /**
  * Keeps what a member's finished call read or changed on the run's index, and returns the line that names the teammates
  * at rest which hold the same large file, or nothing. Reading on stays its own choice, so a failure here says nothing.
@@ -647,7 +646,7 @@ const TOUCHING: ReadonlySet<string> = new Set(['Read', 'Grep', 'Edit', 'Write', 
 async function touchNotes($: EngineInterface, agentId: string, tool: string, target: string, result: unknown): Promise<string[]> {
   const roster = ownedRoster
   const reader = memberOfAgent(agentId)
-  if (!roster || roster.closed || !reader || !TOUCHING.has(tool) || !roster.dir.includes('/.swarm/')) return []
+  if (!roster || roster.closed || !reader || !(tool === 'Read' || EDITS.has(tool)) || !roster.dir.includes('/.swarm/')) return []
   try {
     const root = roster.dir.slice(0, roster.dir.lastIndexOf('/.swarm/'))
     const touched = await touch($, roster.dir, reader[0], { tool, target, root, result })
@@ -662,6 +661,7 @@ async function touchNotes($: EngineInterface, agentId: string, tool: string, tar
       return (heldBy.get(member.id) ?? 0) < (stop ?? Infinity) && agent !== undefined && !AGENT_BUSY.has(agent.status)
     })
     if (!free.length) return []
+    toldOf(reader[0], touched.path)
     const noted = (await Promise.all(free.map(async name => await $.fs.exists(`${roster.dir}/notes/${name}.md`) ? name : ''))).filter(Boolean)
     const named = (names: readonly string[]): string => names.map(name => `@${name}`).join(' and ')
     return [`Swarm: ${named(free)} already read all ${touched.total} lines of ${touched.path} and can answer: ask by name with the board's post action, ask true, before you read further.` +
@@ -7694,7 +7694,7 @@ export const register: Register = on => {
       }
       if (memberId !== undefined && result.deny === undefined) {
         const used = e as { readonly file_path?: unknown; readonly notebook_path?: unknown; readonly path?: unknown }
-        const spend = [...spendNotes(memberId), ...raw.isError ? [] : await touchNotes($, memberId, e.tool, String(used.file_path ?? used.notebook_path ?? used.path ?? ''), raw.result)]
+        const spend = [...spendNotes(memberId), ...raw.isError ? [] : await touchNotes($, memberId, e.tool, String(used.file_path ?? used.notebook_path ?? ''), raw.result)]
         if (spend.length > 0) result = { ...result, context: [...(result.context ?? []), ...spend] }
       }
       if (bgWarning && result.deny === undefined && result.isError === undefined) {

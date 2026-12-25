@@ -15070,6 +15070,15 @@ class OnCallTests(unittest.TestCase):
         assert code, err
         assert "@core holds wa.py now" in err, err
         assert saved(d)["members"]["wa"]["on_call"] == "1"
+        # nor is it retired or replaced first, which would lose the same context by another road
+        for given in (("member", "wc", "killed=1", "why=done"), ("replace", "wc", "wc-2")):
+            code, _, err = engine.board(d, *given)
+            assert code, given
+            assert "@wc is on call, at no cost and with context to spare" in err, err
+        assert saved(d)["members"]["wc"]["on_call"] == "1"
+        run(d, "replace", "wc", "wc-2", "takeover=it cannot be woken")
+        kept = [entry for entry in board.events_of(d) if entry["kind"] == "takeover"]
+        assert (kept[-1]["member"], kept[-1]["over"], kept[-1]["why"]) == ("wc-2", ["wc"], "it cannot be woken"), kept
         # one past its context stop holds nothing back: its record is named instead
         state = saved(d)
         state["members"]["wb"].update(held=900_000, ceiling="1", handover=1)
@@ -15077,21 +15086,43 @@ class OnCallTests(unittest.TestCase):
         said = run(d, "grant", "core", "paths=wb.py")
         assert "note: @wb handled wb.py and can answer nothing more; its record: handovers/wb-1.json" in said, said
 
+    def test_a_member_on_call_that_would_hand_the_work_on_holds_no_file_back(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=c.py")
+        state = saved(d)
+        for name in ("wa", "wb"):
+            state["members"][name]["held"] = 125_000  # HANDOVER_READY_HELD
+        put_saved(d, state)
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa the empty case too")
+        code, _, err = engine.board(d, "claim", "wa", "a-1", str(len(board_posts(d))))
+        assert code, err
+        assert "@wa is not woken: @wa-2 takes over its piece" in err, err  # what giving it the work comes to
+        assert "note: @core takes over wb.py from @wb, on call: have it ask @wb" in run(d, "grant", "core", "paths=wb.py")
+
+    def test_a_question_to_all_names_no_member_that_left(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        run(d, "member", "wc", "killed=1", "takeover=tested")
+        assert "@wc" not in run(d, "post", "wa", "--ask", "@all which port?")
+        assert "@wc is retired and will not answer" in run(d, "post", "wa", "--ask", "@wb @wc which port?")
+
     def test_the_map_names_who_changed_and_read_what_and_a_brief_tells_only_what_is_new(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
         run(d, "member", "wa", "paths=other.py", "owns=the parser")  # given other work: what it had handled stays on its record
         assert "on_call" not in saved(d)["members"]["wa"]
         run(d, "member", "core", "id=c-1", "paths=c.py")
-        for name, how, path in (("wb", "read", "lib/big.py"), ("wb", "part", "lib/part.py"), ("wa", "edit", "x.py"),
+        for name, how, path in (("wb", "read", "lib/big.py"), ("wa", "edit", "x.py"),
                                 ("wa", "edit", "../out.py"), ("wa", "stat", "y.py")):
             run(d, "event", "touched", json.dumps({"member": name, "how": how, "path": path}))
-        assert run(d, "who", "wa.py,wb.py", "nobody.py", "x.py", "lib/big.py", "lib/part.py").splitlines() == [
+        assert run(d, "who", "wa.py,wb.py", "nobody.py", "x.py", "lib/big.py").splitlines() == [
             "wa.py: @wa (at work)", "wb.py: @wb (on call)", "nobody.py: no member handled it", "x.py: @wa (at work)",
-            "lib/big.py: no member handled it; read in full by @wb (on call)", "lib/part.py: no member handled it"]
-        kept = open(os.path.join(d, "touched.jsonl"), encoding="utf-8").read()
+            "lib/big.py: no member handled it; read in full by @wb (on call)"]
+        with open(os.path.join(d, "touched.jsonl"), encoding="utf-8") as f:
+            kept = f.read()
         assert "out.py" not in kept, kept
         assert "y.py" not in kept, kept
         run(d, "note", "wb", "seek is off by one at line 40")
+        run(d, "note", "v", "wb will not pass")
+        assert "will not pass" not in run(d, "who", "@v"), "nobody reads a review ahead of its verdict"
         said = run(d, "who", "@wb")
         assert "@wb (on call): paths wb.py; read in full lib/big.py; notes" in said, said
         assert "seek is off by one at line 40" in said, said
@@ -15101,6 +15132,8 @@ class OnCallTests(unittest.TestCase):
         assert "- wa (at work): the parser; paths other.py; handled before wa.py; changed x.py" in first["text"], first
         assert first["to"] == ["core"], "a row wakes nobody"
         run(d, "event", "touched", json.dumps({"member": "wa", "how": "edit", "path": "z.py"}))
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v the next candidate")
+        assert ROW_HEAD not in board_posts(d)[-1]["text"], "a verifier asks no writer about what it judges"
         run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core and the writer")
         again = board_posts(d)[-1]["text"]
         assert "z.py" in again, again
@@ -15123,6 +15156,9 @@ class OnCallTests(unittest.TestCase):
         assert fourth["to"] == ["coordinator"], fourth
         assert "wb and wa asked each other in #" in fourth["text"], fourth
         assert ask("wa", "wc")["to"] == ["wc"], "another pair is not counted with it"
+        assert ask("wb", "wa")["to"] == ["wa"], "with the coordinator's answer the two go on"
+        ask("wa", "wb")
+        ask("wb", "wa")
         # a file one of them changed since is progress: they may ask again
         later = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() + 5))
         with open(os.path.join(d, "touched.jsonl"), "a", encoding="utf-8") as f:
@@ -15163,7 +15199,7 @@ class OnCallTests(unittest.TestCase):
         run(d, "limit", "auto_handover=on")
         for asks in ("--no-ask", "--ask"):
             assert "note: @wa is on call" in run(d, "post", "coordinator", asks, "@wa and the empty case")
-        assert "note: @wb was on call" in run(d, "member", "wb", "killed=1", "why=done")
+        assert "note: @wb was on call" in run(d, "member", "wb", "killed=1", "why=done", "takeover=tested")
 
     def test_an_answer_reaches_the_member_that_asked_and_wakes_no_coordinator(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")

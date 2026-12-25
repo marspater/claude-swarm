@@ -3,10 +3,11 @@ post's words."""
 import hashlib
 import json
 import os
+import time
 
 from common import path_covers
 
-from .handover import is_spent, record_of, seen_as
+from .handover import handover_due, is_spent, record_of, seen_as
 from .journal import COORDINATOR, event, run_file, stamp_of
 from .posts import ledger
 from .roster import claims, handlers, successor
@@ -15,7 +16,7 @@ from .text import shown
 
 TOUCHED_FILE = "touched.jsonl"  # one line for each file a member read or changed, appended by the hooks as it happens
 TOUCHED_BYTES = 2_000_000  # shortcut: a full index takes no more lines, so later reads go unnamed; rotate it when a run hits it
-TOUCHES = ("read", "part", "edit")  # a file read whole, read in part or searched, changed
+TOUCHES = ("read", "edit")  # a file read whole, changed
 ROW_PATHS = 6  # the most paths of one kind a row names
 ROW_HEAD = "The team, by what each has. Ask one about its files, by name with @, before you read them yourself (`who` has more):"
 ASKS_IN_A_ROW = 3  # the questions two members may put to each other with no READY and no edit between
@@ -129,41 +130,64 @@ def who_handled(d: str, state: dict, posts: list, path: str) -> str:
                            "; read in full by " + ", ".join(map(told, read)) if read else "", "; findings " + ", ".join(ids) if ids else "")
 
 
+def has_context(state: dict, posts: list, name: str) -> bool:
+    """Whether NAME, on call, would do more work itself: neither spent nor due to hand its piece to a fresh member as soon
+    as it is briefed, which would read everything again whoever got the work."""
+    member = state["members"][name]
+    if member.get("on_call") != "1" or not member.get("id") or is_spent(state, posts, name):
+        return False
+    briefed = {key: value for key, value in member.items() if key not in ("on_call", "milestone_held")}
+    # Judged with the brief on the board, unanswered: until then its landed READY counts, which holds a hand-over back.
+    brief = {"seq": len(posts) + 1, "agent": COORDINATOR, "to": [name], "text": "", "ask": True}
+    return not handover_due({**state, "members": {**state["members"], name: briefed}}, [*posts, brief], name, time.time())
+
+
+def cold_removal(state: dict, posts: list, name: str, why: str) -> str:
+    """Why @NAME may not be retired or replaced: on call it costs nothing, and what it read goes with it. "" when it may,
+    as with WHY."""
+    if why or state.get("closed") or not has_context(state, posts, name):
+        return ""
+    return ("@%s is on call, at no cost and with context to spare: retired, what it read is lost and the next one reads it all again. "
+            "Give it the work, post --brief=%s --ask, or leave it on call. To remove it, add takeover='<why>', which the run records" % (name, name))
+
+
 def cold_takeover(d: str, state: dict, posts: list, name: str, paths: "list[str]", why: str) -> "tuple[str, str]":
     """(why @NAME may not be given PATHS, what the coordinator is told when it may). A member on call that handled one and
     has context to spare knows it already: a new owner reads it all again, unless WHY says what makes that worth it. One
     that can answer nothing more holds nothing back, and its record is named."""
-    held, gone = {}, {}
+    held, asks, gone = {}, {}, {}
     for path in paths:
         for other, known in handlers(state["members"], path):
             if other == name or successor(other, state["members"]) == name:
                 continue
             if is_spent(state, posts, other):
                 gone.setdefault(other, []).append(path)
-            elif known == "on call":
-                held.setdefault(other, []).append(path)
+            elif known == "on call":  # one that would only hand the work on holds nothing back, and still answers
+                (held if has_context(state, posts, other) else asks).setdefault(other, []).append(path)
     if held and not why:
         return "; ".join("@%s handled %s and is on call with context to spare: give it the work, post --brief=%s --ask, and it has "
                          "its paths back" % (other, some(those), other) for other, those in held.items()) + (
             ". To have @%s read it all again, add takeover='<why>', which the run records" % name), ""
-    said = ["note: @%s takes over %s from @%s, on call: have it ask @%s" % (name, some(those), other, other) for other, those in held.items()]
+    said = ["note: @%s takes over %s from @%s, on call: have it ask @%s" % (name, some(those), other, other) for other, those in {**held, **asks}.items()]
     said += ["note: @%s handled %s and can answer nothing more; %s" % (other, some(those), record_of(d, state, posts, other))
              for other, those in gone.items() if "its record: none" not in record_of(d, state, posts, other)]
     return "", "\n".join(said)
 
 
-def record_takeover(d: str, state: dict, name: str, paths: "list[str]", why: str) -> None:
-    """Keep in the run's log that the coordinator gave PATHS to @NAME over the members on call that handled them."""
-    over = sorted({other for path in paths for other, known in handlers(state["members"], path) if other != name and known == "on call"})
+def record_takeover(d: str, state: dict, name: str, paths: "list[str]", why: str, removed: str = "") -> None:
+    """Keep in the run's log that the coordinator gave PATHS to @NAME over the members on call that handled them, or took
+    REMOVED off the team."""
+    over = sorted({other for path in paths for other, known in handlers(state["members"], path) if other != name and known == "on call"}
+                  | ({removed} if removed else set()))
     if over and why:
         event(d, "takeover", member=name, paths=paths, over=over, why=why)
 
 
 def circling(d: str, posts: list, asker: str, asked: str) -> "list[int]":
-    """The questions @ASKER and @ASKED put to each other since either last reported READY or changed a file, when they are
-    at their limit; else []."""
+    """The questions @ASKER and @ASKED put to each other since either last reported READY or changed a file, or since one of
+    them last went to the coordinator to settle (`settles`), when they are at their limit; else []."""
     pair, index = {asker, asked}, touched(d)
-    since = max((post["seq"] for post in posts if post["agent"] in pair and post.get("kind") == "ready"), default=0)
+    since = max((post["seq"] for post in posts if (post["agent"] in pair and post.get("kind") == "ready") or sorted(pair) in post.get("settles", [])), default=0)
     edited = max((stamp_of(when) or 0 for name in pair for when in index.get(name, {}).get("edit", {}).values()), default=0)
     seqs = [post["seq"] for post in posts if post["seq"] > since and post.get("ask") and post["agent"] in pair
             and pair - {post["agent"]} <= set(post["to"]) and (stamp_of(post.get("time", "")) or 0) >= edited]

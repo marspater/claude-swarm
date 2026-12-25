@@ -8,12 +8,13 @@ import { logEvent } from './runs'
 // https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp%2Fsrc
 export const UNDER_WORKTREE = /^(.+?)\/\.claude\/worktrees\/[^/]+/
 
+/** `part` is a read that did not bring the file whole yet: the run's index has no use for it. */
 type How = 'read' | 'part' | 'edit'
 export type Touch = { readonly path: string; readonly how: How; readonly total: number }
 type Range = readonly [from: number, to: number]
 /** Lines from which a file is dear enough to ask a teammate about. */
 const LARGE_LINES = 500
-const EDITS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit'])
+export const EDITS: ReadonlySet<string> = new Set(['Edit', 'Write', 'NotebookEdit'])
 
 /** What this conversation saw touched in one run: the lines read by `member\npath`, who holds a path whole, what was logged. */
 type Index = { readonly dir: string; readonly ranges: Map<string, readonly Range[]>; readonly holders: Map<string, Set<string>>; readonly logged: Set<string>; readonly hinted: Set<string> }
@@ -78,7 +79,7 @@ export async function touch($: EngineInterface, dir: string, member: string, cal
   const seen: How = isWhole ? 'read' : 'part'
   const how: How = EDITS.has(call.tool) ? 'edit' : seen
   if (isWhole) hold(at, member, path)
-  if (!at.logged.has(`${key}\n${how}`)) {
+  if (how !== 'part' && !at.logged.has(`${key}\n${how}`)) {
     at.logged.add(`${key}\n${how}`)
     logEvent($, dir, 'touched', { member, path, how })
   }
@@ -91,13 +92,16 @@ export function forgetEdits(member: string): void {
 }
 
 /**
- * The teammates that hold the large file MEMBER has just begun on, whole, said once a member and file: of a file of
- * its own it changed, or one it already held, nothing.
+ * The teammates that hold whole the large file MEMBER has read a part of; nothing once it holds the file itself, changed
+ * it, or was told (`toldOf`).
  */
 export function holdersToAsk(member: string, touched: Touch): readonly string[] {
-  if (!index || touched.how === 'edit' || touched.total < LARGE_LINES) return []
+  if (!index || touched.how !== 'part' || touched.total < LARGE_LINES) return []
   const key = `${member}\n${touched.path}`
   if (index.hinted.has(key) || index.logged.has(`${key}\nedit`)) return []
-  index.hinted.add(key)
   return [...index.holders.get(touched.path) ?? []].filter(name => name !== member)
+}
+/** MEMBER was named a teammate that holds PATH: once is enough. */
+export function toldOf(member: string, path: string): void {
+  index?.hinted.add(`${member}\n${path}`)
 }
