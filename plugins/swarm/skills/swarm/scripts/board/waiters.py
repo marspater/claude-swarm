@@ -1,6 +1,7 @@
 """The detached processes that run checks and gates: started, recovered after a crash, and stopped."""
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from .store import save
 BOARD_SCRIPT = os.path.join(SCRIPTS, "board.py")  # the entry point: the guards know the engine by this name
 VERIFY_SCRIPT = os.path.join(SCRIPTS, "verify.py")
 STOP_WAIT_S, STOP_POLL_S = 5, 0.1
+CANDIDATE_ID = re.compile(r"[0-9a-f]{16}")  # as `prepare` makes one: "6f072f77ca764315", never "--help"
 
 
 def spawn_gate(d, name):
@@ -376,8 +378,12 @@ def stop_gates(d, state, reason):
 
 
 def run_verify_checks(d, table, token, fd):
-    """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD."""
+    """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD. In the
+    project that holds the run, whatever the table names; an id `prepare` never made starts nothing, as an option would be."""
+    run_dir, named = os.path.abspath(d), CANDIDATE_ID.fullmatch(str(table.get("candidate")))
+    if not named:
+        return
     with contextlib.suppress(OSError):  # one that cannot start leaves the check as it was: the caller ends it, crashed
-        subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, os.path.abspath(d), str(table.get("project")), "checks",
-                        str(table.get("candidate")), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
+        subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, os.path.dirname(os.path.dirname(run_dir)), "checks",
+                        named.group(), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -4476,6 +4476,16 @@ def superseded(run, candidate):
         return True
 
 
+def kept_results(check, logs):
+    """The results CHECK keeps from the run before it (`kept`), each with its log as the file of that name in LOGS: a
+    path the record gives is not followed, for a baseline comparison writes beside it. None, so run again, without one."""
+    found = []
+    for one in check.get("kept") or ():
+        log = logs / os.path.basename(str(one.get("log"))) if one else None
+        found.append({**one, "log": str(log)} if log is not None and log.is_file() else None)
+    return found
+
+
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
     timeout, attempt_timeout = check_timeouts()
@@ -4510,7 +4520,7 @@ def detached_checks(run, project, identifier, token):
         step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
 
     results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step,
-                            kept=candidate["check"].get("kept") or ())
+                            kept=kept_results(candidate["check"], logs))
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)

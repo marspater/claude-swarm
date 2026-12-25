@@ -8857,6 +8857,28 @@ class DetachedChecks(unittest.TestCase):
         assert came_and_went({"check": {**green, "results": [{"command": "b", "reason": "exit"}]}}) == []
         assert "failed_before" not in waiters.new_check({"check": {**table_was["check"], "state": "infrastructure"}})
 
+    def test_the_checks_start_in_the_runs_own_project_and_only_for_an_id_prepare_makes(self):
+        d, project = self._fresh()
+        started = []
+        with mock.patch.object(waiters.subprocess, "run", lambda args, **_: started.append(args)):
+            for name in ("--help", "abc", None, "0123456789abcdef\n"):
+                waiters.run_verify_checks(d, {"candidate": name, "project": project}, "t", 0)
+            assert started == [], started
+            waiters.run_verify_checks(d, {"candidate": "0123456789abcdef", "project": "/elsewhere"}, "t", 0)
+        assert [os.path.realpath(one) for one in started[0][3:5]] == [os.path.realpath(one) for one in (d, project)], started
+        assert started[0][5:] == ["checks", "0123456789abcdef", "--token=t"], started
+
+    def test_a_kept_result_names_a_log_of_its_own_run_or_is_run_again(self):
+        """A baseline comparison writes beside the log a result names, and a kept one comes from the run's own record."""
+        with tempfile.TemporaryDirectory() as folder:
+            logs = verify.Path(folder) / "checks"
+            logs.mkdir()
+            write(str(logs / "one.log"), "ok")
+            write(os.path.join(folder, "two.log"), "ok")
+            kept = [{"command": "a", "log": "/elsewhere/one.log"}, {"command": "b", "log": os.path.join(folder, "two.log")}, None, {"command": "c", "log": None}]
+            assert verify.kept_results({"kept": kept}, logs) == [{"command": "a", "log": str(logs / "one.log")}, None, None, None]
+            assert verify.kept_results({}, logs) == []
+
     def _waiter(self, d):
         """Serve this run's queued checks as its waiter does, to the end."""
         subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
