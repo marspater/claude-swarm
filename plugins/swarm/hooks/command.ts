@@ -733,7 +733,7 @@ export const CASE_PATTERN = new RegExp(`^${CASE_ARMS}\\s*`)
 // its flags, `case WORD in`, or a case pattern such as `*)` or `a|b)`: a clause after `;;` is a statement of its own.
 // A word and `)` before a redirect is a subshell's last command, `(a; b) > out`, not a pattern.
 // A prefix's options go with it, and so does the value of one that takes a value (`exec -a NAME`, `env -C DIR`),
-// as guard.ts's PREFIXES lists them: the word after them is the command.
+// as guard/shell.ts's PREFIXES lists them: the word after them is the command.
 const SHELL_WORD = `(?:"[^"]*"|'[^']*'|\\\\.|[^\\s"'\\\\])+`
 const prefixOptions = (valued: string, long = '') =>
   `(?:\\s+(?:-[^\\s\\-${valued}]*[${valued}](?=\\s)\\s+${SHELL_WORD}|${long && `--(?:${long})(?=\\s)\\s+${SHELL_WORD}|`}-\\S+))*`
@@ -774,12 +774,12 @@ const QUOTED_START = '\u0001'
 /**
  * In a word `shellWords(text, true)` gives, leads a character that stands for itself: one of QUOTED_LITERALS that was
  * quoted or escaped (`'app/[id]'`), or one of MARKED_RAW typed or decoded into the word, which no reader takes as
- * literal. Only the write-target reader in guard.ts asks for it, and takes it off.
+ * literal. Only what reads a path under guard/ asks for it, and `literalWord` takes it off.
  */
 export const QUOTED_CHAR = '\u000e'
 /** What the shell expands bare and leaves alone quoted or escaped: a glob, a brace, a tilde (`$` and a backquote stay expansions). */
 export const QUOTED_LITERALS = '~*?[{'
-// The control characters the hooks use as marks (QUOTED_START, UNREAD, guard.ts's TEMP_DIR to MOVED) and QUOTED_CHAR.
+// The control characters the hooks use as marks (QUOTED_START, UNREAD, TEMP_DIR to MOVED under guard/) and QUOTED_CHAR.
 const MARKED_RAW = `\u0001${UNREAD}\u0003\u0004\u0005\u0006\u0007${QUOTED_CHAR}`
 /** TEXT as it goes into a word: with MARK, each quoted literal and each raw mark character behind a QUOTED_CHAR. */
 function marking(text: string, isQuoted: boolean, mark: boolean): string {

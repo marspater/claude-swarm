@@ -46,7 +46,7 @@ flowchart TB
 
 | Layer | Owns | Does not |
 |---|---|---|
-| Coordinator | scope, briefs, starting agents, disputes, budget questions | edit project files while its run is open (`coordinatorEdit`, `coordinatorBashWrite` in `hooks/guard.ts`) |
+| Coordinator | scope, briefs, starting agents, disputes, budget questions | edit project files while its run is open (`coordinatorEdit`, `coordinatorBashWrite` in `hooks/guard/writes.ts`) |
 | Members | the work in their `paths=`, their reports | run in the background unseen: every report is a post |
 | Hooks | tool guards, wake delivery, pane, token accounting calls, the coordinator agent's own replacement (`askRecord`, `succeed`) | decide or start a member's handover |
 | Engine | all persisted state and every rule on it | start agents |
@@ -185,7 +185,7 @@ Check these first when assessing a change.
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
 | Only `replace_member` changes who holds a piece | `replace_member`, `hand_over` |
 | Neither engine nor hooks start a member; the coordinator does | the one `$.agent.spawn(` call in `hooks/register.tsx` is `succeed`, which starts a coordinator's successor |
-| Guards refuse when they cannot read a command | `hooks/guard.ts`, `fallbackBashDenial` |
+| Guards refuse when they cannot read a command | `hooks/guard/`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |
 | A member's commit changes only files in its `paths=` | `ready` in `board/commands.py`, `path_covers` in `common.py` |
 | Rules held in both languages have a shared vector | `tests/parity.json` |

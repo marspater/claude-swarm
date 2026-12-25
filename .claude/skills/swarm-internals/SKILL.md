@@ -14,7 +14,7 @@ Read only the file or files for the code you are about to change, from `${CLAUDE
 | File | Read it before you change |
 | --- | --- |
 | `testing.md` | `tests/`, `hooks/*.test.ts(x)`, the fixtures, `check.py`, CI |
-| `guards.md` | `guard.ts`, `command.ts`: what a tool call or a shell line may do |
+| `guards.md` | `guard.ts` and its modules in `hooks/guard/`, `command.ts`: what a tool call or a shell line may do |
 | `pane.md` | `register.tsx`, `view.tsx`, `text.ts`: atoms, the pane, notices, wakes, binding a run |
 | `engine.md` | `board.py`: roster fields, policy, milestones, budgets, handovers, closing (with the file map) |
 | `verify.md` | `verify.py`: candidates, locks, detached checks, gates, start measurements, symlinks |

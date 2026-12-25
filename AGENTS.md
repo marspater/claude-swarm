@@ -18,7 +18,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, `/swarm-approve`, `/swarm-kill`, and the `idle` wake.
   - Pure helpers (keep policy, parsing, and derivation here so `bun test` covers them directly):
     - `command.ts`: shell parsing, board/verify command detection, wake messages.
-    - `guard.ts`: fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks, hooks-only `approve` refusal, `capAllows` for capped writers, `milestone --next` compaction guard, `--raise` budget figure check, `milestone_held` spawn deny).
+    - `guard.ts`: re-exports the guards of `guard/`, each module importing only from `shell.ts`: `shell.ts` (how a command is read: wrappers, quoting, folders, names it sets), `engine.ts` (what it asks of the board and of `verify.py`), `writes.ts` (what it writes and commits). Fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks, hooks-only `approve` refusal, `capAllows` for capped writers, `milestone --next` compaction guard, `--raise` budget figure check, `milestone_held` spawn deny).
     - `roster.ts`: board, member, budget, attention, wake (`wakesCoordinator`, `contextStop`, `acceptPolicy`, `milestoneUsed`), and token-ledger state derivation.
     - `text.ts`: fencing/quoting, `@mentions`, post kinds, verdicts, and clipping.
     - `board-tool.ts`: the board tool's field tables (which action takes which field, including `grant` `paths`/`re`, `post` `needs`, `milestone` `name`/`options`, and `handover` `dead_ends`/`name`) and its argument builders.
@@ -124,7 +124,7 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
 - **A passing host test does not prove what Claude Code does**: check a change to what the model is offered (agents, skills, tools) in a real session.
 - **Prove every regression**: Verify a new regression test fails when its fix is reverted before calling it done. Test the revert in a scratch copy (`rsync` `plugins/swarm` and symlink `node_modules`) — never `git stash` in this checkout.
-- **Reloading local plugin edits**: Claude Code loads the plugin directly from `plugins/swarm` (not the cache path), but changes take effect only on session restart or `/reload-plugins`. If Bash calls are unexpectedly refused right after reloading, inspect uncommitted edits in `hooks/guard.ts` and `hooks/command.ts` first.
+- **Reloading local plugin edits**: Claude Code loads the plugin directly from `plugins/swarm` (not the cache path), but changes take effect only on session restart or `/reload-plugins`. If Bash calls are unexpectedly refused right after reloading, inspect uncommitted edits in `hooks/guard/` and `hooks/command.ts` first.
 - **Debugging runs**: Check `<run>/events.jsonl` (records board commands, posts, model steps/models, turn ends, advisor calls, compaction decisions, `verify.py` command events and the coordinator-turn event) and run `board.py <run> export` to inspect `summary.md`.
 - **Never run a live Swarm session in this checkout**: `accept` commits uncommitted changes in the repo. Always run live Swarm sessions in a dedicated checkout.
 

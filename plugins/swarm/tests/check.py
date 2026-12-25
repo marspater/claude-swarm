@@ -629,6 +629,7 @@ def selector():
         "hooks/register.handback.test.tsx": ("types", "host", "validate"),
         "hooks/register.fixtures.tsx": ("types", "host", "validate"),
         "hooks/register.tsx": ("types", "units", "host", "validate"),
+        "hooks/guard/shell.ts": ("types", "units", "host", "validate"),
         "skills/swarm/SKILL.md": ("validate",),
         "../../.github/workflows/swarm-checks.yml": ("selector",),
     }
