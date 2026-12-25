@@ -4874,7 +4874,7 @@ def landing(run, project, identifier, folders=()):
 def hidden_edits(root):
     """The tracked files of the repository ROOT that differ from its index behind a mark Git status passes over
     (assume-unchanged, skip-worktree): the fingerprint read them, and `git add` would leave them out of the commit.
-    A skip-worktree entry with no file is a sparse checkout's and no edit."""
+    A skip-worktree entry with no file is a sparse checkout's and no edit, nor is one staged as it stands."""
     marked = set()
     for entry in (git(root, "ls-files", "-v", "-z") or b"").split(b"\0"):
         tag, _, name = entry.partition(b" ")
@@ -4895,7 +4895,7 @@ def hidden_edits(root):
         git(root, "update-index", "--no-assume-unchanged", "--no-skip-worktree", "-z", "--stdin", index=private,
             data=b"\0".join(sorted(marked)) + b"\0")
         seen = (git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no", index=private) or b"").split(b"\0")
-    return sorted(os.fsdecode(line[3:]) for line in seen if line[3:] in marked)
+    return sorted(os.fsdecode(line[3:]) for line in seen if line[1:2] != b" " and line[3:] in marked)
 
 
 def run_flips(run, project, folder):
@@ -5224,10 +5224,8 @@ def note_landing(run, candidate, revision, within=None, base=""):
     has landed once each one it changed has its commit. Whether it has."""
     if within is not None:
         candidate["landed_in"] = {**(candidate.get("landed_in") or {}), within: {"commit": revision, "base": base}}
-        # Raises when it cannot be written: unrecorded, the commit would read as a change after the acceptance and
-        # refuse the next repository's. The caller keeps the recovery record, and `recover-index` notes it again.
-        save_candidate(run, candidate)
         if any(folder not in candidate["landed_in"] for folder in candidate.get("lands_in") or ()):
+            save_candidate(run, candidate)
             return False
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
     # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
@@ -5238,6 +5236,10 @@ def note_landing(run, candidate, revision, within=None, base=""):
     try:
         save_candidate(run, candidate)
     except (OSError, ValueError) as error:
+        # A held repository's commit, unrecorded, would read as a change after the acceptance, and a repeated `commit`
+        # would find nothing to do: the caller keeps the recovery record, and `recover-index` notes it again.
+        if within is not None:
+            raise
         # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
         print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
     try:

@@ -7489,10 +7489,12 @@ class HeldRepositories(Folders):
             (proj / name / "file.txt").write_text("v2")
         cand = passed(post, gate, "true")
         refused = attempt(*gate, "accept", cand)
-        assert refused.returncode != 0 and "deps holds an edit no commit would take: file.txt" in refused.stderr, refused
+        assert refused.returncode != 0, refused
+        assert "deps holds an edit no commit would take: file.txt" in refused.stderr, refused
         gits["deps"]("update-index", "--no-assume-unchanged", "file.txt")
         accepted = run(*gate, "accept", cand)  # the mark is no source: the same candidate, no new fingerprint
-        assert accepted.count("Commit with:") == 2 and "--in=deps" in accepted, accepted
+        assert accepted.count("Commit with:") == 2, accepted
+        assert "--in=deps" in accepted, accepted
 
     def test_a_bit_the_run_changed_where_git_sees_none_is_refused_before_the_candidate_is_called_landed(self):
         """Seen in review 2026-12-25: with core.filemode false a script made executable is no change to Git status, so
@@ -7561,13 +7563,50 @@ class HeldRepositories(Folders):
         assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
         assert self._attention(post)["landed"]["candidate"] == cand
 
+    def test_the_last_commit_of_a_landing_the_run_could_not_record_is_recovered(self):
+        """Seen in review 2026-12-25: `landed` was a second write whose failure was only noted, so the recovery record
+        went and a repeated `commit` found nothing to do, with the candidate never landed."""
+        proj, gits, post, gate = self._held("Last")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        run(*gate, "commit", cand, "--in=app", "-m", "land app")
+        real = verify.save_candidate
+
+        def full_disk(run_dir, candidate):
+            if candidate.get("landed"):
+                raise OSError("no space left")
+            return real(run_dir, candidate)
+        with mock.patch.object(verify, "save_candidate", full_disk), self.assertRaises(ValueError) as unrecorded, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(gate[2]).resolve(), Path(gate[3]).resolve(), cand, "land deps", within="deps")
+        assert "landed in deps, but the run could not record it" in str(unrecorded.exception), unrecorded.exception
+        assert gits["deps"]("log", "-1", "--format=%s") == "land deps"
+        assert self._attention(post)["landed"] is None
+        assert "RECOVERED INDEX" in run(*gate, "recover-index", cand)
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_an_edit_staged_before_its_index_mark_is_no_hidden_one(self):
+        """Seen in review 2026-12-25: the commit takes it, and `accept` refused it as one no commit would take."""
+        proj, gits, post, gate = self._held("Staged")
+        (proj / "deps" / "file.txt").write_text("v2")
+        gits["deps"]("add", "file.txt")
+        gits["deps"]("update-index", "--assume-unchanged", "file.txt")
+        cand = passed(post, gate, "true")
+        assert "--in=deps" in run(*gate, "accept", cand)
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert gits["deps"]("show", "HEAD:file.txt") == "v2"
+        assert self._attention(post)["landed"]["candidate"] == cand
+
     def test_work_outside_every_repository_is_named_when_no_repository_changed(self):
         """Seen in review 2026-12-25: with no commit to print, `accept` said nothing of a claimed file no commit takes."""
         proj, gits, post, gate = self._held("Outside")
         (proj / "notes.md").write_text("changed")
         cand = passed(post, gate, "true")
         accepted = run(*gate, "accept", cand)
-        assert "Commit with:" not in accepted and "no commit takes it: tell the user of notes.md" in accepted, accepted
+        assert "Commit with:" not in accepted, accepted
+        assert "no commit takes it: tell the user of notes.md" in accepted, accepted
         assert self._attention(post)["landed"]["candidate"] == cand
 
     def test_what_a_held_repository_ignores_is_no_source(self):
