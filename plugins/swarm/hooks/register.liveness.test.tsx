@@ -1,5 +1,5 @@
 import { expect, test, type Engine } from 'claude-code/testing'
-import { type Draft, type On, ends, ledRun } from './register.fixtures'
+import { type Draft, type On, ends, gate, ledRun } from './register.fixtures'
 
 // Two stalls of one run (2026-12-25), rebuilt from its records with the board's own `attention` answer at each instant.
 // What the host lists for a member whose turn ended: `waiting`, its task `completed`, while a background command of its
@@ -140,14 +140,38 @@ test('the poll leaves a heartbeat with what it decides on, and says once why a w
   expect(Number(beat!.polls)).toBeGreaterThan(100)
 })
 
-test('a poll whose call the host never answers is logged and freed, and the next one still wakes', async ($, on) => {
+test('a poll whose call the host never answers is logged and freed, and the next one still wakes, alone', async ($, on) => {
   const run = await atWorker($, on)
-  run.reach.isListHung = true
+  const hung = gate()
+  run.reach.listHeld = hung.wait()
   await wait(run, 4)
-  run.reach.isListHung = false
+  delete run.reach.listHeld
   await wait(run, 56)
   expect(run.events('poll-stuck')).toHaveLength(1)
   await run.endsIn('k3', RESTS[0][1])
   await run.clock.advance(0)
   expect(sentTo(run)).toEqual(['k3'])
+  // The freed poll comes back late: it sends nothing of its own.
+  hung.open()
+  await wait(run, 10)
+  expect(sentTo(run)).toEqual(['k3'])
+})
+
+test('a member that goes from an Agent call to its own command alone is seen to be at rest, though nothing else changed', async ($, on) => {
+  const run = await atWorker($, on)
+  const core = run.agents.find(one => one.id === 'k3')!
+  Object.assign(core, { status: 'waiting', taskStatus: 'running' })
+  await wait(run, 70)
+  expect(sentTo(run)).not.toContain('k3')
+  Object.assign(core, { taskStatus: 'completed' })
+  await wait(run, 70)
+  expect(sentTo(run)).toContain('k3')
+})
+
+test('a wake lost on a member held by its own command is made ready to send again', async ($, on) => {
+  const run = await atWorker($, on)
+  Object.assign(run.agents.find(one => one.id === 'k3')!, RESTS[0][1])
+  Object.assign(run.state.members.core!, { last_read_seq: 1, last_nudged_seq: 2, told: { seq: 2, at: await run.clock.now() / 1000, times: 1 } })
+  await wait(run, 40)
+  expect(run.seen.commands).toContain('rearm 0 k3')
 })
