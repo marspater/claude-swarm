@@ -2,7 +2,7 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, Decision, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
@@ -877,8 +877,10 @@ export type Roster = Record<
     /** Its own token budget, and why it was paused once that was spent: its tool calls are refused until `resume NAME`. */
     budget?: string
     paused?: string
-    /** `advisor` when its pause is the run's limit on advisor calls, absent when it is its token budget. */
+    /** `advisor` when its pause is the run's limit on advisor calls, `pause` when `pause NAME` holds it, absent when it is its token budget. */
     paused_by?: string
+    /** The answers `pause` offers the user: read it through `decisionOf`. */
+    decision?: unknown
     /** The most advisor calls its requests allow in one turn, fixed when it started (`limit advisor_calls=`). */
     advisor_calls?: number
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
@@ -990,15 +992,28 @@ export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string 
 // no READY, and its card had no status where every other had one.
 /** Opens a member's detail when it is its last report: the pane colours such a detail by its verdict. */
 export const LAST_REPORT = 'Last report:'
+/** Whether MEMBER is held by the board's `pause NAME`, as the board's `is_held` (parity `holds`). */
+export const isHeldMember = (member: { readonly paused?: unknown; readonly paused_by?: unknown } | undefined): boolean =>
+  Boolean(member?.paused) && member?.paused_by === 'pause'
+/** The answers `pause` recorded on PAUSED, the run or a held member: none for a pause of any other cause. */
+export function decisionOf(paused: { readonly paused?: unknown; readonly paused_by?: unknown; readonly decision?: unknown } | undefined): Decision {
+  const { decision } = paused ?? {}
+  if (!isHeldMember(paused) || !isRecord(decision)) return {}
+  const { options, recommend } = decision
+  return {
+    ...(Array.isArray(options) && { options: options.filter((one): one is string => typeof one === 'string') }),
+    ...(typeof recommend === 'string' && { recommend }),
+  }
+}
 /** What a member the advisor limit paused says: no raised budget lifts that pause. */
-const ADVISOR_SPENT = 'its advisor calls are spent'
+const PAUSED_DETAILS: ReadonlyMap<unknown, string> = new Map([['advisor', 'its advisor calls are spent'], ['pause', 'held for a decision']])
 const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
 
 // What a member that is not working is waiting for, in words.
 export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false, pausedBy: unknown = undefined): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
   // Said while it still works too: its next tool call is refused.
-  if (isMemberPaused) return pausedBy === 'advisor' ? ADVISOR_SPENT : 'its token budget is spent'
+  if (isMemberPaused) return PAUSED_DETAILS.get(pausedBy) ?? 'its token budget is spent'
   if (status === 'working') return ''
   if (status === 'unreachable') return 'cannot be woken'
   if (status === 'stopped') return 'its agent was stopped'

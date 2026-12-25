@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -626,7 +626,9 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
 def inputs_in(state, posts, mode, subset=None, among=None):
     """`inputs` for a board already read: the board asks it before it starts a planned prepare."""
     members = state["members"]
-    ready = readiness(members, posts)
+    # A member held by `pause NAME` counts as one that is not ready, its report standing or not.
+    held = {name for name, member in members.items() if is_held(member)}
+    ready = {name: post for name, post in readiness(members, posts).items() if name not in held}
     # A consultant advises the coordinator: it contributes nothing to the candidate. A worker registered after the
     # candidate was prepared is not in it either. Seen live: a worker added for follow-up work held up `accept`.
     # ...unless an open finding is its to answer: a pass would close it and acceptance move the ledger past it. Read
@@ -656,6 +658,8 @@ def inputs_in(state, posts, mode, subset=None, among=None):
             continue
         if name not in ready and name in watching:
             continue
+        if name in held:
+            raise ValueError(f"waiting for READY from @{name}: it is held ({members[name]['paused']}); resume {name} lifts that")
         if name not in ready:
             reported = latest_reports(posts).get(name, {}).get("kind") == "ready"
             raise ValueError(f"waiting for READY from @{name}" + (
@@ -673,8 +677,8 @@ def inputs_in(state, posts, mode, subset=None, among=None):
         # A new candidate waits for every worker's READY, as above, and records the ones that can change it. From then
         # on the names are the candidate's own (AMONG), so one prepared before this rule keeps every worker it recorded.
         # A run of observers alone has their reports for its product: all of them are recorded.
-        held = {name: report for name, report in result.items() if name not in observers(members, result, owing)}
-        return held or result
+        counted = {name: report for name, report in result.items() if name not in observers(members, result, owing)}
+        return counted or result
     return result
 
 

@@ -57,10 +57,13 @@ export function leaderDenial(parts: EngineParts | undefined): string {
     ...(allowed.length ? [`Yours, and allowed when sent without the rest: ${list(allowed)}.`] : []),
   ].join(' ')
 }
-/** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to lift, the run's is not. */
-export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !(action === 'resume' && name)
-/** The same of a board command typed in Bash, where a post names its sender. */
-export const leaderMayRun = (call: ParsedBoardCall): boolean => leaderMay(call.action, call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
+/** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to set and lift, the run's is not. */
+export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !((action === 'resume' || action === 'pause') && name)
+/** Whether a `pause` typed with the first word WORD holds one of MEMBERS, as the board reads it, rather than pausing the run. */
+const holdsMember = (word: string | undefined, members: Roster): boolean => word !== undefined && (word.startsWith('@') || Object.hasOwn(members, word))
+/** The same of a board command typed in Bash in a run of MEMBERS, where a post names its sender and a pause's first word may be its reason's. */
+export const leaderMayRun = (call: ParsedBoardCall, members: Roster = {}): boolean =>
+  leaderMay(call.action, call.action === 'pause' && !holdsMember(call.subarg, members) ? '' : call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
 
 /** The most characters of one board page the agent that coordinates reads, and of one Bash output. */
 export const ROLE_PAGE = 16_000

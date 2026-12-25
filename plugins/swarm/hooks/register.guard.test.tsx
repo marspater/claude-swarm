@@ -296,6 +296,10 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   expect(last('export')?.args).toBe('export --out=/tmp/run.md')
   await tool({ action: 'resume', name: 'parser' })
   expect(last('resume')?.args).toBe('resume parser')
+  await tool({ action: 'pause', name: 'parser', text: 'which API?', options: ['options=["v1","v2"]', 'recommend=v2'] })
+  expect(last('pause')?.args).toBe('pause parser which API? --options=["v1","v2"] --recommend=v2')
+  // the form rework.md gives for Bash passes the guards too
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" pause parser which API? --options='["keep v1", "move to v2"]' --recommend='move to v2'` })).deny).toBeUndefined()
 
   // the mention owed is told with the next call, and a read through the tool answers it as a typed read does
   await clock.advance(2000)
@@ -545,6 +549,44 @@ test('a member that spends its own token budget is stopped at once, the coordina
   await clock.advance(2000)
   const capped = (await started()).deny
   expect([capped?.includes('limit advisor_calls=<count>'), capped?.includes('budget=')]).toEqual([true, false])
+  await ui.unmount()
+})
+
+test('a member held by name is refused its next tool call while the others go on, and the pane offers to resume it', async ($, on) => {
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', last_read_seq: 0, paused: 'which API?', paused_by: 'pause' } as Record<string, unknown>,
+    bob: { role: 'worker', id: 'bob-1', last_read_seq: 0 },
+  })
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] === 'resume' && e.argv[4] === 'alice') { delete state.members.alice.paused; delete state.members.alice.paused_by }
+    const items = state.members.alice.paused ? [{ kind: 'member_paused', member: 'alice', seq: 0, text: '@alice is held: which API?.', paused_by: 'pause' }] : []
+    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items, members: {} }) : stdout)
+  })
+  idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const uses = async (agentId: string) => (await toolCall($, { tool: 'Bash', command: 'ls', agentId })).deny
+  expect(await uses('alice-1')).toContain('held for a decision')
+  expect((await toolCall($, { tool: 'mcp__swarm__board', agentId: 'alice-1', action: 'read' })).deny).toContain('held for a decision')
+  expect(await uses('bob-1')).toBeUndefined()
+  const start = await $.agent.spawn({
+    tool_use_id: 'fixture', prompt: 'Use the board.', description: '@alice: once more', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect(start.deny).toContain('Settle what it is held for and run resume alice')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  expect(await ui.find({ type: 'Text', text: 'held for a decision' })).toBeDefined()
+  await ui.press({ key: 'tab-attention' })
+  expect(await ui.find({ type: 'Text', text: /^@alice is held until a decision is made/ })).toBeDefined()
+  // no tokens are offered: a budget is not what stopped it
+  await ui.press({ key: 'attention-resume-member_paused-alice-0' })
+  expect(seen.commands.filter(command => /^(member|resume) alice\b/.test(command))).toEqual(['resume alice'])
+  await clock.advance(2000)
+  expect(await uses('alice-1')).toBeUndefined()
   await ui.unmount()
 })
 
@@ -3976,11 +4018,11 @@ test('while an agent coordinates, this conversation posts to it, stops the run a
   const board = (action: string, more: Record<string, unknown> = {}) => asked($, { tool: 'mcp__swarm__board', action, ...more })
   const refused: readonly (readonly [string, Record<string, unknown>])[] = [
     ['read', {}], ['member', { name: 'ui' }], ['replace', { name: 'parser', newName: 'p2' }], ['grant', { name: 'parser', paths: 'src/a.ts' }], ['dispatch', {}],
-    ['milestone', { name: 'M1' }], ['confirm', { seq: 1 }], ['retry', { name: 'parser' }], ['handover', { name: 'parser' }], ['close', {}], ['checks', {}], ['resume', { name: 'parser' }],
+    ['milestone', { name: 'M1' }], ['confirm', { seq: 1 }], ['retry', { name: 'parser' }], ['handover', { name: 'parser' }], ['close', {}], ['checks', {}], ['resume', { name: 'parser' }], ['pause', { name: 'parser', text: 'wait' }],
     ['init', { name: 'again', title: 'Again' }],
   ]
   for (const [action, more] of refused) expect([action, (await board(action, more)).deny]).toEqual([action, expect.stringContaining('an agent coordinates this run')])
-  for (const command of [`${COORDINATED} read coordinator`, `${COORDINATED} post coordinator --no-ask go`, `${COORDINATED} member ui role=worker`, `${COORDINATED} close`,
+  for (const command of [`${COORDINATED} read coordinator`, `${COORDINATED} post coordinator --no-ask go`, `${COORDINATED} member ui role=worker`, `${COORDINATED} close`, `${COORDINATED} pause parser is stuck`,
     `cd /project && ${COORDINATED} dispatch`, `echo "$(${COORDINATED} dispatch)"`, `bash -c '${COORDINATED.replaceAll('"', '')} dispatch'`, `python3 /p/verify.py "${OWNED}" /project commit c1`]) {
     expect([command, Boolean((await asked($, { tool: 'Bash', command })).deny)]).toEqual([command, true])
   }
@@ -4282,6 +4324,9 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a post that tells the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Halfway.', ask: false }) } },
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
   { name: 'a pause of the coordinator\'s own', happens: led => { Object.assign(led.state, { paused: 'the report is saved', paused_by: 'pause' }) }, lead: 'is paused: the report is saved' },
+  { name: 'a pause that offers answers', happens: led => { Object.assign(led.state, { paused: 'which API', paused_by: 'pause', decision: { options: ['v1', 'v2'], recommend: 'v2' } }) }, lead: 'choices of your question (the coordinator\'s words): ["v1","v2"]. Recommended: "v2".' },
+  { name: 'a member held for a decision', happens: led => { Object.assign(led.state.members.parser!, { paused: 'which API', paused_by: 'pause', decision: { options: ['v1', 'v2'], recommend: 'v2' } }) }, lead: '@parser is held: which API. The rest of the run goes on.' },
+  { name: 'a member its own token budget paused', happens: led => { Object.assign(led.state.members.parser!, { paused: 'token budget of 100 spent' }) } },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
   { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'], unguarded: ['retry'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests\nThe verifier did not confirm that a test guards: retry' },

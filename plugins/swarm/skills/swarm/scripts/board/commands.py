@@ -31,8 +31,8 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR woke NAME SEQ TOKEN           acknowledge a successful delivery
        board.py DIR unclaim NAME SEQ TOKEN        give back a claim nothing was sent for: it counts as no failed attempt
        board.py DIR rearm TURN_MS ID...           after agent ID's turn of TURN_MS: wake it again for mentions it left unread
-       board.py DIR pause [REASON]                 pause automation while awaiting a decision
-       board.py DIR resume [NAME | --budget]       resume automation, or one member its own token budget paused; --budget lifts only a pause the budget set
+       board.py DIR pause [NAME] [REASON] [--options=JSON --recommend=OPTION]  pause automation while awaiting a decision, or hold one member (a reason is then required); the options are the answers the user is offered
+       board.py DIR resume [NAME | --budget]       resume automation, or one member that is held or that its own token budget paused; --budget lifts only a pause the budget set
        board.py DIR milestone NAME| --next ...     define or update a milestone, or start the next milestone after compaction (--binding=KEY: only while that conversation holds the run)
        board.py DIR handover NAME                  write a handover record for NAME, reading optional {"dead_ends": [...]} on stdin
        board.py DIR bind KEY                       bind this run to a private lookup key
@@ -97,7 +97,7 @@ from common import HEAD_COMMIT, RUN_CLOSED, atomic_write, path_covers
 from .budget import (
     BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
     advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
-    charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget, member_stop, outgrown,
+    charged_member, cold_wake, decision_args, envelope_note, heavy, hold, is_held, keys_by_name, member_budget, member_stop, outgrown,
     parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
     spent, usage_key, usage_keys, used_by,
 )
@@ -2531,7 +2531,7 @@ def main(argv):
                     member.pop("alloc", None)
                     # A pause that share set lifts with it: there is no budget left for `resume NAME` to raise, and a
                     # member left paused for a budget that is gone is a run nothing goes on with (seen in the pr62 sweep).
-                    if (name != COORDINATOR and member.get("paused", "").startswith("token budget of ")
+                    if (name != COORDINATOR and member.get("paused", "").startswith("token budget of ") and not is_held(member)
                             and not member_budget(state, member)):
                         del member["paused"]
                         freed.append(name)
@@ -4290,15 +4290,43 @@ def main(argv):
             if stop:  # what stops it now, which may be another limit than the one that paused it
                 sys.exit("@%s has had %d advisor answers, over the %d each member may have. %s"
                          % (name, advisor_answers(state, member), advisor_limit(state), pause_remedy(name, stop)))
-            del member["paused"]
-            member.pop("paused_by", None)
+            was_held = is_held(member)
+            for key in ("paused", "paused_by", "decision"):
+                member.pop(key, None)
+            ready = readiness(members, posts)
+            if was_held and (not member.get("id") or name in ready or unmet(member, members, ready)):
+                # Held before it started, after it had reported or while it waits for another: nothing to go on with.
+                save(d, state)
+                print("@%s is no longer held" % name)
+                run_plan(COORDINATOR)  # its READY counts for a candidate again, and may be all the plan waited for
+                return
             # Its tool calls were refused, so it stopped mid-work with nothing unread to wake it for.
             return post_message(COORDINATOR, "@%s Your pause is lifted. Go on from where it stopped you." % name,
                                 [name], save_roster=True)
 
         elif cmd in {"pause", "resume"}:
             if cmd == "pause":
-                state["paused"], state["paused_by"] = " ".join(args).strip() or "by the coordinator", "pause"
+                try:
+                    rest, decision = decision_args(args)
+                except ValueError as error:
+                    sys.exit("%s%s" % (error, NOTHING_CHANGED))
+                named = rest[0].lstrip("@").lower() if rest else ""
+                if named in members or (rest and rest[0].startswith("@") and NAME.fullmatch(named)):
+                    member = members[known(named)]
+                    if named == COORDINATOR or member.get("killed"):
+                        sys.exit("@%s cannot be held: %s%s" % (named, "it is retired" if member.get("killed") else
+                                                               "to stop the whole run, give a reason that does not begin with a name", NOTHING_CHANGED))
+                    reason = " ".join(rest[1:]).strip()
+                    if not reason:
+                        sys.exit("pause %s takes a reason, and holds that member alone. To pause the run, give a reason that "
+                                 "does not begin with a member's name%s" % (named, NOTHING_CHANGED))
+                    if member.get("paused") and not is_held(member):
+                        sys.exit("@%s is already paused: %s. %s%s" % (named, member["paused"], pause_remedy(named, member), NOTHING_CHANGED))
+                    hold(member, reason, decision)
+                    print("@%s is held, and the rest of the run goes on: its next tool call is refused, and no candidate is "
+                          "prepared with its work. Lift it with resume %s" % (named, named))
+                else:
+                    hold(state, " ".join(rest).strip() or "by the coordinator", decision)
             else:
                 if args == ["--budget"] and state.get("paused") and not budget_pause(state):
                     # The resume that follows a budget raise lifts only what the budget stopped.
@@ -4362,6 +4390,7 @@ def main(argv):
                 )]
                 was_paused = state.pop("paused", None)
                 state.pop("paused_by", None)
+                state.pop("decision", None)
                 team = team_of(members)
                 if (was_paused and team and not any(member.get("id") for member in team.values())
                         and any(name not in ready and not member.get("paused") for name, member in team.items())):

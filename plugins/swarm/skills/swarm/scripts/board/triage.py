@@ -4,7 +4,7 @@ import os
 import time
 
 from .budget import (
-    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, pause_remedy, spent, usage_key, usage_keys,
+    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, decision_of, envelope_note, heavy, is_held, pause_remedy, spent, usage_key, usage_keys,
     used_by,
 )
 from .candidate import (
@@ -52,7 +52,7 @@ def attention(state, posts, d=None):
     budget, total = budget_usage(state)
     if state.get("paused"):
         items.append({"kind": "paused", "member": COORDINATOR, "seq": 0, "text": "The run is paused: " + state["paused"]
-                      + (envelope_note(state) if state["paused"] == spent(budget) else "")})
+                      + (envelope_note(state) if state["paused"] == spent(budget) else ""), **decision_of(state)})
     if budget and total >= budget and state.get("paused") != spent(budget):  # nobody is woken, whatever the pause says
         items.append({"kind": "paused", "member": COORDINATOR, "seq": 0,
                       "text": "The token budget is spent (%s of %s)%s, so nobody is woken. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume"
@@ -133,8 +133,8 @@ def attention(state, posts, d=None):
     for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,
-                          "text": "@%s is paused: %s. %s" % (name, member["paused"], pause_remedy(name, member)),
-                          **({"paused_by": member["paused_by"]} if member.get("paused_by") else {})})
+                          "text": "@%s is %s: %s. %s" % (name, "held" if is_held(member) else "paused", member["paused"], pause_remedy(name, member)),
+                          **({"paused_by": member["paused_by"]} if member.get("paused_by") else {}), **decision_of(member)})
         elif member.get("role") in {"worker", "verifier"} and member.get("id"):
             key = usage_key(member)
             mark = usage.get("marks", {}).get(key, [0, 0])  # steps and tokens when it last posted or read
@@ -333,7 +333,10 @@ def attention(state, posts, d=None):
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
     # investigator's report, a wake ran `board pause` and nothing else.
     done = idle_complete(state, posts, items, bool(landed_commit(candidate)))
-    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done or commit_owed
+    # A hold is a decision somebody is asked for, as a paused run is: with nothing else to do, no wake settles it.
+    asks = [item for item in items if item["kind"] not in INFORMATIONAL]
+    waits_on_hold = bool(asks) and all(item["kind"] == "member_paused" and item.get("paused_by") == "pause" for item in asks)
+    if (closed or state.get("paused") or waits_on_hold or rta is not None or has_claim or bool(gates) or rests or done or commit_owed
             or (d is not None and (waiter_running(d) or checks_running(d)
                                    or any(gate_waiter_running(d, n) for n, m in members.items()
                                           if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))

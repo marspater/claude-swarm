@@ -238,9 +238,13 @@ export type Member = {
 }
 
 /** One thing that needs someone, and the board post (0 for none) that shows it. */
-/** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts. */
+/** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts, and `pause` on one held by name. */
 /** `start` on an `unstarted` item: the hooks start this member themselves, under `auto_spawn`. */
-export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string; start?: 'hooks' }
+/** `options` and `recommend` on a `paused` or `member_paused` item: the answers a `pause` offers the user. */
+export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string; start?: 'hooks' } & Decision
+
+/** The answers a `pause` offers the user, and the one it recommends, in the coordinator's words. */
+export type Decision = { readonly options?: readonly string[]; readonly recommend?: string }
 
 export type Swarm = {
   mood?: 'sleep' | 'forage' | 'inspect' | 'build' | 'verify' | 'relay' | 'paused' | 'attention'

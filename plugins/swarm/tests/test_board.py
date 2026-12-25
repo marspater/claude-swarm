@@ -5250,12 +5250,15 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "holds"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
         for case in vectors["goals_calls"]:  # `goals` that only lists them is a read, by the name the hooks log it under
             assert (case["expect"] in metrics.TURN_READS) == case["read"], case
+        for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone
+            assert board.is_held(case["entry"]) == case["held"], case
+            assert board.decision_of(case["entry"]) == case["decision"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
@@ -5882,6 +5885,101 @@ class BoardRegressions(unittest.TestCase):
         out = run(d, "limit", "--raise", "budget=9000000")
         assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
         assert "lifted the token budget pause of @w" in out, out
+
+    def test_a_hold_stops_one_member_and_its_resume_wakes_it(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x")
+        out = run(d, "pause", "@w", "which", "API?", '--options=["keep v1", "move to v2"]', "--recommend=move to v2")
+        assert "@w is held" in out, out
+        w = saved(d)["members"]["w"]
+        assert w["paused"] == "which API?", w
+        assert w["paused_by"] == "pause", w
+        assert w["decision"] == {"options": ["keep v1", "move to v2"], "recommend": "move to v2"}, w
+        assert "paused" not in saved(d)
+        run(d, "post", "coordinator", "@w @x news")
+        assert woken(d) == ["@x"]
+        [item] = self.items(d, "member_paused")
+        assert item["text"] == "@w is held: which API?. Once what it waits for is settled, resume w", item
+        assert item["options"] == ["keep v1", "move to v2"], item
+        assert item["recommend"] == "move to v2", item
+        run(d, "pause", "w", "which API, again?")  # held again: the new decision replaces the old one
+        assert "decision" not in saved(d)["members"]["w"]
+        run(d, "read", "w")
+        assert "-> @w" in run(d, "resume", "w")
+        assert not {"paused", "paused_by", "decision"} & saved(d)["members"]["w"].keys()
+        assert "@w" in woken(d)
+
+    def test_a_pause_of_the_run_carries_its_decision_until_the_resume(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w")
+        run(d, "pause", "w is stuck", '--options=["go on", "stop"]')  # one argument: no member's name, so the run's reason
+        assert saved(d)["paused"] == "w is stuck"
+        assert "paused" not in saved(d)["members"]["w"]
+        [item] = self.items(d, "paused")
+        assert item["options"] == ["go on", "stop"], item
+        assert "recommend" not in item, item
+        run(d, "resume")
+        assert "decision" not in saved(d)
+
+    def test_a_pause_that_names_no_member_to_hold_changes_nothing(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "old id=agent-old")
+        run(d, "member", "old", "killed=1")
+        before = saved(d)
+        for args, why in ((["w"], "takes a reason"), (["@nobody", "why"], "unknown member"), (["old", "why"], "it is retired"),
+                          (["coordinator", "why"], "cannot be held"), (["w", "why", "--options=a,b"], "JSON list"),
+                          (["w", "why", '--options=["a"]'], "JSON list"), (["w", "why", '--options=["a", "a"]'], "JSON list"),
+                          (["w", "why", "--options=" + json.dumps(["a", "b" * 81])], "JSON list"),
+                          (["w", "why", '--options=["a", "b"]', "--recommend=c"], "word for word"),
+                          (["why", "--recommend=a"], "word for word")):
+            refused = subprocess.run([sys.executable, BOARD, d, "pause", *args], capture_output=True, text=True)
+            assert refused.returncode, args
+            assert why in refused.stderr, (args, refused.stderr)
+            assert saved(d) == before, args
+
+    def test_a_hold_and_a_token_budget_each_keep_their_own_way_out(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w budget=100", "x id=agent-x budget=100")
+        assert self.account(d, "agent-x", 100)["member_paused"] == "x"
+        refused = subprocess.run([sys.executable, BOARD, d, "pause", "x", "why"], capture_output=True, text=True)
+        assert "already paused: token budget of 100 spent" in refused.stderr, refused.stderr
+        run(d, "pause", "w", "token budget of the plan is unclear")
+        assert "member_paused" not in self.account(d, "agent-w", 60)
+        run(d, "member", "w", "budget=50")  # under what it has spent: still held, for the reason it was held
+        assert saved(d)["members"]["w"]["paused"] == "token budget of the plan is unclear"
+        assert saved(d)["members"]["w"]["paused_by"] == "pause"
+        refused = subprocess.run([sys.executable, BOARD, d, "resume", "w"], capture_output=True, text=True)
+        assert "60 of its 50 tokens" in refused.stderr, refused.stderr
+        run(d, "member", "w", "budget=-")
+        run(d, "limit", "--raise", "budget=9000000")  # lifts what a budget paused, never a hold whose words begin alike
+        assert saved(d)["members"]["w"]["paused"] == "token budget of the plan is unclear"
+
+    def test_a_held_member_counts_as_not_ready_for_a_candidate(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x", "after id=agent-after depends=w")
+        for name in ("w", "x", "after"):
+            run(d, "ready", name, "--uncovered=[]", stdin="done")
+        state, posts = board.load(d)
+        assert set(verify.inputs_in(state, posts, "shared")) == {"w", "x", "after"}
+        run(d, "pause", "w", "which API?")
+        state, posts = board.load(d)
+        for among in (None, {"w", "x", "after"}):  # a new candidate, and one already prepared with its work
+            with self.assertRaisesRegex(ValueError, "waiting for READY from @w: it is held"):
+                verify.inputs_in(state, posts, "shared", among=among)
+        # Its report still stands for whoever builds on it: every other member goes on.
+        assert "after" in board.readiness(state["members"], posts)
+        before = len(posts)
+        assert "no longer held" in run(d, "resume", "w")
+        state, posts = board.load(d)
+        assert len(posts) == before, posts[-1]  # it had reported: nobody is woken for nothing
+        assert set(verify.inputs_in(state, posts, "shared")) == {"w", "x", "after"}
+
+    def test_a_run_that_waits_only_on_a_hold_sends_no_idle_wake(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x")
+        assert json.loads(run(d, "attention", "--json"))["quiet"], "an idle run is quiet"
+        run(d, "pause", "w", "which API?")
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is None
 
     def test_a_derived_effort_stays_derived_when_a_member_starts(self):
         d = self.init_run()
@@ -10586,6 +10684,20 @@ class M2BoardTests(unittest.TestCase):
         # A rejection after the pass asks for a rework: the earlier verdict is no pass to accept on.
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+
+    def test_a_hold_on_a_member_whose_work_passed_leaves_nothing_to_accept(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        run(d, "pause", "w", "which API?")
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att  # the accept would be refused, so nobody is asked to approve it
+        assert att["next_action"]["kind"] != "accept", att
+        code, _, err = engine.board(d, "approve", "accept")
+        assert code
+        assert "no candidate is ready to accept" in err, err
+        run(d, "resume", "w")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
 
     def test_the_cutoff_reads_each_input_sequence_out_of_its_pair(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")

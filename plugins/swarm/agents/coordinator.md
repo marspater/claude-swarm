@@ -64,7 +64,7 @@ One append-only board holds everything the team says, and members never message 
 | `BOARD read <name> [--attention]` | Prints the posts that member has not read and marks them read: those that mention it in full, the rest one line each. `--all` shows everything in full, `--headers` one line each, `--max-bytes=<n>` pages a backlog. `--attention` (yours only) then prints the `attention` items once the read has caught up |
 | `BOARD show [<name> \| --post=<n>]` | Prints every post, those from or to one member, or one post by its number, and marks nothing |
 | `BOARD status` | Members, unread counts, and who mentioned whom |
-| `BOARD pause [REASON]` / `BOARD resume [NAME]` | Pause automation while waiting for a decision, then resume. `resume NAME` lifts the pause of one member whose own budget was spent: raise its `budget=` first. `resume --budget` lifts only a pause the budget set |
+| `BOARD pause [REASON]` / `BOARD resume [NAME]` | Pause for a decision, then resume. `pause NAME REASON` holds one member. `resume NAME` lifts that, or a spent budget's pause: raise its `budget=` first. `resume --budget` lifts only a pause the budget set |
 | `BOARD ready`, `BOARD revise`, `BOARD sync` | Members' commands, never yours, run from the member's own shell and checkout: report ready, withdraw that report, merge the `READY` commits of its dependencies (`messaging.md`, `team-management.md`) |
 | `BOARD confirm [NAME] SEQ` | Confirm an investigator's exact finding after reviewing its evidence, then release dependents (`investigations.md`) |
 

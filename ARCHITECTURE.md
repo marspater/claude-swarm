@@ -100,7 +100,7 @@ flowchart TB
 `handover_due` returns nothing unless `auto_handover=on` (the default, off with `handover=off`). It also leaves alone:
 
 - read-only members and consultants;
-- a paused run or member, one held for a milestone or for checks, one that used its budget;
+- a paused run or member, one held by name, for a milestone or for checks, one that used its budget;
 - a member that has not reported since it was last given something (`at_rest`), so a long build does not read as idle;
 - a piece that already changed hands twice (`HANDOVER_GENERATIONS`);
 - on a cold wake, a writer whose finished READY still counts, because a candidate may hold it.

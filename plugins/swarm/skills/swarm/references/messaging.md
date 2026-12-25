@@ -105,4 +105,4 @@ These hold for you too. When a member breaks one, say so on the board and have i
 | Attention shows `ignored` | The member was woken three times and did not read. Run `BOARD retry <name>` so delivery tries again, or replace it |
 | A member never saw an old post | A new member's unread posts start at its own brief, though its first read still shows the current `READY` of each member it depends on. It reads other earlier history with `show` |
 | The run is paused | `BOARD resume` |
-| One member is paused (attention shows `member_paused`) | Its own token budget is spent and nobody wakes it. Ask the user, then `BOARD member <name> budget=+<tokens>` (adds to its budget) and `BOARD resume <name>` |
+| One member is paused (attention shows `member_paused`) | Held by name: settle what the item says, then `BOARD resume <name>`. Otherwise its own token budget is spent and nobody wakes it: ask the user, then `BOARD member <name> budget=+<tokens>` (adds to its budget) and `BOARD resume <name>` |

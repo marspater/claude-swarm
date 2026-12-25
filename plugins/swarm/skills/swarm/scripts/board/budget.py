@@ -1,5 +1,6 @@
 """Tokens: what was spent and by whom, each member's share, cold wakes, and when a budget pauses."""
 import hashlib
+import json
 import re
 
 from .journal import COORDINATOR, LEAD
@@ -18,6 +19,7 @@ LOOP_STEPS, LOOP_TOKENS = 150, 750_000
 # had capped spent 7.8M tokens before the user looked. Five members on a task of a few files use about this much.
 DEFAULT_BUDGET = 3_000_000
 TURNS_KEPT = 2000
+MAX_OPTIONS, OPTION_CHARS = 4, 80  # what a `pause` may offer: the question the leader puts to the user takes four, each a button
 
 
 def budget_usage(state):
@@ -61,6 +63,50 @@ def envelope_note(state: dict) -> str:
 def budget_pause(state):
     """Whether the run's pause is its budget's, by the field that says why it paused."""
     return state.get("paused_by") == "budget"
+
+
+def is_held(member: dict) -> bool:
+    """Whether MEMBER is held by `pause NAME`, by the field that says why it is paused, never by its reason's words."""
+    return bool(member.get("paused")) and member.get("paused_by") == "pause"
+
+
+def decision_of(paused: dict) -> dict:
+    """The `options` and `recommend` that `pause` recorded on PAUSED, the run's state or a held member: {} for a pause
+    of any other cause, whatever an earlier one left there (tests/parity.json `holds`)."""
+    decision = paused.get("decision")
+    return dict(decision) if is_held(paused) and isinstance(decision, dict) else {}
+
+
+def decision_args(args: "list[str]") -> "tuple[list[str], dict]":
+    """ARGS of a `pause` without its `--options=` and `--recommend=`, and the decision they put. ValueError says what is wrong."""
+    rest, decision = [], {}
+    for arg in args:
+        if arg.startswith("--options="):
+            try:
+                options = json.loads(arg[len("--options="):])
+            except ValueError:
+                options = None
+            if (not isinstance(options, list) or not 2 <= len(options) <= MAX_OPTIONS
+                    or not all(isinstance(one, str) and one.strip() and len(one) <= OPTION_CHARS and "\n" not in one for one in options)
+                    or len({one.strip() for one in options}) != len(options)):
+                raise ValueError('--options is a JSON list of 2 to %d different answers of one line, at most %d characters '
+                                 'each, such as ["ship it", "wait"]' % (MAX_OPTIONS, OPTION_CHARS))
+            decision["options"] = [one.strip() for one in options]
+        elif arg.startswith("--recommend="):
+            decision["recommend"] = arg[len("--recommend="):].strip()
+        else:
+            rest.append(arg)
+    if "recommend" in decision and decision["recommend"] not in decision.get("options", ()):
+        raise ValueError("--recommend names one of the --options, word for word")
+    return rest, decision
+
+
+def hold(entry: dict, reason: str, decision: dict) -> None:
+    """Pause ENTRY, the run's state or a member, for REASON until `resume`, with the DECISION it waits for."""
+    entry["paused"], entry["paused_by"] = reason, "pause"
+    entry.pop("decision", None)
+    if decision:
+        entry["decision"] = decision
 
 
 def spent(budget):
@@ -192,6 +238,8 @@ def pause_over_budget(state, names):
         own = member_budget(state, member)
         if (name != COORDINATOR and not member.get("killed") and member.get("id") and own
                 and used_by(state, member) >= own):
+            if is_held(member):  # the hold already stops it, and `resume` refuses it until the budget is raised
+                continue
             # Already paused, it keeps its pause, under the budget now in force, as the run's own pause does.
             was, member["paused"] = member.get("paused"), spent(own)
             member.pop("paused_by", None)
@@ -331,7 +379,9 @@ def member_stop(state: dict, member: dict) -> "dict[str, str]":
 
 
 def pause_remedy(name: str, pause: dict) -> str:
-    """What lifts PAUSE, the fields one of NAME's own limits sets (`member_stop`), before the `resume` that ends it."""
+    """What lifts PAUSE, the fields one of NAME's own limits (`member_stop`) or a hold sets, and the `resume` that ends it."""
+    if is_held(pause):
+        return "Once what it waits for is settled, resume %s" % name
     if pause.get("paused_by") == "advisor":
         return "Raise the limit with limit advisor_calls=<count>, or lift it with limit advisor_calls=, then resume %s" % name
     return "With the user's word, raise it with member %s budget=+<tokens>, then resume %s" % (name, name)

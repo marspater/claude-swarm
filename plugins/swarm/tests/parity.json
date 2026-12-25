@@ -2197,5 +2197,15 @@
   {"name": "an_item_from_a_reader", "writer": false, "given": ["the settings sheet"], "accepted": true},
   {"name": "a_blank_beside_an_item_from_a_reader", "writer": false, "given": ["the settings sheet", " "], "accepted": false}
  ],
- "limits": {"note": 12000}
+ "limits": {"note": 12000},
+ "holds": [
+  {"name": "not_paused", "entry": {}, "held": false, "decision": {}},
+  {"name": "held_with_no_answers", "entry": {"paused": "which API?", "paused_by": "pause"}, "held": true, "decision": {}},
+  {"name": "held_with_answers", "entry": {"paused": "which API?", "paused_by": "pause", "decision": {"options": ["v1", "v2"], "recommend": "v2"}}, "held": true, "decision": {"options": ["v1", "v2"], "recommend": "v2"}},
+  {"name": "answers_with_none_recommended", "entry": {"paused": "which API?", "paused_by": "pause", "decision": {"options": ["v1", "v2"]}}, "held": true, "decision": {"options": ["v1", "v2"]}},
+  {"name": "its_token_budget", "entry": {"paused": "token budget of 100 spent"}, "held": false, "decision": {}},
+  {"name": "its_advisor_calls", "entry": {"paused": "limit of 2 advisor call(s) passed", "paused_by": "advisor"}, "held": false, "decision": {}},
+  {"name": "a_pause_the_board_made_after_answers", "entry": {"paused": "@w failed", "paused_by": "verdict", "decision": {"options": ["v1", "v2"]}}, "held": false, "decision": {}},
+  {"name": "answers_left_by_a_lifted_pause", "entry": {"paused_by": "pause", "decision": {"options": ["v1", "v2"]}}, "held": false, "decision": {}}
+ ]
 }
