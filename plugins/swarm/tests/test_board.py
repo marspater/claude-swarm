@@ -33,6 +33,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
+from board import candidate  # noqa: E402
 from board import slices  # noqa: E402
 from board.slices import MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
@@ -5251,7 +5252,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "gate_slots"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5278,11 +5279,13 @@ class BoardRegressions(unittest.TestCase):
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         # Every key the hooks mirror (hooks/roster.ts DEFAULT_POLICY, compared whole): a new one with no vector passed here
-        # unseen. detached_checks and gate are the board's alone.
-        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate"}
+        # unseen. detached_checks, gate and gate_slots are the board's alone.
+        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate", "gate_slots"}
         for case in vectors["policy"]["cases"]:
             actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["new"]}
             assert actual == case["expect"], case
+        for raw, slots in vectors["gate_slots"]:
+            assert board.policy_of({"policy": {"gate_slots": raw}})["gate_slots"] == slots, raw
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         for case in vectors["wakes_lead"]:  # what reaches the user's conversation while an agent coordinates
@@ -9269,6 +9272,20 @@ class GateBoardTests(unittest.TestCase):
         assert sum("gate" in c for c in calls) == 1, calls
         assert len(board_posts(d)) == before
         assert not os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_gate_slots_is_a_count_or_what_the_cpus_allow(self):
+        d, _, _ = self._git_project(extra="gate=on gate_slots=3")
+        self.assertEqual(candidate.gate_slots(saved(d)), 3)
+        run(d, "limit", "gate_slots=auto")
+        for cpus, slots in ((None, 1), (2, 1), (8, 2), (12, 3)):
+            with self.subTest(cpus=cpus), mock.patch.object(os, "cpu_count", return_value=cpus):
+                self.assertEqual(candidate.gate_slots(saved(d)), slots)
+        for wrong in ("0", "17", "many"):
+            with self.subTest(wrong=wrong):
+                run(d, "limit", "gate_slots=" + wrong, ok=False)
+        run(d, "event", "gate", json.dumps({"state": "green", "waited": 2.5, "seconds": 4}))
+        self.assertIn("gates run (gate_slots): 1, 2.5 s waiting for a slot or the checkout, 4.0 s running",
+                      run(os.path.dirname(d), "stats"))
 
     def test_newer_gate_replaces_the_older_while_it_runs(self):
         d, project, git = self._git_project()

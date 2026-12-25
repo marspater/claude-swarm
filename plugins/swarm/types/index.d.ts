@@ -52,6 +52,8 @@ export interface Landing { readonly candidate: string; readonly commit: string |
 export type Policy = {
   detached_checks?: 'on' | 'off'
   gate?: 'on' | 'off'
+  /** How many of the run's gates run at once: a count, or `auto` from the machine's CPUs. */
+  gate_slots?: string
   wake_on_ready: 'on' | 'off'
   wake_on_turn_end: 'on' | 'off'
   wake_on_note: 'on' | 'off'

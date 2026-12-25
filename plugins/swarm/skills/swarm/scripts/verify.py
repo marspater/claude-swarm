@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, gate_has_slot, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -4600,6 +4600,26 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
     return results, ("dirty" if gate_checkout_changed(project, run / f"gate-{name}", commit) else None)
 
 
+GATE_SLOT_POLL_S = 1  # each look takes the board lock
+
+
+@contextmanager
+def gate_turn(run, name, token):
+    """`gate_in` of NAME's queued gate, under the board lock, once one of the run's gate slots is its own. It waits for
+    as long as the gates before it run, each within its own time limit, and ends as Stale when the run closes or a newer
+    READY takes its place."""
+    while True:
+        with board_lock(run):
+            found = gate_in(run, name, token, "queued")
+            # NAME's waiter runs one gate at a time: a mark still here is one a killed gate left, and would hold a slot.
+            with suppress(OSError):
+                gate_running_path(run, name).unlink()
+            if gate_has_slot(str(run), found[0], name):
+                yield found
+                return
+        time.sleep(GATE_SLOT_POLL_S)
+
+
 def gate_action(run, project, name, token):
     """`verify.py RUN PROJECT gate NAME --token=T`, run by the board's gate waiter alone."""
     name = name.lstrip("@").lower()
@@ -4608,8 +4628,8 @@ def gate_action(run, project, name, token):
     commit = None
     created = False
     try:
-        with board_lock(run):
-            state, _, gate_rec = gate_in(run, name, token, "queued")
+        t0 = time.monotonic()
+        with gate_turn(run, name, token) as (state, _, gate_rec):
             cmds, base = gate_plan(run, project)
             if not cmds:
                 term_state, term_reason = gate_without_commands(cmds)
@@ -4625,7 +4645,6 @@ def gate_action(run, project, name, token):
             mark_gate_running(run, name, token, None)
             gate_event(run, name, gate_rec)
 
-        t0 = time.monotonic()
         results = []
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):

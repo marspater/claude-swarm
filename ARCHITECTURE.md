@@ -145,6 +145,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 |---|---|---|
 | `detached_checks` | on | checks run outside model turns |
 | `gate` | off | each READY commit is checked alone first (isolated) |
+| `gate_slots` | auto | how many of a run's gates run at once, the rest in order: `1` to `16`, or one per four CPUs |
 | `wake_on_ready`, `wake_on_turn_end`, `wake_on_note` | off | wake the coordinator for routine reports |
 | `auto_grant` | on | the engine grants a writer's request for files that are safe to give: at most 35, unclaimed, unprotected, inside the project by their real path |
 | `protected` | empty | paths `auto_grant` never gives away |

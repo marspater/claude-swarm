@@ -341,6 +341,34 @@ export function runsVerifyChecks(command: string): boolean {
   })
 }
 
+/** The programs a statement of WORDS may run and where its command word stands, read past its wrappers and past the
+ * head of a function's body (`f(){ pgrep`, `function f { pgrep`): the name after `function` and every head word. */
+function programsOf(words: readonly string[], expand: (word: string) => readonly string[]): { readonly at: number; readonly names: readonly string[] } {
+  const start = executableIndex(words)
+  const body = words.slice(start).findIndex((word, i, all) => !FUNCTION_HEAD.test(word) && all[i - 1] !== 'function')
+  const at = body < 0 ? words.length : start + body
+  return { at, names: expand(words[at] ?? '').map(word => word.replace(/^.*\//, '')) }
+}
+
+// The options that hold pkill to processes the caller chose: its own children, or one process group.
+// Matches "-P", "-P123", "-g" and "--parent=5"; rejects "-f", "-x" and "--full".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BPg%5D%7C--%28%3F%3Aparent%7Cpgroup%29%28%3F%3A%3D%7C%24%29%29&flags=gm&testString=-P%0A-P123%0A-g%0A--parent%3D5%0A-f%0A-x%0A--full
+const PKILL_SCOPED = /^(?:-[Pg]|--(?:parent|pgroup)(?:=|$))/
+
+/** Whether a command ends processes by name (`killall NAME`, `pkill NAME`): whoever runs them, the user's own app and a
+ * teammate's build among them. One held to a parent or a process group is the caller's own. */
+export function killsByName(command: string): boolean {
+  // Matches "pkill -f node" and "/usr/bin/killall Dock"; rejects "kill 123" and "pgrep node".
+  // https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Apkill%7Ckillall%29%5Cb&flags=gm&testString=pkill%20-f%20node%0A%2Fusr%2Fbin%2Fkillall%20Dock%0Akill%20123%0Apgrep%20node
+  if (!/\b(?:pkill|killall)\b/.test(command)) return false
+  if (isOverlong(command)) return true
+  const { statements, isCut, expand } = possibleCommands(command)
+  return isCut || statements.some(({ words }) => {
+    const { at, names } = programsOf(words, expand)
+    return names.includes('killall') || (names.includes('pkill') && !words.slice(at + 1).some(word => PKILL_SCOPED.test(word)))
+  })
+}
+
 /**
  * Whether a command waits on a `pgrep -f` that is not exact (`-x`). Such a pattern matches any command line that
  * contains it, so a wait for `xcodebuild` never ends while an `xcodebuildmcp` server runs.
@@ -361,12 +389,7 @@ export function waitsOnLooseMatch(command: string): boolean {
   // A loop opened anywhere, or a function that can call itself, turns a `sleep` beside the lookup into a wait.
   if (/\bsleep\b/.test(command) && LOOP_OR_FUNCTION.test(command)) loops = true
   for (const { text, words } of statements) {
-    const start = executableIndex(words)
-    // The lookup that opens a function's body (`f(){ pgrep`, `function f { pgrep`) is read past the head: the name
-    // after `function` and every head word.
-    const body = words.slice(start).findIndex((word, i, all) => !FUNCTION_HEAD.test(word) && all[i - 1] !== 'function')
-    const at = body < 0 ? words.length : start + body
-    const names = expand(words[at] ?? '').map(word => word.replace(/^.*\//, ''))
+    const { at, names } = programsOf(words, expand)
     // A statement that opens a loop is a wait that can depend on the lookup; a `sleep` beside it is no wait of its own.
     // Matches "while pgrep -f x", "until ! pgrep -f x", "for i in 1 2", "select a in b"; rejects "sleep 1" and "echo while".
     // https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A%28%3F%3Awhile%7Cuntil%7Cfor%7Cselect%29%5Cb&flags=gm&testString=while%20pgrep%20-f%20x%0Auntil%20%21%20pgrep%20-f%20x%0Afor%20i%20in%201%202%0Aselect%20a%20in%20b%0Asleep%201%0Aecho%20while

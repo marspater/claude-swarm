@@ -147,6 +147,8 @@ def set_reviews(member, asked, members):
 POLICY = {
     "detached_checks": (("on", "off"), "on"),
     "gate": (("on", "off"), "off"),
+    # How many of the run's gates run their commands at once; `auto` reads this machine's CPUs (`candidate.gate_slots`).
+    "gate_slots": (("auto", *map(str, range(1, 17))), "auto"),
     "wake_on_ready": (("on", "off"), "off"),
     "wake_on_turn_end": (("on", "off"), "off"),
     "wake_on_note": (("on", "off"), "off"),

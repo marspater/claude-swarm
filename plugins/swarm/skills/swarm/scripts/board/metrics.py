@@ -1176,6 +1176,9 @@ def stats(root, args):
     own = [row["auto_spawn"] for row in rows if "auto_spawn" in row]
     print("members the hooks started (auto_spawn): %d, handed back to the coordinator: %d"
           % (sum(one["started"] for one in own), sum(one["failed"] for one in own)))
+    gates = [row["gates"] for row in rows if "gates" in row]
+    print("gates run (gate_slots): %d, %.1f s waiting for a slot or the checkout, %.1f s running"
+          % tuple(sum(one[key] for one in gates) for key in ("count", "waited", "seconds")))
     turns = result["turns"]
     print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"
           % (turns["turns"], f"{turns['tokens']:,}", turns["decided"], turns["relayed"], turns["noop"]))

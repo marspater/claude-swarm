@@ -129,6 +129,11 @@ const tokenPolicy = (val: unknown, floor = TOKEN_MIN): string =>
 const CAP_OFF = 'off'
 const contextCap = (val: unknown): string => val === CAP_OFF ? CAP_OFF : tokenPolicy(val)
 
+// How many gates run at once (board.py POLICY `gate_slots`): `auto`, or a count from 1 to 16.
+// Matches "1", "9", "16" and "auto"; rejects "0", "17" and "03".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aauto%7C%5B1-9%5D%7C1%5B0-6%5D%29%24&flags=gm&testString=1%0A9%0A16%0Aauto%0A0%0A17%0A03
+const GATE_SLOTS = /^(?:auto|[1-9]|1[0-6])$/
+
 /** Fill missing or invalid policy keys with the defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const handover = onOff(raw?.handover, DEFAULT_POLICY.handover ?? 'off')
@@ -153,6 +158,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
+  if (raw?.gate_slots !== undefined) result.gate_slots = GATE_SLOTS.test(raw.gate_slots) ? raw.gate_slots : 'auto'
   return result
 }
 
