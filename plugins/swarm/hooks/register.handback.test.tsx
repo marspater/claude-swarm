@@ -3276,6 +3276,21 @@ for (const [ask, kind, text, isWoken, handback] of [
   })
 }
 
+// A FINDING waits for the others of its batch, not for the last member: seen 2026-12-25, three reports held ten minutes
+// for one probe still at work. A READY alone still waits as long as before.
+for (const [kind, text, isWoken] of [['finding', 'FINDING root cause in parser', true], ['ready', 'READY parser done', false]] as const) {
+  test(`a ${kind} while others work ${isWoken ? 'wakes the coordinator after two minutes' : 'still waits after two minutes'}`, async ($, on) => {
+    const { seen, clock } = await askRun($, on, { text, ask: false, kind })
+    const woken = () => seen.prompts.filter(prompt => prompt.includes('Unread board mentions')).length
+    await clock.advance(2000)
+    await clock.advance(100_000)
+    expect(woken()).toBe(0)
+    await clock.advance(20_000)
+    await clock.advance(2000)
+    expect(woken()).toBe(isWoken ? 1 : 0)
+  })
+}
+
 test('a member woken for its mentions, a dropped hand-back, a rate-limit window past 90% and an API failure are each one line of the debug log', async ($, on) => {
   const list = [{ agent: 'coordinator', to: ['parser', 'lexer'], text: '@parser @lexer BRIEF' }, { agent: 'lexer', to: ['parser'], text: '@parser which token?' }]
   const state = { title: 'Log swarm', members: {

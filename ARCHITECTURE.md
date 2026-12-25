@@ -133,7 +133,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 
 | Wakes it | Stays on the board |
 |---|---|
-| a question to it, a finding | a routine READY, REVISE or note |
+| a question to it, a finding (after two minutes at most, while others work and none depends on it) | a routine READY, REVISE or note |
 | a READY that leaves work uncovered with no successor able to take it | the same READY when a successor carries it |
 | a verdict, except the two on the right | a fail whose defects all belong to the workers it rejects, with a milestone started; a full isolated pass under `accept=preapproved` |
 | a registered member waiting to be started | a clean turn end |

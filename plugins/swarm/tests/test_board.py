@@ -13871,6 +13871,17 @@ class MemberReading(unittest.TestCase):
         self.assertIn("active member", engine.board(d, "note", "coordinator", "x")[2])
 
 
+class MembersAdvisor(unittest.TestCase):
+    def test_every_member_reads_the_advisor_rule_in_a_paragraph_of_its_own(self):
+        """Seen 2026-12-25: at the end of the paragraph that tells members to send calls together, three workers of one
+        run missed it within 90 seconds, and each lost its advisor call."""
+        agents = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents")
+        for name in ("architect", "designer", "explorer", "investigator", "verifier", "worker"):
+            with self.subTest(agent=name), open(os.path.join(agents, name + ".md"), encoding="utf-8") as file:
+                paragraphs = file.read().split("\n\n")
+                self.assertIn("**Send `advisor` alone**: beside another tool call it never runs.", [one.strip() for one in paragraphs])
+
+
 class AgentCoordinator(unittest.TestCase):
     """`coordinator=agent`: the run's coordinator is an agent of its own, one at a time, by the address on its entry."""
 

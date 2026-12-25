@@ -3289,6 +3289,54 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   expect((await $.agent.spawn({ ...base, description: '@w1: after prune' })).agentId).toBeDefined()
 })
 
+// Seen 2026-12-25: five starts of one run were refused for an effort the roster already held, a coordinator step each.
+test('an Agent call that leaves the effort out gets the roster\'s, and one that names another is still refused', async ($, on) => {
+  const state = { title: 'Efforts', members: { coordinator: { role: 'coordinator' }, sized: { role: 'worker', size: 's' }, set: { role: 'worker', effort: 'max' }, plain: { role: 'worker' } } as Record<string, unknown> }
+  let isLost = false
+  const { answer } = owning(on, { board: () => '', roster: () => { if (isLost) throw new Error('gone'); return JSON.stringify(state) } })
+  on('process.run', (_, e) => answer(e.argv[3] === 'restore' ? OWNED : ''))
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'new-1' }))
+  const ran: unknown[] = []
+  let refusal: string | undefined
+  on('tool.call', async (_, e) => {
+    if (e.tool !== 'Agent') return { result: {} }
+    ran.push(e.effort)
+    const started = await $.agent.spawn({ tool_use_id: e.tool_use_id ?? '', prompt: 'Use the board.', description: String(e.description), subagentType: String(e.subagent_type),
+      provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: false, fork: false })
+    refusal = started.deny
+    return { result: {} }
+  })
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const start = async (name: string, id: string, effort?: string): Promise<void> => {
+    await toolCall($, { tool: 'Agent', tool_use_id: id, description: `@${name}: its piece`, prompt: 'Use the board.', subagent_type: 'swarm:worker', ...(effort && { effort }) } as never)
+  }
+  await start('sized', 'e1')
+  expect(ran.at(-1)).toBe('low')
+  expect(refusal).toBeUndefined()
+  await start('set', 'e2')
+  expect(ran.at(-1)).toBe('max')
+  expect(refusal).toBeUndefined()
+  // The type's own effort needs no word on the call.
+  await start('plain', 'e3')
+  expect(ran.at(-1)).toBeUndefined()
+  expect(refusal).toBeUndefined()
+  // Registered in the same turn: the roster is read again, not remembered.
+  state.members.late = { role: 'worker', effort: 'low' }
+  await start('late', 'e4')
+  expect(ran.at(-1)).toBe('low')
+  expect(refusal).toBeUndefined()
+  await start('late', 'e5', 'high')
+  expect(ran.at(-1)).toBe('high')
+  expect(refusal).toContain('on low effort')
+  // A roster that cannot be read fills nothing in, and the start is refused as before.
+  isLost = true
+  await start('set', 'e6')
+  expect(ran.at(-1)).toBeUndefined()
+  expect(refusal).toBeDefined()
+})
+
 test('turn.step passes charge() delta, account() vs refresh() budget pause notifies once, and openPost/filter/ui.close behave cleanly', async ($, on) => {
   const run = '/project/.swarm/demo-20261116-101010'
   const state: { title: string; members: Record<string, unknown>; paused?: string; closed?: boolean; limits: Record<string, string>; usage: { tokens: Record<string, number> } } = {

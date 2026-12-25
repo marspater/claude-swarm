@@ -4477,6 +4477,31 @@ test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, o
   expect(await report('posted #2')).toBe(false)
 })
 
+// Seen 2026-12-25: a verifier woken by a note it could only read handed back "nothing to do now" to a busy coordinator,
+// which answered it with a turn of its own (22k).
+test('a hand-back after a turn that only read the board is kept from a coordinator agent that is mid-turn', async ($, on) => {
+  on('agent.report', (_, e) => ({ text: e.text }))
+  const led = await reportingRun($, on)
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+  await led.post()
+  await led.clock.advance(2000)
+  const consumed = async (): Promise<boolean> => (await $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker',
+    provider: { kind: 'engine' }, status: 'completed', text: 'nothing to do now' } as never)).consumed !== undefined
+  // Woken again by a note (#3), it reads the board and ends.
+  led.list.push({ agent: 'coordinator', to: ['parser'], text: '@parser nothing to do now', ask: false })
+  led.state.members.parser!.last_nudged_seq = 3
+  await $.turn.start({ text: '', turnId: 'a1-second', agentId: 'a1' } as never)
+  await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' })
+  expect(await consumed()).toBe(true)
+  expect(led.kept[`${OWNED}/handbacks/parser-2.md`]).toBe('nothing to do now')
+  const told = await asked($, { tool: 'Bash', command: 'git status', agentId: 'c1' }) as { context?: readonly string[] }
+  expect(told.context?.join('\n')).toContain('ran no tool but board reads')
+  // A question put to it since its last post: its words may be the answer.
+  led.list.push({ agent: 'coordinator', to: ['parser'], text: '@parser is it done?', ask: true })
+  expect(await consumed()).toBe(false)
+})
+
 test('the instructions of the session\'s servers reach the conversation and the members that can call them, and no other', async ($, on) => {
   on('prompt.attachment', (_, e) => ({ text: e.text }))
   const led = await ledRun($, on)

@@ -94,7 +94,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
 4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
-   - `model` and `effort`: leave both out unless the roster differs from the type's default; a member registered `size=s` or `size=l` takes `effort` as `plan` shows it.
+   - `model` and `effort`: leave both out: the hooks take them from the roster.
    - `isolation: "worktree"` on every writer or on none, as the charter says.
    - `prompt`, in full:
 

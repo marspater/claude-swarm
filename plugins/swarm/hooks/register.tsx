@@ -1421,8 +1421,11 @@ let opened = ''
 const NONE = { count: 0, first: 0, last: 0, since: 0 }
 const MENTION_GRACE_MS = 10_000
 // A READY while others still work changes nothing the coordinator can act on: it waits to be read with the next
-// one, or until the last member stops, or this long. Questions, findings and verdicts are never held.
+// one, or until the last member stops, or this long. Questions and verdicts are never held.
 const ROUTINE_GRACE_MS = 600_000
+// A FINDING is work the coordinator owes (confirm it, and brief who acts on it), so it waits only long enough for the
+// others of its batch: seen 2026-12-25, three reports held ten minutes for one probe, with every investigator done.
+const FINDING_GRACE_MS = 120_000
 // The coordinator's conversation at this size makes every further wake dear: the person is told once per run.
 // The swarm skill itself, with or without the plugin's prefix. Matches "swarm", "swarm:swarm"; rejects "swarm:plan", "plan".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aswarm%3A%29%3Fswarm%24&flags=gm&testString=swarm%0Aswarm%3Aswarm%0Aswarm%3Aplan%0Aplan
@@ -1481,6 +1484,7 @@ const LONG_SHARE = 0.8
 const shownPosts = { through: 0, posts: new Set<number>() }
 // The posts `owed` counts, and whether all of them are routine (see ROUTINE_GRACE_MS).
 let owedSeqs: number[] = []
+let owedHasFinding = false
 let isOwedRoutine = false
 let bgWarnedRun = ''
 let sawSwarmCommand = false
@@ -3889,10 +3893,13 @@ async function refresh($: EngineInterface): Promise<void> {
     owed = last === 0 ? NONE : { count: unreadSeqs.length, first: unreadSeqs[0] ?? last, last, since }
     owedSeqs = unreadSeqs
     // A consultant's READY is the answer the coordinator asked for, a READY that asks something is a question, and one
-    // that mentions the coordinator asks it to rule on something. Independent FINDING posts (no active dependent) also
-    // coalesce while other members still work.
+    // that mentions the coordinator asks it to rule on something. While a candidate's checks run there is nothing to
+    // rule on yet, and `ask` says what cannot wait (seen 2026-12-25: such a READY cost 33k in a turn that did nothing,
+    // 60 seconds before the checks ended). Independent FINDING posts (no active dependent) also coalesce while other
+    // members still work, for FINDING_GRACE_MS.
     const hasActiveDependent = (sender: string) => Object.entries(state.members).some(([name, m]) =>
       name !== 'coordinator' && !m.killed && (m.depends ?? '').split(',').map(d => d.trim()).includes(sender))
+    owedHasFinding = unread.some(post => post.kind === 'finding')
     isOwedRoutine = !full.attentionUnavailable && unread.length > 0 && unread.every(post => {
       // The board's fields alone say what a post is, never its words.
       const label = post.kind && post.kind !== 'grant' && KIND_WORDS[post.kind]
@@ -3904,7 +3911,7 @@ async function refresh($: EngineInterface): Promise<void> {
         // `uncovered` is no reason to wake at once: the gap is planned for when the others stop, in the same turn
         // (seen 2026-12-07: two such READYs cost 94k in turns that did nothing). A member stopped at its ceiling still is.
         sender?.consult !== '1' && !sender?.ceiling && post.owes_prepare !== true &&
-        post.ask === false && (isHandback || !mentions(post.text).has('coordinator')) &&
+        post.ask === false && (isHandback || isChecking(full) || !mentions(post.text).has('coordinator')) &&
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
       // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
@@ -4101,7 +4108,8 @@ async function refresh($: EngineInterface): Promise<void> {
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
     // A wake sent anyway takes the unread posts along: the READY a piece changed hands at would be a second one.
-    const mentionGrace = isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS
+    const routineGrace = owedHasFinding ? FINDING_GRACE_MS : ROUTINE_GRACE_MS
+    const mentionGrace = isOwedRoutine ? routineGrace : MENTION_GRACE_MS
     const answerThrough = owed.last > prompted && (askRelay || askSpawn || now - owed.since >= mentionGrace) ? owed.last : 0
     // What waits to be said to an agent in no post of the board; this conversation hears its own on its next tool call.
     const askNotes = holder !== undefined && Boolean(roleNotes.length)
@@ -4337,6 +4345,26 @@ function wroteBoard(agentId: string | undefined, printed: string): void {
   const seq = Number(POSTED.exec(printed)?.[1] ?? 0)
   boardWrites.set(agentId, seq ? { seq, isWorkAfter: false } : { seq: 0, isWorkAfter: true })
 }
+/**
+ * The effort the roster holds for the member an Agent call starts, where it differs from the type's own; undefined for
+ * any other call. Read fresh: a member is often registered in the same turn. A roster that cannot be read fills
+ * nothing in, and `memberSpawn` then checks the call as the model wrote it.
+ */
+async function rosterEffort($: EngineInterface, call: { readonly subagent_type?: string; readonly description?: string }): Promise<string | undefined> {
+  if (!SWARM_AGENTS.has(call.subagent_type ?? '') || call.subagent_type === COORDINATOR_TYPE) return undefined
+  try {
+    const dir = await read($, run)
+    if (!dir) return undefined
+    const { members } = JSON.parse(await $.fs.read(`${dir}/members.json`)) as { members?: Roster }
+    const member = memberNamed(members ?? {}, parseDescribedName(call.description))
+    if (!member) return undefined
+    const kind = member.profile || member.role || 'worker'
+    const effort = member.effort || sizedEffort(kind, member.size)
+    return effort === DEFAULT_EFFORT[kind] ? undefined : effort
+  } catch {
+    return undefined
+  }
+}
 /** A member's tool call after its write: what it ends its turn with may be news the board lacks. */
 function workedAfter(agentId: string): void {
   const write = boardWrites.get(agentId)
@@ -4385,20 +4413,23 @@ function othersWork(end: TurnEnd): boolean {
 /**
  * Keeps a member's hand-back from a coordinator agent that is mid-turn, and gives the reason for the host's log. It
  * would arrive twice, as a message and as a task notification, and each stops a call the coordinator is making (seen
- * live, 2026-12-24). Only words whose report is on the board, that ask nothing, while others work: they go to a file,
- * and the coordinator's next tool call says where. Anything in doubt is delivered.
+ * live, 2026-12-24). Only words whose report is on the board, or of a turn that only read it (seen 2026-12-25: a
+ * verifier's "nothing to do now" cost 22k), that ask nothing, while others work: they go to a file, and the
+ * coordinator's next tool call says where. Anything in doubt is delivered.
  */
 async function keepFromBusy($: EngineInterface, e: { readonly agentId: string; readonly parentAgentId?: string; readonly text: string }): Promise<string | undefined> {
   const holder = holderOf(ownedRoster)
   if (halted || holder === undefined || e.parentAgentId === undefined || !actsAsCoordinator({ agentId: e.parentAgentId }) || hasQuestion(e.text)) return undefined
   const end = await turnEnd($, { origin: { kind: 'peer' }, text: `<agent-message from="${e.agentId}">` })
   const write = end && closingWrite(end)
-  if (!end || !write || !othersWork(end) || !isRoleBusy(await $.agent.list(), holder)) return undefined
-  const kept = await keepClosing($, end, write.seq, e.text.trim())
+  const beside = end && (write?.seq ?? readOnlyAfter(end))
+  if (!end || beside === undefined || !othersWork(end) || !isRoleBusy(await $.agent.list(), holder)) return undefined
+  const kept = await keepClosing($, end, beside, e.text.trim())
   if (!kept || end.owner !== generation || isEnding) return undefined
-  notesOwed.push(reportedPointer(end, write.seq, kept))
+  notesOwed.push(write ? reportedPointer(end, write.seq, kept) : readOnlyPointer(end, kept))
   logEvent($, end.dir, 'turn-end', { member: end.name, origin: 'report', outcome: 'dropped: the coordinator is mid-turn', dropped: true, kept })
-  return `Swarm: the coordinator is mid-turn; @${end.name}'s report is on the board in #${write.seq}.`
+  return write ? `Swarm: the coordinator is mid-turn; @${end.name}'s report is on the board in #${write.seq}.`
+    : `Swarm: the coordinator is mid-turn; @${end.name} only read the board, and its words are kept in ${kept}.`
 }
 
 async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undefined> {
@@ -4481,14 +4512,20 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   // board reads and nothing else has nothing new to report: its words are kept beside its newest post, never posted.
   // One with no post of its own, or that read nothing, is heard as before: its words may be all it has said. Nor one
   // asked a question (a post with `ask`, to it, from another) since its own newest post: its words may be the answer.
-  const newest = end.posts.findLast(post => post.agent === end.name)?.seq
-  const isAsked = newest !== undefined && end.posts.some(post => post.seq > newest && post.ask === true && post.agent !== end.name && post.to.includes(end.name))
-  // A turn of the member's that started since the flag was taken makes it no longer certainly this end's: heard.
-  if (end.readsOnly && memberTurns.get(end.from) === end.turn && newest !== undefined && !asks && !isAsked) {
-    return keepHandback($, back, newest, false, kept => `@${end.name} ran no tool but board reads in its last turn, so it has nothing new on the board. Its closing words are kept whole in ${kept}: read them there only if you need them.`)
-  }
+  const newest = asks ? undefined : readOnlyAfter(end)
+  if (newest !== undefined) return keepHandback($, back, newest, false, kept => readOnlyPointer(end, kept))
   return postHandback($, back)
 }
+/** The newest post of END's member when its turn only read the board and no question to it is open since, else undefined. */
+function readOnlyAfter(end: TurnEnd): number | undefined {
+  const newest = end.posts.findLast(post => post.agent === end.name)?.seq
+  // A turn of the member's that started since the flag was taken makes it no longer certainly this end's: heard.
+  if (newest === undefined || !end.readsOnly || memberTurns.get(end.from) !== end.turn) return undefined
+  const isAsked = end.posts.some(post => post.seq > newest && post.ask === true && post.agent !== end.name && post.to.includes(end.name))
+  return isAsked ? undefined : newest
+}
+const readOnlyPointer = (end: TurnEnd, kept: string): string =>
+  `@${end.name} ran no tool but board reads in its last turn, so it has nothing new on the board. Its closing words are kept whole in ${kept}: read them there only if you need them.`
 
 /** Closing words kept in a file beside post SEQ, the coordinator told where (POINTER, given the file's path). */
 async function keepHandback($: EngineInterface, back: HandBack, seq: number, reported: boolean, pointerTo: (kept: string) => string): Promise<Mirrored | undefined> {
@@ -7145,8 +7182,11 @@ export const register: Register = on => {
       if (e.tool === 'Agent' && SWARM_AGENTS.has(String(e.subagent_type ?? '')) && e.isolation === 'remote') {
         return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
       }
+      // A start that names no effort gets the roster's, as `memberSpawn` gives it the roster's model (seen 2026-12-25:
+      // five starts of one run were refused for leaving it out, a coordinator step each).
+      const filled = agentCall && e.tool === 'Agent' && e.effort === undefined ? await rosterEffort($, e) : undefined
       if (agentCall && e.tool === 'Agent') {
-        spawnEfforts.set(agentCall, e.effort)
+        spawnEfforts.set(agentCall, e.effort ?? filled)
         spawnIsolations.set(agentCall, e.isolation)
       }
       // The board command(s) this call runs, if any: each run folder and subcommand.
@@ -7341,7 +7381,8 @@ export const register: Register = on => {
       const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
-        return await next(e)
+        // The host checks a rewritten call against the tool's own schema, as it does the model's.
+        return await next(filled === undefined ? e : { ...e, effort: filled } as typeof e)
       }).finally(() => {
         if (agentCall) {
           spawnEfforts.delete(agentCall)
