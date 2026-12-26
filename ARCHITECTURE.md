@@ -140,6 +140,28 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | a registered member waiting to be started | a clean turn end |
 | a turn that failed, a pause, a milestone boundary | |
 
+A wake is decided where its cause is seen, not only on the two-second poll. When the host's notice of a member's turn end arrives, the hooks work out at once what is owed. A member whose own command still runs is listed `waiting` and is not read as working. One that ended with work addressed to it and no report is asked once by the hooks, a verifier included; the coordinator hears only if it stays silent. A member's background command that finishes wakes that member. A wake sent for any reason carries the unread posts.
+
+The poll leaves a record in `events.jsonl`: `heartbeat` every five minutes (`HEARTBEAT_MS`), `held` when an owed wake is not sent (once per change of reason), and `poll-stuck` when a poll in flight for about 30 seconds is freed.
+
+## Who handled what
+
+A writer whose work landed is put on call (`put_on_call` in `board/roster.py`): it rests with its agent, writes nothing, and answers questions until a brief that asks puts it back to work (`back_to_work`). `handlers` names who handled a path. Registering, granting or replacing onto a file an on-call member handled, while that member still has context, is refused by `cold_takeover` in `board/team.py`; `takeover='<why>'` lets it through and `record_takeover` logs it. A member that is retired, replaced or past its context stop does not block.
+
+The hooks append one line to `touched.jsonl` for each file a member reads whole or edits (`hooks/touched.ts`). `BOARD who` answers from it and the roster: the team's rows (`team_rows`), a file's handlers, readers and findings (`who_handled`), or one member's notes. A brief carries the team's rows once and afterwards only the changed ones. A member that starts on a large file is told which resting teammate read all of it (`holdersToAsk`). A fourth question between two members with no READY or edit between goes to the coordinator.
+
+## What stops a loop or a long wait
+
+| Guard | Rule | Where |
+|---|---|---|
+| same result | a member's fourth identical call with the same result and no change between is refused | `Repeats` in `hooks/repeats.ts` |
+| same refusal | a call refused in three steps ends the turn | `hooks/repeats.ts` |
+| nothing to show | at `stall_steps` with no post and no edit a member is asked, at twice that held for the coordinator | `stalled` in `board/budget.py` |
+| idle coordinator | three coordinating turns in a row that decide nothing pause the run | hooks |
+| check limit | a check past its limit ends as `timeout` and is not rerun; the limit is the user's value, else twice its slowest recorded pass | `limit_of` in `board/pace.py` |
+| first failure | the rest of an attempt is skipped, cheap checks run first, a check that failed and then passed unchanged is named flaky | `cheap_first`, `flaky_checks` |
+| long attempt | the leader is told once | `notice_after` |
+
 ## Policy, set at `init`
 
 | Key | New run | Meaning |
@@ -187,6 +209,7 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `context/` | members' reports as `<name>.md`, and parts of a document a brief names as `slice-<digest>.md` | `board.py` |
 | `notes/` | a member's own notes, named in its successor's brief | `board.py note` |
 | `outputs/` | members' command outputs past 12,000 characters, whole | hooks |
+| `touched.jsonl` | one line for each file a member read whole or edited | hooks |
 
 Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`).
 
