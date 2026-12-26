@@ -5,5 +5,4 @@ __pycache__/
 *.zip
 node_modules/
 .claude.local.md
-.bug-hunter/
 .DS_Store
