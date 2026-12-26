@@ -4,14 +4,14 @@
 
 `VERIFY prepare shared --check 'npm test'` (or `isolated`) with every build, test and warning check the run needs, each as a flag: a check left as prose to the verifier after `test` misses the recorded pass. Across components add one command that exercises the combined workflow. A designer-only run takes `--no-checks`.
 
-- `--check=<class>:<command>`, class `compile`, `unit`, `integration` or `hygiene` (bare `--check` is `integration`).
+- `--check=<class>:<command>`, class `compile`, `unit`, `integration` or `hygiene` (bare `--check` is `integration`). The class changes nothing about how it runs: it is the cause a failure is routed with. The whole suite belongs here, once, and in no member's brief: leave out a check that only repeats another. Checks run in order, and a rerun of a failure no change explains runs only the ones that failed, and before them each that wrote in `$SWARM_VERIFY_OUTPUT_DIR`.
 - `--quick-check '<cmd>'`: a check that takes seconds (formatter, linter, type check), class `compile`. It runs first in every candidate, and `--when-ready` runs it once now, on the starting commit.
 - `--when-ready`: nothing is prepared now. The `READY` that completes the team prepares the candidate and posts its test command to the verifier in your name, again after each rework. Answer only what is yours when it cannot be prepared (an `--allow`, a changed plan); a refusal wakes the workers it names. An attention `dispatch` item means another action held the checkout: `BOARD dispatch`.
 - `--members <a,b>`: a partial candidate, tested and `VERIFIED` like any other, never the run's pass: `accept` refuses it, and it replaces a passed one.
 - `--symlink <folder>`: links the project's Git-ignored `node_modules` into each checkout. `--baseline-diff` (isolated) waives a check failing the same way on the base, never one that could not run.
-- `--allow rewrite:<path>` / `reformat:` / `newline:` / `removed:<symbol>`: waives a refusal you checked yourself; the target is exact.
+- `--allow rewrite:<path>` / `reformat:` / `newline:` / `deleted:` / `removed:<symbol>`: waives a refusal you checked yourself; the target is exact.
 
-Prepare refuses a whole-file rewrite, a lost newline, mixed formatting, or a removed symbol still in use: each line goes to its worker to fix or declare (`REWRITE:`, `REFORMAT:`, `NEWLINE:`, `REMOVED:`) in a new `READY`.
+Prepare refuses a whole-file rewrite, a lost newline, mixed formatting, a removed symbol still in use, or a deleted or renamed test file: each line goes to its worker to fix or declare (`declares`: `rewrite:`, `reformat:`, `newline:`, `removed:`, `deleted:`) in a new `READY`. A test file is its owner's to declare: the line names the worker whose `paths=` hold it.
 
 **Prepare once.** Wait until the verifier has answered every `READY` and no nit is open (no `NOT PASSED` for a `READY` it saw is an answer; a turn a pause, kill or error cut short is not: ask it), then let it finish. A hold mid-run costs the whole run. Isolated mode merges the exact commits on the checkout's `HEAD`: pass `--base <ref>` when they branched from another ref. On a conflict, have the worker coordinate the colliding commits and prepare again after the new `READY`s; an attention `conflict` item warns first.
 
@@ -22,6 +22,9 @@ Prepare refuses a whole-file rewrite, a lost newline, mixed formatting, or a rem
 - Green: the board mentions the verifier in a CANDIDATE post. Start it if it is not running; post no command.
 - `route`: no single owner (`no-owner`, `many-owners`, `unchanged-file`, already failed on the base). Read the failing log and assign the fix yourself; `owner-stopped`: `replace` the owner that hit its cap and hand the fix over.
 - Red is classified by exit code: 126, 127, a failed spawn are `infrastructure`; any other non-zero exit is a code failure routed by the files in its log.
+- A check that fails or times out leaves the rest unrun (`skipped`), and the board's own rerun takes both; `stop_on_failure=off` runs all, in the plan's order. The quicker ones run first, but none passes a `compile:` check, one that fills `$SWARM_VERIFY_OUTPUT_DIR` or one with no pass on record: class a check `compile:` when a later one needs what it builds.
+- A check's limit is `check_timeout`, else `SWARM_VERIFY_TIMEOUT`, else twice its slowest pass in the project's ledger (300 s at least), else 900 s. One that passes it is ended and never rerun unasked. The post gives the end of its log and your choices: raise the limit and `BOARD checks`, record the plan without it, or have the cause fixed.
+- "Flaky" in a post is the ledger's word: that check failed and then passed on the same files before. It still decides; give its repair to somebody.
 - `timeout` or `infrastructure` rejects nobody: fix the cause, then `BOARD checks` again. Where the board sent a worker back, `checks` is refused: tell it the cause. Never prepare one by hand.
 - `START CHECK FAILS` is the repository's failure, not the run's: decide before a worker spends a cycle, give its files to a worker in the briefs, or plan without it. A candidate failing it is never waived.
 

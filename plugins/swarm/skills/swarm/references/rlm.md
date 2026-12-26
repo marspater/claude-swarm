@@ -70,7 +70,7 @@ Tell the user the number of slices and that each is one Haiku agent at low effor
 
 ### 4. Register the team
 
-- One analyst per slice, registered a batch at a time in the same step as its brief and spawn (step 6): `BOARD member slice-01 profile=explorer writes=0 group=slice effort=low owns='<path> lines <start>-<end>'`, with `effort: "low"` on its Agent call. The type is `swarm:explorer`, on its default Haiku: slice analysis is counting and noticing, and a stronger model or more effort costs many times more for the same result.
+- One analyst per slice, registered a batch at a time in the same step as its brief and spawn (step 6): `BOARD member slice-01 profile=explorer writes=0 group=slice effort=low owns='<path> lines <start>-<end>'`. The type is `swarm:explorer`, on its default Haiku: slice analysis is counting and noticing, and a stronger model or more effort costs many times more for the same result.
 - One synthesizer, of type `swarm:worker`, registered later: `BOARD member synth writes=0 after=slice-01,slice-02,...` in the same step as its spawn (step 6). With `after=`, retiring a slice analyst that died (`BOARD member slice-07 killed=1`) lets the synthesizer start on the reports there are, and tells it which slice is missing. A slice retired before the synthesizer is registered cannot be named in `after=`: leave it out and name the gap in the synthesizer's brief. Its `BOARD read` shows in full the reports that stand, as for `depends=`: a slice with none there was retired. The board tells it of a retirement only when that retirement is what lets it start, so name every gap you know of in its brief and post it a line for one that comes later. Registered now, it would be reported as unstarted for the whole run.
 - No verifier. Nothing is being changed.
 
@@ -89,7 +89,7 @@ Question: <the user's question, word for word the same in every brief>
 Facts: section "slice 3" of <run>/facts.txt holds your exact counts. Copy them; do not recount.
 Taxonomy: bucket every finding into [<TAG_1>, <TAG_2>, <TAG_3>, OTHER]. If a major pattern fits none,
 propose at most 2 new tags under OTHER.
-Report: with the board tool's ready action (`ask: false`, or `BOARD ready <name> --no-ask` for a `swarm:worker` analyst). First line: one sentence with your slice's main finding.
+Report: with the board tool's ready action (`ask: false`, or `BOARD ready <name> --uncovered='[]'` for a `swarm:worker` analyst). First line: one sentence with your slice's main finding.
 Then, compactly:
 - COUNTS: exact counts per taxonomy tag, respecting the count boundary. With a facts line, count only what the facts cannot (a judgement call), marked "own count"
 - CLUSTERS: recurring patterns, with one example line number each

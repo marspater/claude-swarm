@@ -30,6 +30,14 @@ export const sizedEffort = (kind: string, size?: string) => {
 export const familyOf = (model: string) =>
   Object.keys(LATEST).find(name => model.toLowerCase().includes(name)) ?? model
 
+/** Whether MODEL's family stands at or above OTHER's, `LATEST` going up. A family it does not hold ranks nowhere. */
+export function ranksAtLeast(model: string, other: string): boolean {
+  const families = Object.keys(LATEST)
+  const rank = families.indexOf(familyOf(model))
+  const floor = families.indexOf(familyOf(other))
+  return floor >= 0 && rank >= floor
+}
+
 /** The advisor a run's limits ask for: Fable where the roster names one, and the newest Opus otherwise. */
 export const advisorPreference = (limits: Record<string, string> | undefined): string | undefined =>
   limits?.advisor === 'fable' ? LATEST.fable : LATEST.opus

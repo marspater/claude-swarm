@@ -1,6 +1,6 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
-import type { ParsedBoardCall } from './command'
+import { QUOTED_CHAR, shellQuote, shellWords, UNREAD, withoutRedirects, type ParsedBoardCall } from './command'
 import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
@@ -11,6 +11,8 @@ export const COORDINATOR_TYPE = 'swarm:coordinator'
 export const COORDINATOR = 'coordinator'
 /** The user's conversation in such a run: no member, it posts and is asked under this name. */
 export const LEAD = 'lead'
+// The `notice` of the post that tells the leader an attempt's checks run long (board/journal.py LATE_NOTICE).
+export const LATE_NOTICE = 'checks-late'
 
 /** Why a lease ended when a successor is on its way (board/lease.py writes the reason). */
 export const ROLLOVER = 'rollover'
@@ -43,7 +45,7 @@ export const POSTS_AS_ITSELF = 'Nothing ran: the coordinator posts under its own
 export const INIT_IS_THE_LEADERS = 'A new run is made by the user\'s conversation, never by this run\'s coordinator.'
 
 // What the leader may still ask of the board while an agent coordinates: the run's own stops, figures and goals, and views that mark nothing.
-const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'goals', 'show', 'status', 'plan', 'attention', 'export']
+const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'goals', 'show', 'status', 'plan', 'attention', 'export', 'ledger']
 export const LEADER_DENIAL = `Nothing ran: an agent coordinates this run, and the team is its to direct. You may post to it (text starting @coordinator), ${LEADER_ACTIONS.slice(1).join(', ')}. The user ends the run with /swarm-kill or /swarm-approve close.`
 /** LEADER_DENIAL with what each part of the refused command was, so the allowed ones are sent again in one call. */
 export function leaderDenial(parts: EngineParts | undefined): string {
@@ -57,10 +59,38 @@ export function leaderDenial(parts: EngineParts | undefined): string {
     ...(allowed.length ? [`Yours, and allowed when sent without the rest: ${list(allowed)}.`] : []),
   ].join(' ')
 }
-/** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to lift, the run's is not. */
-export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !(action === 'resume' && name)
-/** The same of a board command typed in Bash, where a post names its sender. */
-export const leaderMayRun = (call: ParsedBoardCall): boolean => leaderMay(call.action, call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
+/** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to set and lift, the run's is not. */
+export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !((action === 'resume' || action === 'pause') && name)
+// The words of a `pause` that offer the user answers: the board takes them out before it reads who is held.
+const DECISION_FLAGS: readonly string[] = ['--options=', '--recommend=']
+const isDecision = (word: string): boolean => DECISION_FLAGS.some(flag => word.startsWith(flag))
+// The @s a name may be typed with. "@parser" → "parser"; "a@b" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5E%40%2B&flags=gm&testString=%40parser%0Aa%40b
+const LEADING_AT = /^@+/
+// A member's name (board/text.py NAME). Matches "parser", "release-2"; rejects "parser is stuck", "-x", "a-".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Ba-z%5D%28%3F%3A%5Ba-z0-9_-%5D*%5Ba-z0-9%5D%29%3F%24&flags=gm&testString=parser%0Arelease-2%0Aparser%20is%20stuck%0A-x%0Aa-
+const MEMBER_NAME = /^[a-z](?:[a-z0-9_-]*[a-z0-9])?$/
+/** The member a `pause` of WORDS holds, or '' for a pause of the run: board/budget.py `held_name` (parity `held_names`). */
+export function heldName(words: readonly string[], members: Roster): string {
+  const word = words.find(one => !isDecision(one)) ?? ''
+  const name = word.replace(LEADING_AT, '').toLowerCase()
+  return Object.hasOwn(members, name) || (word.startsWith('@') && MEMBER_NAME.test(name)) ? name : ''
+}
+// What the shell may still turn into another word, or into several, where it is not quoted.
+const EXPANDS = `$\`*?[{(~${UNREAD}`
+const mayExpand = (word: string): boolean => [...word].some((ch, at, all) => EXPANDS.includes(ch) && all[at - 1] !== QUOTED_CHAR)
+/** Whom a `pause` or `resume` typed in Bash names in a run of MEMBERS, '' for the run itself. A word nobody can read before the shell has run it counts as a name. */
+function stoppedName(call: ParsedBoardCall, members: Roster): string {
+  const words = withoutRedirects(shellWords(call.rest, true)).words.slice(1)
+  if (call.action === 'resume') return words.length === 1 && words[0] === '--budget' ? '' : words[0] ?? ''
+  const first = words.findIndex(word => !isDecision(word))
+  return (first < 0 ? words : words.slice(0, first + 1)).find(mayExpand) ?? heldName(words, members)
+}
+/** Whether the leader may run a board command typed in Bash in a run of MEMBERS, where a post names its sender. */
+export function leaderMayRun(call: ParsedBoardCall, members: Roster = {}): boolean {
+  const isStop = call.action === 'pause' || call.action === 'resume'
+  return leaderMay(call.action, isStop ? stoppedName(call, members) : call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
+}
 
 /** The most characters of one board page the agent that coordinates reads, and of one Bash output. */
 export const ROLE_PAGE = 16_000
@@ -145,6 +175,9 @@ export const isTeamWorking = (run: Pick<Swarm, 'members'>): boolean => run.membe
 export const awaitsClose = (run: Pick<Swarm, 'landed' | 'finished' | 'posts' | 'members'>): boolean =>
   run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : (run.landed?.final === true || run.finished !== undefined) && !isTeamWorking(run)
 
+/** The posts that tell the leader the checks of CANDIDATE, which run now, take long. */
+export const lateChecks = (posts: readonly Post[], candidate: string | undefined): readonly Post[] =>
+  posts.filter(post => candidate !== undefined && post.notice === LATE_NOTICE && post.candidate === candidate && post.to.includes(LEAD))
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
   !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))
@@ -158,6 +191,28 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
   `Your context is at ${held}, so a fresh coordinator takes your place when this turn ends, whether or not you leave a record. ` +
   'Call the board tool\'s handover with name "coordinator" and dead_ends: at most three entries of what was tried and why it failed. Start nothing new. ' +
   'Then end your turn with what you were about to do next, and each decision the board does not show: those words are kept in the record.'
+
+/** What a worker of the hooks' own is started with: the coordinator's prompt word for word (agents/coordinator.md, step 4). */
+export const workerPrompt = (name: string, title: string, scripts: string, dir: string): string =>
+  `You are @${name} in the swarm "${title}".\nYour brief is on the board. Start with: python3 ${shellQuote(`${scripts}/board.py`)} ${shellQuote(dir)} read ${name}`
+
+/** What a list of agents says of one, as far as a start of the hooks' own reads it. */
+interface ListedAgent { readonly id: string; readonly description: string; readonly type: string; readonly spawnedBy?: string; readonly model?: string }
+/**
+ * Which agents a start of the hooks' own made, and whether it is the one asked for: a single agent, on the very model.
+ * ANSWER's id names it; without one it is what LISTED holds that BEFORE did not, by who spawned it, its type and name.
+ */
+export function startedWorker(answer: { readonly model: string; readonly agentId?: string }, listed: readonly ListedAgent[], before: ReadonlySet<string>,
+  want: { readonly name: string; readonly type: string; readonly plugin: string; readonly model: string }): { readonly ids: readonly string[]; readonly model: string; readonly isRight: boolean } {
+  const isMine = (agent: ListedAgent): boolean => answer.agentId ? agent.id === answer.agentId
+    : !before.has(agent.id) && agent.spawnedBy === want.plugin && agent.type === want.type && agent.description.startsWith(`@${want.name}: `)
+  const mine = listed.filter(isMine)
+  const ids = answer.agentId ? [answer.agentId] : mine.map(agent => agent.id)
+  const model = mine[0]?.model ?? answer.model
+  // A host may set a prefix or a suffix around the id: "us.anthropic.claude-sonnet-5-6-v1".
+  return { ids, model, isRight: ids.length === 1 && Boolean(want.model) && model.toLowerCase().includes(want.model.toLowerCase()) }
+}
+
 /** The first message of a coordinator the hooks start in another's place: the lines the leader's own start gives, the leader's words, and the RECORD's path if one was filed. */
 export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string; readonly limits?: Readonly<Record<string, string>> }, posts: readonly Post[], record: string): string {
   const said = posts.filter(post => post.agent === LEAD)

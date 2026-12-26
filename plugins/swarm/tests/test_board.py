@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -33,6 +34,13 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
+from board import candidate, roster, triage, waiters  # noqa: E402
+from board import slices  # noqa: E402
+from board.budget import EDIT_MARK  # noqa: E402
+from board.candidate import came_and_went  # noqa: E402
+from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
+from board.team import ROW_HEAD  # noqa: E402
+from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -269,7 +277,7 @@ def scenario():
         run(d, "member", "art", "consult=1", ok=False)
         # unlike a specialist, its report may carry a commit: this one is refused only because the project has no such commit
         assert "no commit in the project's repository" in subprocess.run(
-            [sys.executable, BOARD, d, "ready", "--no-ask", "art", "a" * 40], input="icons drawn", capture_output=True, text=True).stderr
+            [sys.executable, BOARD, d, "ready", "--no-ask", "art", "--uncovered=[]", "a" * 40], input="icons drawn", capture_output=True, text=True).stderr
         run(d, "ready", "art", stdin="icons drawn")
         # a specialist turned designer writes again; one registered writes=0 stays read-only
         enroll(d, "art profile=architect", "art profile=designer")
@@ -842,7 +850,7 @@ def audit(name):
     run(quiet, "ready", "first", stdin="done again")
     assert run(quiet, "revise", "first", "and another").splitlines()[0].endswith("-> nobody")
     # `ready NAME HEAD` takes the commit from the checkout it runs in, so an isolated member needs no command substitution
-    refused = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True,
+    refused = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True,
                              capture_output=True, cwd=os.path.dirname(quiet))
     assert refused.returncode != 0 and "HEAD is no commit here" in refused.stderr
     repo = os.path.join(os.path.dirname(os.path.dirname(quiet)), "head-repo")
@@ -852,22 +860,22 @@ def audit(name):
     for args in (["init", "-q", "-b", "main"], one, ["switch", "-q", "-c", "work"], one):
         subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
     head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    took = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
+    took = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
     assert took.returncode == 0, took.stderr
     with open(os.path.join(quiet, "board.jsonl"), encoding="utf-8") as f:
         assert json.loads(f.read().splitlines()[-1])["revision"] == head
     # HEAD of a checkout with edits in it is not what is being reported, and an inherited GIT_DIR does not redirect it
     write(os.path.join(repo, "file"), "one")
     subprocess.run(["git", "-C", repo, "add", "file"], check=True, capture_output=True)
-    dirty = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
+    dirty = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True, cwd=repo)
     assert dirty.returncode != 0 and "uncommitted changes" in dirty.stderr
     subprocess.run(["git", "-C", repo, "reset", "-q", "--hard"], check=True, capture_output=True)
-    astray = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "HEAD"], input="done", text=True, capture_output=True, cwd=repo,
+    astray = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "first", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True, cwd=repo,
                             env=dict(os.environ, GIT_DIR=os.path.join(os.path.dirname(quiet), "nowhere")))
     assert astray.returncode == 0, astray.stderr
     # a read-only member is told that first, wherever it stands
     run(quiet, "member", "scout", "profile=explorer", "writes=0")
-    reader = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "scout", "HEAD"], input="done", text=True, capture_output=True,
+    reader = subprocess.run([sys.executable, BOARD, quiet, "ready", "--no-ask", "scout", "--uncovered=[]", "HEAD"], input="done", text=True, capture_output=True,
                             cwd=os.path.dirname(quiet))
     assert "read-only report cannot include a commit" in reader.stderr
     # a candidate that holds a member's work is dead once the member takes it back: its verifier and the coordinator
@@ -1978,7 +1986,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "parser", "@api which port?")
         assert asked() == []
         # an uncited post leaves the question to the successor
-        q = seq(run(d, "post", "parser", "--ask", "@api the port, please."))
+        # asked by @currency: a fourth question from @parser to @api with no READY between goes to the coordinator instead
+        q = seq(run(d, "post", "currency", "--ask", "@api the port, please."))
         run(d, "read", "api")  # read, so only the open question carries it over
         run(d, "post", "api", "@parser starting")
         run(d, "replace", "api", "api-2")
@@ -2387,7 +2396,16 @@ class BoardRegressions(unittest.TestCase):
             assert refused.returncode != 0 and "board.py DIR" not in refused.stderr and "NOT PASSED" in refused.stderr, refused.stderr
         run(d, "member", "x")
         refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "x", "READY done"], capture_output=True, text=True)
-        assert "Use: board.py DIR ready x (report on stdin)" in refused.stderr, refused.stderr
+        assert "Use: board.py DIR ready x --uncovered='[]' (report on stdin)" in refused.stderr, refused.stderr
+
+    def test_an_interim_finding_is_told_how_to_be_posted(self):
+        d = self.init_run()
+        run(d, "member", "scout", "profile=investigator", "writes=0")
+        refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "scout", "FINDING F1 stale cache"], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("An interim finding: post it again opening with its id", refused.stderr)
+        self.assertIn("The final report: board.py DIR ready scout", refused.stderr)
+        run(d, "post", "--no-ask", "scout", "F1: stale cache")
 
     def test_low_limits_pause_and_a_pending_post_are_validated(self):
         d = self.init_run()
@@ -2514,6 +2532,45 @@ class BoardRegressions(unittest.TestCase):
         key = hashlib.sha256(("swarm-agent:" + member_id).encode()).hexdigest()
         return json.loads(run(d, "account", "%064x" % self.turns, key, str(tokens)))
 
+    def test_a_member_with_nothing_to_show_is_asked_and_then_held_for_the_coordinator(self):
+        """Only a read of the board and a token cap ended such a stretch: a member that ran and read on was in no one's way."""
+        def step(*tools):
+            self.turns = getattr(self, "turns", 0) + 1
+            return json.loads(run(d, "account", "%064x" % self.turns, key, "10", "wake:1,2,3,4", "tools=" + ",".join(tools or ("Read:1:9",))))
+
+        d = self.init_run()
+        run(d, "limit", "stall_steps=20")
+        enroll(d, "w id=agent-w paths=src")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        for _ in range(19):
+            assert "member_asked" not in step()
+        assert "member_asked" not in step("Bash:1:0", "edited:1:0")  # its twentieth step changed a file
+        said = [step().get("member_asked") for _ in range(20)]
+        assert said == [None] * 19 + [20], said
+        run(d, "read", "w")
+        said = [step() for _ in range(20)]
+        assert "member_paused" not in said[18], said[18]
+        assert said[19]["member_paused"] == "w", said[19]
+        held = saved(d)["members"]["w"]
+        assert held["paused"] == "40 model steps with no post and no edit", held
+        assert (held["paused_by"], held["held_for"]) == ("pause", "coordinator"), held
+        assert held["decision"] == {"options": ["continue", "narrow the brief", "replace"]}, held
+        run(d, "resume", "w")
+        assert "held_for" not in saved(d)["members"]["w"]
+        assert "member_asked" not in step()
+        run(d, "post", "w", "--no-ask", "the lexer is the slow part")
+        said = [step().get("member_asked") for _ in range(20)]
+        assert said == [None] * 19 + [20], said  # from the post, not from the resume
+        run(d, "member", "w", "killed=1")
+        assert not any({"member_asked", "member_paused"} & set(step()) for _ in range(20))  # retired, its agent still running
+        run(d, "limit", "stall_steps=off")
+        enroll(d, "x id=agent-x paths=lib")
+        key = hashlib.sha256(b"swarm-agent:agent-x").hexdigest()
+        assert not any({"member_asked", "member_paused"} & set(step()) for _ in range(45))
+        found = json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["loop_guards"]
+        assert (found["nothing-shown ask"], found["nothing-shown held"], found["idle-turns"]) == (2, 1, 0), found
+        assert "members asked where they stand 2, members held 1" in run(os.path.dirname(d), "stats")
+
     def test_member_budget_pauses_one_member(self):
         d = self.init_run()
         enroll(d, "w id=agent-w budget=100", "x id=agent-x")
@@ -2561,7 +2618,7 @@ class BoardRegressions(unittest.TestCase):
         assert saved(d)["members"]["b"]["paused"] == "token budget of 5000 spent"
 
     def test_spend_of_a_pair_and_loops(self):
-        d = self.init_run()
+        d = run(os.path.join(self.swarm, "loops"), "init", "Regression", "stall_steps=off").strip()  # the hold at 80 steps would come first
         enroll(d, "a id=agent-a", "b id=agent-b")
         self.account(d, "agent-a", 140_000)
         self.account(d, "agent-b", 60_000)
@@ -3365,6 +3422,25 @@ class BoardRegressions(unittest.TestCase):
                      "- The advisor: 100 of 400 tokens (25%), for 1 answered call(s)."):
             assert part in report, (part, report)
 
+    def test_a_turns_end_charge_bills_its_tokens_and_is_no_step(self):
+        d = self.init_run()
+        run(d, "limit", "advisor_calls=1")
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "300", "start:300,0,0,0", "m")
+        run(d, "account", "%064x" % 2, key, "40", "start:40,0,0,0", "m", "end=1")
+        run(d, "account", "%064x" % 3, key, "100", "advisor:100,0,0,0", "opus-x")
+        told = json.loads(run(d, "account", "%064x" % 4, key, "20", "advisor:20,0,0,0", "opus-x", "end=1"))
+        # One answer and what was billed late for it: within a limit of one call.
+        assert "member_paused" not in told, told
+        usage = saved(d)["usage"]
+        self.assertEqual(usage["detail"][key], {"start": [1, 340, 0, 0, 0], "advisor": [1, 120, 0, 0, 0]})
+        self.assertEqual(usage["steps"][key], 2)
+        self.assertEqual(usage["tokens"][key], 460)
+        report = exported(d)
+        assert "| @w | worker | %s | 1 | 340 | 0 | 0 | 0 | 340 | - |" % board.commands.wake_label("w", "start") in report, report
+        assert "| @w | worker | %s | 1 | 120 | 0 | 0 | 0 | 120 | - |" % board.commands.wake_label("w", "advisor") in report, report
+
     def test_a_member_past_its_advisor_calls_is_paused_and_a_raise_frees_it(self):
         d = self.init_run()
         for wrong in ("0", "two", "-1"):
@@ -3492,7 +3568,9 @@ class BoardRegressions(unittest.TestCase):
                 ("advisor", {"member": "w", "model": "m", "seconds": 3, "reason": "host reported none", "usage": "not reported"}),
                 ("advisor", {"member": "w", "model": "m", "seconds": 2, "reason": "same model as the member"}),
                 # The pane's own count, one line a second while it is open: kept in the file, never in the report.
-                ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
+                ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}}),
+                # The poll's own: its heartbeat stays in the file too, why a wake is held is part of the story.
+                ("heartbeat", {"polls": 150, "busy": False}), ("held", {"reason": "busy", "waiting": ["unread"]})):
             run(d, "event", kind, json.dumps(fields))
         run(d, "account", "%064x" % 1, "coordinator", "900", "user:100,700,1000,0,180000", "claude-opus-5-6")
         report = exported(d)
@@ -3508,6 +3586,7 @@ class BoardRegressions(unittest.TestCase):
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
         assert "`render`" not in report, report
+        assert "`heartbeat`" not in report and "`held` reason=busy" in report, report
         assert "renders=" not in report, report
         quiet = self.init_run("quiet")
         text = exported(quiet)
@@ -4657,7 +4736,7 @@ class BoardRegressions(unittest.TestCase):
         git = engine.git_in(project)
 
         def ready(who, revision, cwd=None):
-            done = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, revision], input="done",
+            done = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", revision], input="done",
                                   capture_output=True, text=True, cwd=cwd)
             return done.returncode, done.stderr
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Claims").strip()
@@ -4684,7 +4763,7 @@ class BoardRegressions(unittest.TestCase):
         code, err = ready("w", on_main)
         assert code == 1 and "cannot tell which files" in err and "Nothing was posted" in err, err
         # the way the refusal names gets the commit checked
-        assert "git switch -c <branch> <the commit the work started from>, git merge --ff-only %s, then ready w HEAD" % on_main in err, err
+        assert "git switch -c <branch> <the commit the work started from>, git merge --ff-only %s, then ready w --uncovered='[]' HEAD" % on_main in err, err
         git("switch", "-q", "-c", "named", start)
         git("merge", "-q", "--ff-only", on_main)
         code, err = ready("w", "HEAD", cwd=project)
@@ -4737,7 +4816,7 @@ class BoardRegressions(unittest.TestCase):
         enroll(d, "w paths=a.txt", "other paths=lib.txt")
 
         def ready(who):
-            return subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "HEAD"], input="done",
+            return subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", "HEAD"], input="done",
                                   capture_output=True, text=True, cwd=project)
         commit("feature", "feature", "a.txt", "w\n")
         done = ready("w")
@@ -4768,7 +4847,7 @@ class BoardRegressions(unittest.TestCase):
         project, commit = self.git_project()
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Commits").strip()
         enroll(d, "w", "scout writes=0")
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "f" * 40], input="done", capture_output=True, text=True)
+        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "--uncovered=[]", "f" * 40], input="done", capture_output=True, text=True)
         assert refused.returncode != 0 and "no commit in the project's repository" in refused.stderr, refused.stderr
         run(d, "ready", "w", commit("w", "main", "a", "w\n"), stdin="done")
         run(d, "member", "art", "profile=designer")
@@ -4817,7 +4896,7 @@ class BoardRegressions(unittest.TestCase):
         r = subprocess.run([sys.executable, BOARD, d, "post", "w", "@x hello"], capture_output=True, text=True)
         assert "post w --no-ask <text>" in r.stderr and r.stderr.count("\n") == 1, r.stderr
         r = subprocess.run([sys.executable, BOARD, d, "ready", "w", "--ask", "--no-ask", "HEAD"], input="done", capture_output=True, text=True)
-        assert "ready w --no-ask [COMMIT|HEAD]" in r.stderr, r.stderr
+        assert "ready w --no-ask --uncovered='[]' [COMMIT|HEAD]" in r.stderr, r.stderr
 
     def test_a_revise_asking_a_mentioned_member_reaches_it_and_stays_open_until_cited(self):
         d = self.init_run()
@@ -4947,6 +5026,17 @@ class BoardRegressions(unittest.TestCase):
             assert code == 1, (figures, err)
             assert "budget_envelope" in err, (figures, err)
         assert sorted(os.listdir(self.swarm)) == before  # refused before any folder was made
+
+    def test_a_limit_written_after_the_title_is_refused_and_never_kept_in_it(self):
+        # Only at the end: the same word inside a title is prose.
+        assert saved(run(os.path.join(self.swarm, "env"), "init", "Why budget=0 pauses a run").strip())["title"] == "Why budget=0 pauses a run"
+        before = sorted(os.listdir(self.swarm))
+        for words, command in ((["budget=10000000"], "limit --raise budget=10000000"),
+                               (["advisor=off", "close=coordinator"], "limit advisor=off")):
+            code, _, err = engine.board(os.path.join(self.swarm, "env"), "init", "Regression", *words)
+            assert code == 1, (words, err)
+            assert command in err, (words, err)
+        assert sorted(os.listdir(self.swarm)) == before
 
     def test_a_spent_budget_rises_once_to_the_envelope_and_the_run_pauses_there(self):
         d = self.enveloped()
@@ -5217,14 +5307,19 @@ class BoardRegressions(unittest.TestCase):
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
-                                "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls"}, sorted(vectors)
+                                "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
+                                "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "edit_mark", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
         for case in vectors["goals_calls"]:  # `goals` that only lists them is a read, by the name the hooks log it under
             assert (case["expect"] in metrics.TURN_READS) == case["read"], case
+        for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone
+            assert board.is_held(case["entry"]) == case["held"], case
+            assert board.decision_of(case["entry"]) == case["decision"], case
+        for case in vectors["held_names"]:  # which member a `pause` holds, its --options and --recommend taken out first
+            assert board.held_name(board.decision_args(case["args"])[0], {"coordinator", "parser"}) == case["expect"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
@@ -5232,7 +5327,7 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["budget_bound"]:  # what the run may spend before its budget pauses it, an envelope counted
             assert board.budget_bound({"limits": case["limits"]}) == case["expect"], case
         for case in vectors["context_stop"]:
-            assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
+            assert board.context_stop(case["kind"], board.policy_of({"policy": case["policy"]})) == case["stop"], case
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
         for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, never itself
@@ -5246,23 +5341,30 @@ class BoardRegressions(unittest.TestCase):
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         # Every key the hooks mirror (hooks/roster.ts DEFAULT_POLICY, compared whole): a new one with no vector passed here
-        # unseen. detached_checks and gate are the board's alone.
-        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate"}
+        # unseen. detached_checks, gate and gate_slots are the board's alone, and so are the three of `check_policy`.
+        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate", "gate_slots", "check_timeout", "checks_notice", "stop_on_failure"}
         for case in vectors["policy"]["cases"]:
             actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["new"]}
             assert actual == case["expect"], case
+        for key, raw, expected in vectors["check_policy"]:
+            assert board.policy_of({"policy": {key: raw}})[key] == expected, (key, raw)
+        for raw, slots in vectors["gate_slots"]:
+            assert board.policy_of({"policy": {"gate_slots": raw}})["gate_slots"] == slots, raw
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         for case in vectors["wakes_lead"]:  # what reaches the user's conversation while an agent coordinates
             assert board.wakes_lead(case["occasion"]) == case["expect"], case
         # the hooks write a step's tool counts, the board parses them: one format on both sides
+        assert EDIT_MARK == vectors["edit_mark"]
         for case in vectors["tools"]:
             expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
             assert board.parse_tools_detail(case["detail"]) == expect, case
         for case in vectors["peeked"]:
             assert board.peeked_line(case["through"], case["new"], case["remaining"]) == case["line"], case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
+        assert FINDING_FIELDS == tuple(vectors["finding_fields"]), vectors["finding_fields"]
         # the board actions the hooks sort a coordinator turn by are this board's own commands
+        self.assertEqual(NOTE_LIMIT, vectors["limits"]["note"])
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
             assert set(listed) <= set(board.ARG_COUNTS), sorted(set(listed) - set(board.ARG_COUNTS))
         # and the verify actions it lists are verify.py's own subcommands: argparse names them when asked for one that is not
@@ -5274,6 +5376,10 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["report"]:  # a member's last report, as the pane's noteReport (hooks/roster.ts reportOf) labels it
             word = board.journal_view([dict(case["post"], to=[])])["reported"].get(case["post"]["agent"], {}).get("word", "")
             assert word == case["expect"], case
+        for case in vectors["own_claim"]:
+            assert roster.own_claim(case, case["path"]) == case["claim"], case
+        for case in vectors["handlers"]:
+            assert [list(one) for one in roster.handlers(case["members"], case["path"])] == case["expect"], case
         for case in vectors["covers"]:  # `ready` holds a commit to the claims as the Edit guard (pathCovers) does
             assert board.path_covers(case["claim"], case["path"]) == case["covers"], case
         assert vectors["kinds"] == board.KIND_WORDS  # and the pane labels a report post by its kind (noteReport)
@@ -5676,7 +5782,7 @@ class BoardRegressions(unittest.TestCase):
         def ready(who, revision, slow):
             env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"], SLOW=slow)
             with open(report) as stdin:
-                return subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", who, revision], stdin=stdin,
+                return subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", revision], stdin=stdin,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
 
         early = ready("first", one, "2")
@@ -5709,7 +5815,7 @@ class BoardRegressions(unittest.TestCase):
         write(os.path.join(clone, "solo.txt"), "solo")
         git("add", "solo.txt", cwd=clone)
         git("commit", "-q", "-m", "solo", cwd=clone)
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "solo", "HEAD"], input="done", capture_output=True,
+        refused = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "solo", "--uncovered=[]", "HEAD"], input="done", capture_output=True,
                                  text=True, cwd=clone)
         assert refused.returncode and "no commit in the project's repository" in refused.stderr, refused.stderr
         # a merge Git cannot sign is aborted, and the message says what to configure
@@ -5732,7 +5838,7 @@ class BoardRegressions(unittest.TestCase):
 
         def ready(who, revision, cwd=None):
             held = answers(**{"F%d" % n: ("fixed", "the commit holds it") for n in range(1, 9)})
-            r = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, revision, held], input="done", capture_output=True,
+            r = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, "--uncovered=[]", revision, held], input="done", capture_output=True,
                                text=True, cwd=cwd)
             assert r.returncode == 0 and r.stdout.startswith("posted #"), r.stderr
             return int(r.stdout.split()[1][1:])
@@ -5851,6 +5957,101 @@ class BoardRegressions(unittest.TestCase):
         assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
         assert "lifted the token budget pause of @w" in out, out
 
+    def test_a_hold_stops_one_member_and_its_resume_wakes_it(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x")
+        out = run(d, "pause", "@w", "which", "API?", '--options=["keep v1", "move to v2"]', "--recommend=move to v2")
+        assert "@w is held" in out, out
+        w = saved(d)["members"]["w"]
+        assert w["paused"] == "which API?", w
+        assert w["paused_by"] == "pause", w
+        assert w["decision"] == {"options": ["keep v1", "move to v2"], "recommend": "move to v2"}, w
+        assert "paused" not in saved(d)
+        run(d, "post", "coordinator", "@w @x news")
+        assert woken(d) == ["@x"]
+        [item] = self.items(d, "member_paused")
+        assert item["text"] == "@w is held: which API?. Once what it waits for is settled, resume w", item
+        assert item["options"] == ["keep v1", "move to v2"], item
+        assert item["recommend"] == "move to v2", item
+        run(d, "pause", "w", "which API, again?")  # held again: the new decision replaces the old one
+        assert "decision" not in saved(d)["members"]["w"]
+        run(d, "read", "w")
+        assert "-> @w" in run(d, "resume", "w")
+        assert not {"paused", "paused_by", "decision"} & saved(d)["members"]["w"].keys()
+        assert "@w" in woken(d)
+
+    def test_a_pause_of_the_run_carries_its_decision_until_the_resume(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w")
+        run(d, "pause", "w is stuck", '--options=["go on", "stop"]')  # one argument: no member's name, so the run's reason
+        assert saved(d)["paused"] == "w is stuck"
+        assert "paused" not in saved(d)["members"]["w"]
+        [item] = self.items(d, "paused")
+        assert item["options"] == ["go on", "stop"], item
+        assert "recommend" not in item, item
+        run(d, "resume")
+        assert "decision" not in saved(d)
+
+    def test_a_pause_that_names_no_member_to_hold_changes_nothing(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "old id=agent-old")
+        run(d, "member", "old", "killed=1")
+        before = saved(d)
+        for args, why in ((["w"], "takes a reason"), (["@nobody", "why"], "unknown member"), (["old", "why"], "it is retired"),
+                          (["coordinator", "why"], "cannot be held"), (["w", "why", "--options=a,b"], "JSON list"),
+                          (["w", "why", '--options=["a"]'], "JSON list"), (["w", "why", '--options=["a", "a"]'], "JSON list"),
+                          (["w", "why", "--options=" + json.dumps(["a", "b" * 81])], "JSON list"),
+                          (["w", "why", '--options=["a", "b"]', "--recommend=c"], "word for word"),
+                          (["why", "--recommend=a"], "word for word")):
+            refused = subprocess.run([sys.executable, BOARD, d, "pause", *args], capture_output=True, text=True)
+            assert refused.returncode, args
+            assert why in refused.stderr, (args, refused.stderr)
+            assert saved(d) == before, args
+
+    def test_a_hold_and_a_token_budget_each_keep_their_own_way_out(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w budget=100", "x id=agent-x budget=100")
+        assert self.account(d, "agent-x", 100)["member_paused"] == "x"
+        refused = subprocess.run([sys.executable, BOARD, d, "pause", "x", "why"], capture_output=True, text=True)
+        assert "already paused: token budget of 100 spent" in refused.stderr, refused.stderr
+        run(d, "pause", "w", "token budget of the plan is unclear")
+        assert "member_paused" not in self.account(d, "agent-w", 60)
+        run(d, "member", "w", "budget=50")  # under what it has spent: still held, for the reason it was held
+        assert saved(d)["members"]["w"]["paused"] == "token budget of the plan is unclear"
+        assert saved(d)["members"]["w"]["paused_by"] == "pause"
+        refused = subprocess.run([sys.executable, BOARD, d, "resume", "w"], capture_output=True, text=True)
+        assert "60 of its 50 tokens" in refused.stderr, refused.stderr
+        run(d, "member", "w", "budget=-")
+        run(d, "limit", "--raise", "budget=9000000")  # lifts what a budget paused, never a hold whose words begin alike
+        assert saved(d)["members"]["w"]["paused"] == "token budget of the plan is unclear"
+
+    def test_a_held_member_counts_as_not_ready_for_a_candidate(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x", "after id=agent-after depends=w")
+        for name in ("w", "x", "after"):
+            run(d, "ready", name, "--uncovered=[]", stdin="done")
+        state, posts = board.load(d)
+        assert set(verify.inputs_in(state, posts, "shared")) == {"w", "x", "after"}
+        run(d, "pause", "w", "which API?")
+        state, posts = board.load(d)
+        for among in (None, {"w", "x", "after"}):  # a new candidate, and one already prepared with its work
+            with self.assertRaisesRegex(ValueError, "waiting for READY from @w: it is held"):
+                verify.inputs_in(state, posts, "shared", among=among)
+        # Its report still stands for whoever builds on it: every other member goes on.
+        assert "after" in board.readiness(state["members"], posts)
+        before = len(posts)
+        assert "no longer held" in run(d, "resume", "w")
+        state, posts = board.load(d)
+        assert len(posts) == before, posts[-1]  # it had reported: nobody is woken for nothing
+        assert set(verify.inputs_in(state, posts, "shared")) == {"w", "x", "after"}
+
+    def test_a_run_that_waits_only_on_a_hold_sends_no_idle_wake(self):
+        d = self.init_run()
+        enroll(d, "w id=agent-w", "x id=agent-x")
+        assert json.loads(run(d, "attention", "--json"))["quiet"], "an idle run is quiet"
+        run(d, "pause", "w", "which API?")
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is None
+
     def test_a_derived_effort_stays_derived_when_a_member_starts(self):
         d = self.init_run()
         run(d, "member", "w", "size=s", "effort=high")
@@ -5894,6 +6095,195 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "w", "@v @coordinator build still running, nothing to test yet")
         items = json.loads(run(d, "attention", "--json"))["items"]
         assert "v" not in [i["member"] for i in items if i["kind"] == "unstarted"], items
+
+
+class ReviewRounds(unittest.TestCase):
+    """How often one piece may fail, and what a later review may still raise."""
+
+    def _run(self, *policy):
+        self.project = os.path.realpath(engine.folder(self))
+        self.git = engine.repository(self.project, {"a.py": "0\n", "b.py": "0\n"})
+        d = run(os.path.join(self.project, ".swarm", "r"), "init", "Rounds", "detached_checks=off", *policy).strip()
+        enroll(d, "w paths=a.py,b.py id=w1", "v role=verifier id=v1")
+        self.tree = os.path.join(self.project, ".claude", "worktrees", "agent-w1")
+        self.git("worktree", "add", "-q", "-b", "w1", self.tree)
+        self.owed = []
+        return d
+
+    def _ready(self, d, name="a.py"):
+        """@w's next READY: NAME changed and committed, each finding still owed answered fixed."""
+        with open(os.path.join(self.tree, name), "a", encoding="utf-8") as f:
+            f.write("more\n")
+        for args in (("add", "-A"), ("commit", "-qm", name)):
+            self.git(*args, cwd=self.tree)
+        commit = self.git("rev-parse", "HEAD", cwd=self.tree)
+        run(d, "ready", "w", commit, "--uncovered=[]", *([answers(**{one: ("fixed", name) for one in self.owed})] if self.owed else []), stdin="done")
+        return commit
+
+    def _prepare(self, d):
+        return json.loads(verified(d, self.project, "prepare", "isolated", "--check", "true"))["candidate"]
+
+    def _fail(self, d, ok=True, rulings=None, candidate=None, by="v", **finding):
+        code, out, err = engine.board(d, "verdict", by, stdin=json.dumps({
+            "outcome": "fail", "rejects": ["w"], **({"candidate": candidate} if candidate else {}), "rulings": rulings or {},
+            "findings": [{"evidence": "it breaks", "cause": "review", **finding}]}))
+        assert (code == 0) == ok, (out, err)
+        if ok:
+            kept = [one for one in self.owed if (rulings or {}).get(one) != "resolved"]
+            self.owed = kept + last_post(d, outcome="fail").get("findings", [])
+        return out + err
+
+    def _transitions(self, d):
+        return json.loads(run(os.path.join(self.project, ".swarm"), "stats", "--json"))["runs"][0]["transitions"]
+
+    def test_a_new_finding_each_round_still_pauses_the_run_at_the_cap(self):
+        """The count began at the oldest open finding, so a verdict that closed the old ones and raised a new one never paused a run."""
+        for policy, cap in (((), 4), (("rework_cap=2",), 2)):
+            d = self._run(*policy)
+            for turn in range(1, cap + 1):
+                assert "paused" not in saved(d), (cap, turn)
+                self._ready(d)
+                self._fail(d, path="a.py", rulings={one: "resolved" for one in self.owed})
+            why = "@w failed verification %d times since its last pass (rework_cap=%d)" % (cap, cap)
+            assert saved(d)["paused"] == why, saved(d)
+            assert saved(d)["paused_by"] == "verdict"
+            assert last_post(d, outcome="fail")["paused_run"] == why
+            assert self._transitions(d)["rework-cap"] == 1
+            items = [one["text"] for one in json.loads(run(d, "attention", "--json"))["items"] if one["kind"] == "rework"]
+            assert "each time on something new" in items[0], items
+
+    def test_a_pass_the_other_verifier_withdraws_each_round_ends_no_count(self):
+        """Of two verifiers one passed each candidate and the other failed it: the pass started the count again every
+        round, so the piece went back for ever, and no finding was held to what had changed."""
+        for each in ("off", "on"):
+            d = self._run("rework_cap=2", "each_verifier=" + each)
+            enroll(d, "sec role=verifier id=s1")
+            for turn in (1, 2):
+                assert "paused" not in saved(d), (each, turn)
+                self._ready(d)
+                cand = self._prepare(d)
+                verified(d, self.project, "test", cand, "v")
+                verdict(d, "v", "pass", candidate=cand)
+                if turn > 1:
+                    assert "b.py is not among the files changed" in self._fail(d, ok=False, by="sec", candidate=cand, path="b.py")
+                self._fail(d, by="sec", candidate=cand, path="a.py", rulings={one: "resolved" for one in self.owed})
+            assert "@w failed verification 2 times since its last pass" in saved(d)["paused"], (each, saved(d))
+
+    def test_the_cap_is_one_number_and_limit_changes_it(self):
+        d = self._run()
+        assert "rework_cap takes 2/3" in engine.board(d, "limit", "rework_cap=1")[2]
+        run(d, "limit", "rework_cap=9")
+        assert board.policy_of(saved(d))["rework_cap"] == "9"
+
+    def test_a_replacement_carries_the_rounds_and_a_pass_ends_them(self):
+        d = self._run("rework_cap=2")
+        self._ready(d)
+        self._fail(d)
+        state, posts = saved(d), board_posts(d)
+        failed = {**posts[-1], "seq": posts[-1]["seq"] + 1, "rulings": {"F1": "resolved"}}
+        assert "2 times since its last pass" in triage.rework_pause(state, [*posts, failed])[0]
+        passed = {"seq": failed["seq"], "agent": "v", "to": ["coordinator"], "outcome": "pass", "text": ""}
+        assert triage.rework_pause(state, [*posts, passed, {**failed, "seq": failed["seq"] + 1}]) == ("", None)
+        run(d, "replace", "w", "w2")
+        assert "@w2 failed verification 2 times since" in triage.rework_pause(saved(d), [*board_posts(d), {
+            **failed, "seq": len(board_posts(d)) + 1, "rejects": ["w2"]}])[0]
+
+    def test_from_the_second_verdict_a_new_finding_is_placed_in_what_changed_since_the_last(self):
+        d = self._run()
+        first = self._ready(d)
+        self._fail(d)  # nothing was judged before: no file is asked for
+        assert last_post(d, outcome="fail")["judged"] == {"w": first}
+        self._ready(d)
+        assert "names no file" in self._fail(d, ok=False)
+        outside = self._fail(d, ok=False, path="b.py")
+        assert "b.py is not among the files changed since %s" % first[:12] in outside, outside
+        assert "missed: true" in outside, outside
+        assert len([post for post in board_posts(d) if post.get("outcome")]) == 1
+        self._fail(d, path="./a.py", missed=True, rulings={"F1": "resolved"})
+        post = last_post(d, outcome="fail")
+        assert post["raised"][0]["path"] == "a.py"
+        assert "missed" not in post["raised"][0], "the file did change, so no review missed it"
+        assert post["to"] == ["w"], post
+        # A second verdict on the same work is the same review: it is placed against the round before, not against itself.
+        self._fail(d, path="a.py")
+        assert "not among the files changed since %s" % first[:12] in self._fail(d, ok=False, path="b.py")
+
+    def test_what_an_earlier_review_missed_counts_and_goes_to_the_coordinator_alone(self):
+        d = self._run("rework_cap=2")
+        self._ready(d)
+        self._fail(d)
+        self._ready(d)
+        said = self._fail(d, path="b.py", missed=True, rulings={"F1": "resolved"})
+        assert "@w is not woken" in said, said
+        post = last_post(d, outcome="fail")
+        assert post["to"] == ["coordinator"], post
+        assert post["rejects"] == ["w"], post
+        assert "2 times since its last pass" in saved(d)["paused"], "it counts"
+        assert "[b.py: not changed since the last review, which missed it]" in post["text"], post
+
+    def test_a_missed_finding_beside_the_workers_own_wakes_both(self):
+        for own in ({"findings": [{"id": "F1", "evidence": "still"}]}, {"rulings": {"F1": "open"}}):
+            d = self._run()
+            self._ready(d)
+            self._fail(d)
+            self._ready(d)
+            missed = {"evidence": "old", "cause": "review", "path": "b.py", "missed": True}
+            verdict(d, "v", "fail", rejects=["w"], **{**own, "findings": [missed, *own.get("findings", [])]})
+            assert sorted(last_post(d, outcome="fail")["to"]) == ["coordinator", "w"], own
+
+    def test_a_candidate_is_placed_by_its_commit_and_a_shared_one_by_nothing(self):
+        d = self._run()
+        self._ready(d)
+        first = self._prepare(d)
+        self._fail(d, candidate=first)
+        built = (board.table_of(d) or {})["commit"]
+        assert last_post(d, outcome="fail")["judged"] == {"w": built}
+        self._ready(d)
+        self._fail(d, candidate=first)  # late, on the same candidate: nothing changed in it to place a finding in
+        self._ready(d)
+        second = self._prepare(d)
+        assert "changed since %s" % built[:12] in self._fail(d, ok=False, candidate=second, path="b.py")
+        self._fail(d, candidate=second, path="a.py")
+        shared = self._run()
+        for turn in range(2):
+            write(os.path.join(self.project, "a.py"), "%d\n" % turn)
+            run(shared, "ready", "w", "--uncovered=[]", *([answers(F1=("fixed", "a.py"))] if turn else []), stdin="done")
+            cand = json.loads(verified(shared, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+            self._fail(shared, candidate=cand, missed=True)
+            assert "judged" not in last_post(shared, outcome="fail")
+            assert last_post(shared, outcome="fail")["to"] == ["w"], "with nothing to compare, nothing was missed"
+
+    def test_a_diff_git_cannot_read_places_nothing(self):
+        d = self._run()
+        self._ready(d)
+        self._fail(d)
+        path = os.path.join(d, "board.jsonl")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        write(path, text.replace(last_post(d, outcome="fail")["judged"]["w"], "f" * 40))
+        self._ready(d)
+        assert "a.py is not among" in self._fail(d, ok=False, path="a.py")
+        self._fail(d, path="a.py", missed=True)
+
+    def test_a_check_that_failed_is_no_review_to_place_a_finding_against(self):
+        state = {"members": {"w": {"role": "worker"}, "v": {"role": "verifier"}}}
+        failed = {"agent": "v", "outcome": "fail", "rejects": ["w"], "judged": {"w": "a" * 40}}
+        ready = {"seq": 2, "agent": "w", "kind": "ready"}
+        assert last_judged(state, [{"seq": 1, **failed}, ready]) == {"w": "a" * 40}
+        assert last_judged(state, [{"seq": 1, **failed}]) == {}, "no newer READY: the same review goes on"
+        for mark in ("check", "gate"):
+            assert last_judged(state, [{"seq": 1, **failed, mark: {"token": "t"}}, ready]) == {}
+        assert last_judged({**state, "accepted_seq": 1}, [{"seq": 1, **failed}, ready]) == {}
+        for passed in ({}, {"partial": True, "members": ["w"]}):
+            assert last_judged(state, [{"seq": 1, **failed}, ready, {"seq": 3, "agent": "v", "outcome": "pass", **passed}]) == {}
+
+    def test_path_and_missed_are_checked_for_shape(self):
+        for wrong, said in (({"path": "/etc/hosts"}, "path is one file"), ({"path": "../x"}, "path is one file"),
+                            ({"path": " /etc/hosts"}, "path is one file"), ({"path": " ../x"}, "path is one file"), ({"path": " "}, "path is one file"),
+                            ({"path": 3}, "path is one file"), ({"missed": "yes"}, "missed is true or false"),
+                            ({"id": "F1", "path": "a.py"}, "only a new finding"), ({"id": "F1", "missed": True}, "only a new finding")):
+            with self.assertRaisesRegex(ValueError, said):
+                verdict_fields(json.dumps({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x", "cause": "unit", **wrong}]}))
 
 
 class FindingLedger(unittest.TestCase):
@@ -6301,14 +6691,14 @@ class Ride:
         self.git("switch", "-q", "main")
         return revision
 
-    def ready(self, who: str, revision: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, BOARD, self.d, "ready", "--no-ask", who, revision], input="done",
+    def ready(self, who: str, revision: str, uncovered: str = "[]") -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, BOARD, self.d, "ready", "--no-ask", who, "--uncovered=" + uncovered, revision], input="done",
                               capture_output=True, text=True)
 
-    def reported(self, who: str, revision: str) -> subprocess.CompletedProcess:
+    def reported(self, who: str, revision: str, uncovered: str = "[]") -> subprocess.CompletedProcess:
         """A `ready` that must be taken, sent once: a failure says its own stderr. Sent again for the message, a
         second READY could be taken where the first was refused, and leave the assertion no reason."""
-        done = self.ready(who, revision)
+        done = self.ready(who, revision, uncovered)
         assert done.returncode == 0, done.stderr
         return done
 
@@ -6442,7 +6832,7 @@ class SoftDependencies(unittest.TestCase):
         answer = answers(**{raised: ("fixed", "m.txt:1")})
 
         def report(revision: str) -> None:
-            done = subprocess.run([sys.executable, BOARD, r.d, "ready", "--no-ask", "m2", revision, answer], input="fixed",
+            done = subprocess.run([sys.executable, BOARD, r.d, "ready", "--no-ask", "m2", "--uncovered=[]", revision, answer], input="fixed",
                                   capture_output=True, text=True)
             assert done.returncode == 0, done.stderr
         anew = r.commit("m2", "main", "m2.txt")  # the successor began again, without the rejected commit
@@ -6553,7 +6943,7 @@ class SoftDependencies(unittest.TestCase):
             run(d, "member", "a", "after=synth", ok=False)  # still an edge: a cycle is one
             run(d, "ready", "c", stdin="c done")
             run(d, "ready", "a", stdin="a done")
-            assert "waiting for b" in subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "synth"], input="x",
+            assert "waiting for b" in subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "synth", "--uncovered=[]"], input="x",
                                                      capture_output=True, text=True).stderr
             view = json.loads(run(d, "attention", "--json"))
             assert view["members"]["synth"]["blocked_on"] == ["b"], view["members"]["synth"]
@@ -6637,6 +7027,142 @@ class PieceHandover(unittest.TestCase):
             assert "only an active worker" in engine.board(d, "ready", "w", stdin="again")[2]
             moved = [event for event in board_events(d) if event.get("what") == "handover"]
             assert [(event["member"], event["successor"], event["trigger"]) for event in moved] == [("w", "w-2", "ready")]
+
+    def test_auto_spawn_leaves_a_plain_shared_worker_to_the_hooks_and_every_other_start_to_the_coordinator(self):
+        shared, on = {"isolated": "0"}, "auto_spawn=on"
+        cases = (("a shared worker", (on,), shared, {}, "hooks"),
+                 ("the key off", ("auto_spawn=off",), shared, {}, None),
+                 ("no such key", (), shared, {}, None),
+                 ("its type's own effort and model, named", (on,), shared, {"model": "sonnet", "effort": "medium", "size": "m"}, "hooks"),
+                 ("an exact model", (on,), shared, {"model": "claude-sonnet-5-5"}, None),
+                 ("another model", (on,), shared, {"model": "opus"}, None),
+                 ("another effort", (on,), shared, {"effort": "high"}, None),
+                 ("a size", (on,), shared, {"size": "l"}, None),
+                 ("a consultant", (on,), shared, {"consult": "1"}, None),
+                 ("a designer", (on,), shared, {"profile": "designer", "model": "sonnet", "effort": "medium"}, None),
+                 ("a verifier", (on,), shared, {"role": "verifier", "start_now": "1"}, None),
+                 ("a member paused on its own budget", (on,), shared, {"paused": "budget"}, None),
+                 ("an isolated run", (on,), {"isolated": "1"}, {}, None),
+                 ("one isolated member beside a shared one", (on,), shared, {}, None),
+                 ("a run no start has shown to be shared", (on,), {}, {}, None))
+        for name, policy, started, fields, expect in cases:
+            d = self.crew(*policy, **started)
+            if name.startswith("one isolated member"):
+                run(d, "member", "b", "id=b1", "paths=lib")
+                self.hold(d, "b", isolated="1")
+            run(d, "member", "n", "paths=docs")
+            run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+            self.hold(d, "n", **fields)
+            report = json.loads(run(d, "attention", "--json"))
+            item = next(one for one in report["items"] if one["kind"] == "unstarted")
+            assert item.get("start") == expect, (name, item)
+            assert ("The hooks start it" in item["text"]) is bool(expect), (name, item)
+            assert (report["next_action"]["kind"] == "none") is bool(expect), (name, report["next_action"])
+
+    def test_a_start_the_hooks_could_not_make_is_the_coordinators_until_a_new_brief(self):
+        d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
+        run(d, "member", "n", "paths=docs")
+        run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+        def told():
+            report = json.loads(run(d, "attention", "--json"))
+            item = next(one for one in report["items"] if one["kind"] == "unstarted")
+            return item["seq"], item.get("start"), item["text"], report["next_action"]["kind"]
+        seq, start, _, kind = told()
+        assert start == "hooks", start
+        assert kind == "none", kind
+        run(d, "start-failed", "n", "x", ok=False)
+        run(d, "start-failed", "n", str(seq + 1))
+        assert told()[1] == "hooks", "a failure for another brief leaves this one the hooks'"
+        run(d, "start-failed", "n", str(seq))
+        _, start, text, kind = told()
+        assert start == "failed", start
+        assert "Start it once with Agent" in text, text
+        assert kind == "unstarted", kind
+        run(d, "started", "n", "n1", "", "isolated=0")
+        assert "start_failed" not in saved(d)["members"]["n"], "the start that came through settles it"
+        run(d, "start-failed", "n", str(seq))
+        assert saved(d)["members"]["n"].get("start_failed") is None, "a member with an agent has no failed start"
+
+    def test_auto_spawn_starts_the_successor_of_a_piece_that_changed_hands(self):
+        d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+        items = json.loads(run(d, "attention", "--json"))["items"]
+        assert [(one["member"], one.get("start")) for one in items if one["kind"] == "unstarted"] == [("w-2", "hooks")], items
+
+    def test_auto_spawn_off_reports_what_a_roster_without_the_key_does(self):
+        d = self.crew("auto_spawn=off", isolated="0")
+        run(d, "member", "n", "paths=docs")
+        run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+        reports = [json.loads(run(d, "attention", "--json"))]
+        state = saved(d)
+        del state["policy"]["auto_spawn"]
+        put_saved(d, state)
+        reports.append(json.loads(run(d, "attention", "--json")))
+        assert reports[0] == reports[1]
+
+    def test_a_verifier_on_a_lower_family_than_a_writer_it_reviews_is_named(self):
+        opus = {"model": "opus"}
+        cases = (("a stronger writer", (), opus, {}, "stays where it is unless you name model=opus"),
+                 ("one whose limits allow no verifier", ("opus=worker",), opus, {}, "limits keep a verifier off Opus"),
+                 ("under match", ("verifier_tier=match",), opus, {}, "is registered on Opus"),
+                 ("an exact model", (), {"model": "claude-opus-5-6"}, {}, "model=opus"),
+                 ("a designer on its own default", (), {"profile": "designer", "model": ""}, {}, "model=opus"),
+                 ("the same family", (), {}, {}, None),
+                 ("a stronger verifier", (), opus, {"model": "fable"}, None),
+                 ("a writer that only reads", (), {**opus, "writes": "0"}, {}, None),
+                 ("a consultant", (), {**opus, "consult": "1"}, {}, None),
+                 ("a retired writer", (), {**opus, "killed": "1"}, {}, None),
+                 ("a writer held for a later milestone", (), {**opus, "milestone_held": "1"}, {}, None),
+                 ("another milestone's writer", (), {**opus, "milestone": "b"}, {"milestone": "a"}, None),
+                 ("a model of no known family", (), opus, {"model": "inherit"}, None))
+        for name, limits, writer, verifier, expect in cases:
+            d = self.crew()
+            run(d, "member", "v", "role=verifier")
+            for limit in limits:
+                run(d, "limit", limit)
+            state = saved(d)
+            state["members"]["w"].update(writer)
+            state["members"]["v"].update(verifier)
+            report = board.attention(state, board_posts(d), d)
+            found = [one for one in report["items"] if one["kind"] == "tier"]
+            assert [one["member"] for one in found] == (["v"] if expect else []), (name, found)
+            assert not expect or expect in found[0]["text"], (name, found)
+            assert report["next_action"]["kind"] != "tier", (name, report["next_action"])
+
+    def test_verifier_tier_match_registers_the_next_verifier_on_the_writers_family(self):
+        cases = (("match", ("verifier_tier=match",), (), "opus"),
+                 ("the default", (), (), None),
+                 ("a model the command names", ("verifier_tier=match",), ("model=sonnet",), "sonnet"),
+                 ("limits that keep verifiers off it", ("verifier_tier=match", "opus=worker"), (), None))
+        for name, limits, typed, expect in cases:
+            d = self.crew(model="opus")
+            run(d, "member", "v", "role=verifier")
+            for limit in limits:
+                run(d, "limit", limit)
+            out = run(d, "replace", "v", "v-2", *typed)
+            assert saved(d)["members"]["v-2"].get("model") == expect, name
+            matched = [(one["member"], one["writer"], one["model"]) for one in board_events(d) if one["kind"] == "verifier-tier"]
+            assert matched == ([("v-2", "w", "opus")] if expect == "opus" else []), name
+            assert ("@v-2 is registered on Opus, as @w is" in out) is bool(matched), (name, out)
+        # a member that is no verifier keeps its model
+        d = self.crew("verifier_tier=match", model="opus")
+        run(d, "member", "n", "paths=docs")
+        run(d, "replace", "n", "n-2")
+        assert "model" not in saved(d)["members"]["n-2"]
+
+    def test_stats_counts_the_verifiers_registered_on_their_writers_family(self):
+        d = self.crew("verifier_tier=match", model="opus")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "v", "v-2")
+        assert json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["verifier_matches"] == 1
+        assert "verifiers registered on their writer's model family (verifier_tier): 1" in run(os.path.dirname(d), "stats")
+
+    def test_stats_counts_the_starts_the_hooks_made(self):
+        d = self.crew("auto_spawn=on")
+        run(d, "event", "auto-spawn", json.dumps({"member": "n", "started": True}))
+        run(d, "event", "auto-spawn", json.dumps({"member": "m", "started": False, "why": "limit"}))
+        assert json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["auto_spawn"] == {"started": 1, "failed": 1}
+        assert "members the hooks started (auto_spawn): 1, handed back to the coordinator: 1" in run(os.path.dirname(d), "stats")
 
     def test_a_cold_wake_becomes_a_handover_once(self):
         d = self.crew(held=100_000)
@@ -6806,7 +7332,12 @@ class PieceHandover(unittest.TestCase):
 
     def test_a_member_whose_work_is_not_finished_hands_on_its_whole_brief(self):
         def unreported(d):
-            run(d, "ready", "w", stdin="done")  # it does not say what it left
+            run(d, "ready", "w", stdin="done")
+            path = os.path.join(d, "board.jsonl")  # as a run from before a writer owed the field holds it
+            with open(path, encoding="utf-8") as f:
+                said = f.read()
+            write(path, said.replace(', "uncovered": []', ""))
+            assert "uncovered" not in board_posts(d)[-1]
 
         def left_over(d):
             self.hold(d, "w", held=1)  # light: the READY alone hands nothing on
@@ -6996,6 +7527,7 @@ class PieceHandover(unittest.TestCase):
         return r.git("rev-parse", "HEAD", cwd=folder)
 
     def at(self, r: "Ride", folder: str, *args: str) -> subprocess.CompletedProcess:
+        args = (*args, "--uncovered=[]") if args[0] == "ready" else args
         return subprocess.run([sys.executable, BOARD, r.d, *args], cwd=folder, input="done", capture_output=True, text=True)
 
     def test_a_successor_fixes_its_predecessors_rejected_commit_forward(self):
@@ -7132,7 +7664,7 @@ class PieceHandover(unittest.TestCase):
         for old, new, agent in (("w", "w-2", "w1"), ("w-2", "w-3", "w2")):
             run(r.d, "member", old, "id=" + agent, "isolated=1")
             commit = self.put(r, self.worktree(r, agent, "main" if old == "w" else "w1"), agent + ".txt")
-            r.reported(old, commit)
+            r.reported(old, commit, '["the error messages"]')  # unfinished: the successor takes over the brief
             run(r.d, "replace", old, new)
         brief = last_post(r.d, brief="w-3")["text"]
         assert "Build the parser" in brief, brief
@@ -7273,14 +7805,14 @@ class EngineRegressions(unittest.TestCase):
         tree = os.path.join(project, "b-tree")
         git("worktree", "add", "-q", "--detach", tree, built)
         # Before project HEAD holds `first`, both ready and sync refuse `built`.
-        refused_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", built], input="done", capture_output=True, text=True)
+        refused_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", "--uncovered=[]", built], input="done", capture_output=True, text=True)
         assert refused_ready.returncode and "still holds @a's commit" in refused_ready.stderr, refused_ready.stderr
         refused_sync = subprocess.run([sys.executable, BOARD, d, "sync", "b", "--check-only"], capture_output=True, text=True, cwd=tree)
         assert refused_sync.returncode and "HEAD still holds @a's commit" in refused_sync.stderr, refused_sync.stderr
         # Once project HEAD includes `first`, both ready and sync succeed, matching verify.py prepare.
         git("merge", "-q", "--ff-only", first)
         assert subprocess.run([sys.executable, BOARD, d, "sync", "b", "--check-only"], capture_output=True, text=True, cwd=tree).returncode == 0
-        ok_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", built], input="done", capture_output=True, text=True)
+        ok_ready = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", "--uncovered=[]", built], input="done", capture_output=True, text=True)
         assert ok_ready.returncode == 0, ok_ready.stderr
         git("worktree", "remove", "--force", tree)
 
@@ -7312,7 +7844,7 @@ class EngineRegressions(unittest.TestCase):
     def test_post_and_ready_release_lock_while_reading_stdin(self):
         d, _ = self._fresh()
         run(d, "member", "w")
-        for cmd in (["post", "w"], ["ready", "w"]):
+        for cmd in (["post", "w"], ["ready", "w", "--uncovered=[]"]):
             proc = subprocess.Popen([sys.executable, BOARD, d, *cmd, "--no-ask"], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
@@ -7363,11 +7895,11 @@ class EngineRegressions(unittest.TestCase):
         d, _ = self._fresh()
         enroll(d, "a", "b depends=a")
         run(d, "ready", "a", stdin="a v1")
-        code, out, err = self._overtaken([d, "ready", "--no-ask", "b"], "b built on v1\n", lambda: run(d, "ready", "a", stdin="a v2"))
+        code, out, err = self._overtaken([d, "ready", "--no-ask", "b", "--uncovered=[]"], "b built on v1\n", lambda: run(d, "ready", "a", stdin="a v2"))
         assert code, (out, err)
         assert "changed while reading stdin" in err, (out, err)
         assert not json.loads(run(d, "attention", "--json"))["members"]["b"]["ready"]
-        ok = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b"], input="b built on v2\n", capture_output=True, text=True, timeout=10)
+        ok = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "b", "--uncovered=[]"], input="b built on v2\n", capture_output=True, text=True, timeout=10)
         assert ok.returncode == 0, ok
         assert "posted #" in ok.stdout, ok
 
@@ -7378,7 +7910,7 @@ class EngineRegressions(unittest.TestCase):
         fail(d, "v", ["w"], "the retry leaks a handle")
         report, answer = "fixed\n", answers(F1=("fixed", "the retry closes the handle"))
         run(d, "ready", "w", answer, stdin=report)
-        code, out, err = self._overtaken([d, "ready", "--no-ask", "w", answer], report, lambda: fail(d, "v", ["w"], ("F1", "the retry still leaks a handle")))
+        code, out, err = self._overtaken([d, "ready", "--no-ask", "w", "--uncovered=[]", answer], report, lambda: fail(d, "v", ["w"], ("F1", "the retry still leaks a handle")))
         assert code, (out, err)
         assert "rejected while reading stdin" in err, (out, err)
         assert not json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
@@ -7390,12 +7922,12 @@ class EngineRegressions(unittest.TestCase):
         run(d, "ready", "w", stdin="initial work")
         out = fail(d, "v", ["w"], "The save loses data.")
         assert "recorded: F1" in out, out
-        blocked = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w"], input="done again", capture_output=True, text=True)
+        blocked = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "--uncovered=[]"], input="done again", capture_output=True, text=True)
         assert blocked.returncode != 0 and "F1" in blocked.stderr and "The save loses data." in blocked.stderr, blocked.stderr
         run(d, "ready", "w", answers(F1=("fixed", "added flush test")), stdin="fixed")
         out2 = fail(d, "v", ["w"], "The retry drops headers.", rulings={"F1": "resolved"})
         assert "recorded: F2" in out2, out2
-        blocked2 = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w"], input="done again", capture_output=True, text=True)
+        blocked2 = subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "w", "--uncovered=[]"], input="done again", capture_output=True, text=True)
         assert blocked2.returncode != 0 and "F2" in blocked2.stderr and "The retry drops headers." in blocked2.stderr and "(@w)" not in blocked2.stderr, blocked2.stderr
 
     def test_consultant_addressed_verdict_does_not_withdraw_other_worker_ready(self):
@@ -7515,7 +8047,7 @@ class EngineRegressions(unittest.TestCase):
         try:
             with mock.patch.object(subprocess, "run", kill_during_prepare), \
                     contextlib.redirect_stdout(io.StringIO()):
-                board.main(["board.py", d2, "ready", "w", "--no-ask"])
+                board.main(["board.py", d2, "ready", "w", "--no-ask", "--uncovered=[]"])
         finally:
             sys.stdin = old_stdin
         posts2 = [p for p in board_posts(d2) if "could not be prepared" in p["text"]]
@@ -7682,7 +8214,7 @@ class EngineRegressions(unittest.TestCase):
         assert run(swarm, "agent-run", key, "agent-archived-1").strip() == archived_path
 
     def test_documented_ready_heredoc_is_stored_as_a_real_process(self):
-        # agents/worker.md: `BOARD ready <your-name> --no-ask` with the report on stdin. engine.board adds --no-ask by
+        # agents/worker.md: `BOARD ready <your-name> --uncovered='[]'` with the report on stdin. engine.board adds --no-ask by
         # default, so run each form itself as a process: the documented one is stored, and so is one with no flag, as
         # asking nothing (seen live: every member of a run lost a step to a READY refused for leaving it out).
         d, _ = self._fresh()
@@ -7692,18 +8224,18 @@ class EngineRegressions(unittest.TestCase):
         both = cli("ready", "w", "--ask", "--no-ask")
         assert both.returncode, both
         assert "exactly one of the two" in both.stderr, both
-        assert "ready w --no-ask" in both.stderr, both
+        assert "ready w --no-ask --uncovered='[]'" in both.stderr, both
         # a post and a revise still say which: nothing in the action tells whether a reply is owed
         for bare in (cli("post", "w"), cli("revise", "w")):
             assert bare.returncode, bare
             assert "exactly one of the two" in bare.stderr, bare
         for seq, flags in enumerate(([], ["--no-ask"]), 1):
-            done = cli("ready", "w", *flags)
+            done = cli("ready", "w", "--uncovered=[]", *flags)
             assert done.returncode == 0, done
             post = json.loads(run(d, "show", "--post=%d" % seq, "--json"))
             # the key itself, not its absence: a post without `ask` is read by its wording as one from before 0.4.12
             assert post["text"].startswith("READY") and post["ask"] is False, post
-        asked = cli("ready", "w", "--ask")
+        asked = cli("ready", "w", "--uncovered=[]", "--ask")
         assert asked.returncode == 0, asked
         assert json.loads(run(d, "show", "--post=3", "--json"))["ask"] is True, asked
 
@@ -7871,6 +8403,43 @@ class DetachedChecks(unittest.TestCase):
         assert table(d)["detached"] is True, table(d)  # the policy the candidate was prepared under
         run(d, "limit", "detached_checks=off")  # takes effect at the next candidate: this one still holds
         assert board.held_verifiers(d, saved(d)) == {"held"}
+
+    def test_the_leader_is_told_that_checks_run_and_when_the_coordinator_is_next_due(self):
+        """Seen 2026-12-25: a READY left for the coordinator's next turn read as a stalled run, and the leader nudged it."""
+        d, _ = self._fresh("coordinator=agent")
+        enroll(d, "w", "v role=verifier")
+        self._hold(d)
+        put_plan(d, ["shared", "--check=true"])  # so that the READY owes no prepare, which would wake
+        run(d, "ready", "w", "--no-ask", "--uncovered=[]", stdin="done")
+        seq = last_post(d, agent="w")["seq"]
+        said = "The run is not stalled"
+        self._check(d, "green")
+        assert said not in run(d, "status"), "no checks run"
+        self._check(d, "running")
+        for command in ("status", "goals", "attention"):
+            out = run(d, command)
+            assert "Checks of candidate %s are running since " % table(d)["candidate"] in out, (command, out)
+            assert "@coordinator is next due when they end" in out, (command, out)
+            assert "post #%d waits for its next turn, as intended" % seq in out, (command, out)
+            assert said in out, (command, out)
+        assert said not in run(d, "read", "coordinator", "--peek", "--attention"), "the coordinator's own page"
+        self._check(d, "green")
+        assert said not in run(d, "status"), "the checks ended"
+        self._check(d, "running")
+        run(d, "post", "w", "--ask", "@coordinator which port?")
+        asked = last_post(d, agent="w")["seq"]
+        out = run(d, "status")
+        assert "@coordinator is due for #%d:" % asked in out, out
+        assert said not in out, out
+
+    def test_a_run_its_conversation_coordinates_prints_no_word_of_when_it_is_due(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        self._hold(d)
+        self._check(d, "running")
+        assert "Checks of candidate" not in run(d, "status")
 
     def test_red_checks_start_no_verifier_and_green_ones_one_candidate_post(self):
         d, project = self._fresh("detached_checks=off")  # the hold comes from after_checks=1 alone
@@ -8179,7 +8748,7 @@ class DetachedChecks(unittest.TestCase):
         out = io.StringIO()
         with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(out), \
                 mock.patch.object(sys, "stdin", io.StringIO("done")):
-            board.main([BOARD, d, "ready", "w", "--no-ask"])
+            board.main([BOARD, d, "ready", "w", "--no-ask", "--uncovered=[]"])
         check = table(d)["check"]
         assert check["state"] == "queued", check
         assert check["tries"] == 1, check
@@ -8254,7 +8823,7 @@ class DetachedChecks(unittest.TestCase):
         flags = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, flags, True)
         once = os.path.join(flags, "flaky.flag")
-        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
+        flaky = "test -f %s || { touch %s; exit 3; }" % (shlex.quote(once), shlex.quote(once))
         self._prepare(d, project, "shared", "--check", flaky)
         self._check(d, "queued")
         self._waiter(d)
@@ -8263,10 +8832,11 @@ class DetachedChecks(unittest.TestCase):
         # 216k tokens for a turn that only had to say "run it again".
         assert (done["state"], done["tries"]) == ("green", 2), done
         assert not [p for p in board_posts(d) if p.get("route")], board_posts(d)
-        assert [p for p in board_posts(d) if p.get("check") and p["check"]["state"] == "green"], board_posts(d)
+        green = [p for p in board_posts(d) if p.get("check") and p["check"]["state"] == "green"]
+        assert len(green) == 1, board_posts(d)
         # Twice is the coordinator's to hear, once, and the post says it.
         twice = os.path.join(flags, "twice.flag")
-        broken = "sh -c 'touch %s; exit 3'" % twice
+        broken = "touch %s; exit 3" % shlex.quote(twice)
         self._prepare(d, project, "shared", "--check", broken)
         self._check(d, "queued")
         self._waiter(d)
@@ -8275,6 +8845,236 @@ class DetachedChecks(unittest.TestCase):
         assert routed[0]["route"] == "no-owner", routed
         assert table(d)["check"]["tries"] == 2, table(d)["check"]
         assert "failed twice" in routed[0]["text"], routed[0]
+
+    def test_a_failure_that_passed_when_run_again_is_told_and_only_it_ran_again(self):
+        """Seen in a run of 2026-12-25: 4 failed tests, then four checks run anew for 19 minutes, two of which had
+        passed. They came back green, and nothing on the board said a check had failed."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="done")
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once, count = os.path.join(flags, "once"), os.path.join(flags, "count")
+        steady, other = ("echo ran >> " + shlex.quote(path) for path in (count, count + "2"))
+        flaky = "test -f %s || { touch %s; exit 3; }" % (shlex.quote(once), shlex.quote(once))
+        cand = self._prepare(d, project, "shared", "--check", steady, "--check", "unit:" + flaky, "--check", other)
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        assert [one["command"] for one in done["results"]] == [steady, flaky, other], done
+        assert "kept" not in done, done
+        for path in (count, count + "2"):
+            with open(path, encoding="utf-8") as f:
+                assert f.read() == "ran\n", "a check that had passed ran again"
+        assert [(one["command"], one["exit"]) for one in done["failed_before"]] == [(flaky, 3)], done
+        green = [p for p in board_posts(d) if p.get("check")][-1]
+        assert "failed first and passed when run again" in green["text"], green["text"]
+        assert done["failed_before"][0]["log"] in green["text"], green["text"]
+        assert green["to"] == ["v"], "the coordinator is not woken for it"
+        verdict(d, "v", "pass", candidate=cand)
+        said = last_post(d, outcome="pass")
+        assert said["unsteady"] == [flaky], said
+        assert "coordinator" in said["to"], said
+        assert "Failed, then passed when run again on the same files: `%s`" % flaky in said["text"], said["text"]
+
+    def test_a_check_run_again_finds_what_an_earlier_one_left_in_the_output_folder(self):
+        """Seen in review 2026-12-25: the rerun has an output folder of its own, and the check that fills it had passed and
+        was not run again, so the one that reads it failed for good."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once, count = (shlex.quote(os.path.join(flags, name)) for name in ("once", "count"))
+        steady = "echo ran >> " + count
+        makes = 'echo built > "$SWARM_VERIFY_OUTPUT_DIR/token"'
+        reads = 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token" && { test -f %s || { touch %s; exit 3; }; }' % (once, once)
+        self._prepare(d, project, "shared", "--check", steady, "--check", makes, "--check", reads)
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        with open(os.path.join(flags, "count"), encoding="utf-8") as f:
+            assert f.read() == "ran\n", "a check that left nothing for a later one ran again"
+
+    def _ended(self, d, project, *checks, policy=()):
+        """The `check` record of a candidate of CHECKS once the waiter has served it."""
+        if policy:
+            run(d, "limit", *policy)
+        self._prepare(d, project, "shared", *(arg for check in checks for arg in ("--check", check)))
+        self._check(d, "queued")
+        self._waiter(d)
+        return table(d)["check"]
+
+    def _ready(self, *policy):
+        d, project = self._fresh(*policy)
+        enroll(d, "w", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="done")
+        return d, project
+
+    def _past(self, d, name, commands):
+        """A closed run NAME in the project's ledger, whose checks went as COMMANDS says."""
+        with open(os.path.join(os.path.dirname(d), "ledger.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"run": name, "checks": {"commands": commands}}) + "\n")
+
+    def test_a_check_past_its_limit_is_ended_and_the_coordinator_gets_the_choices(self):
+        d, project = self._ready()
+        flag = os.path.join(engine.folder(self), "alive")
+        slow = "echo stuck on the simulator; (sleep 4; touch %s) & sleep 30" % shlex.quote(flag)
+        done = self._ended(d, project, slow, policy=("check_timeout=1",))
+        self.assertEqual((done["state"], done["reason"], done["tries"]), ("timeout", "timeout", 1), "never run again unasked")
+        self.assertEqual((done["results"][0]["limit"], done["results"][0]["limit_from"]), (1, "check_timeout"))
+        posts = [p for p in board_posts(d) if p.get("check")]
+        self.assertEqual([p["to"] for p in posts], [["coordinator"]])
+        for said in ("not a rejection of anyone's work", "ended at 1 s, the run's check_timeout", done["results"][0]["log"],
+                     "| stuck on the simulator", "limit check_timeout=SECONDS", "drop the check", "fixed"):
+            self.assertIn(said, posts[0]["text"])
+        time.sleep(4)
+        self.assertFalse(os.path.exists(flag), "what the check started outlived it")
+        self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["timeouts"], 1)
+        self.assertIn("checks: 1 ended at their limit", run(os.path.dirname(d), "stats"))
+
+    def test_a_limit_is_the_users_or_twice_the_slowest_pass_on_record(self):
+        d, _ = self._ready()
+        limits = lambda *given: [verify.check_limits(verify.Path(d), ["known", "quick", "new"], *given)[0][at] for at in range(3)]
+        self._past(d, "one", {"known": {"passes": 2, "seconds": 700, "slowest": 400}, "quick": {"passes": 1, "seconds": 2, "slowest": 2}})
+        self._past(d, "two", {"known": {"passes": 1, "seconds": 500, "slowest": 500}, "new": {"failures": 1}, "odd": 3})
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SWARM_VERIFY_TIMEOUT", None)
+            self.assertEqual(limits(), [(1000, "ledger"), (300, "ledger"), (900, "default")])
+            self.assertEqual(verify.check_limits(verify.Path(d), ["known"] * 9)[1], 9000, "the attempt cut a check short of its limit")
+            os.environ["SWARM_VERIFY_TIMEOUT"] = "50"
+            self.assertEqual(limits(), [(50, "SWARM_VERIFY_TIMEOUT")] * 3)
+            run(d, "limit", "check_timeout=70")
+            self.assertEqual(limits(), [(70, "check_timeout")] * 3)
+            self.assertEqual(limits("90"), [(90, "--timeout")] * 3)
+        for wrong in ("0", "1.5", "soon"):
+            run(d, "limit", "check_timeout=" + wrong, ok=False)
+        run(d, "limit", "check_timeout=off")
+        self.assertEqual(board.policy_of(saved(d))["check_timeout"], "")
+
+    def test_a_failure_leaves_the_rest_unrun_and_the_rerun_takes_both(self):
+        d, project = self._ready()
+        flags = engine.folder(self)
+        once, first, last = (shlex.quote(os.path.join(flags, name)) for name in ("once", "first", "last"))
+        checks = ("echo ran >> " + first, "test -f %s || { touch %s; exit 3; }" % (once, once), "echo ran >> " + last)
+        done = self._ended(d, project, *checks)
+        self.assertEqual((done["state"], done["tries"]), ("green", 2), done)
+        stopped = [e for e in board.events_of(d) if e["kind"] == "checks-stopped"]
+        self.assertEqual([(e["command"], e["skipped"]) for e in stopped], [(checks[1], 1)])
+        for name in ("first", "last"):
+            with open(os.path.join(flags, name), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "ran\n", name)
+        figures = json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]
+        self.assertEqual((figures["stopped"], figures["skipped"]), (1, 1))
+        # All results, for a run that asks for them; and one the rerun reaches first has a second run of its own.
+        ended = self._ended(d, project, "exit 4", "exit 5", policy=("stop_on_failure=off",))
+        self.assertEqual([one["exit"] for one in ended["results"]], [4, 5])
+        ended = self._ended(d, project, "test -f %s2 || { touch %s2; exit 3; }" % (once, once), "exit 5", policy=("stop_on_failure=on",))
+        self.assertEqual((ended["tries"], [one["exit"] for one in ended["results"]]), (3, [0, 5]))
+        self.assertIn("failed twice", board_posts(d)[-1]["text"])
+
+    def test_a_check_never_run_is_no_pass(self):
+        self.assertEqual(verify.outcome([{"reason": "waived"}, {"reason": "skipped"}]), ("infrastructure", "skipped"))
+        self.assertEqual(verify.placed([{"reason": "skipped"}, {"reason": "exit"}], {0: (True, "same")}), {1: (True, "same")})
+
+    def test_the_quicker_check_runs_first_and_never_past_one_that_holds_its_place(self):
+        from board.pace import cheap_first
+        took = lambda seconds, output=0: {"passes": 2, "seconds": 2 * seconds, "output": output}
+        known = {"build": took(1), "slow": took(90), "quick": took(2), "makes": took(50, 1), "reads": took(1)}
+        order = lambda *commands: [commands[at] for at in cheap_first(
+            list(commands), ["compile" if one == "build" else "unit" for one in commands], known)]
+        self.assertEqual(order("slow", "quick", "reads"), ["reads", "quick", "slow"])
+        self.assertEqual(order("slow", "makes", "reads"), ["slow", "makes", "reads"], "a writer of the output folder")
+        self.assertEqual(order("slow", "build", "quick"), ["slow", "build", "quick"], "a compile")
+        self.assertEqual(order("slow", "new", "quick"), ["slow", "new", "quick"], "one with no pass on record")
+        d, project = self._ready()
+        path = os.path.join(engine.folder(self), "order")
+        slow, quick = ("echo %s >> %s" % (word, shlex.quote(path)) for word in ("slow", "quick"))
+        self._past(d, "one", {slow: {"passes": 1, "seconds": 90, "slowest": 90}, quick: {"passes": 1, "seconds": 1, "slowest": 1}})
+        done = self._ended(d, project, slow, quick)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "quick\nslow\n")
+        self.assertEqual([one["command"] for one in done["results"]], [slow, quick], "the record keeps the candidate's order")
+        self.assertEqual([e["order"] for e in board.events_of(d) if e["kind"] == "checks-order"], [[2, 1]])
+
+    def test_a_check_that_came_back_in_two_runs_is_named_flaky(self):
+        d, project = self._ready()
+        flag = shlex.quote(os.path.join(engine.folder(self), "once"))
+        flaky = "test -f %s || { touch %s; exit 3; }" % (flag, flag)
+        self._past(d, "one", {flaky: {"passes": 1, "seconds": 1, "slowest": 1, "recovered": 1}})
+        done = self._ended(d, project, flaky)
+        self.assertEqual((done["state"], done["flaky"]), ("green", [{"command": flaky, "runs": 2, "here": 1}]))
+        verdict(d, "v", "pass", candidate=table(d)["candidate"])
+        said = last_post(d, outcome="pass")
+        self.assertIn("coordinator", said["to"])
+        self.assertIn("Flaky, no accident of this candidate: `%s` (in 2 runs, 1 time(s) in this one)" % flaky, said["text"])
+        self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["flaky"], 1)
+        # Still red, it goes to the coordinator with the same word; once in one run alone, it is not called so.
+        os.remove(shlex.split(flag)[0])
+        self._past(d, "two", {"exit 7": {"recovered": 2}, "exit 8": {"recovered": 1}})
+        self._past(d, "three", {"exit 7": {"recovered": 1}})
+        self._ended(d, project, "exit 7")
+        self.assertIn("Flaky, no accident of this candidate: `exit 7`", board_posts(d)[-1]["text"])
+        self._ended(d, project, "exit 8")
+        self.assertNotIn("Flaky", board_posts(d)[-1]["text"])
+
+    def test_the_leader_is_told_once_that_the_checks_take_long(self):
+        for who, leader in (("agent", "lead"), ("session", "coordinator")):
+            with self.subTest(who):
+                d, project = self._fresh("coordinator=" + who, name="late" + who)
+                enroll(d, "w", "v role=verifier id=v1")
+                if who == "agent":
+                    state = saved(d)
+                    state["members"]["coordinator"]["id"] = "c1"
+                    put_saved(d, state)
+                run(d, "ready", "w", stdin="done")
+                done = self._ended(d, project, "sleep 5", policy=("checks_notice=1",))
+                self.assertEqual(done["state"], "green", "told, not ended")
+                late = [p for p in board_posts(d) if p.get("notice") == "checks-late"]
+                self.assertEqual([(p["to"], p["ask"]) for p in late], [([leader], False)])
+                self.assertIn("Check 1 of 1 runs, `sleep 5`", late[0]["text"])
+                self.assertIn("past the 1 s", late[0]["text"])
+                self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["late"], 1)
+
+    def test_the_leader_is_told_later_than_the_checks_usually_take(self):
+        from board.pace import notice_after
+        self.assertEqual(notice_after(["a", "b", "new"], {"a": {"passes": 2, "seconds": 1000}, "b": {"passes": 1, "seconds": 300}}), 1200)
+        self.assertEqual(notice_after(["new"], {}), 600)
+
+    def test_a_failure_the_coordinator_has_run_again_stays_on_record_and_everything_runs(self):
+        table_was = {"check": {"state": "code-failure", "results": [
+            {"command": "a", "class": "unit", "reason": None}, {"command": "b", "class": "unit", "reason": "exit"}]}}
+        again = waiters.new_check(table_was)
+        assert "kept" not in again, "what it put right may bear on any of them"
+        assert [one["command"] for one in again["failed_before"]] == ["b"], again
+        green = {**again, "state": "green", "results": [{"command": "a", "reason": None}, {"command": "b", "reason": None}]}
+        assert [one["command"] for one in came_and_went({"check": green})] == ["b"]
+        assert came_and_went({"check": {**green, "results": [{"command": "b", "reason": "exit"}]}}) == []
+        assert "failed_before" not in waiters.new_check({"check": {**table_was["check"], "state": "infrastructure"}})
+
+    def test_the_checks_start_in_the_runs_own_project_and_only_for_an_id_prepare_makes(self):
+        d, project = self._fresh()
+        started = []
+        with mock.patch.object(waiters.subprocess, "Popen", lambda args, **_: started.append(args) or mock.Mock()):
+            for name in ("--help", "abc", None, "0123456789abcdef\n"):
+                waiters.run_verify_checks(d, {"candidate": name, "project": project}, "t", 0)
+            assert started == [], started
+            waiters.run_verify_checks(d, {"candidate": "0123456789abcdef", "project": "/elsewhere"}, "t", 0)
+        assert [os.path.realpath(one) for one in started[0][3:5]] == [os.path.realpath(one) for one in (d, project)], started
+        assert started[0][5:] == ["checks", "0123456789abcdef", "--token=t"], started
+
+    def test_a_kept_result_names_a_log_of_its_own_run_or_is_run_again(self):
+        """A baseline comparison writes beside the log a result names, and a kept one comes from the run's own record."""
+        with tempfile.TemporaryDirectory() as folder:
+            logs = verify.Path(folder) / "checks"
+            logs.mkdir()
+            write(str(logs / "one.log"), "ok")
+            write(os.path.join(folder, "two.log"), "ok")
+            kept = [{"command": "a", "log": "/elsewhere/one.log"}, {"command": "b", "log": os.path.join(folder, "two.log")}, None, {"command": "c", "log": None}]
+            assert verify.kept_results({"kept": kept}, logs) == [{"command": "a", "log": str(logs / "one.log")}, None, None, None]
+            assert verify.kept_results({}, logs) == []
 
     def _waiter(self, d):
         """Serve this run's queued checks as its waiter does, to the end."""
@@ -8722,7 +9522,7 @@ class DetachedChecks(unittest.TestCase):
         commit = self._commit(git, project, "w", ["a.py"], "round 1")
         run(d, "ready", "w", commit, stdin="done")
         run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,130000")
-        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), 120000)  # past its stop, report made
+        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), board.policy_of(saved(d)))  # past its stop, report made
         seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         put_table(d, {"candidate": "c1", "project": project, "path": project, "digest": "d1",
                       "mode": "isolated", "inputs": {"w": [seq, commit]}, "checks": ["pytest"]})
@@ -8773,7 +9573,7 @@ class DetachedChecks(unittest.TestCase):
         c2 = self._commit(git, project, "w", ["a.py"], "ready 2")
         with engine.patched("spawn_checks"), mock.patch("sys.stdin", io.StringIO("ready 2")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w", c2, "--no-ask"])
+            board.main([BOARD, d, "ready", "w", c2, "--no-ask", "--uncovered=[]"])
         run(d, "checks", "--owed")
         assert not [p for p in board_posts(d) if p.get("outcome") == "fail"], board_posts(d)
         check = table(d)["check"]
@@ -8983,7 +9783,7 @@ class GateBoardTests(unittest.TestCase):
         def ready(name, *revision):
             with engine.patched("spawn_gate", lambda *a: spawned.append(a)), engine.patched("spawn_checks"), \
                  mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-                board.main([BOARD, d, "ready", name, *revision, "--no-ask"])
+                board.main([BOARD, d, "ready", name, *revision, "--no-ask", "--uncovered=[]"])
         for plan, name, revision in ((["shared", *gates], "w1", [c1]),  # a shared plan with a gate
                                      (["isolated", *gates], "w2", [c2]),  # an isolated plan, a member at isolated=0
                                      (["isolated", *gates], "r", [])):  # a read-only report carries no commit
@@ -9087,10 +9887,10 @@ class GateBoardTests(unittest.TestCase):
         put_plan(d, ["isolated", "--check=true", "--gate=compile:true"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 1")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+            board.main([BOARD, d, "ready", "w1", c1, "--no-ask", "--uncovered=[]"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 2")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w2", c2, "--no-ask"])
+            board.main([BOARD, d, "ready", "w2", c2, "--no-ask", "--uncovered=[]"])
         with engine.patched("spawn_gate"):  # recovery would start waiters that race the two below
             out = run(d, "dispatch")
         assert "waits for the gate of" in out, out
@@ -9111,7 +9911,7 @@ class GateBoardTests(unittest.TestCase):
         said, out = io.StringIO(), io.StringIO()
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(said):
-            board.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+            board.main([BOARD, d, "ready", "w1", c1, "--no-ask", "--uncovered=[]"])
         # The READY that completes the team opened the gate: the plan reads it, never preparing past it.
         self.assertIn("waits for the gate of @w1", said.getvalue())
         with engine.patched("spawn_gate"), contextlib.redirect_stdout(io.StringIO()):  # the gate stays queued
@@ -9130,7 +9930,7 @@ class GateBoardTests(unittest.TestCase):
         put_plan(d, ["isolated", "--check=true", "--gate=compile:true"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+            board.main([BOARD, d, "ready", "w1", c1, "--no-ask", "--uncovered=[]"])
         held = open(os.path.join(d, ".gate-waiter-w1"), "a")  # a waiter that lives: recovery in a real process starts none
         self.addCleanup(held.close)
         fcntl.flock(held, fcntl.LOCK_EX)
@@ -9176,6 +9976,20 @@ class GateBoardTests(unittest.TestCase):
         assert len(board_posts(d)) == before
         assert not os.path.exists(os.path.join(d, "verification.json"))
 
+    def test_gate_slots_is_a_count_or_what_the_cpus_allow(self):
+        d, _, _ = self._git_project(extra="gate=on gate_slots=3")
+        self.assertEqual(candidate.gate_slots(saved(d)), 3)
+        run(d, "limit", "gate_slots=auto")
+        for cpus, slots in ((None, 1), (2, 1), (8, 2), (12, 3)):
+            with self.subTest(cpus=cpus), mock.patch.object(os, "cpu_count", return_value=cpus):
+                self.assertEqual(candidate.gate_slots(saved(d)), slots)
+        for wrong in ("0", "17", "many"):
+            with self.subTest(wrong=wrong):
+                run(d, "limit", "gate_slots=" + wrong, ok=False)
+        run(d, "event", "gate", json.dumps({"state": "green", "waited": 2.5, "seconds": 4}))
+        self.assertIn("gates run (gate_slots): 1, 2.5 s waiting for a slot or the checkout, 4.0 s running",
+                      run(os.path.dirname(d), "stats"))
+
     def test_newer_gate_replaces_the_older_while_it_runs(self):
         d, project, git = self._git_project()
         run(d, "member", "w")
@@ -9186,7 +10000,7 @@ class GateBoardTests(unittest.TestCase):
         def ready(commit):
             with engine.patched("spawn_gate"), engine.patched("spawn_checks"), \
                  mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-                board.main([BOARD, d, "ready", "w", commit, "--no-ask"])
+                board.main([BOARD, d, "ready", "w", commit, "--no-ask", "--uncovered=[]"])
         ready(c1)
         first = saved(d)["members"]["w"]["gate"]["token"]
         failed = {"state": "code-failure", "reason": "exit", "results": [
@@ -9414,7 +10228,7 @@ class GateBoardTests(unittest.TestCase):
         c4b = self._commit(git4, project4, "a.py", "b")
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("b")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d4, "ready", "w", c4b, "--no-ask"])
+            board.main([BOARD, d4, "ready", "w", c4b, "--no-ask", "--uncovered=[]"])
         until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
         assert table(d4)["check"]["state"] == "infrastructure"
 
@@ -9531,7 +10345,7 @@ class GateBoardTests(unittest.TestCase):
         c1 = self._commit(git, project, "a.py", "r1")
         run(d, "ready", "w", c1, stdin="r1")
         run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,130000")
-        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), 120000)
+        assert board.heavy("w", saved(d)["members"]["w"], board_posts(d), board.policy_of(saved(d)))
         seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         put_plan(d, ["isolated", "--check=true", "--gate=compile:true"])
         self._queue_gate(d, "w", seq, c1, "tok")
@@ -9624,7 +10438,7 @@ class GateBoardTests(unittest.TestCase):
         put_plan(d2, ["isolated", "--check=true", "--gate=compile:true"])
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("one")), \
              contextlib.redirect_stdout(io.StringIO()):
-            board.main([BOARD, d2, "ready", "w1", c1])
+            board.main([BOARD, d2, "ready", "w1", c1, "--uncovered=[]"])
         real_save = board.save
         seen_saves = []
 
@@ -9777,7 +10591,7 @@ class M2BoardTests(unittest.TestCase):
         assert pol["accept"] == "user", pol
         assert pol["close"] == "preapproved", pol
         assert pol["wake_on_turn_end"] == "off", pol
-        assert pol["auto_grant"] == "off", pol
+        assert pol["auto_grant"] == "on", pol
         # Bad value refuses with no folder made.
         bad_dir = os.path.join(project, ".swarm", "bad")
         code, _, err = engine.board(bad_dir, "init", "Bad", "accept=nobody")
@@ -9788,12 +10602,12 @@ class M2BoardTests(unittest.TestCase):
         code2, _, err2 = engine.board(d, "limit", "accept=preapproved")
         assert code2 != 0
         assert "do not change with limit" in err2
-        run(d, "limit", "auto_grant=on", "protected=docs/*.md")
-        assert saved(d)["policy"]["auto_grant"] == "on"
+        run(d, "limit", "auto_grant=off", "protected=docs/*.md")
+        assert saved(d)["policy"]["auto_grant"] == "off"
         assert saved(d)["policy"]["protected"] == "docs/*.md"
 
     def test_grant_and_post_needs_auto_grant_off_and_on(self):
-        d, project, _ = self._git_project()
+        d, project, _ = self._git_project("auto_grant=off")
         enroll(d, "w1 paths=src/a.py", "w2 paths=src/b.py")
         # auto_grant=off: --needs on unclaimed file does not widen, wakes coordinator.
         run(d, "post", "w1", "--ask", "--needs=src/c.py", stdin="need c.py")
@@ -9821,14 +10635,14 @@ class M2BoardTests(unittest.TestCase):
         assert board_posts(d)[-1]["kind"] == "grant", board_posts(d)[-2:]
         assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] is None
 
-        # Refused reasons: claimed, protected (package.json & .github/workflows/x.yml), broad (.), not-a-file (src), too-many (>5).
+        # Refused reasons: claimed, protected (package.json & .github/workflows/x.yml), broad (.), not-a-file (src), too-many (>35).
         for bad_needs, expected_why in (
             ("src/b.py", "claimed"),
             ("package.json", "protected"),
             (".github/workflows/x.yml", "protected"),
             (".", "broad"),
             ("src", "not-a-file"),
-            ("src/a.py,src/c.py,src/d.py,src/e.py,src/f.py,README.md", "too-many"),
+            (",".join("src/new%d.py" % n for n in range(36)), "too-many"),
         ):
             before = saved(d)["members"]["w1"]["paths"]
             run(d, "post", "w1", "--ask", "--needs=" + bad_needs, stdin="need " + bad_needs)
@@ -9839,6 +10653,117 @@ class M2BoardTests(unittest.TestCase):
             assert att_now["coordinator_wake"] == {"seq": last_p["seq"], "trigger": "unread"}, (bad_needs, att_now)
             trans = [e for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "grant-refused"][-1]
             assert trans["why"] == expected_why, (bad_needs, trans)
+
+    def _asked(self, d, needs):
+        """(the paths @w1 holds, the reason the engine refused) after @w1 asks for NEEDS."""
+        run(d, "post", "w1", "--ask", "--needs=" + needs, stdin="need them")
+        refused = [e["why"] for e in board_events(d) if e.get("what") == "grant-refused" and e["seq"] == board_posts(d)[-1]["seq"]]
+        return saved(d)["members"]["w1"]["paths"], refused
+
+    def test_auto_grant_gives_files_still_to_be_made_and_names_them_all(self):
+        d, project, _ = self._git_project()
+        enroll(d, "w1 paths=src/a.py")
+        wanted = ["src/c.py", "src/new.py", "lib/deep/new.py", *("src/n%d.py" % n for n in range(32))]
+        held, refused = self._asked(d, ",".join(wanted))
+        assert refused == []
+        assert held == ",".join(["src/a.py", *wanted])
+        # The member reads its claim from this line, so it holds every path however many there are.
+        notice = board_posts(d)[-1]
+        assert notice["kind"] == "grant", notice
+        assert notice["text"] == "@w1 granted paths=%s; your paths= are now %s" % (",".join(wanted), held)
+        assert [e["paths"] for e in board_events(d) if e["kind"] == "grant"] == [wanted]
+
+    def test_a_file_the_engine_granted_stays_one_file_until_the_coordinator_grants_it(self):
+        """Seen in review 2026-12-25: a granted name the writer made a folder covered everything under it."""
+        d, project, _ = self._git_project()
+        enroll(d, "w1 paths=src/a.py")
+        self._asked(d, "src/new.py,src/c.py")
+        assert saved(d)["members"]["w1"]["files"] == "src/new.py,src/c.py"
+        run(d, "replace", "w1", "w2")
+        assert saved(d)["members"]["w2"]["files"] == "src/new.py,src/c.py", "a successor's claim is no wider"
+        # What lies under a granted file is asked for like any other path, of the engine or of the coordinator.
+        os.remove(os.path.join(project, "src", "c.py"))
+        os.makedirs(os.path.join(project, "src", "c.py"))
+        run(d, "post", "w2", "--ask", "--needs=src/c.py/deep.py", stdin="need it")
+        run(d, "grant", "w2", "paths=src/c.py/more.py")
+        assert saved(d)["members"]["w2"]["paths"] == "src/a.py,src/new.py,src/c.py,src/c.py/deep.py,src/c.py/more.py"
+        run(d, "grant", "w2", "paths=src/new.py")  # the coordinator's word makes it an ordinary claim
+        after = saved(d)["members"]["w2"]
+        assert after["files"] == "src/c.py,src/c.py/deep.py", after
+        run(d, "grant", "w2", "paths=src/c.py")  # a folder by now, and the coordinator's to give whole
+        assert saved(d)["members"]["w2"]["files"] == "src/c.py/deep.py"
+
+    def test_ready_holds_a_commit_to_a_claim_the_engine_granted_as_one_file(self):
+        """Seen in review 2026-12-25: a granted name a Bash command made a folder let the commit hold all under it."""
+        d, project, git = self._git_project()
+        enroll(d, "w1 paths=src/a.py")
+        self._asked(d, "extra")
+
+        def commit(name):
+            git("switch", "-q", "-C", "work", "main")
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), "x\n")
+            git("add", name)
+            git("commit", "-q", "-m", name)
+            return git("rev-parse", "HEAD")
+        code, _, err = engine.board(d, "ready", "w1", commit("extra/child.py"), stdin="done")
+        assert code, err
+        assert "extra/child.py (under extra, which was granted as one file)" in err, err
+        code, _, err = engine.board(d, "ready", "w1", commit("extra"), stdin="done")
+        assert not code, err
+
+    def test_a_file_the_engine_granted_keeps_no_other_writer_out_of_what_lies_under_it(self):
+        """Seen in review 2026-12-25: its holder may write that one file, and everybody else was kept out of the folder."""
+        d, project, git = self._git_project()
+        enroll(d, "w1 paths=src/a.py", "w2 paths=lib")
+        assert self._asked(d, "extra,whole")[1] == []
+        run(d, "grant", "w1", "paths=whole")  # the coordinator's word: a folder, and all of it @w1's
+        run(d, "post", "w2", "--ask", "--needs=extra", stdin="need it")
+        run(d, "post", "w2", "--ask", "--needs=whole/child.py", stdin="need it")
+        assert saved(d)["members"]["w2"]["paths"] == "lib"
+        run(d, "post", "w2", "--ask", "--needs=extra/child.py", stdin="need it")
+        assert saved(d)["members"]["w2"]["paths"] == "lib,extra/child.py"
+        enroll(d, "w3 paths=extra/docs")
+        run(d, "grant", "w1", "paths=other")  # its single file stands beside what others hold under the name
+        assert saved(d)["members"]["w1"]["files"] == "extra"
+        assert "whole/docs" in engine.board(d, "member", "w4", "paths=whole/docs")[2]
+        assert engine.board(d, "member", "w4", "paths=extra")[0], "the file itself is @w1's"
+        assert engine.board(d, "grant", "w1", "paths=extra")[0], "no folder grant over what others hold under it"
+        # an unclaimed writer's commit is held to the same rule
+        run(d, "member", "free")
+        git("switch", "-q", "-c", "free")
+        for name in ("extra/other.py", "whole/other.py"):
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), "x\n")
+            git("add", name)
+        git("commit", "-q", "-m", "both")
+        code, _, err = engine.board(d, "ready", "free", git("rev-parse", "HEAD"), stdin="done")
+        assert code, err
+        assert "whole/other.py (claimed by @w1, paths=whole)" in err, err
+        assert "extra/other.py" not in err, err
+
+    def test_auto_grant_takes_no_new_file_through_a_link_or_a_file(self):
+        d, project, _ = self._git_project()
+        enroll(d, "w1 paths=src/a.py", "w2 paths=lib/theirs")
+        outside = engine.folder(self)
+        write(os.path.join(outside, "there.py"), "1\n")
+        for name, target in (("dangling", os.path.join(project, "nowhere")), ("gone", os.path.join(outside, "nowhere")), ("away", outside),
+                             ("inner", os.path.join(project, "src")), ("out.py", os.path.join(outside, "there.py")),
+                             ("alias.py", os.path.join(project, "package.json"))):
+            os.symlink(target, os.path.join(project, name))
+        for needs, why in (("dangling/new.py", "link"), ("dangling", "link"), ("gone/new.py", "outside"), ("away/new.py", "outside"), ("away/there.py", "outside"),
+                           ("inner/new.py", "link"), ("inner/b.py", "link"), ("out.py", "outside"), ("alias.py", "link"),
+                           ("src/b.py/new.py", "not-a-file"), ("src/newdir/", "not-a-file"), ("lib", "claimed"), ("go.sum", "protected")):
+            assert self._asked(d, needs) == ("src/a.py", [why]), needs
+        # The coordinator's own grant may name a protected path, a folder or a link inside the project, and none that leads out of it.
+        for path, said in (("away/new.py", "leads outside the project"), ("out.py", "leads outside"), ("dangling/new.py", "is no regular file or folder"),
+                           ("src/b.py/new.py", "is no regular file or folder")):
+            code, _, err = engine.board(d, "grant", "w1", "paths=" + path)
+            assert code != 0, path
+            assert said in err, (path, err)
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py"
+        run(d, "grant", "w1", "paths=package.json,docs,inner/new.py,src")
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py,package.json,docs,inner/new.py,src"
 
     def test_attention_quiet_key_and_valid_wake_claim(self):
         d, project, _ = self._git_project()
@@ -10300,7 +11225,7 @@ class M2BoardTests(unittest.TestCase):
                 del roster["policy"]
                 put_saved(d, roster)
             run(d, "read", "coordinator")
-            run(d, "post", "w1", "--ask", "--needs=src/c.py", stdin="need c")
+            run(d, "post", "w1", "--ask", "--needs=package.json", stdin="need the manifest")  # protected: never granted by the engine
             wake = json.loads(run(d, "attention", "--json"))["coordinator_wake"]
             assert wake == {"seq": board_posts(d)[-1]["seq"], "trigger": "unread"}, (extra, legacy_roster, wake)
 
@@ -10374,6 +11299,20 @@ class M2BoardTests(unittest.TestCase):
         # A rejection after the pass asks for a rework: the earlier verdict is no pass to accept on.
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+
+    def test_a_hold_on_a_member_whose_work_passed_leaves_nothing_to_accept(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        run(d, "pause", "w", "which API?")
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att  # the accept would be refused, so nobody is asked to approve it
+        assert att["next_action"]["kind"] != "accept", att
+        code, _, err = engine.board(d, "approve", "accept")
+        assert code
+        assert "no candidate is ready to accept" in err, err
+        run(d, "resume", "w")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
 
     def test_the_cutoff_reads_each_input_sequence_out_of_its_pair(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
@@ -10636,9 +11575,9 @@ class M3BoardTests(unittest.TestCase):
         decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
-        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
-        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
-                      "sync", "adopt", "approve"}
+        read_only = {"read", "show", "diff", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run", "ledger", "who"}
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "start-failed", "revoke", "handing", "ready", "revise", "verdict",
+                      "sync", "adopt", "approve", "note"}
         actions = set(board.ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
         # Each action is exactly one of the four: an overlap between any pair is two classifications for one command.
@@ -10667,8 +11606,8 @@ class M3BoardTests(unittest.TestCase):
         # An accepted shared candidate is not a rest until its commit is made: the step names it, and only then nothing.
         owed = {"items": [], "ready_to_accept": None, "quiet": None, "commit_owed": "c0ffee"}
         assert next_action(owed) == {"kind": "commit", "member": "coordinator", "seq": 0,
-                                     "text": "commit the accepted candidate c0ffee by the command its acceptance printed: "
-                                             "the checkout holds it uncommitted until then"}
+                                     "text": "commit the accepted candidate c0ffee by each command its acceptance printed "
+                                             "(accept again prints what is left): the checkout holds it uncommitted until then"}
         assert next_action(dict(owed, commit_owed=None))["kind"] == "none"
         paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
         assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
@@ -11200,7 +12139,48 @@ class M3BoardTests(unittest.TestCase):
         assert not any(i["kind"] == "heavy" and i["member"] == "w" for i in attn2["items"])
         assert saved(d)["members"]["w"].get("ceiling") == "1"
         run(d, "limit", "context_cap=off")
-        assert "context_cap" not in saved(d)["policy"]
+        assert saved(d)["policy"]["context_cap"] == "off"  # kept as the word: unset would bring a writer's default back
+
+    def test_a_writer_with_no_cap_stops_at_200k_only_while_the_board_hands_work_over(self):
+        """Seen 2026-12-24: two writers spent 1.42M tokens in the steps they took holding 200k or more."""
+        w_key = hashlib.sha256(b"swarm-agent:w1").hexdigest()
+
+        def stopped(held, *policy):
+            """What stopped a writer that held HELD under POLICY, as its handover record says, or None."""
+            d = self._init("detached_checks=off", *policy)
+            enroll(d, "w id=w1")
+            run(d, "account", "1" * 64, w_key, "100", "mention:10,20,30,40,%d" % held)
+            if not saved(d)["members"]["w"].get("ceiling"):
+                return None
+            with open(os.path.join(d, "handovers", "w-1.json"), encoding="utf-8") as f:
+                return json.load(f)["reason"]
+        assert stopped(199_999) is None
+        assert stopped(200_000) == "ceiling"
+        # nobody would take the rest: no default stop
+        assert stopped(260_000, "handover=off") is None
+        assert stopped(260_000, "auto_handover=off") is None
+        # the user's figure replaces the default, in either direction, and `off` removes it
+        assert stopped(130_000, "context_cap=120000") == "cap"
+        assert stopped(260_000, "context_cap=350000") is None
+        assert stopped(350_000, "context_cap=350000") == "cap"
+        assert stopped(260_000, "context_cap=off") is None
+
+    def test_a_writer_stopped_by_default_reports_what_it_left_and_is_succeeded(self):
+        d = self._init("detached_checks=off")
+        enroll(d, "w id=w1")
+        run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,205000")
+        code, _, err = engine.board(d, "ready", "w", stdin="half of it")
+        assert code, err
+        assert "--uncovered" in err, err
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="half of it")
+        assert saved(d)["members"]["w"]["replaced_by"] == "w-2", saved(d)["members"]
+
+    def test_context_cap_off_needs_no_handover(self):
+        d = self._init("detached_checks=off", "handover=off", "context_cap=off")
+        run(d, "limit", "context_cap=off")
+        run(d, "limit", "handover=on")
+        assert saved(d)["policy"]["context_cap"] == "off"
+        run(d, "limit", "handover=off")
 
     def test_ready_from_a_ceiling_member_wakes_the_coordinator(self):
         d = self._init("detached_checks=off")
@@ -11491,6 +12471,39 @@ class M4BoardTests(unittest.TestCase):
         verdict(d, "v-2", "pass", candidate=cand)
         assert "reason" not in board_posts(d)[-1]
         self._verify(d, "accept", cand)
+
+    def test_a_verifier_past_the_context_stop_is_succeeded_before_it_takes_another_candidate(self):
+        # Seen 2026-12-25: a verifier took its second candidate at 234k held, an hour after its verdict on the first and
+        # one plain note, and tested it at 250k to 274k.
+        for held, ago, successor in ((200_000, 0, "v-2"), (234_000, 3600, "v-2"), (199_999, 0, None)):
+            with self.subTest(held=held, ago=ago):
+                d, _ = self._git_init("detached_checks=off")
+                enroll(d, "w id=w-1", "v role=verifier id=v-1")
+                run(d, "post", "coordinator", "--no-ask", "--brief=w,v", "@w @v BRIEF")
+                self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
+                run(d, "ready", "w", stdin="done")
+                run(d, "read", "v")
+                self._step(d, "v", held)
+                verdict(d, "v", "fail", candidate=table(d)["candidate"], rejects=["w"], findings=[{"evidence": "broken", "cause": "unit"}])
+                run(d, "post", "coordinator", "--no-ask", "@v nothing to do now")
+                run(d, "read", "v")
+                note = len(board_posts(d))
+                run(d, "ready", "w", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "a test"}}), stdin="fixed")
+                asked = next(post for post in board_posts(d)[note:] if post.get("requests") and "v" in post["to"])
+                state = saved(d)
+                state["members"]["v"]["last_step_at"] = int(time.time()) - ago
+                put_saved(d, state)
+                said = engine.board(d, "claim", "v", "v-1", str(asked["seq"]))
+                assert saved(d)["members"]["v"].get("replaced_by") == successor, said
+                if not successor:
+                    assert re.fullmatch(r"[0-9a-f]{32}", said[1].strip()), said
+                    continue
+                assert "@v-2 takes over" in said[2], said
+                given = run(d, "read", "v-2")
+                assert "test %s v-2" % asked["requests"] in given
+                # the finding it has to rule on, and the note its predecessor had read, which may be an order for this candidate
+                assert "F1" in given, given
+                assert "unread or unanswered, which are now yours to answer: #%d" % note in given, given
 
     def test_a_verifier_at_its_ceiling_files_every_owners_verdict_before_it_stops(self):
         d, _ = self._git_init("detached_checks=off")
@@ -11826,7 +12839,7 @@ class M4BoardTests(unittest.TestCase):
 
         # 7. init_args accepts context_cap=off
         d_off = run(os.path.join(self.swarm, "cap-off"), "init", "cap-off", "context_cap=off").strip()
-        assert saved(d_off)["policy"].get("context_cap", "") == ""
+        assert saved(d_off)["policy"]["context_cap"] == "off"
 
     def _land_shared(self, d, worker, n):
         write(os.path.join(self.project, "a.py"), "land %d\n" % n)
@@ -12117,7 +13130,7 @@ class TaskGoals(unittest.TestCase):
         assert report["landed"] == {"candidate": cand, "commit": self.git("rev-parse", "HEAD"), "at": table(d)["landed_at"], "final": True}, report["landed"]
         assert "3 of 3 done" in run(d, "goals", "done=push:https://example.test/pull/7")
         # Work asked for after the landing: the run is at work again, whoever reads it.
-        run(d, "post", "coordinator", "@wa one more case")
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa BRIEF one more case")  # on call since the landing: a brief puts it back to work
         assert json.loads(run(d, "attention", "--json"))["landed"]["final"] is False
         write(os.path.join(self.project, "a.py"), "two\n")
         run(d, "ready", "wa", stdin="the case too")
@@ -12182,6 +13195,267 @@ class TaskGoals(unittest.TestCase):
         run(d, "goals", "open=push:")
         assert self._goals(d)["push"] == ("todo", 0)
 
+    def test_a_verifiers_goal_follows_its_verdict_and_the_candidate(self):
+        d = self._run("close=user")
+        run(d, "goals", "parser=Dates parse", "checked=Tests pass")
+        enroll(d, "wa paths=a.py goals=parser", "v role=verifier goals=checked")
+        assert self._goals(d)["checked"] == ("todo", 0)
+        run(d, "member", "v", "id=v-1")
+        run(d, "post", "v", "it is all verified, passed and landed")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        assert self._goals(d)["checked"] == ("work", 0), "no prose settles it"
+        assert "goal checked is @v's" in engine.board(d, "goals", "done=checked:trust me")[2]
+        cand = self._pass(d)
+        passed = board_posts(d)[-1]["seq"]
+        assert self._goals(d)["checked"] == ("verified", passed)
+        for change, step in (({"partial": True}, "work"), ({"verified_by": None}, "work"), ({"verified_by": "wa"}, "work"),
+                             ({"verifier_active": None}, "work"), ({"accepted": True}, "verified")):
+            kept = table(d)
+            put_table(d, {**kept, **change})
+            assert self._goals(d)["checked"][0] == step, change
+            put_table(d, kept)
+        verified(d, self.project, "accept", cand)
+        assert self._goals(d)["checked"] == ("verified", passed), "accepted, and still uncommitted"
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["checked"] == ("landed", passed)
+        run(d, "replace", "v", "v-2")
+        assert self._goals(d)["checked"] == ("landed", passed), "its successor answers for it"
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="one more case")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert self._goals(d)["checked"][0] == "todo", "the next candidate is for the successor, which has not started, to pass"
+        said = run(d, "member", "v-2", "killed=1", "why=not needed")
+        assert "@v-2 never passed a candidate" in said, said
+        assert self._goals(d)["checked"] == ("open", 0)
+
+    def test_one_pass_settles_the_goal_of_every_verifier_at_work_when_it_was_given(self):
+        """The candidate named the verifier that passed it alone, and the board takes no second pass: the goal of a
+        second verifier stayed at `work` until it was untied."""
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe", "late=Docs are right", "idle=Nobody started")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1",
+               "unused role=verifier goals=idle")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        assert self._goals(d)["safe"] == ("work", 0)
+        cand = self._pass(d)
+        passed = board_posts(d)[-1]["seq"]
+        assert self._goals(d)["tests"] == ("verified", passed)
+        assert self._goals(d)["safe"] == ("verified", passed)
+        assert self._goals(d)["idle"] == ("todo", 0)
+        run(d, "member", "docs", "role=verifier", "goals=late", "id=d-1")
+        assert self._goals(d)["late"] == ("work", 0), "it came after the pass"
+        for change in ({"partial": True}, {"verified_by": None}, {"verifiers": None}):
+            kept = table(d)
+            put_table(d, {**kept, **change})
+            assert self._goals(d)["safe"] == ("work", 0), change
+            put_table(d, kept)
+        # its own rejection withdraws the pass, for both
+        run(d, "verdict", "sec", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["wa"],
+                                                   "findings": [{"evidence": "a.py:1", "cause": "review"}], "rulings": {}}))
+        assert self._goals(d)["safe"] == ("work", 0)
+        assert self._goals(d)["tests"] == ("work", 0)
+        assert "verifiers" not in table(d), table(d)
+
+    def test_a_second_verifiers_goal_lands_with_the_candidate_and_goes_to_its_successor(self):
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = self._pass(d)
+        passed = board_posts(d)[-1]["seq"]
+        verified(d, self.project, "accept", cand)
+        assert self._goals(d)["safe"] == ("verified", passed), "accepted, and still uncommitted"
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["safe"] == ("landed", passed)
+        run(d, "replace", "sec", "sec-2")
+        assert self._goals(d)["safe"] == ("landed", passed)
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="one more case")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert self._goals(d)["safe"] == ("todo", 0), "the next candidate is still to pass"
+
+    def test_a_pass_settles_no_goal_its_verifier_was_given_after_it(self):
+        """Seen in review 2026-12-25: a successor with another goal had it landed by a pass given before it began."""
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe", "fast=It is fast", "docs=The docs are right")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = self._pass(d)
+        run(d, "replace", "sec", "sec-2", "goals=fast")
+        run(d, "member", "v", "goals=tests,docs")
+        now = self._goals(d)
+        assert now["fast"] == ("todo", 0)
+        assert now["docs"] == ("work", 0)
+        assert now["tests"][0] == "verified", "the goal it had when it passed is settled all the same"
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        now = self._goals(d)
+        assert now["fast"] == ("todo", 0)
+        assert now["docs"] == ("work", 0)
+        assert now["tests"][0] == "landed"
+
+    def test_a_second_verifier_given_a_goal_after_the_pass_is_told_of_when_it_is_retired(self):
+        d = self._run("close=user")
+        run(d, "goals", "safe=Input is safe", "fast=It is fast")
+        enroll(d, "wa paths=a.py", "v role=verifier id=v-1", "sec role=verifier goals=safe id=s-1")
+        run(d, "ready", "wa", stdin="done a")
+        self._pass(d)
+        run(d, "member", "sec", "goals=safe,fast")
+        assert "never passed a candidate" in run(d, "member", "sec", "killed=1", "why=done")
+
+    def test_a_second_verifier_retired_while_the_pass_stands_leaves_its_goal_settled(self):
+        d = self._run("close=user")
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe")
+        enroll(d, "wa paths=a.py", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = self._pass(d)
+        said = run(d, "member", "sec", "killed=1", "why=done")
+        assert "never passed a candidate" not in said, said
+        assert self._goals(d)["safe"][0] == "verified"
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert self._goals(d)["safe"][0] == "landed"
+        write(os.path.join(self.project, "a.py"), "two\n")
+        run(d, "ready", "wa", stdin="one more case")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert self._goals(d)["safe"][0] == "open", "nobody is left to pass the next one"
+
+    def test_a_pass_of_green_detached_checks_settles_a_second_verifiers_goal(self):
+        d = self._run("close=user")
+        run(d, "goals", "safe=Input is safe")
+        enroll(d, "wa paths=a.py", "v role=verifier id=v-1", "sec role=verifier goals=safe id=s-1")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert table(d)["verifiers"] == {"sec": "safe", "v": ""}, table(d)
+        assert self._goals(d)["safe"][0] == "verified"
+
+    def _two_verifiers(self, *policy, run_checks: bool = True):
+        """(the run, its shared candidate, tested by @v): @v and @sec at work under each_verifier=on and POLICY."""
+        d = self._run("close=user", "each_verifier=on", *policy)
+        run(d, "goals", "tests=Tests pass", "safe=Input is safe", "code=The code is right")
+        enroll(d, "wa paths=a.py goals=code", "v role=verifier goals=tests id=v-1", "sec role=verifier goals=safe id=s-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        if run_checks:
+            verified(d, self.project, "test", cand, "v")
+        return d, cand
+
+    def _to_accept(self, d):
+        return json.loads(run(d, "attention", "--json"))["ready_to_accept"]
+
+    def test_with_each_verifier_on_a_candidate_waits_for_every_ones_own_pass(self):
+        """One verifier's pass settled the goal of another that had given none, and landed the work with it."""
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        first = last_post(d, outcome="pass")
+        assert "Not the run's pass yet: @sec's own pass is still owed" in first["text"], first
+        assert "sec" in first["to"], first
+        assert self._to_accept(d) is None
+        assert {self._goals(d)[one][0] for one in ("tests", "safe")} == {"work"}
+        assert self._goals(d)["code"][0] == "reported"
+        code, _, err = engine.verify(d, self.project, "accept", cand)
+        assert code, err
+        assert "@sec's own pass is still owed" in err, err
+        assert "verified by @v; @sec's own pass is still owed" in exported(d)
+        said = verified(d, self.project, "test", cand, "sec")
+        assert "nothing was re-run" in said, said
+        assert "finish your own review" in said, said
+        verdict(d, "sec", "pass", candidate=cand)
+        assert "own pass is still owed" not in last_post(d, outcome="pass")["text"]
+        assert table(d)["verified_by"] == "v"
+        assert self._to_accept(d) == cand
+        assert {self._goals(d)[one][0] for one in ("tests", "safe", "code")} == {"verified"}
+        seen = json.loads(run(os.path.join(self.project, ".swarm"), "stats", "--json"))["runs"][0]["transitions"]
+        assert (seen["pass-owed"], seen["ready-to-accept"]) == (1, 1), seen
+        verified(d, self.project, "accept", cand)
+
+    def test_a_verifier_may_pass_before_the_one_that_ran_the_checks_has_said_so(self):
+        d, cand = self._two_verifiers()
+        verdict(d, "sec", "pass", candidate=cand)
+        assert "@v's own pass is still owed" in last_post(d, outcome="pass")["text"]
+        assert self._to_accept(d) is None
+        verdict(d, "v", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+
+    def test_a_fail_or_blocked_verdict_withdraws_the_pass_of_both_verifiers(self):
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        fail(d, "sec", ["wa"], "a.py takes any input", candidate=cand)
+        assert "verified_by" not in table(d)
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "blocked", candidate=cand, note="no simulator")
+        assert "verified_by" not in table(d)
+        verified(d, self.project, "test", cand, "sec")
+        verdict(d, "sec", "pass", candidate=cand)
+        assert "@v's own pass is still owed" in last_post(d, outcome="pass")["text"], "the pass before it counts no more"
+
+    def test_a_retired_verifier_owes_nothing_and_its_replacement_does(self):
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        run(d, "replace", "sec", "sec-2")
+        assert self._to_accept(d) is None, "not started, and still to pass it"
+        said = run(d, "member", "sec-2", "killed=1", "why=not needed")
+        assert "never passed a candidate" in said, said
+        assert self._to_accept(d) == cand
+        assert self._goals(d)["safe"][0] == "open", "another's pass settles no goal here"
+        assert self._goals(d)["tests"][0] == "verified"
+
+    def test_a_successor_with_a_goal_of_its_own_owes_its_own_pass(self):
+        d, cand = self._two_verifiers()
+        run(d, "goals", "fast=It is fast")
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "pass", candidate=cand)
+        run(d, "replace", "sec", "sec-2")
+        assert self._to_accept(d) == cand, "the same goals: its predecessor's pass is its own"
+        run(d, "replace", "sec-2", "sec-3", "goals=fast", "id=s-3")
+        assert self._to_accept(d) is None
+        verdict(d, "sec-3", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+        verified(d, self.project, "accept", cand)
+        enroll(d, "late role=verifier id=l-1")
+        assert self._goals(d)["tests"][1], "one enrolled after the acceptance owes this candidate nothing"
+
+    def test_a_goal_given_after_a_pass_is_reviewed_by_none_until_its_verifier_passes_again(self):
+        """Seen in review 2026-12-25: a goal added to the roster entry of a verifier that had passed went to its successor
+        as reviewed; and a goal its verifier then did review was never credited, so it stayed at work."""
+        d, cand = self._two_verifiers()
+        verdict(d, "v", "pass", candidate=cand)
+        verdict(d, "sec", "pass", candidate=cand)
+        run(d, "goals", "fast=It is fast")
+        run(d, "member", "sec", "goals=safe,fast")
+        assert [self._goals(d)[one][0] for one in ("safe", "fast")] == ["verified", "work"]
+        run(d, "replace", "sec", "sec-2", "id=s-2")
+        assert self._to_accept(d) is None, "nobody reviewed the goal it took over"
+        verdict(d, "sec-2", "pass", candidate=cand)
+        assert self._to_accept(d) == cand
+        assert [self._goals(d)[one][0] for one in ("safe", "fast")] == ["verified", "verified"]
+
+    def test_each_verifier_holds_green_detached_checks_and_a_preapproved_landing(self):
+        d, cand = self._two_verifiers("accept=preapproved", run_checks=False)
+        put_table(d, {**table(d), "check": {"state": "green", "token": "t", "digest": table(d)["digest"], "results": []}})
+        verdict(d, "sec", "pass", candidate=cand)
+        assert not table(d).get("accepted"), "the first pass lands nothing"
+        verdict(d, "v", "pass", candidate=cand)
+        assert table(d)["accepted"]
+        assert table(d)["verified_by"] == "sec"
+
+    def test_each_verifier_turned_on_later_holds_a_pass_given_before(self):
+        d, cand = self._two_verifiers()
+        run(d, "limit", "each_verifier=off")
+        verdict(d, "v", "pass", candidate=cand)
+        assert self._to_accept(d) == cand, "off, the first pass speaks for all"
+        assert "%s is not accepted yet: @sec's own pass is still owed" % cand in run(d, "limit", "each_verifier=on")
+        assert self._to_accept(d) is None
+
     def test_only_a_goal_nobody_owns_is_settled_by_a_command_and_a_post_settles_none(self):
         d = self._run()
         run(d, "goals", "parser=Dates parse", "push=Pushed")
@@ -12198,11 +13472,9 @@ class TaskGoals(unittest.TestCase):
             assert code, (args, err)
             assert why in err, (args, err)
         assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "push"], "a refused command changes nothing"
-        for args, why in ((("wb", "goals=nope"), "names no goal of this run: nope. Its goals are: parser, push"),
-                          (("v", "role=verifier", "goals=push"), "a verifier judges every one")):
-            code, _, err = engine.board(d, "member", *args)
-            assert code, (args, err)
-            assert why in err, (args, err)
+        code, _, err = engine.board(d, "member", "wb", "goals=nope")
+        assert code, err
+        assert "names no goal of this run: nope. Its goals are: parser, push" in err, err
         assert "wb" not in saved(d)["members"]
         run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
@@ -12276,6 +13548,76 @@ class TaskGoals(unittest.TestCase):
         run(d, "goals", "parser=")
         assert [goal["id"] for goal in saved(d)["goals"]] == ["push"], "a goal takes its parts with it"
 
+    def test_a_held_candidate_starts_no_process(self):
+        """The planned prepare started verify.py at each READY only to be told that the team is not ready."""
+        d = self._run()
+        enroll(d, "wa paths=a.py", "wb paths=b.py", "v role=verifier")
+        verified(d, self.project, "prepare", "shared", "--check", "true", "--when-ready")
+        started = []
+        real = subprocess.run
+
+        def spied(command, *args, **options):
+            if "prepare" in command:
+                started.append(command)
+            return real(command, *args, **options)
+
+        def ready(name, uncovered=()):
+            with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+                run(d, "ready", name, "--uncovered=" + json.dumps(list(uncovered)), stdin="done")
+        ready("wa", ["the call in b.py"])
+        assert not started, "@wb has not reported: %s" % started
+        ready("wb")
+        assert not started, "nobody holds what @wa left: %s" % started
+        with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+            said = run(d, "dispatch")
+        assert not started, started
+        assert "Nothing is prepared yet (waiting for READY from the member that takes what @wa" in said, said
+        ready("wa")
+        assert len(started) == 1, started  # the control: the step that completes the team prepares, once
+
+    def test_settling_the_last_part_a_writer_left_prepares_the_planned_candidate(self):
+        """Seen in review 2026-12-25: the part was accepted and the plan waited for a `dispatch` typed by hand."""
+        d = self._run()
+        enroll(d, "wa paths=a.py", "v role=verifier")
+        verified(d, self.project, "prepare", "shared", "--check", "true", "--when-ready")
+        started = []
+        real = subprocess.run
+
+        def spied(command, *args, **options):
+            if "prepare" in command:
+                started.append(command)
+            return real(command, *args, **options)
+
+        def settle(how):
+            with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+                run(d, "confirm", "wa", str(last_post(d, agent="wa", kind="ready")["seq"]), how)
+        with engine.patched("spawn_checks"), mock.patch.object(subprocess, "run", spied):
+            run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call in b.py", "the docs"]), stdin="done")
+        settle("accept=1:not needed")
+        assert not started, "one part is still open: %s" % started
+        settle("accept=2:not needed")
+        assert len(started) == 1, started
+
+    def test_a_part_given_out_while_a_candidate_is_built_holds_it_back(self):
+        """Seen in review 2026-12-25: `prepare` asked before its slow steps only, and recorded the candidate after them."""
+        import verify
+        d = self._run()
+        enroll(d, "wa paths=a.py", "wb paths=b.py", "v role=verifier")
+        run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call in b.py"]), stdin="done")
+        run(d, "ready", "wb", "--uncovered=[]", stdin="done")
+        seq = str(last_post(d, agent="wa", kind="ready")["seq"])
+        run(d, "confirm", "wa", seq, "accept=1:not needed")
+        real = verify.candidate_record
+
+        def meanwhile(*args, **options):
+            run(d, "confirm", "wa", seq, "assign=1:wb")  # between the two locks of `prepare`
+            return real(*args, **options)
+        # Called here, not as a command: the suite may run each command as a process, where no patch reaches.
+        with mock.patch.object(verify, "candidate_record", meanwhile), self.assertRaises(ValueError) as refused:
+            verify.prepare(verify.Path(d).resolve(), verify.Path(self.project).resolve(), "shared", ["true"])
+        assert "waiting for READY from the member that takes what @wa" in str(refused.exception), refused.exception
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+
     def test_what_a_reader_leaves_out_is_noted_and_what_a_writer_leaves_is_undone(self):
         """No command settles the list of a member's own READY. A finished audit read as 0 of 3 goals (seen 2026-12-24)."""
         d = self._run("close=user")
@@ -12288,6 +13630,71 @@ class TaskGoals(unittest.TestCase):
         assert (items["report"]["state"], items["report"]["why"]) == ("done", ""), items
         assert items["code"]["state"] == "open", items
         assert items["code"]["why"] == "not covered: the " + "x" * 56 + "… and 1 more", items
+
+    def test_a_writers_part_is_given_to_a_member_before_any_candidate_is_prepared(self):
+        """Seen 2026-12-24: @hist left one line in @player's file uncovered, @player wrote it and said so in prose, and
+        the candidate passed with two goals open for good: nothing asked for a decision, and no command took one."""
+        d = self._run()
+        run(d, "goals", "code=The code works")
+        enroll(d, "wa paths=a.py goals=code", "wb paths=b.py goals=code", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call in b.py", "the old data"]), stdin="mine is in")
+        seq = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]["seq"]  # the open goal names the report
+        run(d, "ready", "wb", "--uncovered=[]", stdin="done")
+
+        def asked():
+            return [item["text"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "uncovered"]
+
+        def refused():
+            code, _, err = engine.verify(d, self.project, "prepare", "shared", "--check", "true")
+            assert code, err
+            return err
+        open_items = asked()
+        assert len(open_items) == 1, open_items
+        assert "confirm wa %d assign=" % seq in open_items[0], open_items
+        assert "1. the call in b.py; 2. the old data" in open_items[0], open_items
+        why = refused()
+        assert "waiting for READY from" in why, why
+        assert "confirm wa %d assign=" % seq in why, why
+        run(d, "confirm", "wa", str(seq), "assign=1:wb", "accept=2:no such data exists")
+        assert not asked(), asked()  # decided: the part is @wb's now, which has not reported since
+        assert "has not reported since it was briefed" in refused(), refused()
+        run(d, "post", "coordinator", "--brief=wb", "--re=%d" % seq, stdin="@wb BRIEF the call in b.py is yours")
+        write(os.path.join(self.project, "b.py"), "one\n")
+        run(d, "ready", "wb", "--uncovered=[]", stdin="the call is in")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        goal = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
+        # What a writer left and the coordinator went ahead without is still undone: the goal says so.
+        assert (goal["state"], goal["why"]) == ("open", "not covered: the old data"), goal
+        code, _, err = engine.board(d, "confirm", "wb", "99", "assign=1:wa")
+        assert code, err
+        assert "it left nothing" in err, err
+
+    def test_a_goal_nobody_owns_is_asked_for_once_the_work_is_accepted(self):
+        """Seen 2026-12-24: a verifier may hold no goal, so "tests pass" had no owner, no command recorded it, and the
+        run paused at 2 of 6 with every check green. Nothing had asked."""
+        d = self._run()
+        run(d, "goals", "code=The code works", "check=Tests pass", "later=Measured", "later.a=On the Mac")
+        enroll(d, "wa paths=a.py goals=code", "v role=verifier")
+
+        def asked():
+            return [item["text"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "goal"]
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        cand = self._pass(d)
+        assert not asked(), "nothing shows it before the work is accepted"
+        verified(d, self.project, "accept", cand)
+        unrecorded = asked()
+        assert len(unrecorded) == 2, unrecorded
+        assert "goals done=check:" in unrecorded[0], unrecorded
+        assert "goals open=later.a:" in unrecorded[1], unrecorded
+        run(d, "goals", "done=check:candidate %s passed its checks" % cand, "open=later.a:needs the user's Mac")
+        assert not asked(), asked()
+        settled = self._goals(d)
+        assert settled["check"][0] == "done", settled
+        assert settled["later"][0] == "open", settled
 
     def test_a_run_with_nothing_to_land_is_finished_once_its_goals_are_settled(self):
         """An audit lands nothing, so its coordinator paused it to wait for the user, and it read as paused for good."""
@@ -12357,7 +13764,7 @@ class TaskGoals(unittest.TestCase):
         assert not final(), "a finding waits for the coordinator's word"
         run(d, "confirm", "look", str(len(board_posts(d))))
         assert final(), "a confirmed finding has nothing to land"
-        run(d, "post", "coordinator", "@wa one more case")
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa BRIEF one more case")  # on call since the landing: a brief puts it back to work
         assert not final(), "a member is still to be woken for more"
         run(d, "read", "wa")
         assert final(), "awake, it shows by its agent: the hooks see that it works"
@@ -12464,6 +13871,15 @@ class FreshVerifier(unittest.TestCase):
         fail(d, "v", ["w"], "the retry sends two fetches")
         brief = board_posts(d)[-1]["text"]
         assert "read its briefs first (#%d)" % asked in brief, brief
+
+    def test_verifier_tier_match_moves_a_fresh_verifiers_slot_up_to_its_writer(self):
+        for policy, expect in (("verifier_tier=match", "opus"), ("verifier_tier=warn", "sonnet")):
+            d, _ = self._fresh()
+            run(d, "limit", policy)
+            run(d, "member", "w", "model=opus")
+            run(d, "member", "v", "model=sonnet")
+            fail(d, "v", ["w"], "the retry sends two fetches")
+            assert self._successor(d)["model"] == expect, policy
 
     def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
         members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}
@@ -12862,9 +14278,40 @@ class WhatWasNotCovered(unittest.TestCase):
         assert finished is None, (finished, waits)
         assert "@probe's report #%s" % found in waits, (finished, waits)
 
-    def _passed(self, files, change, ok: bool = True, **fields: typing.Any):
-        """A run whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
-        project, d = self._run(files)
+    def _ready(self, d, name, *flags):
+        """`board.py ready` as a member's own shell runs it, past the default the test harness gives a writer."""
+        return subprocess.run([sys.executable, BOARD, d, "ready", name, "--no-ask", *flags], input="done", capture_output=True, text=True)
+
+    def test_a_writers_ready_says_what_it_left_undone(self):
+        _, d = self._run()
+        enroll(d, "w paths=src", "ui profile=designer paths=ui", "scout profile=explorer writes=0", "reader writes=0", "aide profile=architect writes=0 consult=1")
+        for name in ("w", "ui"):
+            refused = self._ready(d, name)
+            assert refused.returncode != 0, name
+            assert "@%s is a writer, so its report says what of its own brief it left undone: --uncovered=" % name in refused.stderr, refused.stderr
+        assert board_posts(d) == []
+        for name in ("scout", "reader", "aide"):  # none of them holds a claim, so none owes the field
+            answered = self._ready(d, name)
+            assert answered.returncode == 0, answered.stderr
+            assert "uncovered" not in last_post(d, agent=name), name
+        assert self._ready(d, "w", "--uncovered=[]").returncode == 0
+        assert last_post(d, agent="w")["uncovered"] == []
+        flag_first = self._ready(d, "--uncovered=[]", "ui")  # seen 2026-12-25: refused as an unknown member
+        assert flag_first.returncode == 0, flag_first.stderr
+
+    def test_uncovered_is_read_as_the_board_tool_reads_it(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
+            cases = json.load(f)["uncovered"]
+        _, d = self._run()
+        enroll(d, "w paths=src", "r writes=0")
+        for case in cases:
+            flags = ["--uncovered=" + json.dumps(case["given"])] if "given" in case else []
+            answered = self._ready(d, "w" if case["writer"] else "r", *flags)
+            assert (answered.returncode == 0) == case["accepted"], (case, answered.stderr)
+
+    def _passed(self, files, change, ok: bool = True, policy: str = "require_guarded=off", **fields: typing.Any):
+        """A run under POLICY whose shared candidate makes CHANGE to FILES and passes its test, and the answer to a pass of it with FIELDS."""
+        project, d = self._run(files, policy)
         enroll(d, "w", "v role=verifier")
         for name, text in change.items():
             write(os.path.join(project, name), text)
@@ -12922,7 +14369,7 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "partial coverage" not in exported(d)
         for wrong in ("tests", [1], [""], ["x" * 201], ["x"] * 21):
             for field in ("unread", "unguarded"):
-                assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, ok=False, **{field: wrong})[3], (field, wrong)
+                assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, False, "require_guarded=off", **{field: wrong})[3], (field, wrong)
 
     def test_a_fix_whose_test_was_not_confirmed_to_guard_it_is_told_to_the_acceptor(self):
         """Seen live: three of five fixes landed with a test that never reached them, one calling the new helper itself."""
@@ -12936,6 +14383,45 @@ class WhatWasNotCovered(unittest.TestCase):
         accepted = verified(d, project, "accept", cand)
         assert "partial coverage: no test was confirmed to guard " + listed in accepted, accepted
         assert "- Candidate %s passed with fixes @v did not confirm a test guards: %s." % (cand, listed) in exported(d), exported(d)
+
+    def test_require_guarded_refuses_a_pass_whose_tests_were_not_confirmed(self):
+        # No test file changes, so the coverage check asks for nothing: only the policy refuses the field left out.
+        files, change = {"a.py": "1\n"}, {"a.py": "2\n"}
+        for unguarded, said in ((None, "gives no unguarded"), (["the retry", "the sheet"], "leaves 2 unguarded")):
+            project, d, cand, err = self._passed(files, change, ok=False, policy="require_guarded=on", unguarded=unguarded)
+            assert "require_guarded=on" in err, err
+            assert said in err, err
+            assert not any(post.get("outcome") for post in board_posts(d)), err
+            assert saved(d)["members"]["v"]["tested"] == cand, "a refusal changes nothing"
+            stats = json.loads(run(os.path.join(project, ".swarm"), "stats", "--json"))["runs"][0]
+            assert stats["transitions"].get("pass-refused") == 1, stats
+            verdict(d, "v", "pass", candidate=cand, unguarded=[])
+            assert last_post(d, outcome="pass")["unguarded"] == []
+
+    def test_require_guarded_turned_on_later_holds_a_pass_given_before(self):
+        """Seen in review 2026-12-25: only a new verdict was held to the key, so an earlier pass still landed."""
+        project, d, cand, _ = self._passed({"a.py": "1\n"}, {"a.py": "2\n"}, unguarded=["the retry"])
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        assert "Candidate %s's pass left a test unconfirmed" % cand in run(d, "limit", "require_guarded=on")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+        code, out, err = engine.verify(d, project, "accept", cand)
+        assert code != 0 and "require_guarded=on" in out + err, (code, out, err)
+        verdict(d, "v", "pass", candidate=cand, unguarded=[])
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        verified(d, project, "accept", cand)
+
+    def test_require_guarded_judges_no_other_verdict(self):
+        files, change = {"a.py": "1\n"}, {"a.py": "2\n"}
+        for outcome, more in (("fail", {"rejects": ["w"], "findings": [{"evidence": "broken", "cause": "unit"}]}), ("blocked", {})):
+            _, d, cand, _ = self._passed(files, change, ok=False, policy="require_guarded=on")
+            verdict(d, "v", outcome, candidate=cand, note="as it is", **more)
+            assert last_post(d, outcome=outcome)["candidate"] == cand
+        # A partial pass is of some pieces, never the run's; and `limit` turns the rule on in a run that has it off.
+        _, d, cand, _ = self._passed(files, change)
+        run(d, "limit", "require_guarded=on")
+        put_table(d, {**table(d), "partial": True, "members": ["w"]})
+        verdict(d, "v", "pass", candidate=cand)
+        assert last_post(d, outcome="pass", partial=True)
 
     def test_which_changed_files_are_tests(self):
         from board.candidate import TEST_FILE
@@ -13027,9 +14513,10 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "Change app" in f.read()
         with open(run(d, "diff", "probe", "deps:HEAD~1..HEAD").split(": ")[0], encoding="utf-8") as f:
             assert "Change deps" in f.read()
-        for wrong in ("HEAD~1", "link:HEAD~1", "docs:HEAD~1", "docs/deep:HEAD", "./app:HEAD~1", "..:HEAD", ":HEAD~1", "nowhere:HEAD"):
+        assert "0 commit(s) and 0 file(s) changed since docs/deep:HEAD" in run(d, "diff", "probe", "docs/deep:HEAD")
+        for wrong in ("HEAD~1", "link:HEAD~1", "docs:HEAD~1", "./app:HEAD~1", "..:HEAD", ":HEAD~1", "nowhere:HEAD"):
             err = engine.board(d, "diff", "probe", wrong)[2]
-            assert "such as app:HEAD~1. They are: app, deps" in err, (wrong, err)
+            assert "such as app:HEAD~1. They are: app, deps, docs/deep" in err, (wrong, err)
         for wrong in ("app:--output=x", "app:", "app:HEAD~1...HEAD", "app:deps:HEAD"):
             assert "base is one branch" in engine.board(d, "diff", "probe", wrong)[2], wrong
 
@@ -13065,6 +14552,236 @@ class WhatWasNotCovered(unittest.TestCase):
         self.assertIn("mine/a.py", patch)
         self.assertNotIn("secret", patch)
         self.assertNotIn("Change the other", patch)
+
+
+AUDIT = """# Audit
+
+Intro nobody needs.
+
+## Bugs
+
+- B1: the seek bar
+  jumps back
+
+  after a pause
+- B12: the menu flickers
+
+| Id | What |
+|---|---|
+| B2 | the queue |
+| B1 | see above |
+
+### B3 Network
+The retry runs twice.
+```sh
+# B3 is no heading here
+```
+Still B3's section.
+
+## Later
+Nothing."""
+
+
+class MemberReading(unittest.TestCase):
+    """What a member reads instead of a long document (`post --slice`), and the notes its successor reads (`note`)."""
+
+    def _run(self):
+        project = os.path.realpath(engine.folder(self))
+        write(os.path.join(project, "AUDIT.md"), AUDIT)
+        d = run(os.path.join(project, ".swarm", "r"), "init", "Reading").strip()
+        enroll(d, "probe profile=investigator writes=0 id=p1", "w paths=src id=w1")
+        return project, d
+
+    def _taken(self, *keys):
+        lines = AUDIT.split("\n")
+        return [lines[at] for at in extract(AUDIT, list(keys))]
+
+    def test_a_key_takes_the_block_that_holds_it_and_nothing_beside_it(self):
+        for key, expected in (
+            ("B1", ["- B1: the seek bar", "  jumps back", "", "  after a pause", "| Id | What |", "|---|---|", "| B1 | see above |"]),
+            ("B12", ["- B12: the menu flickers"]),
+            ("B2", ["| Id | What |", "|---|---|", "| B2 | the queue |"]),
+            ("B3", ["### B3 Network", "The retry runs twice.", "```sh", "# B3 is no heading here", "```", "Still B3's section.", ""]),
+            ("nobody", ["Intro nobody needs."]),
+            ("L3-5", ["Intro nobody needs.", "", "## Bugs"]),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(self._taken(key), expected)
+        self.assertEqual(self._taken("B2", "B12"), ["- B12: the menu flickers", "| Id | What |", "|---|---|", "| B2 | the queue |"])
+
+    def test_a_brief_with_a_slice_names_the_file_that_holds_it(self):
+        project, d = self._run()
+        run(d, "post", "coordinator", "--no-ask", "--brief=probe", "--slice=AUDIT.md:B3", stdin="@probe BRIEF the retry")
+        text = last_post(d)["text"]
+        document = os.path.join(project, "AUDIT.md")
+        self.assertTrue(text.startswith("@probe BRIEF the retry\nYour part of %s (B3) is in " % document), text)
+        self.assertIn("7 of its 26 lines", text)
+        path = re.findall(r" is in (.+\.md): ", text)[0]
+        self.assertEqual(os.path.dirname(path), os.path.join(os.path.realpath(d), "context"))
+        self.assertTrue(os.path.basename(path).startswith("slice-"), path)
+        with open(path, encoding="utf-8") as f:
+            part = f.read()
+        self.assertTrue(part.startswith("Lines 18-24 of %s:\n### B3 Network\n" % document), part)
+        self.assertNotIn("B12", part)
+        self.assertEqual(saved(d)["members"]["probe"]["sliced"], [document])
+        # The successor's brief quotes the line, and the hooks hold it to its part as they held the member before it.
+        run(d, "replace", "probe", "probe-2")
+        self.assertIn(path, last_post(d, to=["probe-2"])["text"])
+        self.assertEqual(saved(d)["members"]["probe-2"]["sliced"], [document])
+
+    def test_a_key_after_a_blank_line_in_a_list_item_takes_the_whole_item(self):
+        text = "- Task\n\n  B7: keep the data\n\n  B8: test it\n- Next\n\nIntro\n\n    B9 stands alone"
+        lines = text.split("\n")
+        for key, expected in (("B7", lines[:5]), ("B8", lines[:5]), ("B9", lines[9:])):
+            with self.subTest(key=key):
+                self.assertEqual([lines[at] for at in extract(text, [key])], expected)
+        nested = "- One\n  - Two\n\n    B7 here\n  - Three"
+        self.assertEqual(extract(nested, ["B7"]), [1, 2, 3])
+
+    def _brief(self, d, name):
+        run(d, "post", "coordinator", "--no-ask", "--brief=" + name, stdin="@%s BRIEF part %d" % (name, len(board_posts(d))))
+        return last_post(d)["text"].partition("\n")[2]
+
+    def test_a_brief_lists_the_files_under_its_members_paths_once(self):
+        project, d = self._run()
+        subprocess.run(["git", "init", "-q", project], check=True)
+        for name, text in (("src/a.py", "1\n2\n3"), ("src/sub/b.py", "1\n"), ("src/x.png", "\0\n"), ("src/out.log", "1\n"),
+                           ("other.py", "1\n"), ("dep/own.c", "1\n2\n"), (".gitignore", "*.log\n")):
+            os.makedirs(os.path.dirname(os.path.join(project, name)), exist_ok=True)
+            write(os.path.join(project, name), text)
+        os.symlink(os.path.join(project, "other.py"), os.path.join(project, "src", "link.py"))
+        listed = "The 2 largest text files of 3 under your paths, with their line counts:\nsrc/ a.py 3\nsrc/sub/ b.py 1"
+        self.assertEqual(self._brief(d, "w"), listed + "\n" + LEAN_TESTS)
+        self.assertEqual(self._brief(d, "w"), "")
+        # One that claims nothing is told who owns what, once, and by a name that wakes nobody.
+        owner = ROW_HEAD + "\n- w (at work): paths src"
+        self.assertEqual(self._brief(d, "probe"), owner)
+        self.assertEqual(last_post(d)["to"], ["probe"])
+        self.assertEqual(self._brief(d, "probe"), "")
+        # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
+        subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
+        run(d, "member", "w", "paths=other.py,new.py,dep")
+        self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1\n" + LEAN_TESTS)
+        run(d, "member", "probe", "writes=0", "paths=other.py")
+        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1\n"
+                         + owner.replace("src", "other.py, new.py, dep; handled before src"), "it runs no test, and hears that the owner's files changed")
+        run(d, "replace", "w", "w-2")
+        self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
+        self.assertIn("- w-2 (at work): paths other.py, new.py, dep", self._brief(d, "probe"))
+        # A question to the owner an older brief named is turned to the one that holds the file now, or to the coordinator.
+        count = len(board_posts(d))
+        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        run(d, "member", "w-2", "killed=1")
+        self.assertIn("Ask @coordinator.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertEqual(len(board_posts(d)), count)
+
+    def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
+        project = os.path.realpath(engine.folder(self))
+        subprocess.run(["git", "init", "-q", project], check=True)
+        for number in range(MAP_FILES + 5):
+            write(os.path.join(project, "f%02d" % number), "x\n" * (number + 1))
+        write(os.path.join(project, "data"), "x\n" * MAP_BYTES)
+        head, files = file_map(project, ["."]).split("\n")
+        self.assertEqual(head, "The %d largest text files of %d under your paths, with their line counts:" % (MAP_FILES, MAP_FILES + 6))
+        self.assertEqual(files.split(", ")[0], "./ f05 6")
+        self.assertEqual(len(files.split(", ")), MAP_FILES)
+
+    def test_a_claim_that_leaves_the_project_is_not_listed(self):
+        project, outside = os.path.realpath(engine.folder(self)), os.path.realpath(engine.folder(self))
+        subprocess.run(["git", "init", "-q", outside], check=True)
+        write(os.path.join(outside, "own.py"), "1\n2\n")
+        os.symlink(outside, os.path.join(project, "out"))
+        for claim in ("out", "out/own.py", os.path.relpath(outside, project), outside):
+            with self.subTest(claim=claim):
+                self.assertEqual(file_map(project, [claim]), "")
+        # A folder git listed may have become a link since: each file is looked at again before it is opened.
+        with mock.patch.object(slices, "files_under", return_value=["out/own.py"]):
+            self.assertEqual(file_map(project, ["src"]), "")
+
+    def test_no_repository_and_a_git_that_hangs_leave_the_brief_without_a_list(self):
+        project, d = self._run()
+        os.makedirs(os.path.join(project, "src"))
+        write(os.path.join(project, "src", "a.py"), "1\n")
+        self.assertEqual(self._brief(d, "w"), "")
+        with mock.patch.object(slices, "git", side_effect=slices.GitTimeout("late")):
+            self.assertEqual(file_map(project, ["src"]), "")
+
+    def test_a_slice_that_names_nothing_posts_nothing(self):
+        project, d = self._run()
+        before = len(board_posts(d))
+        os.symlink(os.path.dirname(project), os.path.join(project, "up"))
+        for flag, why in (("AUDIT.md:B9", "it holds no B9"), ("AUDIT.md:L20-99", "outside its 26 lines"), ("AUDIT.md", "--slice takes a document"),
+                          ("gone.md:B1", "No such file"), ("../x.md:B1", "outside the project"), ("up/x.md:B1", "outside the project")):
+            with self.subTest(flag=flag):
+                said = engine.board(d, "post", "coordinator", "--no-ask", "--brief=probe", "--slice=" + flag, stdin="@probe BRIEF it")[2]
+                self.assertIn(why, said)
+                self.assertIn("Nothing was posted", said)
+        self.assertIn("goes with --brief", engine.board(d, "post", "coordinator", "--no-ask", "--slice=AUDIT.md:B1", stdin="@probe it")[2])
+        self.assertEqual(len(board_posts(d)), before)
+        self.assertNotIn("sliced", saved(d)["members"]["probe"])
+
+    def test_notes_add_up_in_the_members_own_file_and_its_successor_is_told_of_them(self):
+        _, d = self._run()
+        first = run(d, "note", "probe", stdin="seek: player.c:40\nno lock held")
+        path = re.findall(r"noted in (.+), lines 1-2\.", first)[0]
+        self.assertEqual(path, os.path.join(os.path.realpath(d), "notes", "probe.md"))
+        self.assertIn("lines 4-4.", run(d, "note", "probe", "queue: fine"))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read().split("\n")[3], "queue: fine")
+        run(d, "replace", "w", "w-2")
+        self.assertNotIn("Its notes are in", last_post(d, to=["w-2"])["text"])
+        run(d, "replace", "probe", "probe-2")
+        self.assertIn("Its notes are in %s (5 lines)" % path, last_post(d, to=["probe-2"])["text"])
+
+    def test_a_note_is_refused_from_a_retired_member_and_through_a_link(self):
+        project, d = self._run()
+        elsewhere = os.path.join(project, "elsewhere")
+        os.mkdir(elsewhere)
+        os.symlink(elsewhere, os.path.join(d, "notes"))
+        self.assertIn("is a link", engine.board(d, "note", "probe", "x")[2])
+        self.assertEqual(os.listdir(elsewhere), [])
+        self.assertIn("at most 12000", engine.board(d, "note", "probe", stdin="x" * 12001)[2])
+        run(d, "member", "probe", "killed=1", "why=done")
+        self.assertIn("active member", engine.board(d, "note", "probe", "x")[2])
+        self.assertIn("active member", engine.board(d, "note", "coordinator", "x")[2])
+
+
+class MembersAdvisor(unittest.TestCase):
+    def test_every_member_reads_the_advisor_rule_in_a_paragraph_of_its_own(self):
+        """Seen 2026-12-25: at the end of the paragraph that tells members to send calls together, three workers of one
+        run missed it within 90 seconds, and each lost its advisor call."""
+        agents = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents")
+        for name in ("architect", "designer", "explorer", "investigator", "verifier", "worker"):
+            with self.subTest(agent=name), open(os.path.join(agents, name + ".md"), encoding="utf-8") as file:
+                paragraphs = file.read().split("\n\n")
+                self.assertIn("**Send `advisor` alone**: beside another tool call it never runs.", [one.strip() for one in paragraphs])
+
+
+class LeanTests(unittest.TestCase):
+    """Seen in a run of 2026-12-25: checks took 75 of 319 minutes, a worker ran all 940 tests for a change of two files,
+    and the verifier built again a candidate whose checks had just run."""
+
+    def _says(self, agent, *rules):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents", agent + ".md")
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        for rule in rules:
+            self.assertIn(rule, text)
+
+    def test_a_worker_runs_the_tests_of_its_change_and_never_the_suite(self):
+        self._says("worker", "Run only the tests that cover your change, the narrowest that exist, and lint or types on the files you changed.",
+                   "Never run the whole suite: it is the candidate's check", "Do not rerun a test that passed unless the code under it changed.")
+
+    def test_a_verifier_reads_the_candidates_checks_and_reruns_none(self):
+        self._says("verifier", "The candidate's checks ran on this exact candidate", "and rerun none of them.",
+                   "Run a command only for what no check covers, and then the narrowest one.")
+
+    def test_an_investigator_asks_for_the_one_failing_test(self):
+        self._says("investigator", "ask for the one failing test or the smallest command that shows it, never the suite.")
+
+    def test_a_coordinator_puts_the_suite_in_the_checks_once_and_in_no_brief(self):
+        self._says("coordinator", "The whole suite belongs in these checks, once: leave out a check that only repeats another.",
+                   "Never ask a member to run the whole suite.")
 
 
 class AgentCoordinator(unittest.TestCase):
@@ -13332,6 +15049,392 @@ class AgentCoordinator(unittest.TestCase):
         run(plain, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,5000")
         assert "held" not in saved(plain)["members"]["coordinator"]
         assert "@lead" not in self._summary(plain)
+
+
+class RunLedger(unittest.TestCase):
+    """The line a closed run leaves in the project's ledger.jsonl (`record_run`), and what `ledger` prints of them."""
+
+    def setUp(self):
+        self.project = os.path.realpath(engine.folder(self))
+        self.swarm = os.path.join(self.project, ".swarm")
+        self.path = os.path.join(self.swarm, "ledger.jsonl")
+
+    def _open(self, name="r", *policy):
+        return run(os.path.join(self.swarm, name), "init", "Ledger", *policy).strip()
+
+    def _lines(self):
+        with open(self.path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_a_close_leaves_one_line_with_the_run_its_date_and_the_plugin_version(self):
+        d = self._open("r", "close=coordinator")
+        enroll(d, "w paths=src id=w1", "v role=verifier id=v1")
+        for path in ("src/a.ts", "src/b.ts"):
+            run(d, "event", "refused", json.dumps({"member": "w", "tool": "Edit", "why": "@w may not write %s" % path}))
+        run(d, "account", "%064x" % 1, "coordinator", "600", "user:100,500,0,0,150000", "claude-opus-5-6")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        self.assertEqual(len(self._lines()), 1)
+        line = self._lines()[0]
+        self.assertEqual(line["run"], os.path.basename(d))
+        self.assertRegex(line["closed_at"], r"^\d{4}-\d\d-\d\dT")
+        with open(os.path.join(os.path.dirname(BOARD), "..", "..", "..", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            self.assertEqual(line["version"], json.load(f)["version"])
+        self.assertEqual(line["status"], "closed")
+        self.assertEqual(line["tokens"], 600)
+        self.assertEqual(line["roles"]["coordinator"], 600)
+        self.assertEqual(line["refused"], [{"tool": "Edit", "rule": "@… may not write …", "count": 2}])
+        self.assertEqual(line["sent_back"], {})
+
+    def test_every_way_a_run_ends_leaves_one_line_and_none_rewrites_the_last(self):
+        killed = self._open("killed")
+        run(killed, "member", "w", "id=w1")
+        run(killed, "kill")
+        with open(self.path, "rb") as f:
+            first = f.read()
+        run(killed, "kill")  # a closed run is over once
+        approved = self._open("approved", "close=user")
+        run(approved, "approve", "close")
+        landed = self._open("landed", "close=preapproved")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(board.close_by_policy(landed))
+        self.assertEqual([line["run"] for line in self._lines()], [os.path.basename(d) for d in (killed, approved, landed)])
+        self.assertEqual([line["status"] for line in self._lines()], ["killed", "closed", "closed"])
+        with open(self.path, "rb") as f:
+            self.assertTrue(f.read().startswith(first))
+
+    def test_a_close_that_cannot_write_its_line_still_closes_and_says_so(self):
+        d = self._open("r", "close=coordinator")
+        os.mkdir(self.path)
+        code, _, err = engine.board(d, "close")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(saved(d)["closed"])
+        self.assertIn("the run is closed, but ledger.jsonl holds no line for it", err)
+
+    def test_a_run_closed_again_keeps_its_one_line_and_gets_one_it_never_had(self):
+        d = self._open("r", "close=coordinator")
+        os.mkdir(self.path)
+        run(d, "close")
+        os.rmdir(self.path)
+        run(d, "close")  # the first could not write it
+        self.assertEqual([line["run"] for line in self._lines()], [os.path.basename(d)])
+        with open(self.path, "rb") as f:
+            first = f.read()
+        run(d, "close")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), first)
+
+    def test_a_ledger_that_is_a_link_is_not_followed(self):
+        d = self._open("r", "close=coordinator")
+        target = os.path.join(self.project, "notes.txt")
+        write(target, "mine")
+        os.symlink(target, self.path)
+        run(d, "close")
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "mine")
+
+    def _record(self, name, **fields):
+        os.makedirs(self.swarm, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"run": name, **fields}) + "\n")
+
+    def test_ledger_prints_what_repeats_over_the_last_runs(self):
+        d = self._open("now")
+        refusal = {"tool": "Edit", "rule": "@… may not write …"}
+        self._record("one", causes={"unit": 1, "seam": 4}, sent_back={"w": 1}, roles={"coordinator": 100, "workers": 300},
+                     refused=[{**refusal, "count": 2}, {"tool": "Bash", "rule": "Nothing ran", "count": 1}])
+        self._record("two", causes={"unit": 2}, gate_failures={"unit": 1}, sent_back={"p": 2, "q": 0},
+                     roles={"coordinator": 100, "workers": 500}, refused=[{**refusal, "count": 3}])
+        text = run(d, "ledger")
+        rows = [line.split() for line in text.splitlines()]
+        self.assertIn("2 of 2 closed run(s), one to two", text)
+        # what more runs share comes first, whatever its count
+        self.assertLess(rows.index(["unit", "4", "2"]), rows.index(["seam", "4", "1"]))
+        self.assertIn(["one", "@w", "2"], rows)
+        self.assertIn(["two", "@p", "3"], rows)
+        self.assertNotIn("@q", text)
+        self.assertIn(["5", "2", "Edit", *refusal["rule"].split()], rows)
+        self.assertIn("(1 more were seen once)", text)
+        self.assertNotIn("Nothing ran", text)
+        self.assertIn(["workers", "800", "80%"], rows)
+        self.assertIn(["coordinator", "200", "20%"], rows)
+        for last in (("--last", "1"), ("--last=1",)):
+            with self.subTest(last=last):
+                self.assertIn("1 of 2 closed run(s), two to two", run(d, "ledger", *last))
+                self.assertNotIn("seam", run(d, "ledger", *last))
+        self.assertEqual(run(self.swarm, "ledger"), text)  # the project's folder is as good as a run's
+
+    def test_ledger_leaves_out_what_is_no_record_and_refuses_another_argument(self):
+        d = self._open("now")
+        self.assertIn("no closed run is in the ledger yet", run(d, "ledger"))
+        self._record("odd", causes=["unit"], sent_back={"w": "2"}, roles=None, refused=[7, {"rule": "x"}])
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write('{"run": "cut\n[1]\n')
+        code, out, err = engine.board(d, "ledger")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 of 1 closed run(s)", out)
+        self.assertIn("2 line(s) of ledger.jsonl are no record", err)
+        for wrong in (("--last", "0"), ("--last",), ("--all",)):
+            with self.subTest(wrong=wrong):
+                run(d, "ledger", *wrong, ok=False)
+
+    def test_a_piece_sent_back_twice_is_counted_under_its_last_holder(self):
+        d = self._open("r")
+        enroll(d, "w paths=src id=w1", "v role=verifier id=v1")
+        found = {"findings": [{"evidence": "src/a.ts:1 wrong", "cause": "unit"}]}
+        for said in (found, {"rulings": {"F1": "open"}}):
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["w"], "note": "n", **said}))
+        run(d, "replace", "w", "w-2")
+        run(d, "kill")
+        line = self._lines()[0]
+        self.assertEqual(line["sent_back"], {"w-2": 2})
+        self.assertEqual(line["causes"], {"unit": 1})
+        self.assertEqual(line["failed_verdicts"], 2)
+
+
+class OnCallTests(unittest.TestCase):
+    """A member whose work landed stays, on call: it answers whoever takes its files over, and writes nothing."""
+    project = swarm = ""
+    setUp, _git_init, _verify = M4BoardTests.setUp, M4BoardTests._git_init, M4BoardTests._verify
+
+    def _landed(self, *members):
+        """A run whose writers all have an agent, reported and landed, each on a file of its own."""
+        d, _ = self._git_init("detached_checks=off close=user")
+        enroll(d, *members, "v role=verifier")
+        for name, entry in saved(d)["members"].items():
+            if entry["role"] == "worker":
+                write(os.path.join(self.project, name + ".py"), "one\n")
+                run(d, "ready", name, "--uncovered=[]", stdin="done")
+        self._land(d)
+        return d
+
+    def _land(self, d):
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        verdict(d, "v", "pass", candidate=cand)
+        self._verify(d, "accept", cand)
+        self._verify(d, "commit", cand, "-m", "land")
+
+    def test_a_landed_writer_goes_on_call_and_comes_back_only_by_a_brief(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        members = saved(d)["members"]
+        assert [members[n].get("on_call") for n in ("wa", "wb", "v")] == ["1", "1", None], members
+        assert members["wa"]["paths"] == "wa.py", members["wa"]  # the record of what it handled
+        run(d, "post", "coordinator", "--ask", "@wa why is it one?")
+        assert "@wa" in woken(d)
+        assert saved(d)["members"]["wa"]["on_call"] == "1"
+        assert "wa" in board.readiness(saved(d)["members"], board_posts(d)), "a question takes back nothing that landed"
+        for refused in (("ready", "wa", "--uncovered=[]", "x"), ("grant", "wa", "paths=c.py"),
+                        ("post", "coordinator", "--no-ask", "--brief=wa", "@wa more")):
+            code, _, err = engine.board(d, *refused)
+            assert code, refused
+            assert "is on call" in err, err
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa also the empty case")
+        assert "on_call" not in saved(d)["members"]["wa"]
+        assert "wa" not in board.readiness(saved(d)["members"], board_posts(d))
+        run(d, "ready", "wa", "--uncovered=[]", stdin="handled")
+        self._land(d)
+        assert saved(d)["members"]["wa"]["on_call"] == "1"
+
+    def test_a_file_a_member_on_call_knows_goes_to_nobody_else_without_a_reason(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        run(d, "limit", "max_workers=3")
+        run(d, "member", "core", "id=c-1", "paths=c.py")  # its place in the team is free
+        # registered, assigned, granted, or handed on with a predecessor's piece: each is refused, and changes nothing
+        for given in (("member", "late", "paths=wa.py"), ("member", "core", "paths=c.py,wa.py"), ("grant", "core", "paths=wa.py"),
+                      ("replace", "core", "core-2", "paths=c.py,wa.py"), ("grant", "core", "paths=wa.py", "takeover= ")):
+            code, _, err = engine.board(d, *given)
+            assert code, given
+            assert "@wa handled wa.py and is on call with context to spare: give it the work, post --brief=wa --ask" in err, err
+        assert saved(d)["members"]["core"]["paths"] == "c.py"
+        assert "late" not in saved(d)["members"]
+        said = run(d, "post", "core", "--ask", "--needs=wc.py", "@coordinator the counter too")  # nor does the engine grant it
+        assert "a member on call knows the file. wc.py: @wc (on call). Ask it" in said, said
+        assert saved(d)["members"]["core"]["paths"] == "c.py"
+        said = run(d, "grant", "core", "paths=wa.py", "takeover=wa is wrong for it")
+        assert "have it ask @wa" in said, said
+        kept = [entry for entry in board.events_of(d) if entry["kind"] == "takeover"]
+        assert [(e["member"], e["paths"], e["over"], e["why"]) for e in kept] == [("core", ["wa.py"], ["wa"], "wa is wrong for it")], kept
+        code, _, err = engine.board(d, "post", "coordinator", "--ask", "--brief=wa", "@wa once more")
+        assert code, err
+        assert "@core holds wa.py now" in err, err
+        assert saved(d)["members"]["wa"]["on_call"] == "1"
+        # nor is it retired or replaced first, which would lose the same context by another road
+        for given in (("member", "wc", "killed=1", "why=done"), ("replace", "wc", "wc-2")):
+            code, _, err = engine.board(d, *given)
+            assert code, given
+            assert "@wc is on call, at no cost and with context to spare" in err, err
+        assert saved(d)["members"]["wc"]["on_call"] == "1"
+        run(d, "replace", "wc", "wc-2", "takeover=it cannot be woken")
+        kept = [entry for entry in board.events_of(d) if entry["kind"] == "takeover"]
+        assert (kept[-1]["member"], kept[-1]["over"], kept[-1]["why"]) == ("wc-2", ["wc"], "it cannot be woken"), kept
+        # one past its context stop holds nothing back: its record is named instead
+        state = saved(d)
+        state["members"]["wb"].update(held=900_000, ceiling="1", handover=1)
+        put_saved(d, state)
+        said = run(d, "grant", "core", "paths=wb.py")
+        assert "note: @wb handled wb.py and can answer nothing more; its record: handovers/wb-1.json" in said, said
+
+    def test_a_member_on_call_that_would_hand_the_work_on_holds_no_file_back(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=c.py")
+        state = saved(d)
+        for name in ("wa", "wb"):
+            state["members"][name]["held"] = 125_000  # HANDOVER_READY_HELD
+        put_saved(d, state)
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa the empty case too")
+        code, _, err = engine.board(d, "claim", "wa", "a-1", str(len(board_posts(d))))
+        assert code, err
+        assert "@wa is not woken: @wa-2 takes over its piece" in err, err  # what giving it the work comes to
+        assert "note: @core takes over wb.py from @wb, on call: have it ask @wb" in run(d, "grant", "core", "paths=wb.py")
+
+    def test_a_question_to_all_names_no_member_that_left(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        run(d, "member", "wc", "killed=1", "takeover=tested")
+        assert "@wc" not in run(d, "post", "wa", "--ask", "@all which port?")
+        assert "@wc is retired and will not answer" in run(d, "post", "wa", "--ask", "@wb @wc which port?")
+
+    def test_the_map_names_who_changed_and_read_what_and_a_brief_tells_only_what_is_new(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "wa", "paths=other.py", "owns=the parser")  # given other work: what it had handled stays on its record
+        assert "on_call" not in saved(d)["members"]["wa"]
+        run(d, "member", "core", "id=c-1", "paths=c.py")
+        for name, how, path in (("wb", "read", "lib/big.py"), ("wa", "edit", "x.py"),
+                                ("wa", "edit", "../out.py"), ("wa", "stat", "y.py")):
+            run(d, "event", "touched", json.dumps({"member": name, "how": how, "path": path}))
+        assert run(d, "who", "wa.py,wb.py", "nobody.py", "x.py", "lib/big.py").splitlines() == [
+            "wa.py: @wa (at work)", "wb.py: @wb (on call)", "nobody.py: no member handled it", "x.py: @wa (at work)",
+            "lib/big.py: no member handled it; read in full by @wb (on call)"]
+        with open(os.path.join(d, "touched.jsonl"), encoding="utf-8") as f:
+            kept = f.read()
+        assert "out.py" not in kept, kept
+        assert "y.py" not in kept, kept
+        run(d, "note", "wb", "seek is off by one at line 40")
+        run(d, "note", "v", "wb will not pass")
+        assert "will not pass" not in run(d, "who", "@v"), "nobody reads a review ahead of its verdict"
+        said = run(d, "who", "@wb")
+        assert "@wb (on call): paths wb.py; read in full lib/big.py; notes" in said, said
+        assert "seek is off by one at line 40" in said, said
+        run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core the reader")
+        first = board_posts(d)[-1]
+        assert "- wb (on call): paths wb.py; read in full lib/big.py; notes" in first["text"], first
+        assert "- wa (at work): the parser; paths other.py; handled before wa.py; changed x.py" in first["text"], first
+        assert first["to"] == ["core"], "a row wakes nobody"
+        run(d, "event", "touched", json.dumps({"member": "wa", "how": "edit", "path": "z.py"}))
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v the next candidate")
+        assert ROW_HEAD not in board_posts(d)[-1]["text"], "a verifier asks no writer about what it judges"
+        run(d, "post", "coordinator", "--no-ask", "--brief=core", "@core and the writer")
+        again = board_posts(d)[-1]["text"]
+        assert "z.py" in again, again
+        assert "- wb" not in again, "said once while nothing about it changed"
+
+    def test_a_finding_shows_on_the_file_it_is_placed_on_and_with_its_member(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        verdict(d, "v", "fail", candidate=cand, rejects=["wa"], findings=[{"evidence": "wa.py:1 is wrong", "cause": "unit", "path": "wa.py"}])
+        assert run(d, "who", "wa.py").strip().endswith("; findings F1 (open)")
+        assert "findings F1 (open)" in run(d, "who", "@wa")
+        assert "findings" not in run(d, "who", "@wb")
+
+    def test_the_fourth_question_between_two_members_goes_to_the_coordinator(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        ask = lambda who, other: (run(d, "post", who, "--ask", "@%s why?" % other), board_posts(d)[-1])[1]  # noqa: E731
+        assert [ask(*pair)["to"] for pair in (("wa", "wb"), ("wb", "wa"), ("wa", "wb"))] == [["wb"], ["wa"], ["wb"]]
+        fourth = ask("wb", "wa")
+        assert fourth["to"] == ["coordinator"], fourth
+        assert "wb and wa asked each other in #" in fourth["text"], fourth
+        assert ask("wa", "wc")["to"] == ["wc"], "another pair is not counted with it"
+        assert ask("wb", "wa")["to"] == ["wa"], "with the coordinator's answer the two go on"
+        ask("wa", "wb")
+        ask("wb", "wa")
+        # a file one of them changed since is progress: they may ask again
+        later = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() + 5))
+        with open(os.path.join(d, "touched.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": later, "member": "wa", "how": "edit", "path": "wa.py"}) + "\n")
+        assert ask("wb", "wa")["to"] == ["wa"]
+
+    def test_a_writer_with_no_paths_handled_what_landed(self):
+        d = self._landed("solo id=s-1")
+        assert run(d, "who", "solo.py").strip() == "solo.py: @solo (on call)"
+
+    def test_a_project_without_git_puts_its_writer_on_call_too(self):
+        d = self._landed("solo id=s-1")
+        state, posts = saved(d), board_posts(d)
+        del state["members"]["solo"]["on_call"]
+        with tempfile.TemporaryDirectory() as bare:
+            verify.mark_accepted(state, posts, {"inputs": {"solo": [state["members"]["solo"]["last_landed_seq"], ""]}, "mode": "shared"}, verify.Path(bare))
+        assert state["members"]["solo"]["on_call"] == "1"
+
+    def test_a_verdict_that_rejects_a_member_on_call_puts_it_back_to_work(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py", "wc id=w-1 paths=wc.py")
+        run(d, "member", "core", "id=c-1", "paths=wc.py", "takeover=tested")
+        write(os.path.join(self.project, "wc.py"), "two\n")
+        run(d, "ready", "core", "--uncovered=[]", stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        verdict(d, "v", "fail", note="broken together", candidate=cand, rejects=["wa", "wc"])
+        members = saved(d)["members"]
+        assert "on_call" not in members["wa"]
+        run(d, "ready", "wa", "--uncovered=[]", stdin="fixed")
+        # @core holds the other one's file: it stays on call, and the coordinator is told why
+        assert members["wc"]["on_call"] == "1"
+        said = next(post for post in reversed(board_posts(d)) if post["agent"] == "v")
+        assert "@core holds wc.py now" in said["text"], said
+        assert "coordinator" in said["to"], said
+
+    def test_the_coordinator_is_told_a_member_is_on_call_however_it_posts_and_when_it_retires_it(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "limit", "auto_handover=on")
+        for asks in ("--no-ask", "--ask"):
+            assert "note: @wa is on call" in run(d, "post", "coordinator", asks, "@wa and the empty case")
+        assert "note: @wb was on call" in run(d, "member", "wb", "killed=1", "why=done", "takeover=tested")
+
+    def test_an_answer_reaches_the_member_that_asked_and_wakes_no_coordinator(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py", "takeover=tested")
+        run(d, "read", "coordinator")
+        run(d, "post", "core", "--ask", "@wa why is it one?")
+        asked = board_posts(d)[-1]
+        assert asked["to"] == ["wa"], asked
+        assert woken(d) == ["@wa"], woken(d)
+        run(d, "read", "wa")
+        run(d, "post", "wa", "--no-ask", "--re=%d" % asked["seq"], "the parser counts from it")
+        assert board_posts(d)[-1]["to"] == ["core"], board_posts(d)[-1]
+        assert woken(d) == ["@core"], woken(d)
+        assert "has not answered" not in run(d, "attention")
+
+    def test_a_question_to_a_member_whose_context_is_spent_gets_its_record(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py", "takeover=tested")
+        state = saved(d)
+        state["members"]["wa"].update(held=900_000, ceiling="1", handover=1)
+        put_saved(d, state)
+        before = len(board_posts(d))
+        code, _, err = engine.board(d, "post", "core", "--ask", "@wa why?")
+        assert code, err
+        assert "handovers/wa-1.json and show --post=" in err, err
+        assert len(board_posts(d)) == before
+        assert "@wa has its context spent and will not answer" in run(d, "post", "core", "--ask", "@wa @wb why?")
+        assert board_posts(d)[-1]["to"] == ["wb"], board_posts(d)[-1]
+        assert "@wa (context spent; its record: handovers/wa-1.json" in run(d, "who", "wa.py")
+
+    def test_a_milestones_writers_stay_on_call_past_it(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=phase a")
+        run(d, "milestone", "b", "scope=phase b")
+        enroll(d, "wa id=a-1 paths=wa.py milestone=a", "never paths=n.py milestone=b", "v role=verifier")
+        write(os.path.join(self.project, "wa.py"), "one\n")
+        run(d, "ready", "wa", "--uncovered=[]", stdin="done")
+        self._land(d)
+        entry = saved(d)["members"]["wa"]
+        assert (entry.get("killed"), entry.get("on_call"), entry.get("milestone_held")) == (None, "1", "1"), entry
+        assert board.can_receive_turn(entry, "wa")
+        assert "wa" not in board.readiness(saved(d)["members"], board_posts(d))  # the next candidate is made without it
+        run(d, "milestone", "--next")
+        run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa phase b needs it too")
+        entry = saved(d)["members"]["wa"]
+        assert (entry["milestone"], entry.get("milestone_held"), entry.get("on_call")) == ("b", None, None), entry
 
 
 if __name__ == "__main__":

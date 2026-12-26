@@ -1,28 +1,31 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf } from './lease'
+import { heldName, LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, startedWorker, workerPrompt } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
-import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
+import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { clipToFile } from './diet'
+import { holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
-import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { shortcutBadge } from './view'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { STATUS_LOOP_MS, elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
+import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem, toggleSwitch } from './palette'
+import { runStanding, shortcutBadge } from './view'
+import { decisionOf, isHeldMember, CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type Roster, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
-import { questionArgs } from './board-tool'
-import { countRender, forgetRenders, invalidateRender } from './render-log'
+import { FINDING_FIELDS, TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
+import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
-import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
-import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { callText, Repeats } from './repeats'
+import { DECIDED_ACTIONS, IDLE_TURNS, idleTurns, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
+import { TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
+import { EDIT_MARK, asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
 
@@ -663,19 +666,28 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     rulings?: string[]
     answers?: string[]
     covers?: { claim: string; path: string; covers: boolean }[]
+    handlers?: { members: Roster; path: string; expect: [string, string][] }[]
+    own_claim?: { paths: string; files: string; path: string; claim: string | null }[]
     context?: { stop: number }
     latest?: Record<string, string>
     report?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'kind' | 'outcome' | 'ask'>; expect: string }[]
     causes?: string[]
+    finding_fields?: string[]
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
+    limits: { note: number }
+    gate_slots: [unknown, string][]
+    check_policy: [keyof Policy, unknown, string][]
+    holds?: { name: string; entry: { paused?: string; paused_by?: string; decision?: unknown }; held: boolean; decision: Decision }[]
+    held_names?: { name: string; args: string[]; expect: string }[]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
+    edit_mark: string
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
-    context_stop?: { kind: string; cap: number | null; stop: number | null }[]
+    context_stop?: { kind: string; policy: Partial<Policy>; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
     available?: {
       name: string
@@ -688,6 +700,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     generations?: { member: { generation?: unknown }; expect: number }[]
     budget_bound?: { limits: Record<string, string>; expect: number }[]
     new_run?: { budget: number }
+    uncovered?: { name: string; writer: boolean; given?: unknown; accepted: boolean }[]
     goals_calls?: { rest: string; expect: string; read: boolean }[]
     cold_wakes?: { member: { last_step_at?: unknown }; now: number; expect: boolean }[]
     idle_complete?: {
@@ -706,9 +719,14 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
+  for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
+  // which member a `pause` holds: what keeps the leader to the run's own pause
+  const team = { coordinator: { last_read_seq: 0 }, parser: { last_read_seq: 0 } }
+  for (const one of parity.held_names ?? []) expect([one.name, heldName(one.args, team)]).toEqual([one.name, one.expect])
+  for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
   for (const one of parity.available ?? []) {
     const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
@@ -740,6 +758,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
   if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
   for (const one of parity.covers ?? []) expect([one.claim, one.path, pathCovers(one.claim, one.path)]).toEqual([one.claim, one.path, one.covers])
+  for (const one of parity.handlers ?? []) expect([one.path, handlers(one.members, one.path)]).toEqual([one.path, one.expect])
+  for (const one of parity.own_claim ?? []) expect([one, ownClaim(one, one.path) ?? null]).toEqual([one, one.claim])
+  for (const one of parity.uncovered ?? []) expect([one.name, uncoveredFault(one.given, one.writer) === undefined]).toEqual([one.name, one.accepted])
   for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
   // what a run holds before anyone names a budget: board/budget.py's DEFAULT_BUDGET
   expect(DEFAULT_BUDGET).toBe(parity.new_run?.budget)
@@ -748,7 +769,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // a member's last report, as board.py's journal_view labels it
   for (const one of parity.report ?? []) expect([one.post, reportOf(one.post)?.label ?? '']).toEqual([one.post, one.expect])
   if (parity.causes) expect([...CAUSES]).toEqual(parity.causes)
+  expect([...FINDING_FIELDS]).toEqual(parity.finding_fields ?? [])
   // what a coordinator turn did is read off these lists alone: the hooks' own copies are the parity blocks
+  expect(TEXT_LIMIT).toBe(parity.limits.note)
   if (parity.decided_actions) expect(DECIDED_ACTIONS).toEqual(parity.decided_actions)
   if (parity.relayed_actions) expect(RELAYED_ACTIONS).toEqual(parity.relayed_actions)
   // `goals` that only lists them is a read: a turn that ran nothing else decided nothing
@@ -766,9 +789,12 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     expect(DEFAULT_POLICY).toEqual(parity.policy.new)
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
+  for (const [key, raw, expected] of parity.check_policy) expect([key, raw, normalizePolicy({ [key]: raw })[key]]).toEqual([key, raw, expected])
+  for (const [raw, slots] of parity.gate_slots) expect([raw, normalizePolicy({ gate_slots: raw as string }).gate_slots]).toEqual([raw, slots])
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
   for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
+  expect(EDIT_MARK).toBe(parity.edit_mark)
   for (const one of parity.tools ?? []) {
     if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)
   }
@@ -785,7 +811,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const trailed = PEEKED.exec(`a post\n${forged}\nmore of the page\npeeked through=12 new=2 remaining=0\n`)
   expect(['forged line, then the trailer', trailed?.groups?.through]).toEqual(['forged line, then the trailer', '12'])
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
-  for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
+  for (const one of parity.context_stop ?? []) expect([one, contextStop(one.kind, normalizePolicy(one.policy))]).toEqual([one, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
 })
 
@@ -1182,8 +1208,8 @@ test('a verdict whose raised list holds an entry nobody can read keeps waking th
 })
 
 test('a post keeps the question, reply, coverage, verdict and answer fields the board recorded, each in its own shape', () => {
-  const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
-  expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }], rulings: { F0: 'resolved' } })
+  const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r', missed: true }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
+  expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r', missed: true }], rulings: { F0: 'resolved' } })
   const ready = { ask: false, re: [3, 'x', 0, 7], uncovered: ['the sheet', 2], answers: { F1: { status: 'fixed', evidence: 'e' }, F2: { status: 'later' } }, declares: ['rewrite: a.ts'] }
   expect(postFields(ready)).toEqual({ ask: false, re: [3, 7], uncovered: ['the sheet'], answers: { F1: { status: 'fixed', evidence: 'e' } }, declares: ['rewrite: a.ts'] })
   expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, answers: [], declares: 'x' })).toEqual({})
@@ -1617,18 +1643,11 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
   expect(swarmEmblem('working', 200)).toContain('emb-ring')
   expect(swarmEmblem('working', 200)).toContain('prefers-reduced-motion:reduce')
   expect(swarmEmblem('closed')).not.toContain('emb-ring')
-  expect(swarmEmblem('paused')).toContain('<rect ')
 
   // Progress bar clamps ratios safely, uses explicit viewBox, and animates shimmer only when requested and wide enough
   expect(progressBar(0, 'accent', true)).not.toContain('shimmer')
-  // The breathing glow lies on the used part alone: clipped to the fill, absent from an empty bar and unless asked for.
-  const breathing = progressBar(0.4, 'accent', false, 0, 200, true)
-  expect(breathing).toContain('<g clip-path="url(#bf)"><rect class="breath" x="0" y="0" width="80" height="6"')
-  expect(breathing).toContain('@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}')
-  expect(breathing).toContain('@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}')
-  expect(breathing).not.toContain('shimmer')
-  expect(progressBar(0, 'accent', false, 0, 200, true)).not.toContain('breath')
-  expect(progressBar(0.4, 'accent', true, 0, 200)).not.toContain('breath')
+  // One loop a bar: the shimmer of a run that spends, and nothing under it.
+  expect(progressBar(0.4, 'accent', true, 0, 200, true).match(/ infinite/g)).toHaveLength(1)
   expect(progressBar(-5, 'accent')).toContain('viewBox="0 0 200 6" width="200" height="6"')
   expect(progressBar(NaN, 'warning')).not.toContain('NaN')
   expect(progressBar(0.65, 'success', true, 120)).toContain('class="shimmer"')
@@ -1739,7 +1758,7 @@ test('member bees keep their wings, antennae, and striped body across statuses a
     expect(resting).not.toContain('retired-hex')
     expect(resting).toContain('@media(prefers-reduced-motion:reduce)')
     expect(resting).toContain('svg[data-mode=dark]')
-    expect(resting).toContain('@keyframes ')
+    expect([status, resting.includes('@keyframes ')]).toEqual([status, !FINISHED.includes(status)])
   }
   // one family with the hive bees: the same wing and honey in both themes
   for (const shared of ['--wing-back:#4b8f91', '--wing-back:#99c8c8', '--honey:#e8a848']) expect(active).toContain(shared)
@@ -1904,13 +1923,25 @@ test('motion helpers guard zero/NaN/negative inputs and produce deterministic se
   expect(seededPhase('worker-a', 'fl', 2800)).not.toBe(seededPhase('worker-a', 'hv', 2800))
 })
 
+// The statuses a member ends in: drawn at rest, whatever the clock says.
+const FINISHED: readonly string[] = ['closed', 'killed']
+test('a finished member rests: its dot and its bee are one still drawing at any time, and every other status moves', () => {
+  for (const status of [...Object.keys(STATUS_LOOP_MS), ...FINISHED]) {
+    for (const draw of [(at: number): string => statusDot(status, at, 'w1'), (at: number): string => memberBee('#628fd2', status, at, 'w1')]) {
+      expect([status, draw(0).includes('infinite'), draw(0) === draw(1234)]).toEqual([status, !FINISHED.includes(status), FINISHED.includes(status)])
+    }
+  }
+  // Nor is a finished bee picked from several: the seed chose a motion, and there is none.
+  for (const status of FINISHED) expect(new Set(Array.from({ length: 20 }, (_, i) => memberBee('#628fd2', status, 0, `w${i}`))).size).toBe(1)
+})
+
 test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, and an explicit progressBar viewBox', () => {
   const allStatuses = ['coordinating', 'working', 'waiting', 'paused', 'not started', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
   const dots = new Map<string, string>()
   for (const status of allStatuses) {
     const svg = statusDot(status, 350, 'worker-1')
     expect(svg).toContain('viewBox="0 0 12 12"')
-    expect(svg).toContain('prefers-reduced-motion:reduce')
+    expect([status, svg.includes('prefers-reduced-motion:reduce')]).toEqual([status, !FINISHED.includes(status)])
     expect(svg).toContain('svg[data-mode=dark]')
     expect(svg).not.toMatch(/NaN|Infinity|--\d/)
     dots.set(status, svg)
@@ -1967,10 +1998,10 @@ test('hiveArt paused/attention/unknown and deterministic memberBee animation var
   expect(attentionArt).not.toBe(sleepArt)
   expect(hiveArt('unknown-mood' as never, 300)).toBe(sleepArt)
 
-  // Every status exhibits deterministic multi-variant animation variety across distinct seeds
+  // Every status that moves exhibits deterministic multi-variant animation variety across distinct seeds
   const expectedVariants: Record<string, number> = {
     working: 4, coordinating: 3, waiting: 4, 'not started': 3, paused: 3,
-    closed: 3, killed: 3, stopped: 3, failed: 3, unreachable: 3,
+    stopped: 3, failed: 3, unreachable: 3,
   }
   const seeds = Array.from({ length: 40 }, (_, i) => `member-seed-${i}`)
   for (const [status, count] of Object.entries(expectedVariants)) {
@@ -2375,6 +2406,24 @@ test('a board command run through a wrapper that changes folder names no run by 
   expect(actsAsAnother('env A=1 python3 /p/board.py .swarm/demo-20261116-101010 read alice', 'alice', alice, run, '/project')).toBeUndefined()
 })
 
+test('a cd to the folder the shell is in leaves a relative run folder readable, and any other cd does not', () => {
+  const root = '/my projects/app'
+  const run = `${root}/.swarm/demo-20261116-101010`
+  const alice = { role: 'worker', id: 'alice-1' } as never
+  const relative = 'python3 /p/board.py .swarm/demo-20261116-101010 read alice'
+  for (const command of [`cd "${root}"; ${relative}`, `cd '${root}' && ${relative}`, `cd "${root}"\n${relative} && ${relative}`]) {
+    expect([command, actsAsAnother(command, 'alice', alice, run, root)]).toEqual([command, undefined])
+  }
+  for (const command of [
+    `cd "${root}/sub"; ${relative}`, `cd /other; cd "${root}"; ${relative}`, `cd "${root}"; cd sub; ${relative}`, `cd "$ROOT"; ${relative}`, `cd -P "${root}"; ${relative}`,
+    `cd "$TMPDIR${root}"; ${relative}`, `cd() { builtin pushd /other; }; cd "${root}"; ${relative}`, `alias cd='x'; cd "${root}"; ${relative}`, `PWD=/other; cd "${root}"; ${relative}`,
+  ]) expect([command, actsAsAnother(command, 'alice', alice, run, root)]).toEqual([command, expect.stringContaining('own run')])
+  // An isolated member's shell is in its own worktree, which nobody names here.
+  expect(actsAsAnother(`cd "${root}"; ${relative}`, 'alice', alice, run)).toContain('own run')
+  // Another run stays another run.
+  expect(actsAsAnother(`cd "${root}"; python3 /p/board.py .swarm/other-20261116-101010 read alice`, 'alice', alice, run, root)).toContain('own run')
+})
+
 test('a folder change the guard cannot read off the command word still unsettles a relative run folder', () => {
   const run = '/project/.swarm/demo-20261116-101010'
   const alice = { role: 'worker', id: 'alice-1' } as never
@@ -2646,6 +2695,79 @@ test('palette icons, emblem, divider and progress bar stay optically aligned and
   expect(bar).toContain('height="1"')
 })
 
+// The contrast of two colours, each its red, green and blue from 0 to 1 (WCAG 2).
+type Rgb = readonly [number, number, number]
+const rgbOf = (hex: string): Rgb => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255) as unknown as Rgb
+const luminanceOf = (colour: Rgb): number => {
+  const [r, g, b] = colour.map(one => one <= 0.04045 ? one / 12.92 : ((one + 0.055) / 1.055) ** 2.4) as unknown as Rgb
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+const contrastOf = (one: Rgb, other: Rgb): number => {
+  const [dark = 0, light = 0] = [luminanceOf(one), luminanceOf(other)].sort((a, b) => a - b)
+  return (light + 0.05) / (dark + 0.05)
+}
+// The desktop app's own grounds, the ones a mark stands out from least: the lightest dark one and the darkest light one.
+const WORST_DARK = rgbOf('#1f1f1f')
+const WORST_LIGHT = rgbOf('#f9f9f9')
+
+test('a switch that is off and a line of the graph\'s history are 3:1 on the page, in sRGB and in P3', () => {
+  const off = toggleSwitch(false)
+  const [, track = '', knob = ''] = /svg\[data-mode=dark\]\{--track:(#\w{6});--knob:(#\w{6})\}/.exec(off) ?? []
+  expect(contrastOf(rgbOf(track), WORST_DARK)).toBeGreaterThanOrEqual(3)
+  expect(contrastOf(rgbOf(knob), rgbOf(track))).toBeGreaterThanOrEqual(3)
+  // A grey has one figure in both spaces.
+  const [, trackP3 = '', knobP3 = ''] = /svg\[data-mode=dark\]\{--track:color\(display-p3 (\S+) [^)]*\);--knob:color\(display-p3 (\S+) /.exec(off) ?? []
+  for (const [p3, hex] of [[trackP3, track], [knobP3, knob]] as const) expect(Math.abs(Number(p3) - rgbOf(hex)[0])).toBeLessThan(0.001)
+
+  const graph = drawGraph({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members: [] }, 0, new Set(), false, true, false, 0, false, Infinity).svg!
+  const alpha = Number(/\.history-edge\{opacity:([\d.]+)/.exec(graph)?.[1])
+  const edge = rgbOf(/svg\{--edge:(#\w{6})/.exec(graph)?.[1] ?? '')
+  const shown = edge.map((one, at) => one * alpha + WORST_LIGHT[at]! * (1 - alpha)) as unknown as Rgb
+  expect(contrastOf(shown, WORST_LIGHT)).toBeGreaterThanOrEqual(3)
+  // The key's sample lines are the drawing's own.
+  expect(graph.match(new RegExp(`<g opacity="${String(alpha).slice(1)}"><path class="edge`, 'g'))).toHaveLength(2)
+})
+
+test('the sleeping hive keeps its sleep marks under reduced motion, at rest at their peak', () => {
+  const [, reduced = ''] = /@media\(prefers-reduced-motion:reduce\)\{(.*?\})\}/.exec(hiveArt('sleep', 0)) ?? []
+  expect(reduced).toContain('.sleep-mark,.bee{animation:none!important}')
+  expect(reduced).toContain('.sleep-mark{opacity:var(--peak)}')
+})
+
+test('the emblem\'s marks are 1.5 px wide at 16 px, and working and coordinating differ by shape', () => {
+  // The drawing is 20 units across, so 16 px gives a unit .8 of one.
+  const px = (units: number): number => units * 16 / 20
+  const bars = [...swarmEmblem('paused').matchAll(/M([\d.]+) 5\.8h([\d.]+)v[\d.]+h-\2z/g)].map(match => [Number(match[1]), Number(match[2])] as const)
+  expect(bars).toHaveLength(2)
+  for (const [, width] of bars) expect(px(width)).toBeGreaterThanOrEqual(1.5)
+  expect(px(bars[1]![0] - bars[0]![0] - bars[0]![1])).toBeGreaterThanOrEqual(1)
+  const [, left, right, foot] = /M([\d.]+) 4\.9H([\d.]+)L[\d.]+ 7\.1H([\d.]+)Z/.exec(swarmEmblem('attention'))?.map(Number) ?? []
+  // The mark narrows to its foot: its mean width is what is read.
+  expect(px((right! - left! + 2 * (10 - foot!)) / 2)).toBeGreaterThanOrEqual(1.45)
+  // Both are cut out of a filled cell, so no outline is drawn over them.
+  for (const state of ['paused', 'attention'] as const) expect(swarmEmblem(state)).not.toContain('<path class="c-hi"')
+  const markOf = (state: 'working' | 'coordinating'): string => /<(?:circle|path) class="dot"[^>]*>/.exec(swarmEmblem(state))?.[0] ?? ''
+  expect(markOf('working')).toStartWith('<circle')
+  expect(markOf('coordinating')).toStartWith('<path')
+})
+
+test('the working dot stands as tall as the outlined ones beside it, and its ring stays inside the box', () => {
+  const tallOf = (path: string): number => {
+    const ys = [...path.matchAll(/[ V]([\d.]+)(?=[LVZ])/g)].map(match => Number(match[1]))
+    return Math.max(...ys) - Math.min(...ys)
+  }
+  const working = statusDot('working')
+  const core = tallOf(/class="core-dot" d="([^"]+)"/.exec(working)?.[1] ?? '')
+  const [, outline = '', stroke] = /<path d="([^"]+)" fill="none" stroke="[^"]+" stroke-width="([\d.]+)"/.exec(statusDot('waiting')) ?? []
+  // A filled cell reads larger than an outline of its size: within a tenth of it, and never over it, even at its widest.
+  const sibling = tallOf(outline) + Number(stroke)
+  expect(core / sibling).toBeGreaterThanOrEqual(0.9)
+  expect(core * 1.06).toBeLessThanOrEqual(sibling)
+  const [, ring = '', ringStroke] = /class="pulse" d="([^"]+)"[^>]* stroke-width="([\d.]+)"/.exec(working) ?? []
+  const peak = Number(/100%\{transform:scale\(([\d.]+)\)/.exec(working)?.[1])
+  expect(tallOf(ring) * peak + Number(ringStroke)).toBeLessThanOrEqual(12)
+})
+
 test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill and unobstructed props across every mood', () => {
   const activeMoods = ['attention', 'inspect', 'build', 'verify', 'relay', 'forage'] as const
   const allMoods = ['sleep', 'paused', ...activeMoods] as const
@@ -2670,6 +2792,13 @@ test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill 
 
   const relaySvg = hiveArt('relay', 100)
   expect(relaySvg).toContain('<g transform="translate(9 1)"><g class="prop">')
+})
+
+test('a waiting bee ends its bob on the frame it starts on', () => {
+  const bobbing = ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map(seed => memberBee('#9a5b7a', 'waiting', 0, seed)).filter(svg => svg.includes('w-bob'))
+  expect(bobbing.length).toBeGreaterThan(0)
+  // An eased loop with no last frame runs on to the element's own place and jumps back a pixel at every wrap.
+  for (const svg of bobbing) expect(svg).toContain('@keyframes w-bob{0%,100%{transform:translateY(1px)}')
 })
 
 test('memberBee sprites stay on a crisp pixel grid with clean badge clearance and seamless stepped loops', () => {
@@ -3014,13 +3143,38 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r status')).toBe(false)
 })
 
+test('every toast speaks in one voice, and a milestone that could not start is told in one sentence', () => {
+  const fixed = Object.values(TOASTS).flatMap(entry => typeof entry === 'string' ? [entry] : [])
+  const said = [...fixed, ...Object.values(TOASTS.returned), TOASTS.said('x'), TOASTS.noConversation('w', 'it ended'), TOASTS.pausedUntold('a member'), TOASTS.diffFailed('abc', ''),
+    TOASTS.exported('/r/summary.md'), TOASTS.exportFailed(''), TOASTS.postUnread(3), TOASTS.postFailed('')]
+  expect(said.filter(text => !text.startsWith('Swarm: ') || text.includes('unable to'))).toEqual([])
+  expect(TOASTS.coordinatorUntold).toBe('Swarm: could not notify the coordinator. Check the board for pending work.')
+  expect(TOASTS.checksRunning('')).toBe('Swarm: the candidate\'s checks are running. The run goes on by itself when they end.')
+  expect(TOASTS.checksRunning('3m')).toBe(`${TOASTS.checksRunning('')} The last run took 3m.`)
+  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Swarm: milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
+})
+
+test('the minimised pane and the band take where a run stands from one order, and only the words for whose it is differ', () => {
+  // Cast: a standing reads only these fields of a run's snapshot.
+  const of = (fields: object): Swarm => ({ dir: '/p/.swarm/r', isClosed: false, isPaused: false, members: [], attention: [], posts: [], ...fields }) as unknown as Swarm
+  const asks = { lead: { state: { kind: 'held' } }, posts: [{ seq: 4, agent: 'coordinator', to: ['lead'], ask: true }] }
+  // A pause outranks the question, on both.
+  expect(runStanding(of({ ...asks, isPaused: true }))).toEqual({ text: 'paused', color: 'warning' })
+  expect(shortcutBadge(of({ ...asks, isPaused: true, attention: [{}] })).text).toBe('paused · 1 needs attention')
+  expect([runStanding(of(asks))?.text, runStanding(of(asks), false)?.text]).toEqual(['needs you', 'waits for the user'])
+  // Running checks are said in the caller's own words, with their age; an open gate has none.
+  expect(runStanding(of({ check: { candidate: 'c1', token: 't1', state: 'running' } }), true, 'checks running 42s')?.text).toBe('checks running 42s')
+  expect(runStanding(of({ gates: [{ member: 'w', seq: 1 }] }), true, 'checks green')?.text).toBe("checking a member's commit")
+  expect(runStanding(of({}))).toBeUndefined()
+})
+
 // A run whose members all stopped while its candidate's checks run is working: with no word for it the shortcut went
 // blank and the emblem idle, and the run read as finished (seen 2026-12-23).
 for (const [name, fields, text, emblem] of [
   ['a member works', { members: [{ status: 'working' }] }, '1 working', 'working'],
-  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checks running', 'working'],
-  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checks running', 'working'],
-  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, 'checks running', 'working'],
+  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checking the work', 'working'],
+  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checking the work', 'working'],
+  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, "checking a member's commit", 'working'],
   ['checks green, nobody works', { check: { candidate: 'c1', token: 't1', state: 'green' } }, '', 'idle'],
   ['checks running on a paused run', { isPaused: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, 'paused', 'paused'],
   ['landed, and its close is the user\'s', { landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, isResting: true }, 'landed, needs you', 'idle'],
@@ -3052,10 +3206,10 @@ test('a candidate\'s check is kept in its own shape, and its words for the pane 
   expect(isChecking({ isClosed: false, check: checkOf({ ...raw, state: 'green' }) })).toBe(false)
   expect(isChecking({ isClosed: false, check: null })).toBe(false)
   // aged from the start, else from the queueing; a terminal state shows no age
-  expect(checkLabel(running, 202_000)).toBe('checks running 42s')
-  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checks running 3m')
-  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checks running 1h 2m')
-  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('checks queued 10s')
+  expect(checkLabel(running, 202_000)).toBe('checking the work, 42s')
+  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checking the work, 3m')
+  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checking the work, 1h 2m')
+  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('waiting to check the work, 10s')
   expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'code-failure' }) }, 900_000)).toBe('checks failed')
   expect(checkLabel({ isClosed: false, check: null }, 900_000)).toBe('')
 })
@@ -3122,6 +3276,75 @@ test('parse carries the attention report\'s open gates in their own shape, and c
   expect(isGating(parse('/r', '', roster, [], 300, { items: [], members: {}, gates: [] }))).toBe(false)
   const closed = parse('/r', '', JSON.stringify({ title: 'r', closed: true, members: {} }), [], 300, report)
   expect([closed.gates, isGating(closed)]).toEqual([[], false])
+})
+
+/** The keys KEY finds at the head of a line in the block of TEXT that OPENS starts and a line with a lone brace ends. */
+const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
+  const at = text.indexOf(opens)
+  const end = text.indexOf('\n}', at)
+  return at < 0 || end < 0 ? [] : [...text.slice(at, end).matchAll(key)].map(match => match[1]!).sort()
+}
+
+test('a start of the hooks\' own is right only as one agent on the model asked for', () => {
+  const want = { name: 'ui', type: 'swarm:worker', plugin: 'swarm', model: 'claude-sonnet-5-6' }
+  const made = { id: 'u1', description: '@ui: src', type: 'swarm:worker', spawnedBy: 'swarm', model: 'claude-sonnet-5-6' }
+  const cases: readonly [string, Parameters<typeof startedWorker>[0], Parameters<typeof startedWorker>[1], readonly string[], boolean][] = [
+    ['an answered id, listed', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [made], ['u1'], true],
+    ['an answered id, the list unread', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [], ['u1'], true],
+    ['an answered id on an older model, the list unread', { model: 'claude-sonnet-5-5', agentId: 'u1' }, [], ['u1'], false],
+    ['the list says an older model', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [{ ...made, model: 'claude-sonnet-5-5' }], ['u1'], false],
+    ['an alias alone proves no model', { model: 'sonnet', agentId: 'u1' }, [], ['u1'], false],
+    ['a host\'s own form of the id', { model: 'us.anthropic.claude-sonnet-5-6-v1', agentId: 'u1' }, [], ['u1'], true],
+    ['no id, known by the list', { model: 'sonnet' }, [made], ['u1'], true],
+    ['no id, listed before the start', { model: 'sonnet' }, [{ ...made, id: 'old' }], [], false],
+    ['no id, another\'s agent', { model: 'sonnet' }, [{ ...made, spawnedBy: 'other' }], [], false],
+    ['no id, another member', { model: 'sonnet' }, [{ ...made, description: '@ui-2: src' }], [], false],
+    ['no id, two agents', { model: 'sonnet' }, [made, { ...made, id: 'u2' }], ['u1', 'u2'], false],
+  ]
+  for (const [name, answer, listed, ids, isRight] of cases) {
+    const got = startedWorker(answer, listed, new Set(['old']), want)
+    expect([name, got.ids]).toEqual([name, ids])
+    expect([name, got.isRight]).toEqual([name, isRight])
+  }
+})
+
+test('the hooks start a worker with the prompt the coordinator is told to give one', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  const filled = { '<name>': 'ui', '<title>': 'Demo swarm', '<script>': '/p x/scripts/board.py', '<run>': '/a b/.swarm/demo-20261225-101010' }
+  const expected = Object.entries(filled).reduce((text, [slot, value]) => text.replaceAll(slot, value),
+    'You are @<name> in the swarm "<title>".\nYour brief is on the board. Start with: python3 \'<script>\' \'<run>\' read <name>')
+  expect(workerPrompt('ui', 'Demo swarm', '/p x/scripts', '/a b/.swarm/demo-20261225-101010')).toBe(expected)
+  for (const path of ['agents/coordinator.md', 'skills/swarm/SKILL.md']) {
+    // The block is indented in its list item: the leading blanks of each line go. "     You are" becomes "You are"; "You are" is unchanged.
+    // https://regex101.com/?flavor=javascript&regex=%5E%20%2B&flags=gm&testString=%20%20%20%20%20You%20are%0AYou%20are
+    const text = (await bun.file(`${plugin}/${path}`).text()).replace(/^ +/gm, '')
+    const given = Object.entries(filled).reduce((all, [slot, value]) => all.replaceAll(slot, value), text)
+    expect([path, given.includes(`\`\`\`\n${expected}\n\`\`\``)]).toEqual([path, true])
+  }
+})
+
+test('the policy keys agree in the board, the Policy type, both hook policies and the parity vectors', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string>; json: () => Promise<unknown> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  // An entry of the board's POLICY: a key four spaces in. Matches `    "gate": (` ("gate"); rejects `    # "gate": x`.
+  // https://regex101.com/?flavor=javascript&regex=%5E%20%7B4%7D%22%28%5Cw%2B%29%22%3A&flags=gm&testString=%20%20%20%20%22gate%22%3A%20%28%0A%20%20%20%20%23%20%22gate%22%3A%20x
+  const board = blockKeys(await bun.file(`${plugin}/skills/swarm/scripts/board/roster.py`).text(), '\nPOLICY = {', /^ {4}"(\w+)":/gm)
+  // A field of the Policy type: a name two spaces in. Matches "  gate?: 'on'" ("gate"); rejects "  /** gate: x */".
+  // https://regex101.com/?flavor=javascript&regex=%5E%20%7B2%7D%28%5Cw%2B%29%5C%3F%3F%3A&flags=gm&testString=%20%20gate%3F%3A%20%27on%27%0A%20%20%2F%2A%2A%20gate%3A%20x%20%2A%2F
+  const typed = blockKeys(await bun.file(`${plugin}/types/index.d.ts`).text(), '\nexport type Policy = {', /^ {2}(\w+)\??:/gm)
+  const parity = await bun.file(`${plugin}/tests/parity.json`).json() as { policy: { new: Partial<Policy> } }
+  const keys = (policy: object): string[] => Object.keys(policy).sort()
+  expect(board).not.toEqual([])
+  expect(['Policy type', typed]).toEqual(['Policy type', board])
+  // A key the normalizer drops is one the hooks never see, however the board set it. Values it cannot read fall back.
+  expect(['normalizePolicy', keys(normalizePolicy(Object.fromEntries(board.map(key => [key, 'on']))))]).toEqual(['normalizePolicy', board])
+  // What a run that names no policy gets: the same keys wherever that is written down, each one of the board's.
+  expect(['policy.new', keys(parity.policy.new)]).toEqual(['policy.new', keys(DEFAULT_POLICY)])
+  expect(['normalizePolicy of nothing', keys(normalizePolicy(undefined))]).toEqual(['normalizePolicy of nothing', keys(DEFAULT_POLICY)])
+  expect(keys(DEFAULT_POLICY).filter(key => !board.includes(key))).toEqual([])
 })
 
 test('review remediation: grant re, hidden approve/checks/milestone guards, and normalizePolicy', () => {
@@ -3353,7 +3576,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
 function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees' | 'heldInit'> {
-  const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, ...rest } = bashWriteTargets(...args)
+  const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, strays: _strays, ...rest } = bashWriteTargets(...args)
   return rest
 }
 
@@ -3532,6 +3755,155 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
   }
 })
 
+test('bashWriteTargets: the folder `mktemp -d` makes is a temporary one, down the && chain that opens with it', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, target] of [
+    ['d=$(mktemp -d) && echo x > "$d/a"', '/tmp/T/mktemp-d/a'],
+    ['d="$(mktemp -d)" && cd "$d" && echo x > a', '/tmp/T/mktemp-d/a'],
+    ['d=$(mktemp -d "$TMPDIR/x.XXXXXX") && cat b | tee ${d}/a', '/tmp/T/x.XXXXXX/a'],
+    ['d=$(mktemp -d /tmp/x.XXXXXX) && echo x > "$d"/a; echo done', '/tmp/x.XXXXXX/a'],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
+  for (const command of [
+    // Where it failed the name is empty: `cd ""` stays in the checkout, and "$d/a" is a path from the root.
+    'd=$(mktemp -d); echo x > "$d/a"', 'd=$(mktemp -d)\necho x > "$d/a"', 'd=$(mktemp -d); cd "$d" && echo x > a',
+    'd=$(mktemp -d) && true; echo x > "$d/a"', 'd=$(mktemp -d) && false || echo x > "$d/a"', 'd=$(mktemp -d) || echo x > "$d/a"',
+    // A folder this cannot place, or that is not a new one.
+    'd=$(mktemp -d x.XXXXXX) && echo x > "$d/a"', 'd=$(mktemp -d -p /project) && echo x > "$d/a"', 'd=$(mktemp -d --tmpdir=/project) && echo x > "$d/a"',
+    'd=$(mktemp -d /project/x.XXXXXX) && echo x > "$d/a"', 'd=$(mktemp -d "$X/x.XXXXXX") && echo x > "$d/a"', 'd=$(mktemp -du) && echo x > "$d/a"',
+    'd=$(mktemp -d && cd /) && echo x > "$d/a"', 'TMPDIR=/project d=$(mktemp -d) && echo x > "$d/a"', 'mktemp() { echo /project; }; d=$(mktemp -d) && echo x > "$d/a"',
+    // Its depth is unknown, so what `..` reaches from it is too.
+    'd=$(mktemp -d) && echo x > "$d/../../project/a"', 'd=$(mktemp -d) && cd "$d" && echo x > ../a', 'd=$(mktemp -d /tmp/../project/x.XXXXXX) && echo x > "$d/a"',
+    'd=$(mktemp -d) && d=/project && echo x > "$d/a"', 'd=$(mktemp -d) && read d < f && echo x > "$d/a"',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+// The eight "cannot name" refusals of the reference run (2026-12-24), their paths and bodies shortened.
+const SCRATCH = '/tmp/T/scratchpad'
+test('sliceArgs takes documents inside the project alone', () => {
+  expect(sliceArgs(undefined)).toEqual([])
+  expect(sliceArgs(['AUDIT.md:B7,B10', ' docs/a..b.md:L4-9 '])).toEqual(['--slice=AUDIT.md:B7,B10', '--slice=docs/a..b.md:L4-9'])
+  for (const outside of ['/etc/hosts:L1-2', '../x.md:B1', 'docs/../../x.md:B1']) {
+    expect(sliceArgs(['AUDIT.md:B7', outside]), outside).toEqual({ deny: expect.stringContaining(`${outside} is no path inside the project`) })
+  }
+  for (const wrong of [[], [''], 'AUDIT.md:B7', [7]]) expect(sliceArgs(wrong)).toEqual({ deny: expect.stringContaining('slice is a list') })
+})
+
+test('clipToFile names the lines it leaves out, and cuts one long line where it must', () => {
+  const lines = Array.from({ length: 100 }, (_, at) => `l${at + 1}`)
+  const listing = lines.join('\n')
+  expect(clipToFile(listing, '/r/o.txt', listing.length)).toBe(listing)
+  const clipped = clipToFile(listing, '/r/o.txt', 60).split('\n')
+  const note = clipped.findIndex(line => line.startsWith('[Swarm:'))
+  // The note's range. Matches "lines 11-90 of 100" -> ("11", "90"); rejects "lines 11-90 of 99".
+  // https://regex101.com/?flavor=javascript&regex=lines%20%28%5Cd%2B%29-%28%5Cd%2B%29%20of%20100&flags=gm&testString=lines%2011-90%20of%20100%0Alines%2011-90%20of%2099
+  const [, from, to] = /lines (\d+)-(\d+) of 100/.exec(clipped[note]!)!
+  expect(clipped.slice(0, note)).toEqual(lines.slice(0, Number(from) - 1))
+  expect(clipped.slice(note + 1)).toEqual(lines.slice(Number(to)))
+  const wide = clipToFile('x'.repeat(100), '/r/o.txt', 60)
+  expect(wide).toContain('lines 1-1 of 1 are left out')
+  expect(wide.startsWith(`${'x'.repeat(30)}\n`)).toBe(true)
+})
+
+test('bashWriteTargets: a mkdir may stand before the cd it makes the folder for', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, targets] of [
+    ['mkdir -p "$TMPDIR/h" && cd "$TMPDIR/h" && printf \'import Foundation\\n\' > a.swift && swift a.swift; echo "exit $?"', ['/tmp/T/h', '/tmp/T/h/a.swift']],
+    [`mkdir -p ${SCRATCH}/h && cd ${SCRATCH}/h && printf 'x\\n' > a.swift && swift a.swift; echo "exit $?"`, [`${SCRATCH}/h`, `${SCRATCH}/h/a.swift`]],
+    [`mkdir -p ${SCRATCH}/p && cd ${SCRATCH}/p && cat > a.swift <<'EOF'\nlet c = JSContext()!\nEOF\nxcrun swiftc a.swift -o a && ./a; ls '/project/a b'; grep -n -i websocket /project/docs/PLUGINS.md`, [`${SCRATCH}/p`, `${SCRATCH}/p/a.swift`]],
+    ['cd src && mkdir gen && cd gen && touch a.ts', ['/project/src/gen', '/project/src/gen/a.ts']],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [...targets], unreadable: false }])
+  // What the mkdir itself makes is a write like any other, and so is one its own words hide.
+  expect(read('mkdir -p lib && cd lib && touch a').targets).toEqual(['/project/lib', '/project/lib/a'])
+  expect(read('mkdir -p "$X" && cd /tmp/T && touch a').unreadable).toBe(true)
+})
+
+test('bashWriteTargets: a relative write that also runs where the cd failed is read there too, and said to stray', () => {
+  // Two of the eight: `cat > p.swift` is on a line of its own, so a failed mkdir or cd leaves it in the project.
+  for (const folder of ['"$TMPDIR/probe"', `${SCRATCH}/probe`]) {
+    const command = `mkdir -p ${folder} && cd ${folder} && ffmpeg -y late.ts && ffprobe late.ts | head -14\ncat > p.swift <<'EOF'\nimport Cocoa\nEOF\nxcrun swiftc -o p p.swift && ./p`
+    const read = bashWriteTargets(command, '/project', '/tmp/T')
+    expect(read.unreadable).toBe(false)
+    expect(read.targets).toContain('/project/p.swift')
+    expect(read.strays).toEqual(['/project/p.swift'])
+  }
+  // A failed mkdir skips the cd as a failed cd does.
+  expect(bashWriteTargets('mkdir -p /tmp/T/a && cd /tmp/T/a; touch b', '/project', '/tmp/T').targets).toEqual(['/tmp/T/a', '/project/b', '/tmp/T/a/b'])
+  // Joined by `&&` it runs in the new folder alone.
+  expect(bashWriteTargets('mkdir -p /tmp/T/a && cd /tmp/T/a && touch b', '/project', '/tmp/T').strays).toBeUndefined()
+})
+
+test('bashWriteTargets: a cd is followed past nothing but a mkdir or a literal name', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    // One of the eight: the cd comes after another command, and `mkdir -p wl` runs where it failed.
+    `mkdir -p ${SCRATCH}/m && cat > ${SCRATCH}/m/t.c <<'EOF'\nint main;\nEOF\ncd ${SCRATCH}/m && D="/project/a b/deps" && clang -I"$D/include" t.c -o t | head -5; mkdir -p wl && ./t ${SCRATCH}/m/wl | head`,
+    // In a pipeline or the background the cd, or the mkdir before it, is not this shell's.
+    'mkdir -p /tmp/T/a | cd /tmp/T/a && touch b', 'mkdir -p /tmp/T/a & cd /tmp/T/a && touch b',
+    '(mkdir -p /tmp/T/a && cd /tmp/T/a) && touch b', 'mkdir -p $(cd /tmp && pwd) && cd /tmp/T && touch b', 'CDPATH=/project mkdir -p /tmp/T/a && cd /tmp/T/a && touch b',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+test('bashWriteTargets: a name its own line gave a literal path is that path', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const [command, targets] of [
+    [`cd "/project"; O=${SCRATCH}/rv; mkdir -p $O; git -C app diff HEAD -- iina ':!iina/*.lproj' > $O/src.diff; git -C deps diff HEAD > $O/deps.diff; wc $O/*; grep -n skip .swarm/r/checks/a.log | head`,
+      [`${SCRATCH}/rv`, `${SCRATCH}/rv/src.diff`, `${SCRATCH}/rv/deps.diff`]],
+    [`cd "/project/app" && python3 - <<'EOF'\np = "a.js"\ns = open(p).read().replace(".filter((a) => a)", "")\nEOF\nnode test/a.js 2>&1 | grep '^  [0-9]\\.'; old=${SCRATCH}/old; rm -rf "$old"; mkdir -p "$old/app" "$old/deps"; git -C "/project/app" archive HEAD -o "$old/app.tar"; tar -xf "$old/app.tar" -C "$old/app"; echo "--- OLD"; TOOLING_ROOT="$old/app" node test/a.js 2>&1 | grep PASS; ls /tmp | grep -c x`,
+      [`${SCRATCH}/old`, `${SCRATCH}/old/app`, `${SCRATCH}/old/deps`]],
+    ['O=/tmp/T/a && P=/tmp/T/b && cp x "$O" && cp x ${P}/', ['/tmp/T/a', '/tmp/T/a/x', '/tmp/T/b/', '/tmp/T/b/x']],
+    ['O=/tmp/T/a; mkdir -p $O && cd $O && touch b', ['/tmp/T/a', '/tmp/T/a/b']],
+    // Spelled like any other path: one in the project is refused by its claim, not by its spelling.
+    ['f=/project/src/a; echo x > $f', ['/project/src/a']],
+  ] as const) expect([command, read(command).targets, read(command).unreadable]).toEqual([command, [...targets], false])
+})
+
+test('bashWriteTargets: a literal name that may not hold, or not here, stays unread', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    // Not surely run, or run in another shell.
+    'true && O=/tmp/T; echo x > $O/a', 'false || O=/tmp/T; echo x > $O/a', 'O=/tmp/T & echo x > $O/a', 'O=/tmp/T | cat; echo x > $O/a', 'sleep 1 & O=/tmp/T; echo x > $O/a',
+    '(ls; O=/tmp/T; ls); echo x > $O/a', 'if false; then ls; O=/tmp/T; fi; echo x > $O/a', 'for i in; do ls; O=/tmp/T; done; echo x > $O/a', 'repeat 0 { ls; O=/tmp/T; }; echo x > $O/a',
+    'time (ls; O=/tmp/T; ls); echo x > $O/a', 'f() { ls; O=/tmp/T; }; echo x > $O/a', 'case a in b) ls; O=/tmp/T;; esac; echo x > $O/a', 'O=/tmp/T ls; echo x > $O/a',
+    // Another value, set before (read-only) or after it.
+    'readonly O=/project; O=/tmp/T; echo x > $O/a', 'O=/tmp/T; O=/project; echo x > $O/a', 'O=/tmp/T; read O < f; echo x > $O/a', 'O=/tmp/T; ((O++)); echo x > $O/a',
+    'O=/tmp/T; : <<E; echo x > $O/a\n$((O=5))\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n$((O++))\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n$[O=5]\nE',
+    'O=/tmp/T; : <<E; echo x > $O/a\n${O::=x}\nE', 'O=$TMPDIR/b; : <<E; echo x > $O/a\n$((O++))\nE',
+    'O=/tmp/T; : <<E; echo x > $O/a\n${a[O=5]}\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n${x:O=5}\nE', 'O=/tmp/T; : <<E; echo x > $O/a\n${x:${y}O=5}\nE',
+    'O=/tmp/T; eval "O=/project"; echo x > $O/a',
+    // The command itself: the guards that read the line without its value would miss what it runs.
+    'T=/usr/bin/git; env $T commit -am x', 'T=/bin/rm; find . -exec $T src/a \\;', 'T=/bin/rm; echo a | xargs $T',
+    'T=/usr/bin/git; $T commit -am x', 'T=/bin/rm; $T src/a', 'T=/tmp/T/x.sh; bash -c "$T"',
+    // A later line, a nested script, a name the shell keeps, and a value no reader spells.
+    'O=/tmp/T\necho x > $O/a', 'O=/tmp/T; bash -c \'echo x > $O/a\'', 'HOME=/tmp/T; echo x > $HOME/a', 'path=/tmp/T; echo x > $path/a',
+    'O=/tmp/T/../../project; echo x > $O/a', 'O=/tmp/$X; echo x > $O/a', 'O="/tmp/T a"; echo x > $O/a', 'O=tmp; echo x > $O/a', 'O=/tmp/T; echo x > $O:h',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+test('actsAsAnother: only a glob the shell reads as one may name the board', () => {
+  const verdict = (command: string) => actsAsAnother(command, 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')
+  for (const command of [
+    'n=0; while kill -0 16745 2>/dev/null && [ $n -lt 50 ]; do sleep 10; n=$((n+1)); done; tail -c 500 /p/run.json', '[ -f x ] && ls', '[[ -f x ]] && ls',
+    'for f in *; do echo "== $f"; ffprobe -v error "$f"; done; footprint 21730 | head -40', 'A="/x/I.app"; otool -L "$A/MacOS/"* | grep -i tsan',
+    'python3 /p/ipc.py \'["playlist-play-index",5]\'; sleep 4', 'python3 /p/a.py "[a"',
+  ]) expect([command, verdict(command)]).toEqual([command, undefined])
+  for (const command of [
+    'python3 /p/boar* /p/.swarm/r close', 'python3 /p/[b]oard.py /p/.swarm/r close', 'python3 /p/[[:alpha:]]oard.py /p/.swarm/r close', 'python3 /p/[]b]oard.py /p/.swarm/r close',
+    'python3 /p/[z-ab]oard.py /p/.swarm/r close', 'python3 /p/*', 'f=*; ./run.sh "$f"',
+  ]) expect([command, verdict(command)]).toEqual([command, expect.stringContaining('typed plainly')])
+})
+
+test('bashWriteTargets: a value the line may split on its own IFS is spelled only in double quotes', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of [
+    'O=/tmp/T; IFS=/; rm $O', 'IFS=/; O=/tmp/T; rm -rf $O/src', 'IFS=/\nO=/tmp/T; rm ${O}', 'O=/tmp/T; read IFS < f; rm $O', 'O=/tmp/T; export IFS=/; rm $O',
+    'O=/tmp/T; eval "IFS=/"; rm $O', 'O=/tmp/T; IFS=, read IFS; rm $O', 'O=/tmp/T; export IFS=/ read; rm $O', 'O=/tmp/T; typeset IFS=/ read x; rm $O', 'O=/tmp/T; IFS=/ eval "x"; rm $O', 'f=$TMPDIR/src; IFS=/; rm $f', 'IFS=/; rm $TMPDIR/src',
+  ]) expect([command, read(command).unreadable]).toEqual([command, true])
+  for (const [command, target] of [
+    ['O=/tmp/T; IFS=/; rm "$O/a"', '/tmp/T/a'], ['O=/tmp/T; while IFS= read -r l; do echo "$l"; done > $O/a', '/tmp/T/a'], ['IFS=/; rm "$TMPDIR/a"', '/tmp/T/a'],
+    ["O=/tmp/T; IFS=$'\\t' read -r a b < f; echo x > $O/a", '/tmp/T/a'],
+  ] as const) expect([command, read(command).targets, read(command).unreadable]).toEqual([command, [target], false])
+})
+
 test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {
   const run = '/Users/x/project/.swarm/r'
   const script = '/p/skills/swarm/scripts/board.py'
@@ -3546,9 +3918,20 @@ test('a refused leader command is told which part is its own, which is not and w
   expect(said).toContain(`Not yours in this command: \`python3 ${script} ${run} member x killed=1\`.`)
   expect(said).toContain(`Yours, and allowed when sent without the rest: \`python3 ${script} ${run} status\`.`)
   // What the parts say and what is refused are one reading.
-  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
+  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} ledger --last 3`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
     expect([command.slice(0, 80), runsEngineBeyond(command, leaderMayRun)]).toEqual([command.slice(0, 80), isRefused])
   }
+  // A hold is the coordinator's, to set as to lift; the run's pause is the leader's too, whatever words its reason has.
+  const members = { parser: { last_read_seq: 0 } }
+  for (const [typed, isRefused] of [['pause', false], ['pause waiting for the user', false], ['pause "parser is stuck"', false],
+    ['pause parser is stuck', true], ['pause @Parser is stuck', true], ['pause PARSER "is stuck"', true], ['resume parser', true], ['resume', false],
+    // The answers a pause offers stand before the name as well as after it, and the board reads past them.
+    [`pause --options='["ship it","wait"]' parser stuck on the schema`, true], [`pause --options='["a","b"]' --recommend=b @parser is stuck`, true],
+    [`pause --options='["ship it","wait"]' waiting for the user`, false], [`pause "which API?" --options='["a","b"]'`, false],
+    // However a name is quoted, wherever a redirection stands, and whatever only the shell can tell.
+    [`pause par''ser is stuck`, true], ['pause 2>&1 parser is stuck', true], ['pause $M is stuck', true], ['pause --options=$O is stuck', true], ['pause {parser,is} stuck', true],
+    [`resume par''ser`, true], ['resume $M', true], ['resume --budget', false], ['resume 2>&1', false]] as const)
+    expect([typed, runsEngineBeyond(`python3 ${script} ${run} ${typed}`, call => leaderMayRun(call, members))]).toEqual([typed, isRefused])
   expect(leaderDenial(undefined)).toBe(LEADER_DENIAL)
 })
 
@@ -3708,8 +4091,8 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
   expect(read('(cd sub && make) > /tmp/log; rm /project/src/o.ts')).toEqual({ targets: ['/tmp/log', '/project/src/o.ts'], unreadable: false })
 })
 
-test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
-  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
+test('unified visual polish: member bees at their art\'s own size, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
+  expect(memberBee('#628fd2', 'working')).toContain(`viewBox="0 0 ${MEMBER_BEE_PX.width} ${MEMBER_BEE_PX.height}"`)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
   expect(detailIconOf('Last report: READY (#13)', 'closed', false)).toBe('ready')
@@ -3720,10 +4103,10 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
 
   // Calm and active bees glide with cubic-bezier easing while keeping stepped pixel wing flaps.
   const workingBee = memberBee('#628fd2', 'working', 200, 'worker-a')
-  const closedBee = memberBee('#c26952', 'closed', 200, 'coordinator', false, true)
+  const pausedBee = memberBee('#c26952', 'paused', 200, 'coordinator', false, true)
   expect(workingBee).toContain('cubic-bezier(.4,0,.6,1)')
   expect(workingBee).toContain('steps(1,end)')
-  expect(closedBee).toContain('cubic-bezier(.4,0,.6,1)')
+  expect(pausedBee).toContain('cubic-bezier(.4,0,.6,1)')
 
   // Sleeping hive breathes smoothly and active hive keeps crisp integer orbits.
   const sleepHive = hiveArt('sleep', 250)
@@ -4418,6 +4801,30 @@ test('a settle fallback is owed for a frame and its statuses, and a pair armed f
   expect(owesSettleArm(key, settlePairKey('post 6/loop', held))).toBe(true)
 })
 
+test('a line too long for its room loses whole parts, the last first, and no part is cut', () => {
+  const parts = ['checking the work: step 4 of 4, 8m', '1 of 7 goals done', '10.6M of 20.0M tokens', '2h 59m']
+  expect(fitParts(parts, 200)).toBe(parts.join(' · '))
+  expect(fitParts(parts, 80)).toBe(parts.slice(0, 3).join(' · '))
+  expect(fitParts(parts, 60)).toBe(parts.slice(0, 2).join(' · '))
+  // The first part is what the line is for: it stays, whole, whatever the room.
+  expect(fitParts(parts, 5)).toBe(parts[0])
+  expect(fitParts(['', 'a', ''], 5)).toBe('a')
+})
+
+test("a render line carries the longest wait of a pressed tab for its first draw", () => {
+  forgetRenders()
+  const at = 5000
+  expect(countRender(at)).toBeUndefined()
+  notePressToDraw(140.4)
+  notePressToDraw(60)
+  notePressToDraw(NaN)
+  expect(countRender(at + 1000)?.pressMs).toBe(140)
+  // A second with no tab pressed says nothing of it.
+  countRender(at + 1001)
+  expect(countRender(at + 2001)).toEqual({ renders: 2, causes: { other: 2 } })
+  forgetRenders()
+})
+
 test('a draw a site asked for carries its name, and the name costs no draw of its own', async () => {
   const asked: string[] = []
   const sink = { ui: { invalidate: (event: 'ui.render') => { asked.push(event) } } }
@@ -4777,4 +5184,59 @@ test('goals, a landing and a running check are kept only in their own shape', ()
   const running = { candidate: 'c1', token: 't1', state: 'running', queued: 1, started: 2, finished: null }
   expect(checkOf({ ...running, step: { index: 1, count: 2, command: 'make', started: 3 } })?.step).toEqual({ index: 1, count: 2, command: 'make', started: 3 })
   expect(checkOf({ ...running, step: { index: 1 } })).not.toHaveProperty('step')
+})
+
+test('a kill by name is told from one of the caller\'s own processes', () => {
+  for (const [command, expected] of [
+    ['killall node', true], ['pkill node', true], ['pkill -x iina', true], ['cd app && /usr/bin/pkill -9 -f "npm test"', true],
+    ['sudo killall -9 Dock', true], ["bash -c 'pkill node'", true], ['stop(){ pkill node; }; stop', true],
+    ['pkill -P $$ node', false], ['pkill -TERM -g 0 node', false], ['pkill --parent=12 node', false],
+    // an inverted match with a scope spares that scope and signals everything else
+    ['pkill -v node', true], ['pkill -v -P $$ node', true], ['pkill --inverse -P $$ node', true], ['pkill -fvg 0 node', true], ['O=-v; pkill $O -P 1 node', true], ['pkill -i -P $$ node', false],
+    ['kill 123', false], ['kill "$!"', false], ['grep -n killall build.sh', false], ['echo pkill node', false],
+    // the name spelled in pieces, as the shell joins it
+    ["p'kill' node", true], ['pk\\ill node', true], ["$'pk\\x69ll' node", true], ['P=pk; ${P}ill node', true], ["echo p'kill' node", false],
+    // behind rtk, however it is reached
+    ['rtk bypass killall node', true], ['rtk pkill node', true], ['rtk bypass rtk err pkill node', true], ['R=rtk; $R bypass pkill node', true],
+    ['sudo rtk bypass sudo pkill node', true], ['stop(){ rtk bypass pkill node; }; stop', true], ['echo node | rtk bypass xargs pkill', true],
+    ["rtk run -c 'pkill node'", true], ['rtk', false], ['rtk lint', false], ['rtk bypass kill "$!"', false], ['rtk bypass pkill -P $$ node', false],
+    ['rtk bypass echo pkill node', false], ['rtk grep -n killall build.sh', false],
+  ] as const) expect([command, killsByName(command)]).toEqual([command, expected])
+})
+
+test('a call repeats by its own arguments, and any change between starts its count again', () => {
+  expect(callText({ tool: 'Bash', command: 'ls', description: 'a', tool_use_id: '1' } as { tool: string })).toBe(callText({ tool: 'Bash', description: 'b', command: 'ls' } as { tool: string }))
+  expect(callText({ tool: 'Read', file_path: 'a' } as { tool: string })).not.toBe(callText({ tool: 'Read', file_path: 'b' } as { tool: string }))
+  const end = { tool: 'Bash', result: 'same', isError: false, isReadOnly: true }
+  const spentAfter = (between: Partial<typeof end>): boolean => {
+    const seen = new Repeats()
+    seen.ran('call', end)
+    seen.ran('call', end)
+    seen.ran('other', { ...end, ...between })
+    seen.ran('call', end)
+    return seen.isSpent('call')
+  }
+  expect([
+    ['a read between', spentAfter({ tool: 'Read' })], ['a command that may write', spentAfter({ isReadOnly: false })],
+    ['an edit', spentAfter({ tool: 'Edit', isReadOnly: false })], ['an edit that failed', spentAfter({ tool: 'Edit', isReadOnly: false, isError: true })],
+  ]).toEqual([['a read between', true], ['a command that may write', false], ['an edit', false], ['an edit that failed', true]])
+  const clicks = new Repeats()
+  for (const _ of [1, 2, 3]) clicks.ran('click', { tool: 'mcp__ui__click', result: 'ok', isError: false, isReadOnly: false })
+  expect(clicks.isSpent('click')).toBe(false)
+})
+
+test('only turns nobody asked for count toward an idle pause, and one that acts starts the count again', () => {
+  const run = (turns: readonly (readonly [string, 'decided' | 'relayed' | 'noop'])[]): number => turns.reduce((before, [wake, outcome]) => idleTurns(before, wake, outcome), 0)
+  expect([
+    run([['unread', 'noop'], ['wake', 'noop'], ['attention', 'noop']]), run([['unread', 'noop'], ['wake', 'relayed'], ['attention', 'noop']]),
+    run([['unread', 'noop'], ['user', 'noop']]), run([['unread', 'noop'], ['pause', 'noop'], ['unread', 'noop']]),
+  ]).toEqual([IDLE_TURNS, 1, 0, 2])
+})
+
+test('a file is held whole once its lines were read without a gap, and is named from the project whoever read it', () => {
+  expect([holdsWhole([[101, 200], [1, 100]], 200), holdsWhole([[1, 90], [101, 200]], 200), holdsWhole([[1, 100]], 200), holdsWhole([], 0)]).toEqual([true, false, false, false])
+  const named = (raw: string, root = '/app'): string | undefined => projectPath(raw, root)
+  expect([named('/app/src/a.ts'), named('src/../b.ts'), named('/app/.claude/worktrees/agent-a1/src/a.ts')]).toEqual(['src/a.ts', 'b.ts', 'src/a.ts'])
+  expect([named('/app/.claude/worktrees/c/x.ts', '/app/.claude/worktrees/c'), named('/app/.claude/worktrees/agent-1/x.ts', '/app/.claude/worktrees/c')]).toEqual(['x.ts', 'x.ts'])
+  expect([named('/other/a.ts'), named('/app/.swarm/run/board.jsonl'), named('/application/a.ts'), named('/app')]).toEqual([undefined, undefined, undefined, undefined])
 })

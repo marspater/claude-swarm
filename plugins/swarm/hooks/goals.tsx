@@ -119,11 +119,11 @@ function goalCard($: EngineInterface, e: AnyRenderEvent, goal: Goal, props: Goal
           {hasMore && (imageSlot($, e, { source: chevron(isOpen), alt: isOpen ? 'open' : 'closed', ...ICON_PX }) ?? <Text dimColor>{isOpen ? '▾' : '▸'}</Text>)}
         </Box>
       </Box>
-      {wideBar($, e, { source: progressBar(ratio, goal.state === 'open' ? 'warning' : 'success', false, 0, width), alt: count, width, height: BAR_HEIGHT })}
+      {wideBar($, e, { source: progressBar(ratio, goal.state === 'open' ? 'accent' : 'success', false, 0, width), alt: count, width, height: BAR_HEIGHT })}
     </Box>
   )
   return (
-    <Box key={`goal-${goal.id}`} flexDirection="column" gap="xs" borderStyle="round" borderColor="subtle" borderDimColor hover={{ borderDimColor: false }} paddingX="sm" paddingY="xs" minWidth={0}>
+    <Box key={`goal-${goal.id}`} flexDirection="column" gap="xs" borderStyle="round" borderColor="subtle" borderDimColor hover={hasMore ? { borderDimColor: false } : undefined} paddingX="sm" paddingY="xs" minWidth={0}>
       {hasMore
         ? <Button key={`goal-open-${goal.id}`} plain label={`${goal.label}: ${view.word}, ${isOpen ? 'open' : 'closed'}`} onPress={() => props.onToggle(goal.id)}>{face}</Button>
         : face}

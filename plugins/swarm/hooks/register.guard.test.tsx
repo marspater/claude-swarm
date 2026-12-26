@@ -258,7 +258,7 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // whether a post asks, and what it answers, are fields the board reads; a post that says neither is refused unrun
   const ranBoard = () => ran.filter(one => !one.args.startsWith('event ')).length
   const before = ranBoard()
-  expect((await tool({ action: 'post', text: '@parser which file?', ask: undefined })).deny).toBe('post takes text, ask, re (optional), brief (optional); ask missing.')
+  expect((await tool({ action: 'post', text: '@parser which file?', ask: undefined })).deny).toBe('post takes text, ask, re (optional), brief (optional), slice (optional); ask missing.')
   expect((await tool({ action: 'post', text: '@parser 3?', ask: true, re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await tool({ action: 'status', ask: true })).deny).toBe('status takes no fields; not ask.')
   expect(ranBoard()).toBe(before)
@@ -268,6 +268,10 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   await tool({ action: 'post', text: '@parser take the lexer', ask: false, brief: '@Parser' })
   expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser', stdin: '@parser take the lexer' })
   expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'two words' })).deny).toContain('member name')
+  await tool({ action: 'post', text: '@parser the audit', ask: false, brief: 'parser', slice: ['AUDIT.md:B7,B10'] })
+  expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser --slice=AUDIT.md:B7,B10', stdin: '@parser the audit' })
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, slice: ['A.md:B1'] })).deny).toContain('slice goes with brief')
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'parser', slice: ['/etc/hosts:L1-2'] })).deny).toContain('no path inside the project')
   // a shared brief names each member once, comma-joined; one bad name in the list refuses the whole post
   await tool({ action: 'post', text: '@parser @lexer the seam', ask: false, brief: '@Parser, lexer,parser' })
   expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser,lexer', stdin: '@parser @lexer the seam' })
@@ -292,6 +296,10 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   expect(last('export')?.args).toBe('export --out=/tmp/run.md')
   await tool({ action: 'resume', name: 'parser' })
   expect(last('resume')?.args).toBe('resume parser')
+  await tool({ action: 'pause', name: 'parser', text: 'which API?', options: ['options=["v1","v2"]', 'recommend=v2'] })
+  expect(last('pause')?.args).toBe('pause parser which API? --options=["v1","v2"] --recommend=v2')
+  // the form rework.md gives for Bash passes the guards too
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" pause parser which API? --options='["keep v1", "move to v2"]' --recommend='move to v2'` })).deny).toBeUndefined()
 
   // the mention owed is told with the next call, and a read through the tool answers it as a typed read does
   await clock.advance(2000)
@@ -339,7 +347,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   const ran: { args: string; stdin?: string }[] = []
   // the board's own refusals of the new flags, in its shell words
   const REFUSALS: Readonly<Record<string, string>> = {
-    owed: `@alice stopped at the context ceiling, so its report says what it left out: --uncovered='["<what it did not reach>"]', or --uncovered='[]' when it covered everything. Nothing was posted`,
+    owed: `@alice stopped at the context ceiling, so its report says what of its own brief it left undone: --uncovered='["<what it did not reach>"]', or --uncovered='[]' when it covered everything. Nothing was posted`,
     stale: `--re takes the numbers of posts on this board that this one answers, such as --re=4,7; '9' is none. Nothing was posted`,
   }
   on('process.run', (_, e) => {
@@ -367,6 +375,10 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] })).deny).toBeUndefined()
   // a member with no shell has the engine write a branch's changes to a file it can read
   expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
+  expect((await as('inv-1', { action: 'who', paths: ' a.ts,b.ts ' })).deny).toBeUndefined()
+  expect((await as('inv-1', { action: 'who' })).deny).toBeUndefined()
+  // and keeps its notes for a successor in a file, the text on stdin
+  expect((await as('inv-1', { action: 'note', text: ' seek: player.c:40 ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
   expect((await as('alice-1', { action: 'ready', text: 'Fixed.', answers: answered, declares: ['rewrite:a.ts'] })).deny).toBeUndefined()
   // whether it asks, what it answers and what it left out are fields too; [] is a report that left nothing out
@@ -377,23 +389,26 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     // a member's read pages but never asks for the coordinator's attention items
     { args: `${OWNED} read alice --max-bytes=48000`, stdin: undefined },
     { args: `${OWNED} status`, stdin: undefined },
-    { args: `${OWNED} ready alice --no-ask ${sha}`, stdin: 'Parser done.' },
+    { args: `${OWNED} ready alice --no-ask ${sha} --uncovered=[]`, stdin: 'Parser done.' },
     { args: `${OWNED} revise des --no-ask fixing the spacing`, stdin: undefined },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
     { args: `${OWNED} diff inv origin/main`, stdin: undefined },
-    { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts`, stdin: 'Fixed.' },
+    { args: `${OWNED} who a.ts,b.ts`, stdin: undefined },
+    { args: `${OWNED} who`, stdin: undefined },
+    { args: `${OWNED} note inv`, stdin: 'seek: player.c:40' },
+    { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts --uncovered=[]`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
     { args: `${OWNED} post des --no-ask`, stdin: '@alice done' },
     { args: `${OWNED} ready alice --no-ask --uncovered=[]`, stdin: 'All of it.' },
   ])
   // a READY that leaves it out is passed on with neither flag: the board stores it as asking nothing
   expect((await as('alice-1', { action: 'ready', text: 'done', ask: undefined })).deny).toBeUndefined()
-  expect(ran.at(-1)).toEqual({ args: `${OWNED} ready alice`, stdin: 'done' })
+  expect(ran.at(-1)).toEqual({ args: `${OWNED} ready alice --uncovered=[]`, stdin: 'done' })
   // so is an architect's and an investigator's, a question in the text included
   for (const who of ['arch', 'inv']) {
-    expect((await as(`${who}-1`, { action: 'ready', text: 'Which store? Take B.', ask: undefined })).deny).toBeUndefined()
+    expect((await as(`${who}-1`, { action: 'ready', text: 'Which store? Take B.', ask: undefined, uncovered: undefined })).deny).toBeUndefined()
     expect(ran.at(-1)).toEqual({ args: `${OWNED} ready ${who}`, stdin: 'Which store? Take B.' })
   }
   ran.length = 0
@@ -426,11 +441,16 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await as('alice-1', { action: 'post', text: 'hi', uncovered: [] })).deny).toBe('uncovered belongs to the ready action.')
   expect((await as('ver-1', { action: 'post', text: 'hi', unread: [] })).deny).toBe('unread belongs to the verdict action.')
+  expect((await as('inv-1', { action: 'note', text: ' ' })).deny).toContain('nonempty text')
+  expect((await as('inv-1', { action: 'post', text: 'hi', ask: false, slice: ['A.md:B1'] })).deny).toContain("coordinator's actions")
   expect((await as('inv-1', { action: 'diff' })).deny).toContain('diff needs base')
   expect((await as('inv-1', { action: 'read', base: 'main' })).deny).toBe('base belongs to the diff action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
+  // a writer owes it, a designer included; what it lists is never blank
+  for (const who of ['alice-1', 'des-1']) expect((await as(who, { action: 'ready', text: 'hi', uncovered: undefined })).deny).toContain('Your ready needs uncovered')
+  for (const uncovered of [[''], ['   '], ['the sheet', '']]) expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered })).deny).toContain('none of it blank')
   // the board's refusals of them are told in the tool's words
-  expect((await as('alice-1', { action: 'ready', text: 'owed' })).deny).toBe('@alice stopped at the context ceiling, so its report says what it left out: uncovered ["<what it did not reach>"], or uncovered [] when it covered everything. Nothing was posted')
+  expect((await as('alice-1', { action: 'ready', text: 'owed' })).deny).toBe('@alice stopped at the context ceiling, so its report says what of its own brief it left undone: uncovered ["<what it did not reach>"], or uncovered [] when it covered everything. Nothing was posted')
   expect((await as('alice-1', { action: 'post', text: 'stale', re: [9] })).deny).toBe("re takes the numbers of posts on this board that this one answers, such as re [4,7]; '9' is none. Nothing was posted")
   // an agent started as another type than the roster gives it is refused, as the spawn hook refuses it
   expect((await as('odd-1', { action: 'read' })).deny).toContain('the roster has @odd as explorer, but this agent is a worker')
@@ -533,6 +553,44 @@ test('a member that spends its own token budget is stopped at once, the coordina
   await clock.advance(2000)
   const capped = (await started()).deny
   expect([capped?.includes('limit advisor_calls=<count>'), capped?.includes('budget=')]).toEqual([true, false])
+  await ui.unmount()
+})
+
+test('a member held by name is refused its next tool call while the others go on, and the pane offers to resume it', async ($, on) => {
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', last_read_seq: 0, paused: 'which API?', paused_by: 'pause' } as Record<string, unknown>,
+    bob: { role: 'worker', id: 'bob-1', last_read_seq: 0 },
+  })
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] === 'resume' && e.argv[4] === 'alice') { delete state.members.alice.paused; delete state.members.alice.paused_by }
+    const items = state.members.alice.paused ? [{ kind: 'member_paused', member: 'alice', seq: 0, text: '@alice is held: which API?.', paused_by: 'pause' }] : []
+    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items, members: {} }) : stdout)
+  })
+  idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const uses = async (agentId: string) => (await toolCall($, { tool: 'Bash', command: 'ls', agentId })).deny
+  expect(await uses('alice-1')).toContain('held for a decision')
+  expect((await toolCall($, { tool: 'mcp__swarm__board', agentId: 'alice-1', action: 'read' })).deny).toContain('held for a decision')
+  expect(await uses('bob-1')).toBeUndefined()
+  const start = await $.agent.spawn({
+    tool_use_id: 'fixture', prompt: 'Use the board.', description: '@alice: once more', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect(start.deny).toContain('Settle what it is held for and run resume alice')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  expect(await ui.find({ type: 'Text', text: 'held for a decision' })).toBeDefined()
+  await ui.press({ key: 'tab-attention' })
+  expect(await ui.find({ type: 'Text', text: /^@alice is held until a decision is made/ })).toBeDefined()
+  // no tokens are offered: a budget is not what stopped it
+  await ui.press({ key: 'attention-resume-member_paused-alice-0' })
+  expect(seen.commands.filter(command => /^(member|resume) alice\b/.test(command))).toEqual(['resume alice'])
+  await clock.advance(2000)
+  expect(await uses('alice-1')).toBeUndefined()
   await ui.unmount()
 })
 
@@ -672,7 +730,7 @@ test('a READY with a commit opens its diff, the run exports to Markdown, and the
   expect(await ui.find({ type: 'Markdown', text: /diff --git/ })).toBeUndefined()
 
   await ui.press({ key: 'run-export' })
-  expect(seen.toasts.at(-1)).toBe(`Swarm wrote ${OWNED}/summary.md`)
+  expect(seen.toasts.at(-1)).toBe(`Swarm: wrote ${OWNED}/summary.md`)
 
   await ui.input({ key: 'board-compose', text: 'Please also cover leap years @alice' })
   // the person asks nothing of the team by posting: no toggle, `--no-ask`
@@ -1418,7 +1476,7 @@ for (const isClosed of [false, true]) test(`forensic: once this conversation dri
   const runOf: Record<string, string> = { 'alice-1': OWNED, 'zed-1': OWNED, 'quiet-1': OWNED, 'alice-b': NEXT }
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? runOf[e.argv[5] ?? ''] ?? '' : board(e)))
   on('agent.list', () => ({ value: [
-    ...['alice-1', 'zed-1', 'quiet-1', 'alice-b', 'helper-1'].map(id => ({ id, description: `@${id.split('-')[0]}`, type: 'swarm:worker', status: 'running' })),
+    ...['alice-1', 'zed-1', 'quiet-1', 'alice-b', 'helper-1'].map(id => ({ id, description: `@${id.split('-')[0]}`, type: id === 'helper-1' ? 'general-purpose' : 'swarm:worker', status: 'running' })),
   ] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -1840,6 +1898,10 @@ test('guard: a member\'s board and verify commands are read through cd, env, pyt
   expect(await deny(`python3 /p/verify.py ${OWNED} /project commit abc -m land`, 'vera-1')).toContain("verify.py commit is the coordinator's")
   // the user's kill is the coordinator's alone: a member's is refused before the board runs, the coordinator's runs
   expect(await deny(`${B} kill`)).toContain("the board's kill is the coordinator's")
+  expect(await deny(`${B} ledger`)).toContain("the board's ledger is the coordinator's")
+  expect(await deny('pkill -f "npm test"')).toContain('ends every process of that name')
+  expect(await deny('kill 4242')).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'pkill -f "npm test"' })).deny).toBeUndefined()
   expect(await deny(`${B} kill`, 'vera-1')).toContain("the board's kill is the coordinator's")
   expect((await toolCall($, { tool: 'Bash', command: `${B} kill` })).deny).toBeUndefined()
 })
@@ -1929,6 +1991,53 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   expect(rosterReads).toBe(after + 1)
   // a known member is never let past by the cache
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
+})
+
+test('a board command is held to a time by what it does, and one that outlives it is refused in words', async ($, on) => {
+  const limits = new Map<string, number | undefined>()
+  // How long the board takes over each action: the host ends a command that is still running at its limit.
+  const takes: Record<string, number> = { 'agent-run': 6000 }
+  let lookup: { exitCode: number; stdout: string } | undefined
+  const HOST_MS = 30_000
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'Guard swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } } }) })
+  on('process.run', (_, e) => {
+    const action = e.argv[3] ?? ''
+    if (!e.argv[1]?.endsWith('/board.py')) return answer('')
+    limits.set(action, e.init?.timeoutMs)
+    if ((takes[action] ?? 0) > (e.init?.timeoutMs ?? HOST_MS)) throw new Error(`timed out: ${action}`)
+    if (action === 'agent-run' && lookup) return { value: { ...lookup, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return answer(action === 'attention' ? JSON.stringify({ items: [], members: {} }) : action === 'agent-run' ? OWNED : board(e))
+  })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' },
+    { id: 'helper-1', description: 'a helper', type: 'general-purpose', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const report = async () => (await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'Done.', uncovered: [], agentId: 'alice-1' })).deny
+  // A `ready` that prepares a candidate takes longer than the host's 30 s.
+  takes.ready = 45_000
+  expect(await report()).toBeUndefined()
+  takes.ready = 61_000
+  expect(await report()).toContain('The board tool failed')
+  // The guard asks which run an agent belongs to: no answer in time is no leave to run the command.
+  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
+  // Nor is an answer that names no run, whether the lookup failed or knows none. An agent of no Swarm type is a stranger to it.
+  takes['agent-run'] = 0
+  for (const exitCode of [1, 0]) {
+    lookup = { exitCode, stdout: '' }
+    for (const call of [{ tool: 'Bash', command: 'touch src/alice/a.ts' }, { tool: 'Edit', file_path: '/project/src/alice/a.ts', old_string: 'a', new_string: 'b' }]) {
+      expect([exitCode, call.tool, (await asked($, { ...call, agentId: 'ghost-1' })).deny]).toEqual([exitCode, call.tool, expect.stringContaining("could not read the run's roster")])
+      expect([exitCode, call.tool, (await asked($, { ...call, agentId: 'helper-1' })).deny]).toEqual([exitCode, call.tool, undefined])
+    }
+  }
+  lookup = undefined
+  // `attention` reads every source file while a pass stands, so it keeps the host's own limit, as the writes do.
+  expect(limits.get('agent-run')).toBe(5000)
+  expect(limits.get('ready')).toBe(60_000)
+  expect(limits.get('attention')).toBeUndefined()
+  expect(limits.get('bind')).toBeUndefined()
 })
 
 test('guard: a resume forgets no run driven before, a teammate is known by its address, and the coordinator is never a member', async ($, on) => {
@@ -3570,9 +3679,12 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
   expect(['printed init beside a source',
     await bash("R=$(echo 'board.py X init title'); source /tmp/cleanup.sh")]).toEqual(['printed init beside a source', expect.stringContaining('cannot name')])
   // Every reason in one refusal: the second would otherwise cost a second step at the run's largest context.
-  const both = await bash("S=/tmp/x; cat a > $S/body.md; python3 -c 'print(1)'")
+  const both = await bash("S=$(pwd); cat a > $S/body.md; python3 -c 'print(1)'")
   expect([both.includes('cannot name'), both.includes('inline program'), both.includes('cat > "$TMPDIR/notes.md"')]).toEqual([true, true, true])
   expect(['held temporary path', await bash('f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"')]).toEqual(['held temporary path', ''])
+  expect(['mktemp folder', await bash('d=$(mktemp -d) && git diff > "$d/a.diff"')]).toEqual(['mktemp folder', ''])
+  expect(['held literal path', await bash('S=/tmp/x; cat a > $S/body.md')]).toEqual(['held literal path', ''])
+  expect(['held git', await bash('T=/usr/bin/git; $T commit -am x')]).toEqual(['held git', expect.stringContaining('Nothing in it ran')])
   expect(['moved TMPDIR', await bash('read TMPDIR <<< /project/src; echo x > $TMPDIR/a')]).toEqual(['moved TMPDIR', expect.stringContaining('cannot name')])
   // The board's and the verifier's own commands, read-only ones, and writes outside the checkout or into a cache pass.
   for (const command of [`python3 /p/board.py "${OWNED}" post coordinator 'note' --no-ask`, `python3 /p/verify.py "${OWNED}" /project commit c1`,
@@ -3664,6 +3776,25 @@ test('a member whose run or roster cannot be read is refused, not passed as an o
   const bash = await toolCall($, { tool: 'Bash', agentId: 'a1', command: 'echo x > src/a.ts' })
   expect(['member bash', bash.deny ?? '']).toEqual(['member bash', expect.stringContaining("could not read the run's roster")])
   expect(['ordinary agent', await edit('x1')]).toEqual(['ordinary agent', ''])
+})
+
+test('a member writes in the folder its line makes, and is told why a write that may stay in the project is refused', async ($, on) => {
+  const roster = JSON.stringify({ title: 'Team', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+  } })
+  served(on, { board: () => '', roster: () => roster, exists: path => path === '/project/.git' })
+  idleHost(on, agent('alice-1', 'alice'))
+  mock.env(on, { TMPDIR: '/tmp/T' })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'alice-1' })).deny ?? ''
+  expect(['made folder', await bash('mkdir -p "$TMPDIR/h" && cd "$TMPDIR/h" && echo x > a.swift')]).toEqual(['made folder', ''])
+  expect(['held path', await bash('O=/tmp/T/rv; mkdir -p $O; git diff > $O/a.diff')]).toEqual(['held path', ''])
+  const stray = await bash('mkdir -p /tmp/T/p && cd /tmp/T/p && ls\ncat > p.swift')
+  expect(stray).toContain('name the file by its full path')
+  // Asked for, the file would be granted: a claim on a project file nobody means to write.
+  expect(stray).not.toContain('--needs=')
 })
 
 test('A2: a shell cd into the run folder does not move the claim base', async ($, on) => {
@@ -3892,6 +4023,53 @@ test('the agent that holds the coordinator\'s role is held to every guard of the
   expect((await Promise.all(reads)).filter(read => read.deny?.includes('repository lookup'))).toHaveLength(1)
 })
 
+test('the host\'s wake of a member whose own background command ended goes through while an agent coordinates, and one that does not goes to the coordinator', async ($, on) => {
+  const printed = { value: { stdout: '' } as Record<string, unknown> }
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const led = await ledRun($, on, undefined, {}, () => printed.value)
+  for (const one of led.agents) one.status = 'completed'
+  // The shape is the host's documented one: `resume.agentId`, the resuming message as `prompt`, no parent.
+  const note = (task: string) => `[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated event.\n<task-notification>\n<task-id>${task}</task-id>\n<status>completed</status>\n</task-notification>`
+  const wake = async (agentId: string, prompt: string) => (await $.agent.spawn({
+    tool_use_id: '', prompt, description: agentId === 'a1' ? '@parser: parser' : '@lexer: lexer', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
+  } as never)).deny
+  const background = async (agentId: string, task: string) => {
+    printed.value = { stdout: '', backgroundTaskId: task }
+    await toolCall($, { tool: 'Bash', command: 'echo build', agentId })
+    printed.value = { stdout: '' }
+  }
+  const told = () => led.sends.map(send => send.text).join('\n')
+  await background('a1', 'b1')
+  await background('a1', 'b2')
+  expect(await wake('a1', note('b1'))).toBeUndefined()
+  expect(led.seen.commands.filter(command => command.startsWith('event wake '))).toEqual(['event wake {"member":"parser","trigger":"command","source":"b1"}'])
+  // the same notice brought here after the wake starts nobody's turn
+  const brought = async (task: string) => (await $.prompt.submit({ text: note(task).slice(note(task).indexOf('<task')), origin: { kind: 'task-notification' } } as never)).drop
+  expect(await brought('b1')).toContain('was told of its end')
+  // a message the leader wrote stays refused, and is no news for the coordinator
+  expect(await wake('a1', 'Go on.')).toContain('an agent coordinates this run')
+  await led.clock.advance(20_000)
+  expect(told()).not.toContain('background command')
+  // another member's command is no reason to wake this one
+  expect(await wake('a2', note('b2'))).toContain('an agent coordinates this run')
+  await led.clock.advance(20_000)
+  expect(told()).toContain('A background command of @lexer\'s (task b2) ended')
+  await turnOf($, 'c1-told', 'c1')
+  // with no message appended, the command it still waits for is the reason, once
+  expect(await wake('a1', '')).toBeUndefined()
+  expect(await wake('a1', '')).toContain('an agent coordinates this run')
+  // refused for a reason of its own: said, not lost
+  await background('a1', 'b3')
+  led.state.members.parser!.paused = 'spent its budget'
+  expect(await wake('a1', note('b3'))).toContain('is paused')
+  await led.clock.advance(20_000)
+  expect(told()).toContain('(task b3) ended, and @parser was not woken for it: @parser is paused')
+  // should the host bring the notice here instead, it starts no turn of the leader's
+  await background('a2', 'b4')
+  expect(await brought('b4')).toContain('the coordinator is told')
+})
+
 test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
   const { seen } = await ledRun($, on)
   for (const command of ['post coordinator --no-ask go', 'read coordinator', 'post lead --no-ask go', 'member lexer killed=1', 'started coordinator a1 c1', 'revoke c1 rollover', 'limit budget=1']) {
@@ -3908,11 +4086,11 @@ test('while an agent coordinates, this conversation posts to it, stops the run a
   const board = (action: string, more: Record<string, unknown> = {}) => asked($, { tool: 'mcp__swarm__board', action, ...more })
   const refused: readonly (readonly [string, Record<string, unknown>])[] = [
     ['read', {}], ['member', { name: 'ui' }], ['replace', { name: 'parser', newName: 'p2' }], ['grant', { name: 'parser', paths: 'src/a.ts' }], ['dispatch', {}],
-    ['milestone', { name: 'M1' }], ['confirm', { seq: 1 }], ['retry', { name: 'parser' }], ['handover', { name: 'parser' }], ['close', {}], ['checks', {}], ['resume', { name: 'parser' }],
+    ['milestone', { name: 'M1' }], ['confirm', { seq: 1 }], ['retry', { name: 'parser' }], ['handover', { name: 'parser' }], ['close', {}], ['checks', {}], ['resume', { name: 'parser' }], ['pause', { name: 'parser', text: 'wait' }],
     ['init', { name: 'again', title: 'Again' }],
   ]
   for (const [action, more] of refused) expect([action, (await board(action, more)).deny]).toEqual([action, expect.stringContaining('an agent coordinates this run')])
-  for (const command of [`${COORDINATED} read coordinator`, `${COORDINATED} post coordinator --no-ask go`, `${COORDINATED} member ui role=worker`, `${COORDINATED} close`,
+  for (const command of [`${COORDINATED} read coordinator`, `${COORDINATED} post coordinator --no-ask go`, `${COORDINATED} member ui role=worker`, `${COORDINATED} close`, `${COORDINATED} pause parser is stuck`,
     `cd /project && ${COORDINATED} dispatch`, `echo "$(${COORDINATED} dispatch)"`, `bash -c '${COORDINATED.replaceAll('"', '')} dispatch'`, `python3 /p/verify.py "${OWNED}" /project commit c1`]) {
     expect([command, Boolean((await asked($, { tool: 'Bash', command })).deny)]).toEqual([command, true])
   }
@@ -4209,11 +4387,18 @@ for (const [how, isLost] of [['no message reaches', true], ['no message starts a
 
 const LANDED = { agent: 'coordinator', to: ['coordinator'], text: '@coordinator Candidate c-1 landed. Report it.', ask: false, approval: { what: 'close', candidate: 'c-1' } }
 type Led = Awaited<ReturnType<typeof ledRun>>
+const LONG_CHECK = { candidate: 'c-1', token: 't', state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
+const LATE = { agent: 'coordinator', to: ['lead'], text: '@lead Check 2 of 4 runs', ask: false, notice: 'checks-late', candidate: 'c-1' }
 const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happens: (led: Led) => void; lead?: string; agent?: string }[] = [
   { name: 'a question put to the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead May I drop IE?', ask: true }) }, lead: 'May I drop IE?' },
+  { name: 'checks that take long', happens: led => { led.report.check = LONG_CHECK; led.list.push(LATE) }, lead: 'Check 2 of 4 runs' },
+  { name: 'checks that took long and have ended', happens: led => { led.report.check = { ...LONG_CHECK, state: 'green', finished: 3 }; led.list.push(LATE) } },
   { name: 'a post that tells the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Halfway.', ask: false }) } },
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
   { name: 'a pause of the coordinator\'s own', happens: led => { Object.assign(led.state, { paused: 'the report is saved', paused_by: 'pause' }) }, lead: 'is paused: the report is saved' },
+  { name: 'a pause that offers answers', happens: led => { Object.assign(led.state, { paused: 'which API', paused_by: 'pause', decision: { options: ['v1', 'v2'], recommend: 'v2' } }) }, lead: 'choices of your question (the coordinator\'s words): ["v1","v2"]. Recommended: "v2".' },
+  { name: 'a member held for a decision', happens: led => { Object.assign(led.state.members.parser!, { paused: 'which API', paused_by: 'pause', decision: { options: ['v1', 'v2'], recommend: 'v2' } }) }, lead: '@parser is held: which API. The rest of the run goes on.' },
+  { name: 'a member its own token budget paused', happens: led => { Object.assign(led.state.members.parser!, { paused: 'token budget of 100 spent' }) } },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
   { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'], unguarded: ['retry'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests\nThe verifier did not confirm that a test guards: retry' },
@@ -4351,6 +4536,31 @@ test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, o
   expect(await report('posted #2')).toBe(false)
 })
 
+// Seen 2026-12-25: a verifier woken by a note it could only read handed back "nothing to do now" to a busy coordinator,
+// which answered it with a turn of its own (22k).
+test('a hand-back after a turn that only read the board is kept from a coordinator agent that is mid-turn', async ($, on) => {
+  on('agent.report', (_, e) => ({ text: e.text }))
+  const led = await reportingRun($, on)
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+  await led.post()
+  await led.clock.advance(2000)
+  const consumed = async (): Promise<boolean> => (await $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker',
+    provider: { kind: 'engine' }, status: 'completed', text: 'nothing to do now' } as never)).consumed !== undefined
+  // Woken again by a note (#3), it reads the board and ends.
+  led.list.push({ agent: 'coordinator', to: ['parser'], text: '@parser nothing to do now', ask: false })
+  led.state.members.parser!.last_nudged_seq = 3
+  await $.turn.start({ text: '', turnId: 'a1-second', agentId: 'a1' } as never)
+  await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' })
+  expect(await consumed()).toBe(true)
+  expect(led.kept[`${OWNED}/handbacks/parser-2.md`]).toBe('nothing to do now')
+  const told = await asked($, { tool: 'Bash', command: 'git status', agentId: 'c1' }) as { context?: readonly string[] }
+  expect(told.context?.join('\n')).toContain('ran no tool but board reads')
+  // A question put to it since its last post: its words may be the answer.
+  led.list.push({ agent: 'coordinator', to: ['parser'], text: '@parser is it done?', ask: true })
+  expect(await consumed()).toBe(false)
+})
+
 test('the instructions of the session\'s servers reach the conversation and the members that can call them, and no other', async ($, on) => {
   on('prompt.attachment', (_, e) => ({ text: e.text }))
   const led = await ledRun($, on)
@@ -4428,7 +4638,64 @@ test('the coordinator\'s agent reads pages of 16 KB, and a long Bash output keep
   const output = async (agentId?: string) => ((await asked($, { tool: 'Bash', command: 'make', ...(agentId ? { agentId } : {}) })).result as { stdout: string }).stdout
   const clipped = await output('c1')
   expect([clipped.length, clipped.startsWith('START'), clipped.endsWith('Error: the last line'), clipped.includes('left out here')]).toEqual([16_000, true, true, true])
-  for (const who of [undefined, 'a1']) expect([who, await output(who) === long]).toEqual([who, true])
+  expect(await output() === long).toBe(true)
+})
+
+test('a member whose brief holds its part of a document reads that part, never the whole', async ($, on) => {
+  const roster = { title: 'Team', closed: false, members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1, sliced: ['/project/AUDIT.md'] },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+  } }
+  served(on, { board: () => '', roster: () => JSON.stringify(roster) })
+  idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
+  on('fs.stat', (_, e) => ({ value: { realPath: e.path === '/link.md' ? '/project/AUDIT.md' : e.path, kind: 'file', size: 10 } as never }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const read = async (agentId: string, input: object) => (await toolCall($, { tool: 'Read', agentId, ...input } as never)).deny ?? ''
+  expect(await read('alice-1', { file_path: '/project/AUDIT.md' })).toContain('your brief names the file')
+  expect(await read('alice-1', { file_path: '/link.md' })).toContain('your brief names the file')
+  expect(await read('alice-1', { file_path: '/project/AUDIT.md', offset: 40, limit: 20 })).toBe('')
+  expect(await read('alice-1', { file_path: '/project/OTHER.md' })).toBe('')
+  expect(await read('bob-1', { file_path: '/project/AUDIT.md' })).toBe('')
+})
+
+test('a member\'s long output is kept in the run folder and reaches it as one page, and no Read brings it back whole', async ($, on) => {
+  const roster = { title: 'Team', closed: false, members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+  } }
+  served(on, { board: () => '', roster: () => JSON.stringify(roster) })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
+  const kept: Record<string, string> = {}
+  let isFull = false
+  on('fs.write', (_, e) => {
+    if (isFull) return { deny: 'disk full' }
+    kept[e.path] = e.text
+    return { value: undefined }
+  })
+  const listing = Array.from({ length: 1000 }, (_, at) => `line ${at + 1} of a source file`).join('\n')
+  const saved = { stdout: listing, stderr: '', persistedOutputPath: '/tmp/host.txt' }
+  on('tool.call', (_, e) => ({ result: (e as { command?: string }).command === 'host saved' ? saved : { stdout: listing, stderr: 'warned' } }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const printed = async (command: string, id: string) =>
+    ((await toolCall($, { tool: 'Bash', command, agentId: 'alice-1', tool_use_id: id })).result as { stdout: string }).stdout
+  const path = `${OWNED}/outputs/alice-toolu_1.txt`
+  const page = await printed('cat src/big.ts', 'toolu_1')
+  expect(page.length).toBeLessThan(12_400)
+  expect(page).toContain(`${path} holds the whole output`)
+  expect(page.endsWith('warned')).toBe(true)
+  expect(kept[path]).toBe(`${listing}\nwarned`)
+  // The host shows the model a short preview of an output it saved itself, and the board sizes its own pages.
+  expect(await printed('host saved', 'toolu_2')).toBe(listing)
+  expect(await printed(`python3 /p/board.py "${OWNED}" read alice`, 'toolu_3')).toBe(listing)
+  isFull = true
+  expect(await printed('cat src/big.ts', 'toolu_4')).toBe(listing)
+  const read = async (range: object) => (await toolCall($, { tool: 'Read', file_path: path, agentId: 'alice-1', ...range })).deny ?? ''
+  expect(await read({})).toContain('offset and limit')
+  expect(await read({ offset: 1, limit: 2000 })).toContain('offset and limit')
+  expect(await read({ offset: 200, limit: 100 })).toBe('')
 })
 
 test('a milestone boundary is the agent\'s wake: this conversation is not compacted for it', async ($, on) => {
@@ -4478,7 +4745,9 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(led.seen.commands.find(command => command.startsWith('event turn-end'))).toContain('"kept":"The lexer is next."')
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
-  expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'claude-sonnet-5-6'])
+  expect(started[0]!.subagent_type).toBe('swarm:coordinator')
+  expect(started[0]!.description).toBe('@coordinator: runs the board')
+  expect(started[0]!.model).toBe('sonnet')  // the family: the host refuses a full id on a plugin's own spawn
   for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
   }
@@ -4575,6 +4844,43 @@ test('a coordinator past its restart size is not replaced while a candidate is a
   expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
 })
 
+test('a coordinator past its restart size is not replaced in a run at rest', async ($, on) => {
+  const started = successors(on)
+  const led = await ledRun($, on, HEAVY)
+  led.report.resting = true
+  await restRole($, led)
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect(rolesOf(led)).toEqual([])
+  expect(led.sends).toEqual([])
+  expect(started).toEqual([])
+  led.report.resting = false
+  led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
+  for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+  expect(rolesOf(led)).toEqual(['handing c1'])
+  expect(led.sends.filter(send => send.to === 'c1').length).toBe(1)
+})
+
+const LAST_LANDING = { candidate: 'c-1', commit: 'abc', at: 1, final: true }
+for (const [name, report] of [['landed', { landed: LAST_LANDING }], ['finished', { landed: null, finished: { at: 1 } }], ['ended', { landed: null, ended: 2 }]] as const) {
+  test(`closing words to the leader start no successor in a run that has ${name}`, async ($, on) => {
+    const started = successors(on)
+    const led = await ledRun($, on, HEAVY)
+    // The post ends `resting`; the run's own standing outlasts it.
+    Object.assign(led.report, { resting: false, ...report })
+    led.agents.slice(1).forEach(one => { one.status = 'completed' })
+    led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead The parser landed.', ask: false })
+    await restRole($, led)
+    for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+    expect(rolesOf(led)).toEqual([])
+    expect(started).toEqual([])
+    // A long active run is still handed over: more work was asked for.
+    Object.assign(led.report, { landed: { ...LAST_LANDING, final: false }, finished: null, ended: null })
+    led.list.push({ agent: 'coordinator', to: ['lexer'], text: '@lexer One more table.', ask: false })
+    for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+    expect(rolesOf(led)).toEqual(['handing c1'])
+  })
+}
+
 test('a changed limit rides on the coordinator\'s next wake, once, and wakes nobody by itself', async ($, on) => {
   const led = await ledRun($, on)
   await restRole($, led)
@@ -4621,4 +4927,97 @@ test('a kill retires the agent that coordinates with its members: its hand-back 
   await drives($)
   await killCommand($)
   for (const id of ['a1', 'c1']) expect([id, (await handedBack($, id)).drop]).toEqual([id, expect.stringContaining('/swarm-kill')])
+})
+
+/** One model step of a member's agent, and what it said. `sent`: the steps whose request went out. */
+const stepper = (on: Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]) => {
+  const sent: number[] = []
+  on('turn.step', async function* (_, e) {
+    sent.push(e.index)
+    yield { kind: 'text' as const, index: 0, text: 'from the model' }
+    return { turnId: e.turnId, index: e.index, answer: 'from the model', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
+  })
+  const step = async ($: Engine, index: number): Promise<string> => {
+    let said = ''
+    for await (const chunk of $.turn.step({ turnId: 'a1-loop', index, model: 'm', messageCount: 1, agentId: 'a1' })) if (chunk.kind === 'text') said += chunk.text
+    return said
+  }
+  return { sent, step }
+}
+const loopGuards = (commands: readonly string[]): Record<string, unknown>[] =>
+  commands.filter(command => command.startsWith('event loop-guard ')).map(command => JSON.parse(command.slice('event loop-guard '.length)) as Record<string, unknown>)
+
+test('a member\'s fourth identical command with the same result is refused until it changes something', async ($, on) => {
+  const led = await ledRun($, on, undefined, {}, () => ({ stdout: '2 failed' }))
+  const check = (label: string) => toolCall($, { tool: 'Bash', command: 'swift test', description: label, agentId: 'a1' })
+  for (const label of ['one', 'two', 'three']) expect([label, (await check(label)).deny]).toEqual([label, undefined])
+  expect((await check('four')).deny).toContain('ran three times with the same result')
+  expect(led.ran).toHaveLength(3)
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'same-result', member: 'parser', tool: 'Bash', times: 3 })])
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/parser.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })).deny).toBeUndefined()
+  expect((await check('after an edit')).deny).toBeUndefined()
+})
+
+test('a member that sends a refused call a third time unchanged has its turn ended with no request sent', async ($, on) => {
+  const { sent, step } = stepper(on)
+  const led = await ledRun($, on)
+  const refused = async () => (await toolCall($, { tool: 'Bash', command: 'pkill node', agentId: 'a1' })).deny ?? ''
+  await step($, 0)
+  const first = await refused()
+  expect(await refused()).toBe(first)  // in the same response: the member has not read the first yet
+  await step($, 1)
+  const second = await refused()
+  expect([second.startsWith(first), second.includes('it ends your turn')]).toEqual([true, true])
+  await step($, 2)
+  expect(await refused()).toContain('your turn ends here')
+  expect(await step($, 3)).toContain('Swarm ended this turn: the same Bash call was refused 3 times.')
+  expect(sent).toEqual([0, 1, 2])
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'same-refusal', member: 'parser', times: 3 })])
+  expect(await step($, 4)).toBe('from the model')  // a host that asks for the final report gets one
+})
+
+test('a member with nothing to show is asked with its next result, and held for the coordinator, not for the user', async ($, on) => {
+  const { step } = stepper(on)
+  const led = await ledRun($, on)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  const answers: Record<string, unknown>[] = [{}, { member_asked: 40 }, { member_paused: 'parser', member_held: '80 model steps with no post and no edit' }]
+  led.reach.charged = () => {
+    const more = answers.shift()
+    if (more?.member_held) Object.assign(led.state.members.parser!, { paused: more.member_held, paused_by: 'pause', held_for: 'coordinator', decision: { options: ['continue', 'narrow the brief', 'replace'] } })
+    return more
+  }
+  const charge = () => led.seen.commands.findLast(command => command.startsWith('account '))
+  const read = async () => await toolCall($, { tool: 'Read', file_path: '/project/src/parser.ts', agentId: 'a1' })
+  await toolCall($, { tool: 'Edit', file_path: '/project/src/parser.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })
+  await step($, 0)
+  await led.clock.advance(100)
+  expect(charge()).toContain('edited:1:0')
+  await read()
+  await step($, 1)
+  await led.clock.advance(100)
+  expect(charge()).not.toContain('edited')
+  expect((await read()).context?.join(' ')).toContain('40 model steps since your last post or edit')
+  expect((await read()).context?.join(' ') ?? '').not.toContain('model steps since')
+  await step($, 2)
+  await led.clock.advance(100)
+  expect((await read()).deny).toContain('paused')
+  for (let i = 0; i < 6 && !led.sends.length; i++) await led.clock.advance(2000)
+  expect(led.sends.map(send => send.text).join('\n')).toContain('@parser is held: 80 model steps with no post and no edit.')
+  expect(led.seen.prompts.join('\n')).not.toContain('@parser is held')
+})
+
+test('three coordinating turns in a row that do nothing pause the run for the user with what is owed', async ($, on) => {
+  const led = await ledRun($, on)
+  led.report.items = [{ kind: 'question', member: 'parser', seq: 2, text: '@parser has not answered @lexer' }]
+  await led.clock.advance(4000)
+  const paused = () => led.seen.commands.filter(command => command.startsWith('pause '))
+  await turnOf($, 'c1-a', 'c1')
+  await turnOf($, 'c1-b', 'c1')
+  expect(paused()).toEqual([])
+  await turnOf($, 'c1-c', 'c1')
+  expect(paused()).toEqual(['pause 3 coordinating turns in a row decided and relayed nothing. Owed: @parser has not answered @lexer --options=["continue","narrow the work","close the run"]'])
+  expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'idle-turns', turns: 3, owed: 1 })])
+  await turnOf($, 'c1-d', 'c1')
+  expect(paused()).toHaveLength(1)
 })

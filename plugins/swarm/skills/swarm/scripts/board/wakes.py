@@ -2,7 +2,7 @@
 import json
 import time
 
-from .journal import COORDINATOR, LEAD, event, run_file, saved_keys
+from .journal import COORDINATOR, LATE_NOTICE, LEAD, event, run_file, saved_keys
 from .lease import ROLLOVER
 from .posts import OWN_WORK_CAUSES, runnable, unread_of
 from .roster import successor
@@ -27,6 +27,9 @@ def wakes_coordinator(occasion):
     if on == "turn-end":
         return turn_end_wake(occasion, policy)
     if on == "unstarted":
+        # Under auto_spawn: a start the hooks make asks nothing of the coordinator, and one they could not make asks once.
+        if occasion.get("start"):
+            return "spawn" if occasion["start"] == "failed" else None
         # With auto_handover the engine itself registers members nobody else tells the coordinator of.
         return "spawn" if policy.get("wake_on_ready") == "off" or policy.get("auto_handover") == "on" else None
     if on == "idle":
@@ -76,6 +79,8 @@ def wakes_lead(occasion):
         approval = post.get("approval")
         if post.get("ask") is True and LEAD in (post.get("to") or ()):
             return "ask"
+        if post.get("notice") == LATE_NOTICE and LEAD in (post.get("to") or ()):
+            return "late"
         # A landed candidate's close waits on the user. A refused accept names a `why`, which is the coordinator's to settle.
         return "approval" if isinstance(approval, dict) and approval.get("what") == "close" and policy.get("close") == "user" else None
     if on == "accept":  # a candidate that passed and waits on the word `accept=user` keeps for the user
@@ -130,7 +135,8 @@ def fail_owned(post, plan, rejects_ready):
     # suppressed wake would leave the rework to nobody at all.
     if not rejects_ready:
         return False
-    if any(not isinstance(entry, dict) or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
+    # One an earlier review missed (`missed`) is no fault of the rework: whether the piece grows by it is a decision.
+    if any(not isinstance(entry, dict) or entry.get("missed") or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
         return False
     rulings = post.get("rulings")
     if rulings is None:  # a verdict that named no ruling has none open
@@ -216,7 +222,8 @@ def can_receive_turn(member, name=None, startable=()):
     FAIL keeps it awake while nobody can."""
     if not isinstance(member, dict):
         return False
-    if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
+    # One on call answers whatever milestone runs: its own has landed.
+    if (member.get("milestone_held") == "1" and member.get("on_call") != "1") or member.get("killed") or member.get("ceiling") or member.get("paused"):
         return False
     if "id" not in member and (name is None or name not in startable):
         return False

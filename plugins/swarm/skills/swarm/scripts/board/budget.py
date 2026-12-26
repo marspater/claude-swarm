@@ -1,12 +1,15 @@
 """Tokens: what was spent and by whom, each member's share, cold wakes, and when a budget pauses."""
 import hashlib
+import json
 import re
+import typing
 
 from .journal import COORDINATOR, LEAD
 from .roster import (
     ALLOWANCE, AUTO_MAX, COORDINATOR_BASE, COORDINATOR_PER_MEMBER, DEFAULTS, EFFORT_COST, EFFORT_LEVELS, MEMBER_CAP,
-    RESERVE, ROOM_SHARE, SIZES, assigned, cap, context_stop, kind_of, own_report, team_of,
+    RESERVE, ROOM_SHARE, SIZES, assigned, context_stop, kind_of, own_report, policy_of, team_of,
 )
+from .text import NAME
 
 SPEND_FLOOR = 200_000  # a share of less says nothing about the run
 SPEND_SHARE, PAIR_SHARE = 1 / 2, 3 / 4  # of the run's tokens with three or more members using any, of the pair's with two
@@ -18,6 +21,7 @@ LOOP_STEPS, LOOP_TOKENS = 150, 750_000
 # had capped spent 7.8M tokens before the user looked. Five members on a task of a few files use about this much.
 DEFAULT_BUDGET = 3_000_000
 TURNS_KEPT = 2000
+MAX_OPTIONS, OPTION_CHARS = 4, 80  # what a `pause` may offer: the question the leader puts to the user takes four, each a button
 
 
 def budget_usage(state):
@@ -61,6 +65,60 @@ def envelope_note(state: dict) -> str:
 def budget_pause(state):
     """Whether the run's pause is its budget's, by the field that says why it paused."""
     return state.get("paused_by") == "budget"
+
+
+def is_held(member: dict) -> bool:
+    """Whether MEMBER is held by `pause NAME`, by the field that says why it is paused, never by its reason's words."""
+    return bool(member.get("paused")) and member.get("paused_by") == "pause"
+
+
+def decision_of(paused: dict) -> dict:
+    """The `options` and `recommend` that `pause` recorded on PAUSED, the run's state or a held member: {} for a pause
+    of any other cause, whatever an earlier one left there (tests/parity.json `holds`)."""
+    decision = paused.get("decision")
+    return dict(decision) if is_held(paused) and isinstance(decision, dict) else {}
+
+
+def decision_args(args: "list[str]") -> "tuple[list[str], dict]":
+    """ARGS of a `pause` without its `--options=` and `--recommend=`, and the decision they put. ValueError says what is wrong."""
+    rest, decision = [], {}
+    for arg in args:
+        if arg.startswith("--options="):
+            try:
+                options = json.loads(arg[len("--options="):])
+            except ValueError:
+                options = None
+            if (not isinstance(options, list) or not 2 <= len(options) <= MAX_OPTIONS
+                    or not all(isinstance(one, str) and one.strip() and len(one) <= OPTION_CHARS and "\n" not in one for one in options)
+                    or len({one.strip() for one in options}) != len(options)):
+                raise ValueError('--options is a JSON list of 2 to %d different answers of one line, at most %d characters '
+                                 'each, such as ["ship it", "wait"]' % (MAX_OPTIONS, OPTION_CHARS))
+            decision["options"] = [one.strip() for one in options]
+        elif arg.startswith("--recommend="):
+            decision["recommend"] = arg[len("--recommend="):].strip()
+        else:
+            rest.append(arg)
+    if "recommend" in decision and decision["recommend"] not in decision.get("options", ()):
+        raise ValueError("--recommend names one of the --options, word for word")
+    return rest, decision
+
+
+def held_name(words: "list[str]", members: "typing.Iterable[str]") -> str:
+    """The member that a `pause` of WORDS, its decision already taken out, holds, or "" for a pause of the run: a first
+    word that names one of MEMBERS, or an @name of nobody, which the caller refuses. Mirrored by `heldName` in
+    hooks/lease.ts, which keeps the leader to the run's own pause (tests/parity.json `held_names`)."""
+    word = words[0] if words else ""
+    name = word.lstrip("@").lower()
+    return name if name in members or (word.startswith("@") and NAME.fullmatch(name)) else ""
+
+
+def hold(entry: dict, reason: str, decision: dict) -> None:
+    """Pause ENTRY, the run's state or a member, for REASON until `resume`, with the DECISION it waits for."""
+    entry["paused"], entry["paused_by"] = reason, "pause"
+    entry.pop("decision", None)
+    entry.pop("held_for", None)
+    if decision:
+        entry["decision"] = decision
 
 
 def spent(budget):
@@ -192,6 +250,8 @@ def pause_over_budget(state, names):
         own = member_budget(state, member)
         if (name != COORDINATOR and not member.get("killed") and member.get("id") and own
                 and used_by(state, member) >= own):
+            if is_held(member):  # the hold already stops it, and `resume` refuses it until the budget is raised
+                continue
             # Already paused, it keeps its pause, under the budget now in force, as the run's own pause does.
             was, member["paused"] = member.get("paused"), spent(own)
             member.pop("paused_by", None)
@@ -207,6 +267,40 @@ def progress(state, member):
         return False
     usage.setdefault("marks", {})[key] = mark
     return True
+
+
+# The name the hooks add to a step's tool counts when one of its calls changed a file: `account` takes it out again, so no
+# figure of `stats` counts it. Mirrors hooks/text.ts EDIT_MARK (tests/parity.json `edit_mark`).
+EDIT_MARK = "edited"
+# What the coordinator chooses from when `stalled` holds a member.
+STALL_OPTIONS = ("continue", "narrow the brief", "replace")
+
+
+def showed(state: dict, member: dict) -> bool:
+    """Note that MEMBER posted or changed a file: `stalled` counts its steps from here. True when that changed."""
+    usage, key = state.get("usage", {}), usage_key(member)
+    mark = [usage.get("steps", {}).get(key, 0), 0]
+    if not member.get("id") or mark == usage.get("shown", {}).get(key, [0, 0]):
+        return False
+    usage.setdefault("shown", {})[key] = mark
+    return True
+
+
+def stalled(state: dict, member: dict) -> "tuple[str, int]":
+    """("ask" | "held" | "", steps) for a step of MEMBER just counted: at `stall_steps` with no post and no edit it is
+    asked once where it stands, and as many steps again hold it, with STALL_OPTIONS for the coordinator."""
+    limit, usage, key = policy_of(state)["stall_steps"], state["usage"], usage_key(member)
+    mark = usage.get("shown", {}).get(key, [0, 0])  # steps when it last posted or edited, and whether it was asked since
+    steps = usage.get("steps", {}).get(key, 0) - mark[0]
+    if limit == "off" or steps < int(limit) * (2 if mark[1] else 1):
+        return "", steps
+    if not mark[1]:
+        usage.setdefault("shown", {})[key] = [mark[0], 1]
+        return "ask", steps
+    showed(state, member)  # once resumed it has the whole stretch again
+    hold(member, "%d model steps with no post and no edit" % steps, {"options": list(STALL_OPTIONS)})
+    member["held_for"] = COORDINATOR
+    return "held", steps
 
 
 # What a report spent before weighting, and what started its turn: `<wake>:<fresh input>,<cache writes>,<cache reads>,<output>`.
@@ -252,11 +346,11 @@ def read_whole(held: int, read: int, wrote: int) -> bool:
     return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
 
 
-def heavy(name, member, posts, cap_val=None):
-    """Whether waking NAME would only pay for its context again: a member past its context stop whose report is
+def heavy(name, member, posts, policy):
+    """Whether, under POLICY (`policy_of`), waking NAME would only pay for its context again: a member past its context stop whose report is
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost.
     A verifier's report is the verdict that ended its pass past the stop (`reason`), never a fail: more may follow it."""
-    stop = context_stop(kind_of(member), cap_val)
+    stop = context_stop(kind_of(member), policy)
     if stop is None or member.get("killed") or int(member.get("held", 0)) < stop:
         return False
     mine = assigned(member, posts)
@@ -331,7 +425,9 @@ def member_stop(state: dict, member: dict) -> "dict[str, str]":
 
 
 def pause_remedy(name: str, pause: dict) -> str:
-    """What lifts PAUSE, the fields one of NAME's own limits sets (`member_stop`), before the `resume` that ends it."""
+    """What lifts PAUSE, the fields one of NAME's own limits (`member_stop`) or a hold sets, and the `resume` that ends it."""
+    if is_held(pause):
+        return "Once what it waits for is settled, resume %s" % name
     if pause.get("paused_by") == "advisor":
         return "Raise the limit with limit advisor_calls=<count>, or lift it with limit advisor_calls=, then resume %s" % name
     return "With the user's word, raise it with member %s budget=+<tokens>, then resume %s" % (name, name)
@@ -343,7 +439,7 @@ def room_left(state: dict, member: dict) -> "str | None":
     if (kind_of(member) != "investigator" or member.get("room_told") or member.get("ceiling") or state.get("paused")
             or member.get("paused") or type(member.get("held")) is not int):
         return None
-    stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
+    stop, own, used = context_stop("investigator", policy_of(state)), member_budget(state, member), used_by(state, member)
     run_budget, total = budget_bound(state), budget_usage(state)[1]
     if (stop is None or member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
             or (run_budget != 0 and total >= ROOM_SHARE * run_budget)):

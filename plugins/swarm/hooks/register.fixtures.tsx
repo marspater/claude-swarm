@@ -13,8 +13,11 @@ export type ToolInput = ToolCallEnvelope extends infer I ? I extends { tool: str
 // A post or a REVISE must say whether it asks something (a READY may leave it out): one a test leaves without `ask`
 // asks nothing. A test of the refusal, or of a bare READY, passes `ask: undefined`, which is kept.
 export const ASKING_ACTIONS: readonly string[] = ['post', 'ready', 'revise']
+// A READY with no `uncovered` key left nothing undone: a writer owes the field, and only a test of that names it as undefined.
 export const withAsk = (input: ToolInput): ToolInput =>
-  input.tool === 'mcp__swarm__board' && ASKING_ACTIONS.includes(input.action) && !('ask' in input) ? { ...input, ask: false } : input
+  input.tool === 'mcp__swarm__board' && ASKING_ACTIONS.includes(input.action)
+    ? { ...(!('ask' in input) && { ask: false }), ...(input.action === 'ready' && !('uncovered' in input) && { uncovered: [] }), ...input }
+    : input
 export const toolCall = ($: Engine, input: ToolInput) => ($.tool.call as unknown as (input: ToolInput) => Promise<ToolCallResult>)(withAsk(input))
 // Pinned at compile time: each tool's own input holds through the helper, and a field only another tool takes is refused.
 // Never called; exported so the unused-locals check keeps it.
@@ -756,8 +759,10 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
+  // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles.
+  // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -796,7 +801,7 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     if (action === 'post' && reach.printed) return engine.answer(reach.printed)
     if (action === 'attention') return engine.answer(JSON.stringify({ items: [], members: {}, ...report }))
     if (action === 'agent-run') return engine.answer(`${OWNED}\n`)
-    if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false }))
+    if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false, ...reach.charged?.() }))
     if (action === 'started' && args[0] === 'coordinator') {
       if (isRefusing.started) return { value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }
       delete lease.revoked
@@ -821,7 +826,11 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     if (action === 'revoke' && args[1] === 'rollover' && lease.handing === 'filed') return engine.answer(`${OWNED}/handovers/coordinator-1.json\n`)
     return engine.answer(stdout)
   })
-  on('agent.list', () => ({ value: agents as never }))
+  on('agent.list', async () => {
+    await reach.listHeld
+    if (reach.isListLost) throw new Error('the list is unavailable')
+    return { value: agents as never }
+  })
   on('tool.call', (_, e) => {
     if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
     else ran.push(e.tool)

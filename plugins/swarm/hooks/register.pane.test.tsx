@@ -27,6 +27,8 @@ test('the pane counts what it drew into the run events a second at a time, with 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // A poll of a run that changed draws, and a press draws: both are what the line is for.
   await clock.advance(2400)
+  // The app draws when a poll asks; no host here answers `ui.invalidate`, so the draw is asked for by hand.
+  await ui.redraw(PANE.props)
   await ui.press({ key: 'tab-members' })
   await ui.press({ key: 'hide-inactive' })
   await clock.advance(1200)
@@ -209,7 +211,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         expect(art?.props).toMatchObject({ flexShrink: 0 })
         if (surface === 'desktop') expect(art?.props).toMatchObject({ paddingRight: 'xs' })
         expect(art?.children?.[0]?.type).toBe('Svg')
-        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 51, height: 34 })
+        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 48, height: 32 })
         const beeSource = art?.children?.[0]?.props.source
         expect(typeof beeSource).toBe('string')
         expect(beeSource as string).toContain(`class="bee-body" fill="${card.props.borderColor}"`)
@@ -227,7 +229,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         await ui.redraw({ ...PANE.props, bodyColumns })
         const bees = (await ui.findAll({ type: 'Svg' })).filter(svg => String(svg.props.alt).startsWith('Bee for '))
         expect(bees).toHaveLength(cards.length)
-        expect(bees.every(bee => bee.props.width === 51 && bee.props.height === 34)).toBe(true)
+        expect(bees.every(bee => bee.props.width === 48 && bee.props.height === 32)).toBe(true)
         expect((await parserBee())?.props.source).toBe(wideBee?.props.source)
         expect(await ui.find({ key: 'feed-parser' })).toBeDefined()
       }
@@ -625,6 +627,62 @@ test('the Swarm board and kill commands register as immediate, and the board com
   expect(actions).toEqual(['open:swarm', 'open:swarm'])
   expect(result.text).toBeUndefined()
   expect(result.context).toBeUndefined()
+})
+
+// Seen in a run on 0.10.0: a pressed tab took long to show. The press asked the app up to a dozen things one after
+// another, each a draw of the tab being left, and changed the tab last.
+test('a pressed tab is changed first, and what the visit left behind is cleared beside it', async ($, on) => {
+  demoPane(on, () => BOARD, () => ROSTER)
+  on('agent.list', () => ({ value: [] as never }))
+  const sets: string[] = []
+  on('state.set', (_, e, next) => { sets.push(String(e.key)); return next(e) })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-graph' })
+  await ui.press({ key: 'replay-first' })
+  await ui.press({ key: 'replay-play' })
+  sets.length = 0
+  await ui.press({ key: 'tab-members' })
+  // The replay left playing is stopped by the same press, after the tab is asked for.
+  expect(sets[0]).toBe('tab')
+  expect(sets).toContain('isPlaying')
+  expect(await ui.find({ key: 'tab-members' })).toMatchObject({ props: { variant: 'primary' } })
+  await ui.unmount()
+})
+
+// Review of 0.10.1: the tab now shows before the clean-up's answers are back, so a post opened on it at once was
+// closed again by the answer that came late.
+test('a post opened on the new tab while the press still clears up stays open', async ($, on) => {
+  const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
+  demoPane(on, () => long, () => ROSTER)
+  on('agent.list', () => ({ value: [] as never }))
+  let release: (() => void) | undefined
+  let isHolding = false
+  on('state.get', async (_, e, next) => {
+    if (isHolding && String(e.key) === 'expanded') {
+      isHolding = false
+      await new Promise<void>(resolve => { release = resolve })
+    }
+    return next(e)
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  // The press back to Board is held on one of its clean-up answers, the tab already drawn.
+  isHolding = true
+  const pressed = ui.press({ key: 'tab-board' })
+  await clock.advance(0)
+  expect(['held', typeof release]).toEqual(['held', 'function'])
+  await ui.press({ key: 'more-1' })
+  release?.()
+  await pressed
+  await clock.advance(0)
+  expect(await ui.find({ key: 'more-1' })).toMatchObject({ props: { label: '▴ Show less' } })
+  await ui.unmount()
 })
 
 // A session started in a subfolder finds the project's `.swarm` under its root, as the restore after /clear does.
@@ -1055,7 +1113,7 @@ test('a read-only specialist can report to the board under its own assignment', 
   expect((await toolCall($, { ...call, action: 'show', member: '@Scout' })).deny).toBeUndefined()
   expect(processed.at(-1)?.args.slice(-2)).toEqual(['show', 'scout'])
   processed.length = 1  // the assertions below count the calls from the first read on
-  expect((await toolCall($, { ...call, action: 'ready', text: 'Parser is in src/parser.ts.' })).deny).toBeUndefined()
+  expect((await toolCall($, { ...call, action: 'ready', text: 'Parser is in src/parser.ts.', uncovered: undefined })).deny).toBeUndefined()
   expect((await toolCall($, { ...call, action: 'post', member: 'other', text: 'Spoofed' })).deny).toBeDefined()
   expect((await toolCall($, { ...call, action: 'post', agentId: 'other-address', text: 'Retired' })).deny).toBeDefined()
   expect(processed).toEqual([
@@ -1140,6 +1198,22 @@ test('attention items open their post, members say what they wait for, and a spe
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // the tab carries the count, and each item names what happened
+  // The tab is one shape closed and open, so opening it moves no tab: the same words at the same size and weight.
+  // The count's status ink is dropped on the open tab's inverted pill, where it would not be read.
+  const tabShape = async (): Promise<unknown> => {
+    const button = await ui.find({ key: 'tab-attention' })
+    const [word, count] = (button?.children ?? []) as { text?: string; props?: { size?: string; weight?: string; color?: string } }[]
+    return { variant: button?.props.variant, word, text: count?.text, size: count?.props?.size, weight: count?.props?.weight, isInked: count?.props?.color !== undefined }
+  }
+  const closedTab = await tabShape()
+  expect(closedTab).toMatchObject({ variant: 'secondary', word: 'Attention', size: 'caption', weight: 'semibold', isInked: true })
+  await ui.press({ key: 'tab-attention' })
+  expect(await tabShape()).toEqual({ ...(closedTab as object), variant: 'primary', isInked: false })
+  // A name is in the default ink in the app, where four of the eight hues are one blue: the hexagon carries the hue.
+  await ui.press({ key: 'tab-members' })
+  const names = await ui.findAll({ type: 'Text', text: /^@[a-z0-9-]+$/ })
+  expect(names.length).toBeGreaterThan(1)
+  expect(names.filter(name => name.props.color !== undefined)).toEqual([])
   await ui.press({ key: 'tab-attention' })
   expect(await ui.find({ type: 'Text', text: /UNANSWERED/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /could not be woken/ })).toBeDefined()
@@ -1459,7 +1533,7 @@ test('starting a registered member binds the run, however the board commands wer
   })
   expect(await reply.find({ type: 'Text', text: /Parser is checking date\.ts/ })).toBeDefined()
   expect(await reply.find({ type: 'Text', text: /Current run title/ })).toBeUndefined()
-  expect(await reply.find({ type: 'Text', text: 'Live multi-agent board & graph' })).toBeDefined()
+  expect(await reply.find({ type: 'Text', text: /^\d+ members · 0 posts$/ })).toBeDefined()
   expect(await oneRow(reply, 'swarm-reply-card', 'swarm-board-from-reply')).toEqual([undefined, undefined, 'Box', 0, true])
   await reply.press({ key: 'swarm-board-from-reply' })
   expect(opened).toEqual(['swarm', 'swarm', 'swarm', 'swarm'])
@@ -2012,7 +2086,7 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   await ui.press({ key: 'talk-back' })
   said = { deny: 'agent a1 has ended and the session saved no transcript for it.' }
   await ui.press({ key: 'view-parser' })
-  expect(seen.toasts).toEqual(['@parser: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
+  expect(seen.toasts).toEqual(['Swarm: could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
   expect(await ui.find({ type: 'Markdown', text: /date\.ts is ready/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /^Clear filter \(3 of 3\)$/ })).toBeDefined()
   await ui.unmount()
@@ -2834,7 +2908,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   refusal = 'the run is paused for another reason (user), which a budget raise does not lift'
   await clock.advance(2000)
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: The budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
+  expect(seen.toasts.at(-1)).toBe('Swarm: the budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
   expect(state.paused).toBe('token budget of 501000 spent')
   refusal = ''
   await ui.press({ key: 'attention-retry-ignored-parser-2' })
@@ -2911,7 +2985,7 @@ test('an Attention request that is not taken names no turn, and takes no other w
   const { seen, held, clock, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
   seen.isDropped = true
   await ask()
-  expect(seen.toasts).toEqual(['Swarm could not send that request to the coordinator.'])
+  expect(seen.toasts).toEqual(['Swarm: could not send that request to the coordinator.'])
   expect(await wakeOf('t1')).toEqual(['t1', 'user', ''])
   // a second press that fails leaves the first one's turn its name
   seen.isDropped = false
@@ -3287,6 +3361,54 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   await $.session.end({ sessionId: 's1', reason: 'clear' } as never)
   run1Deleted = true
   expect((await $.agent.spawn({ ...base, description: '@w1: after prune' })).agentId).toBeDefined()
+})
+
+// Seen 2026-12-25: five starts of one run were refused for an effort the roster already held, a coordinator step each.
+test('an Agent call that leaves the effort out gets the roster\'s, and one that names another is still refused', async ($, on) => {
+  const state = { title: 'Efforts', members: { coordinator: { role: 'coordinator' }, sized: { role: 'worker', size: 's' }, set: { role: 'worker', effort: 'max' }, plain: { role: 'worker' } } as Record<string, unknown> }
+  let isLost = false
+  const { answer } = owning(on, { board: () => '', roster: () => { if (isLost) throw new Error('gone'); return JSON.stringify(state) } })
+  on('process.run', (_, e) => answer(e.argv[3] === 'restore' ? OWNED : ''))
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'new-1' }))
+  const ran: unknown[] = []
+  let refusal: string | undefined
+  on('tool.call', async (_, e) => {
+    if (e.tool !== 'Agent') return { result: {} }
+    ran.push(e.effort)
+    const started = await $.agent.spawn({ tool_use_id: e.tool_use_id ?? '', prompt: 'Use the board.', description: String(e.description), subagentType: String(e.subagent_type),
+      provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: false, fork: false })
+    refusal = started.deny
+    return { result: {} }
+  })
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const start = async (name: string, id: string, effort?: string): Promise<void> => {
+    await toolCall($, { tool: 'Agent', tool_use_id: id, description: `@${name}: its piece`, prompt: 'Use the board.', subagent_type: 'swarm:worker', ...(effort && { effort }) } as never)
+  }
+  await start('sized', 'e1')
+  expect(ran.at(-1)).toBe('low')
+  expect(refusal).toBeUndefined()
+  await start('set', 'e2')
+  expect(ran.at(-1)).toBe('max')
+  expect(refusal).toBeUndefined()
+  // The type's own effort needs no word on the call.
+  await start('plain', 'e3')
+  expect(ran.at(-1)).toBeUndefined()
+  expect(refusal).toBeUndefined()
+  // Registered in the same turn: the roster is read again, not remembered.
+  state.members.late = { role: 'worker', effort: 'low' }
+  await start('late', 'e4')
+  expect(ran.at(-1)).toBe('low')
+  expect(refusal).toBeUndefined()
+  await start('late', 'e5', 'high')
+  expect(ran.at(-1)).toBe('high')
+  expect(refusal).toContain('on low effort')
+  // A roster that cannot be read fills nothing in, and the start is refused as before.
+  isLost = true
+  await start('set', 'e6')
+  expect(ran.at(-1)).toBeUndefined()
+  expect(refusal).toBeDefined()
 })
 
 test('turn.step passes charge() delta, account() vs refresh() budget pause notifies once, and openPost/filter/ui.close behave cleanly', async ($, on) => {
@@ -4242,8 +4364,9 @@ test('a member whose agent ended without a report is flagged while others work, 
   expect(seen.prompts.at(-1)).toContain('@quiet stopped without reporting')
   await ui.unmount()
   await clock.advance(62_000)
+  // asked itself first (register.liveness.test.tsx); a wake the host does not deliver leaves it to the coordinator
   const notice = await told()
-  expect(notice).toContain('@quiet stopped without reporting: its agent ended after reading #1')
+  expect(notice).toContain('@quiet stopped without reporting: its turn ended after reading #1')
   // a member that asked, one that is still working and one that reported are not flagged
   expect(notice).not.toMatch(/@(asker|busy|done) stopped/)
   await clock.advance(62_000)

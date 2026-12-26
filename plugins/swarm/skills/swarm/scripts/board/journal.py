@@ -12,6 +12,7 @@ ROSTER_FILE = "members.json"
 STAMP = "%Y-%m-%dT%H:%M:%S%z"  # how the board writes a time
 
 COORDINATOR = "coordinator"
+LATE_NOTICE = "checks-late"  # the `notice` of the post that tells the leader an attempt's checks run long. Mirrors hooks/lease.ts.
 LEAD = "lead"  # the user's conversation in a run whose coordinator is an agent: no member, it posts, is asked and spends
 VERIFICATION_FILE = "verification.json"  # the candidate on the table, in a run folder
 SWARM_DIR = ".swarm"  # the project folder that holds every run
@@ -21,9 +22,9 @@ RUN_NAME = re.compile(r"[a-zA-Z0-9_.-]+-\d{8}-\d{6}x*")
 BIND_KEY = re.compile(r"[a-f0-9]{64}")
 EVENTS_FILE = "events.jsonl"
 # Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
-UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
+UNLOGGED = {"tail", "wake", "who", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
 # Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
-UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing"}
+UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started", "start-failed", "revoke", "handing"}
 
 
 def stamp_of(text):
@@ -121,7 +122,7 @@ def wait_for_gate(d, gate, deadline):
 
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
-INFORMATIONAL = ("spend", "heavy")
+INFORMATIONAL = ("spend", "heavy", "tier")
 # Attention items idle_complete may see and still call a run done: those two, and the coordinator's own review of a
 # report already on the board. The name says what the set is for: these are the items that ask nothing of anyone, and a
 # review item is advisory. `attention()` appends one for every member whose latest post is a FINDING with no later post

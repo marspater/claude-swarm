@@ -7,8 +7,8 @@ from collections import Counter
 
 from .journal import ASKS_NOTHING, COMMIT, COORDINATOR, REPORT_KINDS, VERIFICATION_FILE, is_handback
 from .roster import (
-    FAMILIES, assigned, assignment_start, briefed, dependencies, family, has_pending_milestones, held, kind_of,
-    model_of, open_gaps, open_leftovers, soft, successor, targets, team_of, writes,
+    FAMILIES, assigned, assignment_start, briefed, dependencies, family, family_allowed, has_pending_milestones, held, kind_of,
+    is_writer, model_of, open_gaps, open_leftovers, soft, successor, targets, team_of,
 )
 from .text import NAME, body_lines, mentions, one_of, plain, unfenced
 
@@ -35,7 +35,7 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
     members = members if isinstance(members, dict) else {}
     active = {name: member for name, member in members.items()
               if name != COORDINATOR and isinstance(member, dict) and not member.get("killed")}
-    if not active or any(writes(member) for member in active.values()):
+    if not active or any(is_writer(member) for member in active.values()):
         return False
     if any(member.get("role") == "verifier" for member in active.values()):  # a verifier holds a piece to judge
         return False
@@ -135,11 +135,15 @@ def readiness(members, posts):
     # counts again once the worker answers by number (`re`) or reports READY anew. Seen live: checks were queued on a
     # READY the coordinator had just asked the worker to rework, failed on the worker's own build, and woke the
     # coordinator for nothing.
-    asked = {recipient for _, asker, recipient in unanswered(members, posts) if asker == COORDINATOR}
+    # Not one on call: it answers without writing, so what it landed stands.
+    asked = {recipient for _, asker, recipient in unanswered(members, posts)
+             if asker == COORDINATOR and members.get(recipient, {}).get("on_call") != "1"}
     for name, post in sorted(latest_reports(posts).items(), key=lambda entry: entry[1]["seq"]):
         member = members.get(name, {})
         # A NOT PASSED withdraws the report it answers: the fix is on the record only once the worker reports again.
+        # On call past its milestone, its report is in what landed: the next milestone's candidate is made without it.
         if (post["kind"] == "ready" and member.get("role") == "worker" and not member.get("killed")
+                and not (member.get("on_call") == "1" and member.get("milestone_held") == "1")
                 and name not in asked
                 and refused.get(name, 0) < post["seq"]
                 and not unmet(member, members, ready, post["seq"])):
@@ -241,7 +245,7 @@ def question_flags(cmd, args, posts):
         name = next((arg for arg in args if not arg.startswith("--")), "NAME")
         sys.exit("%s takes --ask when it asks its recipients something, or --no-ask when it does not: exactly one of the "
                  "two, as in %s %s --no-ask %s. Nothing was posted"
-                 % (cmd, cmd, name, {"post": "<text>", "ready": "[COMMIT|HEAD]", "revise": "<reason>"}[cmd]))
+                 % (cmd, cmd, name, {"post": "<text>", "ready": "--uncovered='[]' [COMMIT|HEAD]", "revise": "<reason>"}[cmd]))
     replies, rest = replies_in(args, posts)
     return "--ask" in said, replies, [arg for arg in rest if arg not in ("--ask", "--no-ask")]
 
@@ -345,10 +349,19 @@ def runnable(name, members, posts, ready, held=()):
                                 and p["agent"] == COORDINATOR and mentions(p["text"]) & {name, "verifiers"} for p in posts)
 
 
+def pass_lost(passed, members, posts):
+    """The workers whose pass PASSED, a VERIFIED, no longer stands: a later NOT PASSED on the same candidate rejects them.
+    With two verifiers at work one may pass what the other fails, each round anew: such a pass ends no count."""
+    if passed.get("candidate") is None:
+        return set()
+    return {successor(name, members) for post in posts if post["seq"] > passed["seq"] and verdict_word(post) == NOT_PASSED
+            and post.get("candidate") == passed["candidate"] for name in rejected(post)}
+
+
 def rework(state, posts):
     """The NOT PASSED posts each worker has received in a row, one for each candidate it failed in: a second
     verdict on the same candidate, such as test results added to a source review, is the same failure. A verifier's
-    VERIFIED covers every worker and starts the count again, as does an accepted candidate. A replacement carries its
+    VERIFIED covers every worker and starts the count again unless `pass_lost`, as does an accepted candidate. A replacement carries its
     predecessor's count: the piece failed, whoever held it, so replacing a worker never buys three more cycles."""
     members, failed, latest = state["members"], {}, {}
     for post in posts:
@@ -360,12 +373,12 @@ def rework(state, posts):
         word = verdict_word(post)
         if post["seq"] <= state.get("accepted_seq", 0) or not word:
             continue
-        if word == "VERIFIED" and post.get("partial"):  # a partial pass clears only the workers it held
-            for name in post.get("members", []):
-                failed.pop(successor(name, members), None)
-                latest.pop(successor(name, members), None)
-        elif word == "VERIFIED":
-            failed, latest = {}, {}
+        if word == "VERIFIED":
+            # A partial pass clears only the workers it held.
+            cleared = {successor(name, members) for name in post.get("members", [])} if post.get("partial") else {*failed, *latest}
+            for name in cleared - pass_lost(post, members, posts):
+                failed.pop(name, None)
+                latest.pop(name, None)
         elif word == NOT_PASSED:
             for name in dict.fromkeys(successor(name, members) for name in rejected(post)):
                 # A verdict made with no candidate on the table is counted on its own.
@@ -373,6 +386,30 @@ def rework(state, posts):
                     failed.setdefault(name, []).append(post["seq"])
                 latest[name] = post.get("candidate")
     return failed
+
+
+def last_judged(state, posts):
+    """{worker: the commit the verdict before its newest READY judged its work at} (`judged`, on the post), for each
+    whose piece a verifier failed since its last pass: what a new finding of the next fail is placed against. A check's
+    or a gate's failure is no review of the piece, and a second verdict on the same work is the same review. The next
+    fail itself may be the last of POSTS: what it withdraws is no pass then (`pass_lost`)."""
+    members, latest, before = state["members"], {}, {}
+    for post in posts:
+        if post["seq"] <= state.get("accepted_seq", 0):
+            continue
+        word = verdict_word(post)
+        if post.get("kind") == "ready":
+            name = successor(post.get("subject", post["agent"]), members)
+            before.update({name: latest[name]} if name in latest else {})
+        elif word == "VERIFIED":
+            cleared = {successor(one, members) for one in post.get("members", [])} if post.get("partial") else {*latest, *before}
+            for name in cleared - pass_lost(post, members, posts):
+                latest.pop(name, None)
+                before.pop(name, None)
+        elif word == NOT_PASSED and not post.get("check") and not post.get("gate"):
+            judged = post.get("judged", {})
+            latest.update({successor(name, members): judged.get(name) for name in rejected(post)})
+    return {name: commit for name, commit in before.items() if commit}
 
 
 def repeated(state, posts, found=None):
@@ -393,7 +430,7 @@ def stronger(state, name):
     below Opus whose piece has not been moved to a stronger model before, where the run's limits allow workers that
     family. "" otherwise. A replacement on the same model, such as one for an unreachable worker, used nothing up."""
     members = state["members"]
-    member, limits = members[name], state.get("limits", {})
+    member = members[name]
     own = family(model_of(member))
     if kind_of(member) != "worker" or own not in ("haiku", "sonnet"):
         return ""
@@ -409,8 +446,7 @@ def stronger(state, name):
             return ""
         held = before
     step = FAMILIES[FAMILIES.index(own) + 1]
-    # A limit that names this member allows the family to it alone, not to the new name its replacement takes.
-    return step if step not in limits or "worker" in limits[step].split(",") else ""
+    return step if family_allowed(state, step, "worker") else ""
 
 
 # The finding ledger. Every defect a verifier's NOT PASSED raises gets an id from the board, the worker answers each id
@@ -439,6 +475,8 @@ CAUSES = ("compile", "unit", "integration", "seam", "hygiene", "spec-miss", "des
 # infra failure is nobody's change at all: those wake the coordinator whatever they reject.
 OWN_WORK_CAUSES = ("compile", "unit", "hygiene", "review")
 ID = re.compile(r"F[1-9]\d*")
+# What one entry of a verdict's `findings` may hold (tests/parity.json `finding_fields`; the board tool's schema).
+FINDING_FIELDS = ("id", "revision", "status", "evidence", "cause", "path", "missed")
 
 
 def verdict_word(post):
@@ -449,7 +487,7 @@ def verdict_word(post):
 
 # A verdict's or a READY's text fields are kept twice, in its text and its fields: bounded, so one record stays a
 # small part of what `tail` returns, and a defect's evidence points to a log rather than holding it.
-EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX = 4_000, 12_000, 40
+EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX, PATH_MAX = 4_000, 12_000, 40, 1_000
 
 
 def evidence(value, what):
@@ -477,14 +515,32 @@ def verdict_rejects(given, outcome):
     return rejects
 
 
+def finding_place(entry, what):
+    """Where a new finding is, {"path", "missed"} as given: the file from the project folder, and whether the last review
+    of the piece could have found it."""
+    path, missed = entry.get("path"), entry.get("missed")
+    if missed not in (None, True, False):
+        raise ValueError("%s's missed is true or false" % what)
+    if (path is not None or missed) and entry.get("id") is not None:
+        raise ValueError("%s is raised again, and only a new finding takes path and missed" % what)
+    if path is None:
+        return {"missed": True} if missed else {}
+    path = path.strip() if isinstance(path, str) else ""  # first: a blank before it would hide an outside path from the checks
+    if not path or path.startswith("/") or ".." in path.split("/"):
+        raise ValueError("%s's path is one file from the project folder, such as src/a.py" % what)
+    path = os.path.normpath(plain(path, what + "'s path", PATH_MAX))
+    return {"path": path, **({"missed": True} if missed else {})}
+
+
 def finding_record(entry, what):
     """One entry of a verdict's findings, WHAT by its place, checked for shape: (its status, {"evidence", "id" when
-    given, "revision" and "cause" when given}). A resolved one names the id it closes."""
-    extra = set(entry) - {"id", "revision", "status", "evidence", "cause"}
+    given, "revision", "cause", "path" and "missed" when given}). A resolved one names the id it closes."""
+    extra = set(entry) - set(FINDING_FIELDS)
     if extra:
-        raise ValueError("%s takes id, revision, status, evidence and cause, not %s" % (what, ", ".join(sorted(extra))))
+        raise ValueError("%s takes %s and %s, not %s" % (what, ", ".join(FINDING_FIELDS[:-1]), FINDING_FIELDS[-1],
+                                                         ", ".join(sorted(extra))))
     status = one_of(entry.get("status", "open"), RULINGS, what + "'s status")
-    record = {"evidence": evidence(entry.get("evidence"), what)}
+    record = {"evidence": evidence(entry.get("evidence"), what), **finding_place(entry, what)}
     if entry.get("id") is not None:
         record["id"] = finding_id(entry["id"], what + "'s id")
     revision = entry.get("revision")
@@ -521,7 +577,8 @@ def verdict_findings(given, outcome):
     {id: (ruling, why)}). Only a fail raises one, and a pass keeps none open."""
     findings, rulings = given.get("findings", []), given.get("rulings", {})
     if not isinstance(findings, list) or not all(isinstance(entry, dict) for entry in findings):
-        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence, cause")
+        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence, cause, "
+                         "path, missed")
     if len(findings) > FINDINGS_MAX:
         raise ValueError("a verdict holds at most %d findings: name the rest in one that points to a file" % FINDINGS_MAX)
     if not isinstance(rulings, dict):
@@ -621,10 +678,16 @@ def verdict_text(given, candidate, line=""):
         lines.append("%s: %s" % ("Partial coverage, not read" if given["outcome"] == "pass" else "Not read", "; ".join(given["unread"])))
     if given.get("unguarded"):
         lines.append("Not confirmed guarded by a test: %s" % "; ".join(given["unguarded"]))
+    if given.get("unsteady"):  # the board's own record (`came_and_went`), whatever the verifier says of it
+        lines.append("Failed, then passed when run again on the same files: %s" % "; ".join("`%s`" % one for one in given["unsteady"]))
+    if given.get("flaky"):
+        lines.append(given["flaky"])
     for entry in given["raised"]:
         body = entry["evidence"].replace("\n", "\n  ")
-        lines.append("- %s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
-                                   " (at %s)" % entry["revision"][:12] if "revision" in entry else ""))
+        lines.append("- %s%s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
+                                     " (at %s)" % entry["revision"][:12] if "revision" in entry else "",
+                                     " [%s: not changed since the last review, which missed it]" % entry["path"]
+                                     if entry.get("missed") and "path" in entry else ""))
     lines += ["%s: %s%s" % (name, ruling, " — " + why.replace("\n", " ") if why else "")
               for name, (ruling, why) in given["ruled"].items()]
     return "\n".join(lines + (["", given["note"]] if given["note"] else []))

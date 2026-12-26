@@ -1,4 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
+import { FINDING_FIELDS } from './board-tool'
 import { wakeMessage } from './command'
 import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
@@ -394,8 +395,11 @@ async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, strin
     agents: Object.keys(profiles).map(name => ({ id: `${name}-1`, description: `@${name}`, type: `swarm:${profiles[name] ?? 'worker'}`, status: 'running' })),
   })
   let turns = 0
-  return async (name: string, held: number, output = 10) => {
-    usage = { held, output }
+  return async (name: string, held: number, spent = 0) => {
+    // Spent by this conversation: what a member writes counts against its own context stop.
+    usage = { held: 0, output: spent }
+    if (spent) for await (const _ of $.turn.step({ turnId: `lead-${turns++}`, index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
+    usage = { held, output: 10 }
     for await (const _ of $.turn.step({ turnId: `${name}-${turns++}`, index: 0, model: 'm', messageCount: 1, agentId: `${name}-1` })) { /* no chunks */ }
     return (await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: `${name}-1` })).context ?? []
   }
@@ -639,7 +643,7 @@ test('#13: retired member (including general-purpose stand-in) of closed run is 
 })
 
 test('token-economy #1 & #2: auto-injects roster model on spawn and registers compressed board schema', async ($, on) => {
-  let boardSpec: { description: string; isDeferred?: boolean; inputSchema: { properties: Record<string, { description?: string; enum?: string[] }> } } | undefined
+  let boardSpec: { description: string; isDeferred?: boolean; inputSchema: { properties: Record<string, { description?: string; enum?: string[]; items?: { properties: object } }> } } | undefined
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => {
     if (spec.name === 'board') boardSpec = spec as unknown as typeof boardSpec
@@ -669,10 +673,12 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   // #2: compressed board schema preserves isDeferred: false, all 10 properties and 19 actions
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
-  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'base', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered', 'unguarded', 'unread'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(26)
+  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'base', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'slice', 'text', 'title', 'uncovered', 'unguarded', 'unread'])
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(28)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
+  // the board refuses a field its FINDING_FIELDS do not name, and the schema drops one it does not list (parity `finding_fields`)
+  expect(Object.keys(boardSpec!.inputSchema.properties.findings!.items!.properties)).toEqual([...FINDING_FIELDS])
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
   const totalDescLen = boardSpec!.description.length + Object.values(boardSpec!.inputSchema.properties).reduce((n, p) => n + (p.description?.length ?? 0), 0)
   // 0.4.12 added what ask, re and uncovered mean (about 160 characters): a post's question is a field, never its words
@@ -1035,13 +1041,13 @@ test('CR3-6: /swarm-kill compaction resets sawSwarmCommand so a later memory-sta
   expect((memInit.context ?? []).some(c => c.includes('A run was made'))).toBe(true)
 })
 
-test('spend guards: a read that would take a member past its stop is refused before it runs, with the step\'s other reads counted', async ($, on) => {
+test('spend guards: a read that would take a member past its stop is refused before it runs, with the step\'s other calls and own words counted', async ($, on) => {
   const specialist = { role: 'worker', profile: 'investigator', writes: '0', last_read_seq: 1 }
   const state = {
     title: 'Sweep', policy: EVERY_WAKE,
     members: {
       coordinator: { role: 'coordinator', last_read_seq: 1 },
-      scout: { ...specialist, id: 'scout-1' },
+      scout: { ...specialist, id: 'scout-1', sliced: ['/project/audit.md'] },
       racer: { ...specialist, id: 'racer-1' },
       ver: { role: 'verifier', id: 'ver-1', last_read_seq: 1 },
       builder: { role: 'worker', id: 'builder-1', paths: 'src', isolated: '0', last_read_seq: 1 },
@@ -1049,7 +1055,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
   }
   // 125,000 bytes are 62.5k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
   const sizes: Record<string, number | undefined> = {
-    '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/long.log': 90_000_000,
+    '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/audit.md': 125_000, '/project/long.log': 90_000_000,
     '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
   }
   const { answer, board } = owning(on, {
@@ -1057,15 +1063,18 @@ test('spend guards: a read that would take a member past its stop is refused bef
     roster: () => JSON.stringify(state),
     read: path => path === '/project/long.log' ? `${'x'.repeat(39)}\n`.repeat(4 * 1024 * 1024 / 40) : path === '/project/a.ts' ? `${'x'.repeat(124)}\n`.repeat(1000) : undefined,
   })
-  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], mtimeMs: 1 } as never } : { deny: 'unavailable' })
+  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], realPath: e.path, mtimeMs: 1 } as never } : { deny: 'unavailable' })
   on('process.run', (_, e) => answer(board(e)))
-  idleHost(on, agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder'))
+  const agents = [agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder')]
+  on('agent.list', () => ({ value: agents as never }))
+  on('tool.call', (_, e) => ({ result: String(e.tool) === 'Grep' ? 'x'.repeat(20_000) : {} }))
   let held = 0
   let during: (() => Promise<unknown>) | undefined
+  let wrote = 10
   on('turn.step', async function* (_, e) {
     await during?.()
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      usage: { model: 'm', input_tokens: 0, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: held } }
+      usage: { model: 'm', input_tokens: 0, output_tokens: wrote, cache_creation_input_tokens: 0, cache_read_input_tokens: held } }
   })
   let index = 0
   const step = async (agentId: string, holds: number) => {
@@ -1084,6 +1093,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
 
   const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
     { name: 'the third of a batch crosses the stop: each counts as the 45k one Read returns at most', holds: 100_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
+    { name: 'a read refused for the slice of it in the brief takes no room from the next', holds: 120_000, calls: [['audit.md'], ['a.ts']], expected: [expect.stringContaining('your brief names the file'), undefined] },
     { name: 'the next step\'s usage takes the place of the sum', holds: 100_000, calls: [['a.ts'], ['b.ts']], expected: [undefined, undefined] },
     { name: 'a huge file whole counts as the page the host returns of it', holds: 30_000, calls: [['long.log']], expected: [undefined] },
     { name: 'a huge file whole near the stop', holds: 180_000, calls: [['long.log']], expected: [refused] },
@@ -1108,9 +1118,23 @@ test('spend guards: a read that would take a member past its stop is refused bef
 
   // what is refused says the figures and the way out, a verifier's its own
   await step('scout-1', 120_000)
-  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 45k tokens to the 165k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
+  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 45k tokens to the 165k you hold with this step's other calls, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
   await step('ver-1', 290_000)
   expect((await reads('ver-1', ['a.ts']))[0]).toMatch(/past your stop of 300k\. Read a slice with limit, or give your verdict/)
+  // what the step wrote itself is in the next one's context, and at the stop nothing but a report runs
+  wrote = 40_000
+  await step('scout-1', 120_000)
+  expect(await reads('scout-1', ['a.ts'])).toEqual([refused])
+  await step('scout-1', 159_000)
+  expect(await reads('scout-1', ['tiny.png'])).toEqual([refused])
+  wrote = 10
+  // any other call counts as it answers: 20,000 bytes are 10k tokens
+  const grep = async () => (await toolCall($, { tool: 'Grep', pattern: 'x', agentId: 'scout-1' } as never)).deny
+  await step('scout-1', 192_000)
+  expect([await grep(), await grep()]).toEqual([undefined, expect.stringContaining('This call does not fit, so it was not run')])
+  await step('scout-1', 170_000)
+  expect(await grep()).toBeUndefined()
+  expect(await reads('scout-1', ['a.ts', { offset: 601 }])).toEqual([refused])
   // a read the step makes while it still streams is no part of the usage it reports
   during = () => reads('racer-1', ['a.ts'])
   await step('racer-1', 120_000)
@@ -1571,14 +1595,19 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
   await ui.redraw(PANE.props)
   expect(await ui.find({ type: 'Text', text: /Post 1 of 2/ })).toBeDefined()
 
-  // Bug 10: liveIndicator advances continuously on wall-clock redraws, and paused/closed runs keep 2.6s loop on latest post
+  // The live mark and the hive keep their source across a redraw: the app keeps an image whose source is unchanged
+  // and loads a new one for any other, so a source that moved with the clock was a new image at every draw.
+  // Paused and closed runs keep the 2.6s loop on the latest post.
   await ui.press({ key: 'replay-live' })
-  const liveSvg1 = String((await ui.findAll({ type: 'Svg' })).find(s => s.props.alt === 'Live activity')?.props.source)
+  const sourceOf = async (alt: RegExp): Promise<string> => String((await ui.findAll({ type: 'Svg' })).find(s => alt.test(String(s.props.alt)))?.props.source)
+  const liveSvg1 = await sourceOf(/^Live activity$/)
+  const hiveSvg1 = await sourceOf(/^Swarm hive/)
   expect(liveSvg1).toContain('animation:breath 2.4s')
+  expect(hiveSvg1).toContain('<svg')
   await clock.advance(350)
   await ui.redraw(PANE.props)
-  const liveSvg2 = String((await ui.findAll({ type: 'Svg' })).find(s => s.props.alt === 'Live activity')?.props.source)
-  expect(liveSvg2).not.toBe(liveSvg1)
+  expect(await sourceOf(/^Live activity$/)).toBe(liveSvg1)
+  expect(await sourceOf(/^Swarm hive/)).toBe(hiveSvg1)
 
   rosterState = { ...rosterState, paused: 'holding' }
   await clock.advance(2000)
@@ -2431,7 +2460,7 @@ test('the Members tab renders a coordinator and 12 visible working members withi
   expect(bees.map(bee => bee.props.alt).sort()).toEqual(['Bee for coordinator', ...workers.map(name => `Bee for ${name}`)].sort())
   let totalBytes = 0
   for (const bee of bees) {
-    expect(bee.props).toMatchObject({ width: 51, height: 34 })
+    expect(bee.props).toMatchObject({ width: 48, height: 32 })
     expect(typeof bee.props.source).toBe('string')
     const source = bee.props.source as string
     totalBytes += new TextEncoder().encode(source).length
@@ -2949,15 +2978,19 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
       members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', ...parser, last_read_seq: 1 } },
     }),
   })
-  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve() }
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve(),
+    // What the host adds to its totals while a step runs.
+    billing: (): void => undefined }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
+  // Whether each advisor charge was marked as no step.
+  const ends: boolean[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'started') parser.id = e.argv[5]
     if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
     if (e.argv[3] !== 'account') return answer(board(e))
     details.push(String(e.argv[7]))
-
+    if (e.argv[7]?.startsWith('advisor:')) ends.push(e.argv.at(-1) === 'end=1')
     return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }))
   })
   on('settings.read', async () => {
@@ -2966,6 +2999,7 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
   })
   idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
+    now.billing()
     await now.answering
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: Array.from({ length: now.beside }, () => ({ id: 'r', name: 'Read', input: { file_path: '/project/a.ts' } })), stopReason: now.stop,
       serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, ...(!now.isOpen && { endedAt: 1000 }) }] : [], usage: spent(now.model, 4, now.read) } as never
@@ -2976,7 +3010,7 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
     await clock.advance(1)
   }
 
-  return { now, advisorLines, details, clock, step }
+  return { now, advisorLines, details, ends, clock, step }
 }
 const spent = (model: string, input: number, read = 0) =>
   ({ model, input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read })
@@ -2998,6 +3032,43 @@ test('an advisor call left open says why: beside another tool, in a paused respo
   ])
 })
 
+test('a member that called the advisor beside another tool is told once to call it alone', async ($, on) => {
+  const { now, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
+  await settle(clock, $)
+  const told = async (): Promise<boolean> =>
+    String((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'a1' })).context ?? '').includes('Call the advisor alone')
+  now.model = 'claude-sonnet-5-6'
+  // Paused alone, the call goes on in the next response: nothing to correct.
+  Object.assign(now, { consulted: true, isOpen: true, beside: 0, stop: 'pause_turn' })
+  await step(0)
+  expect(await told()).toBe(false)
+  Object.assign(now, { beside: 1, stop: 'tool_use' })
+  await step(1)
+  expect(await told()).toBe(true)
+  expect(await told()).toBe(false)
+  await step(2)
+  expect(await told()).toBe(false)
+})
+
+test('only what the host billed after an answered advisor call counts as one', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, ends, clock, step } = consulting($, on, [total])
+  await settle(clock, $)
+  now.model = 'claude-sonnet-5-6'
+  // Its figure comes with a later step: that charge is the call's.
+  now.consulted = true
+  await step(0)
+  now.consulted = false
+  total.input_tokens = 100
+  await step(1)
+  total.input_tokens = 130
+  await step(2)
+  // A call past `max_uses` that no advisor ran for bills nothing, so it pauses nobody.
+  now.consulted = true
+  await step(3)
+  expect(ends).toEqual([false, true])
+})
+
 test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
   const { now, advisorLines, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
   now.read = 60_000
@@ -3016,56 +3087,89 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
 })
 
-test('an advisor on the member\'s own model is charged what the member\'s steps leave of the host\'s total, once these hooks saw them all', async ($, on) => {
-  const total = spent('claude-opus-5-6', 4)
-  const { now, advisorLines, details, clock, step } = consulting($, on, [total], {})
+/** Starts @parser through the plugin's own hook, so its steps are known whole from the first. */
+const startParser = ($: Engine, on: On) => {
   on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
-  await settle(clock, $)
-  expect((await $.agent.spawn({
-    tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
-  })).deny).toBeUndefined()
-  await step(0)
-  now.consulted = true
-  total.input_tokens = 708
-  await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1 }])
-  const charges = () => details.filter(one => one.startsWith('advisor:'))
-  expect(charges()).toEqual(['advisor:700,0,0,0'])
-  // the member's next step is its own, and is not charged as the advisor's
-  now.consulted = false
-  total.input_tokens = 712
-  await step(2)
-  expect(charges()).toEqual(['advisor:700,0,0,0'])
-})
-
-test('a step the host has counted and these hooks have not is never charged as the advisor\'s, however late the charge runs', async ($, on) => {
-  const total = spent('claude-opus-5-6', 4)
-  const { now, details, clock, step } = consulting($, on, [total], {})
-  on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
-  await settle(clock, $)
-  await $.agent.spawn({
+  return () => $.agent.spawn({
     tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
     provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
   })
+}
+const advisorCharges = (details: readonly string[]) => details.filter(one => one.startsWith('advisor:'))
+
+test('an advisor on the member\'s own model is charged what the member\'s steps leave of the host\'s total, once these hooks saw them all', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, advisorLines, details, clock, step } = consulting($, on, [total], {})
+  const start = startParser($, on)
+  await settle(clock, $)
+  expect((await start()).deny).toBeUndefined()
+  now.billing = () => { total.input_tokens += 4 }
+  await step(0)
+  now.consulted = true
+  now.billing = () => { total.input_tokens += 704 }
+  await step(1)
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1 }])
+  expect(advisorCharges(details)).toEqual(['advisor:700,0,0,0'])
+  // the member's next step is its own, and is not charged as the advisor's
+  now.consulted = false
+  now.billing = () => { total.input_tokens += 4 }
+  await step(2)
+  expect(advisorCharges(details)).toEqual(['advisor:700,0,0,0'])
+})
+
+// Seen live (2026-12-24): one Opus advisor call of an Opus verifier read 262,627 tokens and was charged 589,574. The
+// rest was auto mode's checks of its tool calls, which the host counts for the agent on the same model id.
+test('what the host bills a member between its steps is never charged as its advisor\'s', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, details, clock, step } = consulting($, on, [total], {})
+  const start = startParser($, on)
+  await settle(clock, $)
+  await start()
+  now.billing = () => { total.input_tokens += 4 }
+  await step(0)
+  // The checks of that step's calls, before the member ever consulted.
+  total.cache_read_input_tokens += 2_354_087
+  now.consulted = true
+  now.billing = () => { total.input_tokens += 262_631 }
+  await step(1)
+  expect(advisorCharges(details)).toEqual(['advisor:262627,0,0,0'])
+  // Those of the calls beside the consult, and of the last step before the turn ends.
+  total.cache_read_input_tokens += 529_172
+  now.consulted = false
+  now.billing = () => { total.input_tokens += 4 }
+  await step(2)
+  total.cache_read_input_tokens += 264_586
+  await $.turn.complete({ turnId: 'member-turn', agentId: 'a1', answer: '', durationMs: 1, isAborted: false, reason: 'answer', usage: spent('claude-opus-5-6', 12) } as never)
+  await clock.advance(1)
+  expect(advisorCharges(details)).toEqual(['advisor:262627,0,0,0'])
+})
+
+test('a step the host has counted and these hooks have not is never charged as the advisor\'s, however late the charge runs', async ($, on) => {
+  const total = spent('claude-opus-5-6', 0)
+  const { now, details, clock, step } = consulting($, on, [total], {})
+  const start = startParser($, on)
+  await settle(clock, $)
+  await start()
+  now.billing = () => { total.input_tokens += 4 }
   await step(0)
   // The first call's charge is held, so the second's waits in the queue behind it.
   let release = (): void => undefined
   now.charging = new Promise(resolve => { release = resolve })
   now.consulted = true
-  total.input_tokens = 708
+  now.billing = () => { total.input_tokens += 704 }
   await step(1)
-  total.input_tokens = 1412
   await step(2)
   // The next step is in the host's total before it ends here.
   now.consulted = false
   let answer = (): void => undefined
   now.answering = new Promise(resolve => { answer = resolve })
+  now.billing = () => { total.input_tokens += 8000 }
   const third = step(3)
-  total.input_tokens = 9412
+  await clock.advance(1)
+  expect(total.input_tokens).toBe(9412)
   release()
   await clock.advance(1)
-  const charges = details.filter(one => one.startsWith('advisor:'))
+  const charges = advisorCharges(details)
   answer()
   await third
   expect(charges).toEqual(['advisor:700,0,0,0', 'advisor:700,0,0,0'])
@@ -3198,6 +3302,21 @@ for (const [ask, kind, text, isWoken, handback] of [
     expect(seen.prompts.filter(prompt => prompt.includes('Unread board mentions')).length).toBe(isWoken ? 1 : 0)
     const wakes = seen.commands.filter(command => command.startsWith('event wake '))
     expect(wakes).toEqual(isWoken ? [`event wake ${JSON.stringify({ member: 'coordinator', trigger: 'unread', source: '#2' })}`] : [])
+  })
+}
+
+// A FINDING waits for the others of its batch, not for the last member: seen 2026-12-25, three reports held ten minutes
+// for one probe still at work. A READY alone still waits as long as before.
+for (const [kind, text, isWoken] of [['finding', 'FINDING root cause in parser', true], ['ready', 'READY parser done', false]] as const) {
+  test(`a ${kind} while others work ${isWoken ? 'wakes the coordinator after two minutes' : 'still waits after two minutes'}`, async ($, on) => {
+    const { seen, clock } = await askRun($, on, { text, ask: false, kind })
+    const woken = () => seen.prompts.filter(prompt => prompt.includes('Unread board mentions')).length
+    await clock.advance(2000)
+    await clock.advance(100_000)
+    expect(woken()).toBe(0)
+    await clock.advance(20_000)
+    await clock.advance(2000)
+    expect(woken()).toBe(isWoken ? 1 : 0)
   })
 }
 
@@ -3464,6 +3583,7 @@ test('a notice the host drops is asked for again once the pause is over, with no
   await clock.advance(2000)
   await clock.advance(12_000)
   expect(['dropped', notices().length]).toEqual(['dropped', 1])
+  expect(seen.toasts).toContain('Swarm: could not notify the coordinator. Check the board for pending work.')
   // Nothing new is posted: only the mark the drop restores can carry the same posts again, and not at once.
   for (let i = 0; i < 5; i++) await clock.advance(5000)
   expect(['paused', notices().length]).toEqual(['paused', 1])

@@ -22,12 +22,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, NamedTuple, NoReturn
+from typing import Any, Callable, Iterator, NamedTuple, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, withdrawn_in, writes
+from board.goals import tied
+from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
+from board.handover import landed_ready
+from board.roster import briefed, own_claim, put_on_call
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -74,12 +78,14 @@ def not_source(found: "tuple[Path, list[bytes]]", run_data: "list[bytes] | None"
     return [run_data or own, *linked_worktrees(root, deadline=deadline)]
 
 
-def new_sources(root: "Path | str", skip: "list[list[bytes]]", index: "str | None" = None) -> "list[bytes]":
+def new_sources(root: "Path | str", skip: "list[list[bytes]]", index: "str | None" = None, *,
+                deadline: "float | None" = None) -> "list[bytes]":
     """The untracked files of ROOT's checkout that are source: outside SKIP (what `not_source` returns), and none that
-    is a check's recorded output (`set_aside`)."""
-    names = [name for name in git(root, "ls-files", "-z", "--others", "--exclude-standard", index=index).split(b"\0")
+    is a check's recorded output (`set_aside`). DEADLINE bounds the Git calls (`time_left`)."""
+    names = [name for name in git(root, "ls-files", "-z", "--others", "--exclude-standard", index=index,
+                                  timeout=time_left(deadline)).split(b"\0")
              if name and not in_worktree(name, skip)]
-    aside = set_aside(root, names)
+    aside = set_aside(root, names, deadline=deadline)
     return [name for name in names if name not in aside]
 
 
@@ -135,9 +141,10 @@ def toplevel(project: "Path | str", *, deadline: "float | None" = None) -> "byte
         raise ValueError(f"git could not read {project}: {error}") from None
 
 
-def checked_out(path):
-    """True when PATH is the top of a repository of its own, as a checked-out submodule is."""
-    top = toplevel(path) if (path / ".git").exists() else None
+def checked_out(path, *, deadline=None):
+    """True when PATH is the top of a repository of its own, as a checked-out submodule is. DEADLINE bounds the Git
+    call (`time_left`)."""
+    top = toplevel(path, deadline=deadline) if (path / ".git").exists() else None
     return top is not None and Path(os.fsdecode(top.rstrip(b"\n"))).resolve() == path.resolve()
 
 
@@ -193,15 +200,38 @@ def _hash_dir(update, root_dir):
 ALL_SUBMODULES = "--ignore-submodules=none"
 
 
-def _walked_files(root, nested):
-    """Every file and linked folder under ROOT, a folder Git does not hold, each named from it."""
-    files = []
+def repositories_in(project: "Path | str", *, deadline: "float | None" = None) -> "Iterator[str]":
+    """Each repository below PROJECT, a folder that is none itself, by its path from there. One inside another is that
+    one's own matter, as `landing_guards` reads it. The walk's own listing shows a `.git`: a folder costs no call more."""
+    top = os.fspath(project)
+    for dirpath, dirnames, filenames in os.walk(top):
+        if dirpath == top:
+            dirnames[:] = [name for name in dirnames if name not in (".git", ".swarm")]
+        elif (".git" in dirnames or ".git" in filenames) and checked_out(Path(dirpath), deadline=deadline):
+            dirnames[:] = []
+            yield Path(dirpath).relative_to(top).as_posix()
+        else:
+            dirnames[:] = [name for name in dirnames if name != ".git"]
+
+
+def held_repositories(project: "Path | str", *, deadline: "float | None" = None) -> "list[str]":
+    """The repositories a project folder that is none itself holds, at any depth, by path: where its work is committed,
+    one commit a repository (`commit --in`). Read by the fingerprint, `accept`, `commit` and the board alike.
+    DEADLINE bounds the Git calls (`time_left`)."""
+    return sorted(repositories_in(project, deadline=deadline))
+
+
+def _walked_files(root, nested, held=()):
+    """Every file and linked folder under ROOT, a folder Git does not hold, each named from it. A repository in HELD
+    is one name: Git lists its files, so its ignore rules hold (seen 2026-12-24: a build folder a nested repository
+    ignores was fingerprinted file by file, and green checks ended dirty)."""
+    files = [os.fsencode(name) for name in held]
     for dirpath, dirnames, filenames in os.walk(root):
         here = Path(dirpath)
         rel_dir = here.relative_to(root)
         dirnames[:] = [
             d for d in dirnames
-            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm")
+            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm") and (rel_dir / d).as_posix() not in held
         ]
         files.extend(os.fsencode((here / d).relative_to(root)) for d in dirnames if (here / d).is_symlink())
         files.extend(os.fsencode((here / fn).relative_to(root)) for fn in filenames)
@@ -367,7 +397,7 @@ def _links_left(project, rel_prefix, names, link_from):
     return kept, gone
 
 
-def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from, besides=()):
+def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from, besides=(), is_held=False):
     """The source files Git lists in the repository FOUND, with every tracked name's "mode object stage", the
     submodules' recorded commits, and the --symlink names that are no longer Swarm's link.
     An untracked file in BESIDES, or recorded as a check's output (`set_aside`), is none of them."""
@@ -383,7 +413,7 @@ def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from,
         file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
         if file and file not in ignored_links and file not in besides
     ]
-    if not nested:  # a nested repository's files are all the user's
+    if is_held or not nested:  # any other nested repository's files are all the user's
         aside = set_aside(root, untracked)
         untracked = [file for file in untracked if file not in aside]
     files = [file for file in [*tracked, *untracked] if file and not in_worktree(file, skip)]
@@ -461,7 +491,7 @@ def _into(digest, entry):
 
 
 def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=(),
-                  link_from=None, besides=()):
+                  link_from=None, besides=(), heads=None, is_held=False):
     """Fingerprint the sources. The project's own .swarm folder holds run data and is left out; a folder of that
     name anywhere else, a nested repository's included, is the user's and counts as source.
     With POINTERS, as for an isolated candidate, a clean checked-out submodule stands for its commit, as an empty one
@@ -471,21 +501,29 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     ENTRIES, when supplied, collects each source entry's fingerprint for comparing candidates.
     SKIP_UNTRACKED names the --symlink links of a candidate's checkout, made from LINK_FROM: one is left out only while
     it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left.
-    BESIDES names untracked files to fingerprint the sources without, as `git ls-files` names them."""
+    BESIDES names untracked files to fingerprint the sources without, as `git ls-files` names them.
+    A folder that is no repository and holds some (`held_repositories`) fingerprints each as Git lists it, its entries
+    named from the project; HEADS gives the commit one of them is read as of, by folder, as HEAD does for a checkout.
+    IS_HELD says PROJECT is such a one: a check's output there is set aside, as its commit leaves it out."""
     resolved_project = project.resolve()
     seen_roots = seen_roots or set()
     if resolved_project in seen_roots:
         raise ValueError(f"cyclic repository at {project}")
     seen_roots = seen_roots | {resolved_project}
     found = repository(project)
+    held = set()
     if found is None:
         root, head = resolved_project, b"non-git"
-        files, tracked, gitlinks, gone = _walked_files(root, nested), {}, {}, []
+        held = {os.fsencode(name) for name in held_repositories(root)} if not nested else set()
+        files, tracked, gitlinks, gone = _walked_files(root, nested, [os.fsdecode(name) for name in held]), {}, {}, []
+        if not nested:
+            aside = set_aside(root, [name for name in files if name not in held]).union(besides)
+            files = [name for name in files if name not in aside]
     else:
         root = found[0]
         rel_prefix = resolved_project.relative_to(root.resolve())
         files, tracked, gitlinks, gone = _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from,
-                                                         besides)
+                                                         besides, is_held)
         # HEAD, when given, stands for the checkout's own: the files as they are, fingerprinted as of another commit.
         head = head or git(root, "rev-parse", "HEAD", optional=True) or b"unborn"
     digest = hashlib.sha256(head + b"\0")
@@ -494,6 +532,16 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         digest.update(b"link-gone\0" + name + b"\0")
     for name in sorted(set(files)):
         path = root / os.fsdecode(name)
+        if name in held:
+            # As `_hash_repository` feeds it, with each of its files an entry of its own: a commit there moves its HEAD,
+            # never the entries, which is what a landed candidate is compared by.
+            inner = None if entries is None else {}
+            digest.update(len(name).to_bytes(8, "big") + name + b"repo\0" + bytes.fromhex(source_digest(
+                path, nested=True, seen_roots=seen_roots, pointers=pointers, entries=inner, head=(heads or {}).get(os.fsdecode(name)),
+                besides={one[len(name) + 1:] for one in besides if one.startswith(name + b"/")}, is_held=True)))
+            if entries is not None and inner is not None:
+                entries.update({"%s/%s" % (os.fsdecode(name), key): value for key, value in inner.items()})
+            continue
         mode = _source_mode(path, name, tracked, gitlinks)
         if mode is None:
             continue
@@ -578,8 +626,15 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     state, posts = load(run)
     if state.get("closed") and not allow_closed:
         raise ValueError(RUN_CLOSED)
+    return inputs_in(state, posts, mode, subset, among)
+
+
+def inputs_in(state, posts, mode, subset=None, among=None):
+    """`inputs` for a board already read: the board asks it before it starts a planned prepare."""
     members = state["members"]
-    ready = readiness(members, posts)
+    # A member held by `pause NAME` counts as one that is not ready, its report standing or not.
+    held = {name for name, member in members.items() if is_held(member)}
+    ready = {name: post for name, post in readiness(members, posts).items() if name not in held}
     # A consultant advises the coordinator: it contributes nothing to the candidate. A worker registered after the
     # candidate was prepared is not in it either. Seen live: a worker added for follow-up work held up `accept`.
     # ...unless an open finding is its to answer: a pass would close it and acceptance move the ledger past it. Read
@@ -609,6 +664,8 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
             continue
         if name not in ready and name in watching:
             continue
+        if name in held:
+            raise ValueError(f"waiting for READY from @{name}: it is held ({members[name]['paused']}); resume {name} lifts that")
         if name not in ready:
             reported = latest_reports(posts).get(name, {}).get("kind") == "ready"
             raise ValueError(f"waiting for READY from @{name}" + (
@@ -626,8 +683,8 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
         # A new candidate waits for every worker's READY, as above, and records the ones that can change it. From then
         # on the names are the candidate's own (AMONG), so one prepared before this rule keeps every worker it recorded.
         # A run of observers alone has their reports for its product: all of them are recorded.
-        held = {name: report for name, report in result.items() if name not in observers(members, result, owing)}
-        return held or result
+        counted = {name: report for name, report in result.items() if name not in observers(members, result, owing)}
+        return counted or result
     return result
 
 
@@ -642,7 +699,19 @@ def candidate_for(run, project, identifier):
         raise ValueError("verification.json is not a candidate; prepare a new one")
     if candidate.get("candidate") != identifier or candidate.get("project") != str(project):
         raise ValueError("that verification candidate has been superseded or belongs to another project")
+    candidate["path"] = candidate_folder(run, project, candidate.get("path"))
     return candidate
+
+
+def candidate_folder(run, project, recorded):
+    """Where a candidate is: the project itself as the command line named it, or a checkout in the run folder by its
+    real path, which is the name `prepare` recorded. ValueError for a record that names any other folder: none is followed."""
+    folder, kept = os.path.realpath(str(recorded)), os.path.realpath(str(run))
+    if folder == os.path.realpath(str(project)):
+        return str(project)
+    if not folder.startswith(kept + os.sep):
+        raise ValueError("that verification candidate names a folder outside the project and the run; prepare a new one")
+    return folder
 
 
 def check_no_checks(run, recorded):
@@ -828,10 +897,10 @@ DEFINITIONS = {
 
 
 def declared(*sources):
-    """{REWRITE, REFORMAT, REMOVED, NEWLINE: the exact targets SOURCES declare}: a READY's `declares` field, each
+    """{REWRITE, REFORMAT, REMOVED, NEWLINE, DELETED: the exact targets SOURCES declare}: a READY's `declares` field, each
     `KIND: target` as `allowances` writes them, or the coordinator's own allowances in the same shape. No text declares
     anything."""
-    found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set()}
+    found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set(), "DELETED": set()}
     for source in sources:
         for line in source.get("declares", []):
             kind, _, target = line.partition(": ")
@@ -1243,12 +1312,12 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
     return issues
 
 
-def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None):
+def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None, prefix=""):
     """What is wrong with the shape of the candidate's change against BASE, one line for each defect: a file rewritten
     whole, a trailing newline lost, formatting mixed with real changes, a removed public symbol something still
     imports. COMMIT is the candidate's, or None when the candidate is the checkout's own files. REPORTS are the READY
     posts and the coordinator's allowances, which declare a case as meant (see `declared`). SKIP is what `not_source`
-    returns."""
+    returns. PREFIX leads each path of ROOT as a member names it, for a repository the project folder holds (`app/`)."""
     revisions = [base, commit] if commit else [base]
     excluded = [":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip]
 
@@ -1280,8 +1349,9 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
     blank = {name for name, (added, deleted) in changed.items() if added + deleted and not sum(unspaced.get(name, (0, 0)))}
     allowed, issues, paths = declared(*reports), [], set(changed) | new
     if paths_out is not None:
-        paths_out.update(paths)
-    rewritten, unended, respaced = (allowed[kind] & paths for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
+        paths_out.update(prefix + path for path in paths)
+    rewritten, unended, respaced = ({path for path in paths if prefix + path in allowed[kind]}
+                                    for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
     for name, (_, deleted) in sorted(changed.items()):
         if name in new:
             continue
@@ -1294,19 +1364,47 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
             issues.append("%s lost %d of its %d lines (%d%%): that is a rewrite. Restore the file and make only the intended "
                           "change with targeted edits, or declare it with `--declare=rewrite:%s` on the BOARD ready command (the board tool's `declares`) if the task is "
                           "to rewrite it"
-                          % (name, deleted, lines, round(100 * deleted / lines), name))
+                          % (prefix + name, deleted, lines, round(100 * deleted / lines), prefix + name))
         if (old.endswith(b"\n") and now and b"\0" not in now and not now.endswith(b"\n")
                 and name not in unended):
             issues.append("%s lost the newline at its end: put it back, or declare it with `--declare=newline:%s` on the BOARD ready command (the board "
-                          "tool's `declares`) if the file is meant to end without one" % (name, name))
+                          "tool's `declares`) if the file is meant to end without one" % (prefix + name, prefix + name))
     reformatted = sorted(name for name in blank if not INDENT_SENSITIVE.search(name) and not GENERATED.search(name)
                          and name not in respaced)
     real = sorted({name for name in changed if name not in blank or INDENT_SENSITIVE.search(name)} | new)
     if reformatted and real:
         issues.append("%s changed in whitespace only, beside real changes (%s): revert the formatting there, or declare "
                       "each with `--declare=reformat:<path>` on the BOARD ready command (the board tool's `declares`) if it is meant"
-                      % (", ".join(reformatted), ", ".join(real[:5]) + (" and more" if len(real) > 5 else "")))
-    return issues + caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)
+                      % (", ".join(prefix + name for name in reformatted),
+                         ", ".join(prefix + name for name in real[:5]) + (" and more" if len(real) > 5 else "")))
+    where = "in %s: " % prefix.rstrip("/") if prefix else ""
+    return issues + [where + issue for issue in caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)]
+
+
+def deleted_tests(root, base, commit, skip):
+    """The test files COMMIT, or the checkout's own files when it is None, no longer has of BASE's, sorted. A renamed
+    one is among them, as every guard here reads a rename. SKIP is what `not_source` returns."""
+    excluded = [":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip]
+    names = git(root, "diff", "--no-renames", "--no-ext-diff", "--name-only", "--diff-filter=D", "-z", base,
+                *([commit] if commit else []), "--", ":/", *excluded) or b""
+    return sorted(name for name in map(os.fsdecode, names.split(b"\0")) if TEST_FILE.search(name))
+
+
+def deletion_issues(deleted, project, members, reports, allowed):
+    """A line for each of DELETED, test files by their path from the repository's root, that nobody declared: to the
+    worker of REPORTS, {name: its READY}, whose `paths=` hold it, by its own READY alone, or, where nobody claims it, by
+    any of them. ALLOWED is the coordinator's word."""
+    prefix = os.fsdecode((git(project, "rev-parse", "--show-prefix", optional=True) or b"").rstrip(b"\n"))
+    allowed, issues = declared({"declares": list(allowed)})["DELETED"], []
+    for name in deleted:
+        path = name[len(prefix):] if name.startswith(prefix) else name  # claims are named from the project folder
+        owners = [owner for owner in reports if own_claim(members.get(owner, {}), path)]
+        if name in allowed | declared(*(reports[owner] for owner in owners or reports))["DELETED"]:
+            continue
+        issues.append("%s%s is a test file the candidate deletes (a renamed one counts): put it back, or declare it with "
+                      "`--declare=deleted:%s` on the BOARD ready command (the board tool's `declares`) if it is meant"
+                      % ("".join("@%s " % owner for owner in owners), name, name))
+    return issues
 
 
 def allowances(given):
@@ -1316,16 +1414,18 @@ def allowances(given):
     lines = []
     for value in given or ():
         kind, _, target = value.partition(":")
-        if (kind.upper() not in {"REWRITE", "REFORMAT", "REMOVED", "NEWLINE"} or not target.strip() or "\n" in target
+        if (kind.upper() not in {"REWRITE", "REFORMAT", "REMOVED", "NEWLINE", "DELETED"} or not target.strip() or "\n" in target
                 or (kind.upper() == "REMOVED" and any(c.isspace() for c in target.strip()))):
-            raise ValueError("--allow takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>")
+            raise ValueError("--allow takes rewrite:<path>, reformat:<path>, newline:<path>, deleted:<path> or removed:<symbol>")
         lines.append("%s: %s" % (kind.upper(), target.strip()))
     return list(dict.fromkeys(lines))
 
 
-def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
+def check_hygiene(run, homes, base, commit, recorded, allowed=()):
     """Raise when the candidate's change has a hygiene defect that neither its workers declared in their READY reports
-    nor the coordinator allowed (ALLOWED, what `allowances` returns)."""
+    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, what the fingerprint leaves out,
+    what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
+    root = homes[0][0]
     state, posts = read_board(run)
     reports = {seq for seq, _ in recorded.values()}
     if commit:
@@ -1337,7 +1437,12 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
     sources = [*(post for post in posts if post["seq"] in reports), {"declares": list(allowed)}]
     removed, paths = {}, set()
-    issues = hygiene_issues(root, base, commit, sources, skip, removed, paths)
+    issues = [issue for home, skip, prefix in homes
+              for issue in hygiene_issues(home, base, commit, sources, skip, removed, paths, prefix)]
+    deleted = [prefix + name for home, skip, prefix in homes for name in deleted_tests(home, base, commit, skip)]
+    paths.update(deleted)  # a binary one is in no line count
+    issues += deletion_issues(deleted, run.parent.parent, state["members"], {
+        post.get("subject", post["agent"]): post for post in posts if post["seq"] in reports}, allowed)
     # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
     for line in allowed:
         kind, _, target = line.partition(": ")
@@ -1350,7 +1455,7 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
         raise ValueError("the candidate is not ready for a verifier:\n- %s\nSend each to its worker; a new READY and a new "
                          "`prepare` follow the fix. One you have checked yourself, such as a caller a passing type check "
                          "clears, you can allow on `prepare` with --allow rewrite:<path>, reformat:<path>, "
-                         "newline:<path> or removed:<symbol>: the candidate records it and the verifier reports it" % "\n- ".join(issues))
+                         "newline:<path>, deleted:<path> or removed:<symbol>: the candidate records it and the verifier reports it" % "\n- ".join(issues))
 
 
 def check_current(run, candidate, *, allow_closed=False):
@@ -1382,6 +1487,15 @@ def landed_files_stand(candidate):
     `accept` or a `commit` after the landing, which moved HEAD past the commit the candidate was prepared on. The
     fingerprint holds HEAD, so the as-of-commit digest is the one that answers for a landed candidate."""
     landed, project = candidate.get("landed"), Path(candidate["project"])
+    held = candidate.get("landed_in")
+    if candidate["mode"] == "shared" and isinstance(held, dict) and held:
+        # One commit a repository the project holds: each is read as of the commit its own was made on.
+        if (all((git(project / folder, "rev-parse", "HEAD", optional=True) or b"").decode().strip() == made["commit"]
+                for folder, made in held.items())
+                and source_digest(project, heads={folder: (made["base"] + "\n").encode() if made["base"] else b"unborn"
+                                                  for folder, made in held.items()}) == candidate["digest"]):
+            return
+        raise ValueError("source files changed after acceptance")
     before = git(project, "rev-parse", "--verify", "-q", landed + "^", optional=True) if landed else None
     if (candidate["mode"] == "shared" and landed and git(project, "rev-parse", "HEAD").decode().strip() == landed
             and source_digest(project, head=before or b"unborn") == candidate["digest"]):
@@ -1427,6 +1541,15 @@ def is_active_verifier(run, verifier):
     act. A pass already given goes by `pass_holds`, which keeps it once its verifier was active when it gave it."""
     member = load_state(run)["members"].get(verifier.lstrip("@").lower(), {})
     return member.get("role") == "verifier" and not member.get("killed")
+
+
+def pass_record(state, verifier):
+    """What a candidate records of the pass VERIFIER gives it on roster STATE: itself, that it was active then, which keeps
+    the pass once it leaves (`pass_holds`), and every verifier at work then with the goals it had, which the one pass settles: one
+    with no agent yet has looked at nothing, and a goal given later was not reviewed."""
+    return {"verified_by": verifier, "verifier_active": True, "verifiers": {
+        name: member.get("goals") or "" for name, member in sorted(state["members"].items())
+        if member.get("role") == "verifier" and member.get("id") and not member.get("killed")}}
 
 
 def pass_holds(candidate):
@@ -1489,6 +1612,59 @@ def files_pass(post, verifier, candidate):
     return (post.get("candidate"), post.get("digest")) == (identifier, digest)
 
 
+def is_guarded(post, policy):
+    """Whether the pass POST files may land under POLICY: any pass, or under require_guarded=on only one whose
+    `unguarded` is []. The verdict is refused so when it is posted; this holds one posted before the key was turned on."""
+    return policy.get("require_guarded") != "on" or post.get("unguarded") == []
+
+
+def goals_reviewed(post, candidate):
+    """The goals its verifier had when it gave the pass POST files (`reviewed`), or, of one posted before that field, when
+    the checks passed. Never what the roster says now: a goal given since was not reviewed."""
+    kept, named = post.get("reviewed"), candidate.get("verifiers")
+    if isinstance(kept, list):
+        return {goal for goal in kept if isinstance(goal, str)}
+    return set(tied({"goals": named.get(post["agent"])})) if isinstance(named, dict) else set()
+
+
+def own_passes(members, posts, candidate, policy):
+    """{who gave a pass of CANDIDATE that acceptance would take, each as whoever holds its place now: the goals those
+    passes reviewed}. A successor with a goal none of them did has a review of its own to make."""
+    cutoff, own, givers = verdict_cutoff(posts, candidate), {}, set()
+    for post in posts:
+        giver = post["agent"]
+        if post["seq"] > cutoff and files_pass(post, giver, candidate) and is_guarded(post, policy):
+            givers.add(giver)
+            own.setdefault(successor(giver, members), set()).update(goals_reviewed(post, candidate))
+    return {holder: goals for holder, goals in own.items()
+            if holder in givers or set(tied(members.get(holder) or {})) <= goals}
+
+
+def owed_passes(members, posts, candidate, policy):
+    """The verifiers whose own pass of CANDIDATE is still missing under each_verifier=on, sorted: each at work now, and
+    whoever took the place of one that was when the first pass was given. Nobody with the key off, nor for a partial
+    or an accepted candidate. One retired with nobody in its place owes nothing, or the run could never go on."""
+    if policy.get("each_verifier") != "on" or candidate.get("partial") or candidate.get("accepted"):
+        return []
+    owing = {name for name, member in members.items() if member.get("id")}
+    owing |= {successor(name, members) for name in candidate.get("verifiers") or ()}
+    owing.difference_update(own_passes(members, posts, candidate, policy))
+    return sorted(name for name in owing if name in members and members[name].get("role") == "verifier"
+                  and not members[name].get("killed"))
+
+
+def owed_note(owed):
+    """What is said of a candidate that waits for the OWED verifiers."""
+    return "%s own pass is still owed (each_verifier=on)" % " and ".join("@%s's" % name for name in owed)
+
+
+def joins_pass(run, candidate, verifier):
+    """Whether VERIFIER adds a pass of its own beside the one CANDIDATE records, under each_verifier=on: the checks ran
+    for the first, so only the review is its own. One it holds the place of is claimed instead (`pass_claims`)."""
+    return (policy_of(load_state(run))["each_verifier"] == "on" and not candidate.get("partial") and pass_holds(candidate)
+            and is_active_verifier(run, verifier) and not pass_claims(run, candidate, verifier))
+
+
 def input_seq(value):
     """The sequence of one recorded input, `[seq, revision]` as `prepare` writes it."""
     return value[0] if isinstance(value, (list, tuple)) and value and isinstance(value[0], int) else 0
@@ -1529,6 +1705,20 @@ def active_verifier(run, verifier):
     if not is_active_verifier(run, verifier):
         raise ValueError("@%s is not an active verifier of this run (retired, or not a verifier): only an active "
                          "verifier's test or verdict passes a candidate" % verifier.lstrip("@"))
+
+
+def refuse_isolated(project: Path) -> None:
+    """Refuse an isolated candidate, and with it a gate, a baseline diff, a --base and a --symlink, in a project folder
+    that is no repository: it is built from commits in one."""
+    if repository(project) is not None:
+        return
+    held = held_repositories(project)
+    raise ValueError("an isolated candidate is built from commits in one Git repository, and the project folder is none%s. "
+                     "Prepare a shared one instead (prepare shared, without --gate, --baseline-diff, --base, --members or "
+                     "--symlink), with the writers in the project folder itself%s" % (
+                         " and holds several (%s)" % ", ".join(map(shown, held[:5])) if len(held) > 1 else
+                         " and holds %s" % shown(held[0]) if held else "",
+                         ", or start a run of its own in the one repository the work is in" if held else ""))
 
 
 def isolated_base(project, onto, recorded):
@@ -1630,7 +1820,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     work = integration / project.relative_to(root)
     if not work.is_dir():
         raise ValueError("the requested project directory is missing in the candidate")
-    check_hygiene(run, integration, base, commit, recorded, [run_data], allowed)
+    check_hygiene(run, [(integration, [run_data], "")], base, commit, recorded, allowed)
     return commit, work
 
 
@@ -1663,13 +1853,17 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
 
 
 def shared_hygiene(run, project, recorded, allowed):
-    """Check a shared candidate's files against the checkout's HEAD, when there is one."""
-    # A shared candidate is the checkout's own files, compared with its HEAD. Outside a repository, or in one
+    """Check a shared candidate's files against the checkout's HEAD, when there is one: in a project folder that is no
+    repository, those of each repository it holds against that one's."""
+    # A shared candidate is the checkout's own files, compared with its HEAD. Outside every repository, or in one
     # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    if found is not None and git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True):
-        check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
+    homes = [(found[0], not_source(found), "")] if found is not None else [
+        (project / folder, held_skip(project / folder), folder + "/") for folder in held_repositories(project)]
+    homes = [home for home in homes if git(home[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)]
+    if homes:
+        check_hygiene(run, homes, "HEAD", None, recorded, allowed)
 
 
 def read_previous(run):
@@ -1733,7 +1927,7 @@ def stands_again(previous, candidate, recorded, landed=False):
 def awaits_commit(candidate, project):
     """Whether shared CANDIDATE was accepted in a repository and its commit not made: its work is not in the project."""
     return bool(candidate.get("accepted") and candidate.get("mode") == "shared" and not candidate.get("landed")
-                and repository(project) is not None)
+                and (repository(project) is not None or candidate.get("lands_in")))
 
 
 def supersede(run, project, mode, previous, candidate, entries):
@@ -1755,6 +1949,25 @@ def supersede(run, project, mode, previous, candidate, entries):
         return {"previous_candidate": previous["candidate"], "changed_files": changed[:20],
                 "changed_file_count": len(changed)}
     return {}
+
+
+def unfinished(run, project, candidate):
+    """What is left to do before the accepted CANDIDATE may be replaced, or "": its delivery has begun and can still be
+    finished, which only the candidate on the table can be. One whose files or reports changed since takes no commit
+    any more, and a recovery whose HEAD moved on is refused too: the next candidate delivers what those left."""
+    identifier = candidate["candidate"]
+    recovery = recovery_file(run, identifier)
+    if recovery.is_file():
+        record = json.loads(recovery.read_text(encoding="utf-8"))
+        found = repository(project / (record.get("within") or ""))
+        if found is not None and ref_state(found[0]) in ((record["revision"], record["ref"]), (record["parent"], record["ref"])):
+            return "a commit of it may have landed unrecorded. Run `recover-index %s` first" % identifier
+    held = candidate.get("landed_in") or {}
+    left = [folder for folder in candidate.get("lands_in") or () if folder not in held]
+    if held and left and stands(run, candidate):
+        return "it has landed in %s and not yet in %s. Finish it first with `commit %s --in=<folder> -m <message>`" % (
+            ", ".join(map(shown, held)), ", ".join(map(shown, left)), identifier)
+    return ""
 
 
 def record_candidate(run, identifier, entries, candidate):
@@ -1790,8 +2003,13 @@ def settle_candidate(run, project, mode, subset, keep_standing, identifier, cand
     # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
     # late is the board's to tell from a verdict on this one.
     elif isinstance(previous, dict) and isinstance(previous.get("candidate"), str):
+        owed = unfinished(run, project, previous) if landed else ""
+        if owed:
+            raise ValueError("candidate %s is still being delivered: %s" % (previous["candidate"], owed))
         comparison = supersede(run, project, mode, previous, candidate, entries)
     if standing is None:
+        if subset is None:  # again, as `prepare` asked before the slow steps: a `confirm` may have given a part out since
+            refuse_unsettled(*load(run))
         record_candidate(run, identifier, entries, candidate)
     return previous, standing, comparison
 
@@ -1901,6 +2119,18 @@ def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, 
         os.symlink(str(project / name), str(target))
 
 
+def refuse_unsettled(state, posts):
+    """Raises while a writer's READY leaves a part uncovered that nobody holds, or that is with a member not reported
+    since (`unsettled`): worded as an unready team, which the board reads as nothing to prepare yet. Only for a new
+    candidate: one prepared before the part was named keeps its pass."""
+    held = unsettled(state["members"], posts, readiness(state["members"], posts))
+    if held:
+        raise ValueError("waiting for READY from %s" % "; ".join(
+            "the member that takes what @%s's report #%d left uncovered (%s)" % (name, seq, (
+                "settle it: confirm %s %d assign=<n>:<member>, or accept=<n>:<reason> to go ahead without it" % (name, seq)
+                if undecided else "given to a member that has not reported since it was briefed on it")) for name, seq, undecided in held))
+
+
 def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", onto: "str | None" = None,
             subset: "list[str] | None" = None, baseline: bool = False, allowed: "list[str] | tuple[str, ...]" = (),
             keep_standing: bool = False, classes: "list[str] | None" = None, symlinks: "tuple[str, ...]" = ()) -> None:
@@ -1912,10 +2142,14 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
     identifier = uuid.uuid4().hex[:16]
     with board_lock(run):
         recorded = inputs(run, mode, subset)
+        if subset is None:
+            refuse_unsettled(*load(run))
         if checks is None:
             check_no_checks(run, recorded)
     # After the team's readiness: the board reads a refusal for an unready team as "nothing to prepare yet".
     refuse_probe_output(run, project, mode)
+    if mode == "isolated":
+        refuse_isolated(project)
     work = project
     integration = None
     base = commit = branch = None
@@ -2048,7 +2282,7 @@ def run_check(command, cwd, timeout, output=None, *, output_dir=None, on_start=N
         env = clean_env()
         if output_dir is not None:
             env["SWARM_VERIFY_OUTPUT_DIR"] = str(output_dir)
-        process = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, stdin=subprocess.DEVNULL,  # NOSONAR pythonsecurity:S6350: running the check the plan names is what this does
                                    stdout=None if output is None else subprocess.PIPE,
                                    stderr=None if output is None else subprocess.STDOUT,
                                    env=env, start_new_session=True)
@@ -2486,7 +2720,7 @@ def base_checkout(project, candidate):
         return candidate["base"], (lambda checkout: checkout / Path(candidate["path"]).relative_to(worktree))
     found = repository(project)
     if found is None:
-        raise ValueError("Git names no repository for the project")
+        raise ValueError("the project folder is no Git repository, so it has no one commit to run the check on")
     base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True) or b"").decode().strip()
     if not base:
         raise ValueError("the project has no starting commit to measure a candidate's failures against")
@@ -2670,13 +2904,12 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not unattributed(run, candidate, failing):
         return
-    positions = [index for index, result in enumerate(results) if result.get("reason") != "deadline"]
-    verdicts = same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
-    for at, index in enumerate(positions):
-        result = results[index]
+    verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
+                                            on_start=on_start))
+    for index, result in enumerate(results):
         if result.get("reason") not in ("exit", "signal", "cannot-run"):
             continue
-        same, why = verdicts.get(at, (False, ""))
+        same, why = verdicts.get(index, (False, ""))
         if same and result.get("log"):
             result["reason"], result["start_log"] = "failing-before", str(base_log_of(Path(result["log"])))
             result["start_same"] = True
@@ -2685,6 +2918,10 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
 
 
 COMMIT_PEEL = "^{commit}"  # a ref read as the commit it names
+# Why no check is measured before the work in a project folder that is no repository, whatever it holds.
+START_NO_REPOSITORY = ("the project folder is no Git repository, so no commit says what it held before the work. Run it in "
+                       "the folder yourself before the team starts: what fails then is no worker's, and nothing later can "
+                       "tell the two apart")
 START_FILE = "start-checks.json"  # how each quick check ended on the commit the run started from
 QUICK_TIMEOUT = 120  # a quick check is one the coordinator's own call can wait for
 # The plan's full checks get this long between them on the starting commit: a missing tool, module or generated file
@@ -2700,7 +2937,8 @@ def start_commit(project, onto=None):
     plan's `--base`: the folder is that commit's files only when its HEAD is that commit."""
     found = git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
     if not found:
-        return "", "the project has no starting commit (no repository, or no commit yet)"
+        return "", ("the project has no starting commit (its repository holds no commit yet)"
+                    if git(project, "rev-parse", "--git-dir", optional=True) else START_NO_REPOSITORY)
     head = found.decode().strip()
     if not onto:
         return head, ""
@@ -3119,11 +3357,13 @@ def set_aside(root: "Path | str", names: "list[bytes]", *, deadline: "float | No
     (`record_output`), untouched since: no source, so no candidate holds them and no commit takes them. Anything else
     is source: a file changed since, one that cannot be read, or every one while the record cannot be read. Read
     without the verification lock, too: the record is replaced whole."""
-    git_dir = git(root, "rev-parse", "--absolute-git-dir", optional=True, timeout=time_left(deadline)) if names else None
-    if not git_dir:
+    if not names:
         return set()
+    git_dir = git(root, "rev-parse", "--absolute-git-dir", optional=True, timeout=time_left(deadline))
+    # A folder that is no repository keeps its record where its verification lock is (`lock_directory`).
+    home = Path(os.fsdecode(git_dir.rstrip(b"\n"))) if git_dir else Path(root, ".swarm")
     try:
-        output = json.loads((Path(os.fsdecode(git_dir.rstrip(b"\n"))) / LEFTOVERS_FILE).read_text(encoding="utf-8"))["output"]
+        output = json.loads((home / LEFTOVERS_FILE).read_text(encoding="utf-8"))["output"]
     except (OSError, ValueError, KeyError, TypeError):
         return set()
     aside = set()
@@ -3140,19 +3380,33 @@ def set_aside(root: "Path | str", names: "list[bytes]", *, deadline: "float | No
 
 
 def record_output(run: Path, project: Path, candidate: "dict[str, Any]", output: "dict[str, Any]") -> "list[str]":
-    """Add OUTPUT, the files CANDIDATE's checks wrote, to the checkout's record under the verification lock the caller
-    holds, and drop what no longer stands. The names of all that stands of this candidate's, an earlier run of its
-    checks included."""
+    """Add OUTPUT, the files CANDIDATE's checks wrote, to the record of the checkout each lies in, and drop what no
+    longer stands. The names of all that stands of this candidate's, an earlier run of its checks included. The caller
+    holds PROJECT's verification lock. A repository PROJECT holds, when it is none itself, has a record and a lock of
+    its own: what lists that repository's files, its commit too, then leaves the output out."""
     found = repository(project)
-    if found is None:
-        raise ValueError(NO_REPOSITORY)
+    if found is not None:
+        return record_in(run, project, found[0], candidate, output)
+    held, rest, standing = held_repositories(project), dict(output), []
+    for folder in held:
+        inside = {name: rest.pop(name) for name in output if name.startswith(folder + "/")}
+        home = project / folder
+        if inside or leftovers_path(home, run).exists():
+            with verification_lock(lock_directory(home, run)):
+                standing += ["%s/%s" % (folder, name) for name in record_in(
+                    run, home, home, candidate, {name[len(folder) + 1:]: entry for name, entry in inside.items()})]
+    return sorted([*standing, *record_in(run, project, project, candidate, rest)])
+
+
+def record_in(run: Path, project: Path, root: Path, candidate: "dict[str, Any]", output: "dict[str, Any]") -> "list[str]":
+    """`record_output` for the files of one checkout, PROJECT's, named from ROOT, under its verification lock."""
     store = read_leftovers(project, run)
     by = {"run": str(run), "candidate": candidate["candidate"]}
     store["output"].update({name: {**entry, **by} for name, entry in output.items()})
     if not store["output"]:
         return []
     write_leftovers(project, run, store)
-    standing = {os.fsdecode(name) for name in set_aside(found[0], [os.fsencode(name) for name in store["output"]])}
+    standing = {os.fsdecode(name) for name in set_aside(root, [os.fsencode(name) for name in store["output"]])}
     if set(output) - standing:
         raise ValueError("%s changed while it was recorded as check output" % shown(min(set(output) - standing)))
     if len(standing) < len(store["output"]):
@@ -3598,21 +3852,47 @@ def positive_timeout(raw, name):
     return timeout
 
 
-def untracked_sources(project):
-    found = repository(project)
-    if found is None:
-        return set()
-    return set(new_sources(found[0], not_source(found)))
+def untracked_sources(project: Path, *, deadline: "float | None" = None) -> "set[bytes]":
+    """The untracked files that are source: of PROJECT's repository, named from its root; or, when PROJECT is none, of
+    each one it holds, and every file outside them, named from PROJECT. DEADLINE bounds the Git calls (`time_left`)."""
+    found = repository(project, deadline=deadline)
+    if found is not None:
+        return set(new_sources(found[0], not_source(found, deadline=deadline), deadline=deadline))
+    held = held_repositories(project, deadline=deadline)
+    names = outside_files(project, held, deadline=deadline)
+    for folder in held:
+        home = project / folder
+        names |= {os.fsencode(folder) + b"/" + name for name in new_sources(home, held_skip(home, deadline=deadline), deadline=deadline)}
+    return names
 
 
-def check_timeouts(timeout_arg=None):
-    """(seconds one check may take, seconds the whole attempt may take)."""
-    timeout = (positive_timeout(timeout_arg, "--timeout") if timeout_arg is not None else positive_timeout(
-        os.environ.get("SWARM_VERIFY_TIMEOUT", "").strip() or str(DEFAULT_CHECK_TIMEOUT), "SWARM_VERIFY_TIMEOUT"))
-    attempt_timeout = positive_timeout(
-        os.environ.get("SWARM_VERIFY_ATTEMPT_TIMEOUT", "").strip() or str(max(DEFAULT_ATTEMPT_TIMEOUT, timeout)),
-        "SWARM_VERIFY_ATTEMPT_TIMEOUT")
-    return timeout, attempt_timeout
+def held_skip(home: Path, *, deadline: "float | None" = None) -> "list[list[bytes]]":
+    """What the fingerprint leaves out of HOME, a repository the project folder holds: linked worktrees. Its own .swarm
+    folder is the user's, as the fingerprint reads it."""
+    return linked_worktrees(home, deadline=deadline)
+
+
+def check_limits(run: Path, commands: "list[str]", timeout_arg: "str | None" = None) -> "tuple[list[tuple[float, str]], float]":
+    """([(seconds the command may take, where that figure is from) for each of COMMANDS], seconds the whole attempt may
+    take). The user's own figure wins: the flag, the run's policy, the environment; then what the command took before
+    (`limit_of`). The attempt has at least the limits' sum, so that a check is ended at its own limit and not at its
+    neighbours' expense."""
+    given = next(((raw, name) for raw, name in (
+        (timeout_arg, "--timeout"), (policy_of(load_state(run))["check_timeout"] or None, "check_timeout"),
+        (os.environ.get("SWARM_VERIFY_TIMEOUT", "").strip() or None, "SWARM_VERIFY_TIMEOUT")) if raw is not None), None)
+    if given:
+        limits = [(positive_timeout(*given), given[1])] * len(commands)
+    else:
+        known = known_checks(str(run))
+        limits = [limit_of(command, known, DEFAULT_CHECK_TIMEOUT) for command in commands]
+    whole = os.environ.get("SWARM_VERIFY_ATTEMPT_TIMEOUT", "").strip()
+    return limits, (positive_timeout(whole, "SWARM_VERIFY_ATTEMPT_TIMEOUT") if whole
+                    else max(DEFAULT_ATTEMPT_TIMEOUT, sum(seconds for seconds, _ in limits)))
+
+
+def longest(limits: "list[tuple[float, str]]") -> float:
+    """What a replay of the checks on another commit may take for each."""
+    return max((seconds for seconds, _ in limits), default=DEFAULT_CHECK_TIMEOUT)
 
 
 def attempt_logs(run, candidate):
@@ -3690,29 +3970,58 @@ def show_check(log, returncode, note, elapsed):
               flush=True)
 
 
-def skipped_checks(commands, classes):
-    """The results of checks never run, the attempt's deadline having passed."""
-    return [{"command": command, "class": cls, "exit": None, "seconds": 0, "log": None, "reason": "deadline"}
-            for command, cls in zip(commands, classes)]
+NOT_RUN = ("deadline", "skipped")  # the reasons of a check that never ran, and so has no log and no exit
+STOPS = (*FAILING, "timeout")  # the reasons after which nothing still to run can pass the candidate
 
 
-def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None):
-    """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
-    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
-    with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one."""
-    results, aborted = [], {}
+def placed(results: "list[dict]", verdicts: "dict[int, tuple]") -> "dict[int, tuple]":
+    """VERDICTS, which `same_on_base` gives by place among the checks that ran (`ran_of`), by place in RESULTS."""
+    ran = [index for index, result in enumerate(results) if result["reason"] not in NOT_RUN]
+    return {ran[at]: verdict for at, verdict in verdicts.items()}
+
+
+def files_in(folder):
+    """(name, size, last change) of everything under FOLDER: two of them differ once something was written there."""
+    found = set()
+    for home, folders, files in os.walk(folder):
+        for name in (*folders, *files):
+            path = os.path.join(home, name)
+            try:
+                info = os.lstat(path)
+            except OSError:  # gone since it was listed
+                continue
+            found.add((path, info.st_size, info.st_ctime_ns))
+    return found
+
+
+def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=None, *, detached=False, on_step=None,
+               on_result=None, kept=(), order=None, stop=False):
+    """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
+    candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
+    check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    `output` when the check wrote in OUTPUT_DIR, which a later one may read and no other run has. ON_START is called
+    with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
+    KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
+    aborted, stopped = {}, False
     commands, classes = candidate["checks"], candidate["classes"]
-    for index, command in enumerate(commands):
+    results: "list[dict[str, Any]]" = [{} for _ in commands]  # each is filled in its turn
+    held = set()  # the output folder is new to this run
+    for turn, index in enumerate(range(len(commands)) if order is None else order, 1):
+        command, (timeout, limit_from) = commands[index], limits[index]
+        if index < len(kept) and kept[index]:
+            results[index] = kept[index]
+            continue
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            results.extend(skipped_checks(commands[index:], classes[index:]))
-            break
+        if stopped or remaining <= 0:
+            results[index] = {"command": command, "class": classes[index], "exit": None, "seconds": 0, "log": None,
+                              "reason": "deadline" if remaining <= 0 else "skipped"}
+            continue
         if not detached:
             print(f"$ {command}", flush=True)
         log = logs / log_name(candidate["candidate"], number, index + 1)
         started = time.monotonic()
         if on_step is not None:
-            on_step(index)
+            on_step(index, turn)
         returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
         elapsed = time.monotonic() - started
         if on_start is not None:
@@ -3722,26 +4031,40 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
             aborted[index] = note
         if not detached:
             show_check(log, returncode, note, elapsed)
-        results.append({"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
-                        "log": str(log) if log.exists() else None, "reason": reason})
+        result = results[index] = {"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
+                                   "log": str(log) if log.exists() else None, "reason": reason}
+        if reason == "timeout" and timeout <= remaining:  # at its own limit, not at the attempt's end
+            result.update(limit=round(timeout, 3), limit_from=limit_from)
+        if detached and (now := files_in(output_dir)) != held:
+            result["output"], held = True, now
+        if on_result is not None:
+            on_result(result)
+        stopped = stop and reason in STOPS
     return results, aborted
 
 
 def ran_of(results):
     """(command, exit code, log) of each check that ran, as the baseline comparison reads them."""
-    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] != "deadline"]
+    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] not in NOT_RUN]
 
+
+def note_result(run: Path, candidate: "dict[str, Any]", result: "dict[str, Any]") -> None:
+    """The `check-result` event of one check of CANDIDATE that ran, which its next limit and order are read from.
+    `recovered`: it failed before on these same files, and passed."""
+    before = {one.get("command") for one in (candidate.get("check") or {}).get("failed_before") or ()}
+    event(run, "check-result", candidate=candidate["candidate"], recovered=result["reason"] is None and result["command"] in before,
+          **{key: result.get(key) for key in ("command", "class", "exit", "seconds", "reason", "output", "limit", "limit_from")})
 
 def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     verifier = verifier.lstrip("@").lower()
-    timeout, attempt_timeout = check_timeouts(timeout_arg)
-    deadline = time.monotonic() + attempt_timeout
-    timing = os.environ.get("SWARM_VERIFY_TIMINGS") == "1"
     started_attempt = time.monotonic()
+    timing = os.environ.get("SWARM_VERIFY_TIMINGS") == "1"
 
     attempt = uuid.uuid4().hex
     with board_lock(run):
         candidate = candidate_for(run, project, identifier)
+        limits, attempt_timeout = check_limits(run, candidate["checks"], timeout_arg)
+        deadline = started_attempt + attempt_timeout
         if "check" in candidate:
             raise ValueError("candidate %s's checks run detached (state %s): review it and post your verdict; test runs "
                              "nothing here" % (identifier, (candidate["check"] or {}).get("state")))
@@ -3754,6 +4077,14 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
             claimed = pass_claims(run, candidate, verifier)
+            if not claimed and joins_pass(run, candidate, verifier):
+                print(f"Candidate {identifier}: its checks passed for @{passed_by}, and nothing it holds has changed since, so "
+                      "nothing was re-run. This run takes a pass from each verifier (each_verifier=on): finish your own review, "
+                      f"then post your verdict on {identifier} {candidate.get('commit') or candidate.get('digest')}")
+                state = load_state(run)
+                state["members"][verifier]["tested"] = identifier  # a verdict that names none answers this one
+                save(run, state)
+                return
             if not claimed:
                 print(f"Candidate {identifier} already passed: @{passed_by} verified it, and nothing it holds has changed since. "
                       "Nothing was run. This is no result of yours: post no verdict on it, only what your own review finds")
@@ -3783,6 +4114,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                              "prepare and test a new candidate")
         candidate.pop("verified_by", None)
         candidate.pop("verifier_active", None)  # the last pass's: a record naming no verifier holds no flag either
+        candidate.pop("verifiers", None)
         candidate.pop("waived", None)  # the last attempt's: this one says anew what it waives
         candidate["attempt"] = attempt
         save_candidate(run, candidate)
@@ -3798,12 +4130,13 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     if timing:
         print(f"Verification setup and source validation: {started_checks - started_attempt:.2f}s")
     logs, number, output_dir = attempt_logs(run, candidate)
-    results, aborted = run_checks(candidate, logs, number, output_dir, timeout, deadline)
+    results, aborted = run_checks(candidate, logs, number, output_dir, limits, deadline,
+                                  on_result=functools.partial(note_result, run, candidate))
     failed = [f"{result['command']} (not run: attempt deadline reached)" for result in results if result["reason"] == "deadline"]
     waived, ran = [], ran_of(results)
     # The base is asked only once every check has run here: its replay of the earlier checks may write what a later
     # check reads outside the checkout. Once for the attempt, however many checks failed.
-    verdicts = (same_on_base(run, project, candidate, ran, timeout, deadline, output_dir)
+    verdicts = (same_on_base(run, project, candidate, ran, longest(limits), deadline, output_dir)
                 if candidate.get("baseline") else {})
     # A quick check that failed before the run began fails here for the repository's reason, perhaps with one of the
     # candidate's on top: named apart, by the record of the commit this candidate is built on, and never waived by it.
@@ -3850,8 +4183,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                                                link_from=candidate.get("project")) != exact:
             raise ValueError("the checks changed files in the candidate's checkout (a submodule they filled in or emptied?), "
                              "so what they read is not what the commit holds; prepare and test a new candidate")
-        candidate["verified_by"] = verifier
-        candidate["verifier_active"] = True  # its pass holds once its verifier leaves
+        candidate.update(pass_record(load_state(run), verifier))
         if waived:
             candidate["waived"] = waived
         save_candidate(run, candidate)
@@ -3871,7 +4203,8 @@ RUNNING_FILE = ".checks-running.json"  # the process running a candidate's check
 RETRIED = ("spawn-error", "lock-wait")  # causes worth one more try; every other one is final
 OUTCOMES = (("infrastructure", ("cannot-run", "spawn-error")),
             ("code-failure", ("exit", "signal", "output-limit", "failing-before")),
-            ("timeout", ("timeout", "deadline")))  # most decisive first
+            ("timeout", ("timeout", "deadline")),  # most decisive first
+            ("infrastructure", ("skipped",)))  # never green while one is unrun, whatever stopped it
 
 
 class Stale(Exception):
@@ -3912,7 +4245,7 @@ def outcome(results, cause=None):
 
 
 def failing_class(results):
-    return next((result["class"] for result in results if result["reason"] not in (None, "waived")), None)
+    return next((result["class"] for result in results if result["reason"] not in (None, "waived", "skipped")), None)
 
 
 def check_event(run, candidate):
@@ -3967,6 +4300,12 @@ def conclude(run, candidate, state, reason, results, **found):
         check.update(state="queued", tries=2, token=uuid.uuid4().hex, results=[], reason=reason, started=None, finished=None)
     else:
         check.update(state=state, reason=reason, results=results, finished=time.time())
+        flaky = flaky_checks(check, results, known_checks(str(run)))
+        if flaky:
+            check["flaky"] = flaky
+        for one in flaky:
+            event(run, "flaky", candidate=candidate["candidate"], **one)
+        check.pop("kept", None)  # part of the results now
     save_candidate(run, candidate)
     check_event(run, candidate)
     print(json.dumps({"candidate": candidate["candidate"], "token": check["token"], "state": check["state"],
@@ -4136,14 +4475,13 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
     if writers:
         raise ValueError("%s may have written there while the checks ran, so a new file is not known to be the checks' own"
                          % ", ".join("@" + shown(name) for name in writers))
-    found = repository(Path(candidate["path"]))
-    if found is None:
-        raise ValueError(NO_REPOSITORY)
-    refuse_other_writers(run, found[0], created, start)
+    path = Path(candidate["path"])
+    root = (repository(path) or (path.resolve(),))[0]
+    refuse_other_writers(run, root, created, start)
     at_rest = files_at_rest(run, rested, start)
     budget, output = LeftBudget(), {}
     for name in sorted(created):
-        path = found[0] / os.fsdecode(name)
+        path = root / os.fsdecode(name)
         entry = output_entry(path, budget)
         if entry["digest"] in (None, UNREADABLE):
             raise ValueError("%s cannot be read as check output: no plain file, or more than is read" % shown(name))
@@ -4180,12 +4518,28 @@ def superseded(run, candidate):
         return True
 
 
+def kept_results(check, logs):
+    """The results CHECK keeps from the run before it (`kept`), each with its log as the file of that name in LOGS: a
+    path the record gives is not followed, for a baseline comparison writes beside it. None, so run again, without one."""
+    found = []
+    for one in check.get("kept") or ():
+        log = logs / os.path.basename(str(one.get("log"))) if one else None
+        found.append({**one, "log": str(log)} if log is not None and log.is_file() else None)
+    return found
+
+
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
-    timeout, attempt_timeout = check_timeouts()
-    deadline = time.monotonic() + attempt_timeout
+    began_at = time.monotonic()
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "queued")
+        commands = candidate["checks"]
+        limits, attempt_timeout = check_limits(run, commands)
+        deadline = began_at + attempt_timeout
+        policy, known = policy_of(load_state(run)), known_checks(str(run))
+        # A failure the base may waive ends nothing: the rest can still pass the candidate.
+        stop = policy["stop_on_failure"] == "on" and not candidate.get("baseline")
+        order = cheap_first(commands, candidate["classes"], known) if stop else list(range(len(commands)))
         if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
             return conclude(run, candidate, "infrastructure", "superseded", [])
         try:
@@ -4195,12 +4549,15 @@ def detached_checks(run, project, identifier, token):
             changed, why = True, str(error)
         if changed:
             return conclude(run, candidate, "infrastructure", "dirty", [], changed=tree_changes(run, candidate, why))
-        candidate["check"].update(state="running", started=time.time())
+        candidate["check"].update(state="running", started=time.time(),
+                                  notice_after=int(policy["checks_notice"] or notice_after(commands, known)))
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
         began = os.stat(run / RUNNING_FILE).st_ctime_ns
         retired = {name for name, member in load_state(run)["members"].items() if member.get("killed")}
     check_event(run, candidate)
+    if order != sorted(order):
+        event(run, "checks-order", candidate=identifier, order=[at + 1 for at in order])
     start = TreeStart(began, time.time_ns(), untracked_sources(Path(candidate["path"])), retired)
     logs, number, output_dir = attempt_logs(run, candidate)
 
@@ -4209,28 +4566,35 @@ def detached_checks(run, project, identifier, token):
     def on_start(process):
         mark_running(run, identifier, token, process, step)
 
-    def on_step(index):
+    def on_step(index, turn):
         nonlocal step
-        step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
+        step = {"index": turn, "count": len(commands), "command": commands[index], "started": time.time(),
+                "limit": round(limits[index][0])}
 
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step)
+    results, _ = run_checks(candidate, logs, number, output_dir, limits, deadline, on_start, detached=True, on_step=on_step,
+                            on_result=functools.partial(note_result, run, candidate),
+                            kept=kept_results(candidate["check"], logs), order=order, stop=stop)
+    skipped = sum(1 for result in results if result["reason"] == "skipped")
+    if skipped:
+        event(run, "checks-stopped", candidate=identifier, skipped=skipped,
+              command=next(result["command"] for result in results if result["reason"] in STOPS))
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
-    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
+    verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
-    settle(results, verdicts, started_failing(run, candidate, project))
+    settle(results, placed(results, verdicts), started_failing(run, candidate, project))
     if not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
         # A failure no worker's change explains is run once on the start commit, so the board can say it was already
         # failing rather than route it as new. Seen live: a start probe that gave up at 45 s, then a 135k-token
         # coordinator turn spent learning what this run would have said.
-        same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start)
+        same_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     removed_by_change(results, started_runnable(run, candidate, project), candidate)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
     changed, output = judge_tree(run, candidate, start)
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
         written = []
-        if changed is None and candidate["mode"] == "shared" and repository(project) is not None:
+        if changed is None and candidate["mode"] == "shared":
             try:
                 written = record_output(run, project, candidate, output)
             except (OSError, ValueError) as error:
@@ -4425,7 +4789,7 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
     """(results, cause) of the gate GATE (name, token, commit) running CMDS in FOLDER: cause `dirty` when they changed
     what they read, as detached checks judge it, else None."""
     name, token, commit = gate
-    timeout, attempt_timeout = check_timeouts()
+    limits, attempt_timeout = check_limits(run, [command for _, command in cmds])
     deadline = time.monotonic() + attempt_timeout
     synthetic = {"candidate": f"gate-{name}", "path": str(folder),
                  "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
@@ -4444,7 +4808,7 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
         mark_gate_running(run, name, token, process)
 
     try:
-        results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+        results, _ = run_checks(synthetic, logs, number, output_dir, limits, deadline, on_start, detached=True)
     finally:
         remove_symlinks(folder, symlinks, project)  # before the checkout is read for what the commands changed
     work = run / f"gate-{name}"
@@ -4452,6 +4816,26 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
                                              [str(work), str(work.resolve()), str(output_dir)]))
     # A command that rewrote a source would let a later one pass on files the commit does not hold.
     return results, ("dirty" if gate_checkout_changed(project, run / f"gate-{name}", commit) else None)
+
+
+GATE_SLOT_POLL_S = 1  # each look takes the board lock
+
+
+@contextmanager
+def gate_turn(run, name, token):
+    """`gate_in` of NAME's queued gate, under the board lock, once one of the run's gate slots is its own. It waits for
+    as long as the gates before it run, each within its own time limit, and ends as Stale when the run closes or a newer
+    READY takes its place."""
+    while True:
+        with board_lock(run):
+            found = gate_in(run, name, token, "queued")
+            # NAME's waiter runs one gate at a time: a mark still here is one a killed gate left, and would hold a slot.
+            with suppress(OSError):
+                gate_running_path(run, name).unlink()
+            if gate_has_slot(str(run), found[0], name):
+                yield found
+                return
+        time.sleep(GATE_SLOT_POLL_S)
 
 
 def gate_action(run, project, name, token):
@@ -4462,8 +4846,8 @@ def gate_action(run, project, name, token):
     commit = None
     created = False
     try:
-        with board_lock(run):
-            state, _, gate_rec = gate_in(run, name, token, "queued")
+        t0 = time.monotonic()
+        with gate_turn(run, name, token) as (state, _, gate_rec):
             cmds, base = gate_plan(run, project)
             if not cmds:
                 term_state, term_reason = gate_without_commands(cmds)
@@ -4479,7 +4863,6 @@ def gate_action(run, project, name, token):
             mark_gate_running(run, name, token, None)
             gate_event(run, name, gate_rec)
 
-        t0 = time.monotonic()
         results = []
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
@@ -4533,13 +4916,14 @@ def stray_submodules(root):
     return strays
 
 
-def landing_guards(found):
+def landing_guards(found, skip=None):
     """Raises while the index or the checkout holds something the one commit after a shared `accept` would take unread
     or leave out. What is merely staged apart from the verified files is no matter: `commit` stages them anew. FOUND is
-    what `repository` returns."""
+    what `repository` returns; SKIP is what the fingerprint leaves out of it when that is not `not_source(FOUND)`, as
+    in a repository the project holds, whose own .swarm folder is the user's."""
     # The one commit after a shared acceptance takes the index. Run data or a linked worktree staged already
     # would go into it unread: the fingerprint, and so the status read below, leave both out.
-    skip = not_source(found)
+    skip = not_source(found) if skip is None else skip
     # Without --no-renames a staged rename out of run data names only its new path.
     staged = [os.fsdecode(name) for name in git(found[0], "diff", "--cached", "--name-only", "--no-renames", "-z")
               .split(b"\0") if name and in_worktree(name, skip)]
@@ -4620,10 +5004,139 @@ def landing_guards(found):
                          "it or move it out, then prepare and test a new candidate" % ", ".join(map(shown, nested)))
 
 
-def landing(run, project, identifier):
-    """The command that makes the one commit after a shared acceptance."""
-    return "Commit with: python3 %s %s %s commit %s -m '<message>'" % (
+def landing(run, project, identifier, folders=()):
+    """The command that makes the one commit after a shared acceptance, or one for each of FOLDERS: the repositories a
+    project that is none itself holds, which the candidate changed."""
+    command = "python3 %s %s %s commit %s" % (
         shlex.quote(os.path.abspath(__file__)), shlex.quote(str(run)), shlex.quote(str(project)), identifier)
+    if not folders:
+        return "Commit with: %s -m '<message>'" % command
+    return "\n".join(["The project folder is no Git repository and holds %d the candidate changed: one commit each, with a "
+                      "message of its own. The candidate has landed once every one is made." % len(folders),
+                      *("Commit with: %s --in=%s -m '<message>'" % (command, shlex.quote(folder)) for folder in folders)])
+
+
+def hidden_edits(root):
+    """The tracked files of the repository ROOT that differ from its index behind a mark Git status passes over
+    (assume-unchanged, skip-worktree): the fingerprint read them, and `git add` would leave them out of the commit.
+    A skip-worktree entry with no file is a sparse checkout's and no edit, nor is one staged as it stands."""
+    marked = set()
+    for entry in (git(root, "ls-files", "-v", "-z") or b"").split(b"\0"):
+        tag, _, name = entry.partition(b" ")
+        # `h` is assume-unchanged, `S` skip-worktree, `s` both.
+        if name and (tag.islower() or tag == b"S") and (tag.lower() != b"s" or os.path.lexists(os.path.join(os.fsencode(root), name))):
+            marked.add(name)
+    if not marked:
+        return []
+    live = Path(os.fsdecode((git(root, "rev-parse", "--path-format=absolute", "--git-path", "index") or b"").rstrip(b"\n")))
+    with tempfile.TemporaryDirectory(prefix="swarm-marks-") as scratch:
+        private = os.path.join(scratch, "index")
+        snapshot = index_snapshot(live)
+        if snapshot is None:
+            return []
+        Path(private).write_bytes(snapshot[0])  # the marks are cleared in a copy: the repository's own index is left as it is
+        # Its own time too: Git rechecks by content only a file written within the index's timestamp resolution.
+        os.utime(private, ns=(snapshot[1], snapshot[1]))
+        git(root, "update-index", "--no-assume-unchanged", "--no-skip-worktree", "-z", "--stdin", index=private,
+            data=b"\0".join(sorted(marked)) + b"\0")
+        seen = (git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no", index=private) or b"").split(b"\0")
+    return sorted(os.fsdecode(line[3:]) for line in seen if line[1:2] != b" " and line[3:] in marked)
+
+
+def run_flips(run, project, folder):
+    """The tracked files of the held repository FOLDER whose executable bit differs from Git's otherwise than `init`
+    recorded (`mode_drift_in`), where core.filemode is false and Git status shows no such change: {path: the mode Git
+    records}. Every differing bit of a run begun before that record was kept, as where `init` could not read them:
+    with no baseline none can be told from the run's own. None on a volume that keeps no bit."""
+    now = mode_drift(project / folder)
+    if not now:
+        return {}
+    recorded = load_state(run).get("mode_drift_in")
+    before = recorded.get(folder, {}) if isinstance(recorded, dict) else "unknown"
+    flips = {path: mode for path, mode in now.items() if not isinstance(before, dict) or before.get(path) != mode}
+    return flips if flips and keeps_modes(project / folder) else {}
+
+
+def changed_repositories(run, project):
+    """The repositories PROJECT holds (`held_repositories`) with a change to commit, by folder. Raises for one with an
+    edit Git status does not show: by status alone it would be left out, and the candidate called landed without it."""
+    held = held_repositories(project)
+    for folder in held:
+        flips = run_flips(run, project, folder)
+        if flips:
+            raise ValueError("%s holds a change no commit would take: the executable bit of %s differs from the one Git "
+                             "records, and core.filemode is false there, so Git status passes over it. Stage the mode "
+                             "with %s (no file changes), then accept again" % (shown(folder), ", ".join(map(shown, sorted(flips)[:5])), "; ".join(
+                                 shlex.join(["git", "-C", str(project / folder), "add", "--chmod=" + ("-x" if mode == "100755" else "+x"),
+                                             "--", ":(top,literal)" + path]) for path, mode in sorted(flips.items())[:5])))
+        hidden = hidden_edits(project / folder)
+        if hidden:
+            raise ValueError("%s holds an edit no commit would take: %s is marked assume-unchanged or skip-worktree in its "
+                             "index, so Git status passes over it. Clear the mark (`git -C %s update-index "
+                             "--no-assume-unchanged --no-skip-worktree -- %s`), then accept again" % (
+                                 shown(folder), ", ".join(map(shown, hidden[:5])), shlex.quote(str(project / folder)),
+                                 " ".join(map(shlex.quote, hidden[:5]))))
+    return [folder for folder in held
+            if git(project / folder, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", ALL_SUBMODULES)
+            or new_sources(project / folder, held_skip(project / folder))]
+
+
+OUTSIDE_FILE = "outside-files.json"  # the files no repository of the project folder held as the run began
+
+
+def outside_files(project: Path, held: "list[str]", *, deadline: "float | None" = None) -> "set[bytes]":
+    """The files of PROJECT, a folder that is no repository, outside the ones it holds (HELD), by path from it: no
+    commit takes them. Without a check's own output (`set_aside`). DEADLINE bounds the Git call (`time_left`)."""
+    names = [name for name in _walked_files(project, False, held) if os.fsdecode(name) not in held]
+    return set(names) - set_aside(project, names, deadline=deadline)
+
+
+def outside_stats(project: Path, held: "list[str]") -> "dict[str, list[int]]":
+    """{path: [mode, size, mtime]} of `outside_files`. A file gone since it was listed is none."""
+    stats = {}
+    for name in outside_files(project, held):
+        with suppress(FileNotFoundError):
+            found = os.lstat(os.path.join(os.fsencode(project), name))
+            stats[os.fsdecode(name)] = [found.st_mode, found.st_size, found.st_mtime_ns]
+    return stats
+
+
+def note_outside(run: Path, project: Path, held: "list[str]") -> None:
+    """Record at the start of RUN what lies outside the repositories PROJECT holds, for `unheld_work`."""
+    atomic_write(run / OUTSIDE_FILE, json.dumps(outside_stats(project, held)))
+
+
+def unheld_work(run: Path, project: Path) -> "list[str]":
+    """What lies in no repository PROJECT holds, so in no commit: the paths the roster's writers claim there, and each
+    other file made, changed or removed since `init` listed them (`note_outside`; a run begun before that record has
+    the claims alone)."""
+    held = held_repositories(project)
+    claimed = {path.strip().strip("/") for member in load_state(run)["members"].values() if isinstance(member, dict)
+               for path in str(member.get("paths") or "").split(",")}
+    named = {path for path in claimed if path and not any(path_covers(folder, path) or path_covers(path, folder) for folder in held)}
+    try:
+        before = json.loads((run / OUTSIDE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        before = None
+    if isinstance(before, dict):
+        now = outside_stats(project, held)
+        named |= {path for path in before.keys() | now.keys() if before.get(path) != now.get(path)
+                  and not any(path_covers(claim, path) for claim in named)}
+    return sorted(named)
+
+
+def held_landing(run, project, identifier, candidate):
+    """What `accept` prints for a shared candidate in a project that is no repository: the commits still to make, or None."""
+    left = [folder for folder in candidate.get("lands_in") or () if folder not in (candidate.get("landed_in") or {})]
+    if not left:
+        return None
+    return landing(run, project, identifier, left) + outside_note(run, project, "\nNo commit holds what lies outside them")
+
+
+def outside_note(run, project, lead):
+    """LEAD and the paths no repository PROJECT holds takes a commit for (`unheld_work`), or nothing."""
+    outside = unheld_work(run, project)
+    return "%s: tell the user of %s" % (lead, ", ".join(map(shown, outside[:10])) + (" and more" if len(outside) > 10 else "")) if outside else ""
 
 
 def ref_state(root):
@@ -4675,7 +5188,7 @@ def stale_lock(lock, owner):
     return False
 
 
-def publish_index(root, live, original, private, parent, ref, revision, owner, recovery=None):
+def publish_index(root, live, original, private, parent, ref, revision, owner, recovery=None, within=None):
     # Respect Git's index lock. A concurrently staged change takes precedence over publishing our staging area.
     lock = live.with_name(live.name + ".lock")
     try:
@@ -4702,7 +5215,8 @@ def publish_index(root, live, original, private, parent, ref, revision, owner, r
         if index_snapshot(live) != original or ref_state(root) != (parent, ref):
             raise ValueError("the Git index or HEAD changed during the commit; inspect it and retry")
         if revision:
-            atomic_write(recovery, json.dumps({"revision": revision, "parent": parent, "ref": ref, "index": index_digest(original)}))
+            atomic_write(recovery, json.dumps({"revision": revision, "parent": parent, "ref": ref, "index": index_digest(original),
+                                               **({} if within is None else {"within": within})}))
             args = ("--no-deref",) if ref == "HEAD" else ()
             try:
                 git(root, "update-ref", "-m", "commit: verified Swarm candidate", *args,
@@ -4717,7 +5231,9 @@ def publish_index(root, live, original, private, parent, ref, revision, owner, r
                 raise ValueError(f"commit {revision} landed on {ref}, but the Git index could not be updated: {error}") from error
             raise
         published = True
-        if recovery is not None:
+        # A held repository's commit is not the candidate's landing until `landed_in` names it: its record stays for
+        # the caller to drop after that, so a stop in between leaves `recover-index` something to note it from.
+        if recovery is not None and within is None:
             recovery.unlink(missing_ok=True)
     finally:
         if not published:
@@ -4805,7 +5321,8 @@ def recover_index(run, project, identifier):
         if not recovery.is_file():
             raise ValueError("there is no pending index recovery for this candidate")
         record = json.loads(recovery.read_text(encoding="utf-8"))
-        found = repository(project)
+        within = record.get("within")  # the repository a project that is none itself holds, which the commit was made in
+        found = repository(project if within is None else project / within)
         if found is None:
             raise ValueError("the project is no longer a Git repository")
         root, _ = found
@@ -4824,14 +5341,16 @@ def recover_index(run, project, identifier):
             # Publication may already have installed the index before the process stopped.
             if git(root, "diff", "--cached", "--quiet", revision, optional=True) is None:
                 raise ValueError("the index changed since publication; inspect the staged changes before changing it")
-            recovery.unlink()
         else:
             git(root, "-c", "core.splitIndex=false", "read-tree", revision, index=private)
-            publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery)
-        # The commit that stopped before this landed the candidate: noted as it would have.
-        note_landing(run, candidate, revision)
+            publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery, within)
+        # The commit that stopped before this landed the candidate: noted as it would have. The record goes last: a
+        # held repository's commit that could not be noted is still recoverable.
+        landed = note_landing(run, candidate, revision, within, record["parent"])
+        recovery.unlink(missing_ok=True)
     print(f"RECOVERED INDEX {revision}")
-    close_landed(run)
+    if landed:
+        close_landed(run)
 
 
 def close_landed(run):
@@ -4844,8 +5363,15 @@ def close_landed(run):
               f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", file=sys.stderr)
 
 
-def note_landing(run, candidate, revision):
-    """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
+def note_landing(run, candidate, revision, within=None, base=""):
+    """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock.
+    WITHIN names the repository a project that is none itself holds, which REVISION was made in on BASE: the candidate
+    has landed once each one it changed has its commit. Whether it has."""
+    if within is not None:
+        candidate["landed_in"] = {**(candidate.get("landed_in") or {}), within: {"commit": revision, "base": base}}
+        if any(folder not in candidate["landed_in"] for folder in candidate.get("lands_in") or ()):
+            save_candidate(run, candidate)
+            return False
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
     # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
     if candidate.get("landed") != revision or not candidate.get("landed_at"):
@@ -4855,22 +5381,58 @@ def note_landing(run, candidate, revision):
     try:
         save_candidate(run, candidate)
     except (OSError, ValueError) as error:
+        # A held repository's commit, unrecorded, would read as a change after the acceptance, and a repeated `commit`
+        # would find nothing to do: the caller keeps the recovery record, and `recover-index` notes it again.
+        if within is not None:
+            raise
         # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
         print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
     try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
-        state["start"] = revision
-        save(run, state)
+        if within is None:  # a project that is no repository has no commit of its own to start from
+            state["start"] = revision
+            save(run, state)
         land_milestone(run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
         print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
               "its milestone when the candidate holds it", file=sys.stderr)
+    return True
 
 
-def commit(run, project, identifier, message):
-    """Land the immutable verified tree, and publish its index only after the ref update succeeds."""
-    nothing_to_commit = False
+def recover_command(run, project, candidate):
+    """The `recover-index` command for CANDIDATE, as a line to print: its id is the one the run's own record holds,
+    never the word the caller typed."""
+    # Quoted word by word, as `landing` writes its line: nothing here runs it.
+    return "%s %s %s %s recover-index %s" % tuple(map(shlex.quote, (
+        sys.executable, os.path.abspath(__file__), str(run), str(project), str(candidate["candidate"]))))
+
+
+def commit_home(project, candidate, within):
+    """(what `repository` returns, what the fingerprint leaves out of it) for the commit of CANDIDATE: the project's
+    own repository, or the one named WITHIN among those a project that is none itself holds."""
+    found = repository(project)
+    if found is not None:
+        if within is not None:
+            raise ValueError("--in names a repository inside a project folder that is none itself: this project is one, "
+                             "so commit without it")
+        return found, not_source(found)
+    owed = [folder for folder in candidate.get("lands_in") or ()]
+    if not owed:
+        raise ValueError("the project is not a Git repository, so there is nothing to commit")
+    if within not in owed:
+        raise ValueError("the project folder is no Git repository and holds %d the candidate changed: commit each with "
+                         "--in=<folder> and a message of its own. They are: %s" % (len(owed), ", ".join(map(shown, owed))))
+    home = repository(project / within)
+    if home is None or not checked_out(project / within):
+        raise ValueError("%s is no longer a Git repository of its own" % shown(within))
+    return home, held_skip(project / within)
+
+
+def commit(run, project, identifier, message, within=None):
+    """Land the immutable verified tree, and publish its index only after the ref update succeeds. WITHIN names the
+    repository to commit in when the project folder is none itself and holds some (`held_repositories`)."""
+    nothing_to_commit = landed = False
     with tempfile.TemporaryDirectory() as scratch:
         with board_lock(run):
             candidate = candidate_for(run, project, identifier)
@@ -4881,9 +5443,10 @@ def commit(run, project, identifier, message):
             recovery = recovery_file(run, identifier)
             if recovery.exists():
                 raise ValueError(f"a commit may already have landed; run `recover-index {identifier}` for this run")
-            found = repository(project)
-            if found is None:
-                raise ValueError("the project is not a Git repository, so there is nothing to commit")
+            found, skip = commit_home(project, candidate, within)
+            if within is not None and within in (candidate.get("landed_in") or {}):
+                print("Already committed in %s: %s" % (shown(within), candidate["landed_in"][within]["commit"]))
+                return
             root = found[0]
             parent, ref = ref_state(root)
             for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
@@ -4891,8 +5454,7 @@ def commit(run, project, identifier, message):
                 if Path(os.fsdecode(path.rstrip(b"\n"))).exists():
                     raise ValueError("finish the Git operation already in progress before committing")
             check_current(run, candidate, allow_closed=True)
-            landing_guards(found)
-            skip = not_source(found)
+            landing_guards(found, skip)
             live = Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip(b"\n")))
             original = index_snapshot(live)
             private = os.path.join(scratch, "index")
@@ -4971,8 +5533,8 @@ def commit(run, project, identifier, message):
                                                                              else "-x"), "--", ":(top,literal)" + path])
                                      for path in flipped), ". The run could not record at its start which bits already "
                                  "differed, so every one that differs is held to the checks" if unknown else ""))
-            left = [shown(os.fsdecode(path)) for code, path in pending_changes(project, codes=True, git_index=private)
-                    if code[1:] != b" "]
+            left = [shown(os.fsdecode(path)) for code, path in pending_changes(
+                project if within is None else project / within, codes=True, git_index=private) if code[1:] != b" "]
             if left:
                 raise ValueError("staging left %s apart from the index, so the commit would not hold the verified files; "
                                  "prepare and test a new candidate" % ", ".join(left[:5]))
@@ -4981,10 +5543,13 @@ def commit(run, project, identifier, message):
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
                 print("Nothing to commit: HEAD already holds the verified files")
-                note_landing(run, candidate, parent)
+                landed = note_landing(run, candidate, parent, within, parent)
                 nothing_to_commit = True
         if nothing_to_commit:
-            close_landed(run)
+            if landed:
+                close_landed(run)
+            else:
+                print(held_landing(run, project, identifier, candidate))
             return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
@@ -4999,29 +5564,51 @@ def commit(run, project, identifier, message):
                 raise ValueError("the accepted candidate changed during the commit")
             check_current(run, candidate, allow_closed=True)
             try:
-                publish_index(root, live, original, private, parent, ref, revision, lock_owner(run), recovery)
+                publish_index(root, live, original, private, parent, ref, revision, lock_owner(run), recovery, within)
             except ValueError as error:
                 if not recovery.is_file():
                     raise
-                command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
-                                      "recover-index", identifier])
-                raise ValueError(f"{error}\nRecover the index with: {command}") from error
-            note_landing(run, candidate, revision)
-        print(f"COMMITTED {identifier} {revision}", flush=True)
+                raise ValueError(f"{error}\nRecover the index with: {recover_command(run, project, candidate)}") from error
+            try:
+                landed = note_landing(run, candidate, revision, within, parent)
+            except (OSError, ValueError) as error:  # only a held repository's commit raises here
+                raise ValueError(f"commit {revision} landed in {shown(within)}, but the run could not record it ({error}). "
+                                 f"Record it with: {recover_command(run, project, candidate)}") from error
+            if within is not None:
+                recovery.unlink(missing_ok=True)
+        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
             print(f"Post-commit hook failed: {error}", file=sys.stderr)
-        close_landed(run)
+        if landed:
+            close_landed(run)
+        else:
+            print(held_landing(run, project, identifier, candidate))
 
 
-def mark_accepted(state: dict, posts: list, candidate: dict) -> None:
+def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> None:
     """Record on roster STATE that CANDIDATE is accepted: where the board counts failed verification cycles from again,
-    and on each member it holds the READY of its that landed (`landed_ready`)."""
+    and on each member it holds the READY of its that landed (`landed_ready`). A writer with nothing more to do goes on
+    call: its agent and what it knows stay, its claims go."""
     state["accepted_seq"] = len(posts)
-    for name, value in candidate["inputs"].items():
-        if name in state["members"]:
-            state["members"][name]["last_landed_seq"] = input_seq(value)
+    members, ready = state["members"], readiness(state["members"], posts)
+    held = [name for name in candidate["inputs"] if name in members]
+    claimed = [claim for name in held for claim in claims(members[name])]
+    for name in held:
+        member = members[name]
+        member["last_landed_seq"] = input_seq(candidate["inputs"][name])
+        if (not writes(member) or not member.get("id") or name not in ready or not landed_ready(state, posts, name)
+                or any(post["seq"] > member["last_landed_seq"] and name in briefed(post) for post in posts)):
+            continue
+        # A writer that claims no path handled what landed under nobody else's claim. A project Git cannot read lists
+        # nothing: who handled a file is worth no refused acceptance.
+        try:
+            own = [] if claims(member) else [path for path in changed_names(project, candidate)
+                                             if not any(path_covers(claim, path) for claim in claimed)]
+        except ValueError:
+            own = []
+        put_on_call(member, own)
 
 
 def _accept_locked(run, project, identifier):
@@ -5041,7 +5628,7 @@ def _accept_locked(run, project, identifier):
         check_current(run, candidate)
         state, posts = load(run)
         if "accepted_seq" not in state:
-            mark_accepted(state, posts, candidate)
+            mark_accepted(state, posts, candidate, project)
             save(run, state)
         # The index may have changed since the first acceptance, and the fingerprint leaves run data out: the
         # commit this retry prints the command for is guarded as the first one was.
@@ -5051,6 +5638,8 @@ def _accept_locked(run, project, identifier):
         print(f"Already accepted {identifier}")
         if found is not None:
             print(landing(run, project, identifier))
+        elif candidate["mode"] != "isolated" and (owed := held_landing(run, project, identifier, candidate)):
+            print(owed)
         return candidate, None, "", True
     passing_verifier(run, candidate)
     check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too
@@ -5063,9 +5652,18 @@ def _accept_locked(run, project, identifier):
     # the report and this cannot disagree about which VERIFIED line lands the candidate.
     expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
     cutoff_seq = verdict_cutoff(posts, candidate)
-    if not any(p["seq"] > cutoff_seq and files_pass(p, verifier, candidate) for p in posts):
+    passes = [p for p in posts if p["seq"] > cutoff_seq and files_pass(p, verifier, candidate)]
+    if not passes:
         raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
-    guidance = None
+    if not any(is_guarded(p, policy_of(state)) for p in passes):
+        raise ValueError(f"this run takes a pass only with every new test confirmed (require_guarded=on), and @{verifier}'s "
+                         f"pass of {identifier} was given before that and does not say so: @{verifier} confirms each fix's "
+                         f"new test reaches the changed code and passes it again with unguarded []")
+    owed = owed_passes(state["members"], posts, candidate, policy_of(state))
+    if owed:
+        raise ValueError(f"candidate {identifier} is not passed yet: {owed_note(owed)}. Wait for it, or retire a verifier "
+                         "the run no longer needs")
+    guidance, aside = None, ""  # ASIDE is said and owes nothing: with no GUIDANCE the candidate has landed
     if candidate["mode"] == "isolated":
         # A candidate built on a named base is accepted from whatever branch sits on that base, not from the
         # branch the checkout happened to be on when it was prepared.
@@ -5105,11 +5703,23 @@ def _accept_locked(run, project, identifier):
         # Built before the candidate is saved as accepted: a retry after that takes the "already accepted" path.
         landing_guards(found)
         guidance = landing(run, project, identifier)
+    elif (changed := changed_repositories(run, project)):
+        # No repository itself, and it holds some with the candidate's work in them: one commit each (`commit --in`).
+        for folder in changed:
+            home = repository(project / folder)
+            if home is None:
+                raise ValueError("%s is no longer a Git repository of its own" % shown(folder))
+            landing_guards(home, held_skip(project / folder))
+        candidate["lands_in"] = changed
+        guidance = held_landing(run, project, identifier, candidate)
+    elif held_repositories(project):
+        # The candidate changed none of them: what it wrote lies outside, where nothing commits it.
+        aside = outside_note(run, project, "The candidate changed no repository this folder holds, so no commit takes it")
     state, posts = load(run)
     if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
                          f"they approve it by typing /swarm-approve accept")
-    mark_accepted(state, posts, candidate)
+    mark_accepted(state, posts, candidate, project)
     # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
     landed = candidate["commit"] if candidate["mode"] == "isolated" else (
         candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
@@ -5126,7 +5736,7 @@ def _accept_locked(run, project, identifier):
             land_milestone(run, *load(run), candidate, candidate["commit"])
         except (OSError, ValueError) as error:
             milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
-    return candidate, guidance, milestone_note, False
+    return candidate, guidance or aside or None, milestone_note, False
 
 
 def accept(run, project, identifier):
@@ -5210,6 +5820,8 @@ def main():
     landed = actions.add_parser("commit", allow_abbrev=False)
     landed.add_argument("candidate")
     landed.add_argument("-m", "--message", required=True)
+    landed.add_argument("--in", dest="within", metavar="FOLDER",
+                        help="the repository to commit in, for a project folder that is none itself and holds some")
     actions.add_parser("recover-index", allow_abbrev=False).add_argument("candidate")
     args = parser.parse_args()
     project = args.project.resolve(strict=True)
@@ -5251,6 +5863,8 @@ def main():
             allowed = allowances(args.allow)
             if args.symlink and args.mode != "isolated":
                 raise ValueError("--symlink is for an isolated candidate; a shared one already has the folder")
+            if args.mode == "isolated" and (args.when_ready or args.symlink):
+                refuse_isolated(project)  # before the plan is recorded: every READY after it would only find this out
             symlinks = validate_symlinks(project, args.symlink)
             gates, seen_gates = [], set()
             if args.gate:
@@ -5351,7 +5965,7 @@ def main():
         elif args.action == "commit":
             if not args.message.strip():
                 raise ValueError("the commit needs a message")
-            commit(run, project, args.candidate, args.message)
+            commit(run, project, args.candidate, args.message, args.within)
         elif args.action == "recover-index":
             recover_index(run, project, args.candidate)
         else:

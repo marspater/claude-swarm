@@ -4,13 +4,28 @@ import type { EngineInterface } from 'claude-code'
 import { RUN, TRAILING_SLASHES, runsNamed } from './command'
 import { normalizePath, resolveRealPath } from './guard'
 import { budgetOf, envelopeOf, tokensUsed, type Report } from './roster'
-import { clean, clipPlain, compact, head } from './text'
+import { TOASTS, clean, clipPlain, compact, head } from './text'
 import { BOARD_READS, COMMIT_ID, PAGE, type BoardInput } from './board-tool'
 
-export function boardCommand($: EngineInterface, directory: string, args: string[], stdin?: string) {
+// How long a board command may run before the host ends it and the call rejects; every other one has the host's own 30 s.
+const LOOKUP_MS = 5000
+/** For a command that may prepare a candidate or start a waiter, and for each call of the board tool. */
+export const BOARD_WORK_MS = 60_000
+/**
+ * The limit of each board action that does not keep the host's. `attention` and `read` keep it: with a standing pass
+ * they read every source file (`recent_stale_pass`, 5.4 s in the largest project seen), and one ended early keeps no
+ * answer for the next. So do the writes, which wait for the board's lock while a `ready` holds it, and `restore`: asked
+ * once a session, its failure leaves the run without its conversation.
+ */
+const ACTION_MS: ReadonlyMap<string, number> = new Map([
+  ...['tail', 'wake', 'show', 'locate', 'agent-run'].map(action => [action, LOOKUP_MS] as const),
+  ...['ready', 'verdict', 'dispatch', 'checks', 'prune'].map(action => [action, BOARD_WORK_MS] as const),
+])
+
+export function boardCommand($: EngineInterface, directory: string, args: string[], stdin?: string, timeoutMs = ACTION_MS.get(args[0] ?? '')) {
   return $.process.run(
     ['python3', `${$.plugin.root}/skills/swarm/scripts/board.py`, directory, ...args],
-    stdin === undefined ? undefined : { stdin },
+    { ...(stdin !== undefined && { stdin }), ...(timeoutMs !== undefined && { timeoutMs }) },
   )
 }
 
@@ -215,10 +230,9 @@ export async function stillPaused($: EngineInterface, dir: string, raise: readon
   const budget = limits ? budgetOf({ limits }) : 0
   const used = tokensUsed(isObject(usage?.tokens) ? usage.tokens : undefined)
   if (raise[0] === 'limit' && budget && used >= budget) {
-    return `Swarm: the budget is now ${compact(budget)}, but the run has used ${compact(used)}: still over by ${compact(used - budget)}, so it stays paused.`
+    return TOASTS.stillOver(compact(budget), compact(used), compact(used - budget))
   }
-  const who = raise[0] === 'member' ? `@${raise[1]}'s budget` : 'The budget'
-  return `Swarm: ${who} was raised, but nothing resumed: ${said}`
+  return TOASTS.nothingResumed(raise[0] === 'member' ? `@${raise[1]}'s budget` : 'the budget', said)
 }
 
 /**
@@ -262,7 +276,7 @@ export async function runFromAt($: EngineInterface, root: string, names: string[
 /** Runs one board command for the tool and answers in the tool's words: a failure is a deny, a long answer is cut to a page. */
 export async function boardAnswer($: EngineInterface, dir: string, args: string[], stdin: string | undefined, e: BoardInput, onRefresh: () => void, page = PAGE): Promise<{ deny: string } | { result: string }> {
   const { action } = e
-  const result = await boardCommand($, dir, args, stdin)
+  const result = await boardCommand($, dir, args, stdin, BOARD_WORK_MS)
   if (result.exitCode !== 0) {
     const err = result.stderr.trim()
       .replace(/show --post=(\d+)/g, 'action "show" with seq $1')

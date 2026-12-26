@@ -1,4 +1,5 @@
 // The board tool's fields, the actions each caller may take and the checks that need no run: pure, read by register.tsx.
+import type { VerdictFinding } from '../types'
 
 // What one board tool answer may hold: the `read` page, and the cut `show` gets.
 export const PAGE = 48000
@@ -33,12 +34,13 @@ export type BoardInput = {
   paths?: string
   needs?: unknown
   dead_ends?: unknown
+  slice?: unknown
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'unguarded', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'unguarded', 'handback', 'brief', 'paths', 'needs', 'dead_ends', 'slice'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
   outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', unread: 'verdict', unguarded: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
-  handback: 'post', needs: 'post', dead_ends: 'handover', base: 'diff',
+  handback: 'post', needs: 'post', dead_ends: 'handover', base: 'diff', slice: 'post',
 } as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post' | 'handover' | 'diff'>>
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
 const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
@@ -58,10 +60,22 @@ export function questionArgs(e: BoardInput): string[] | { deny: string } {
   const replies = Array.isArray(e.re) && e.re.length ? [`--re=${e.re.join(',')}`] : []
   return isReplyOnly || isBareReady ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
 }
+/** Why a READY's GIVEN `uncovered` is refused before the board refuses it (board.py `ready`), or undefined. A writer owes the field: ISOWED. */
+export function uncoveredFault(given: unknown, isOwed: boolean): string | undefined {
+  if (given === undefined) {
+    return isOwed
+      ? 'Your ready needs uncovered: what of your own brief you left undone, such as ["the settings sheet"], or [] when you covered everything. A part listed there holds the candidate until the coordinator settles it, so a note about someone else\'s piece goes in the text. Nothing was posted.'
+      : undefined
+  }
+  const isList = Array.isArray(given) && given.every(one => typeof one === 'string' && one.trim())
+  return isList ? undefined : 'uncovered is a list of what the report left out, none of it blank, such as ["the settings sheet"], or [] when it covered everything.'
+}
 /** Whether `re` is left out or a list of post numbers (positive safe integers). */
 function isPostList(re: unknown): boolean {
   return re === undefined || (Array.isArray(re) && re.every((seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1))
 }
+/** What one entry of a verdict's `findings` may hold (board.py FINDING_FIELDS, parity `finding_fields`). */
+export const FINDING_FIELDS = ['id', 'revision', 'status', 'evidence', 'cause', 'path', 'missed'] as const satisfies readonly (keyof VerdictFinding)[]
 type ActionField = keyof typeof FIELD_ACTION
 // Object.keys types its keys as string[]; these are FIELD_ACTION's own, so they are its key type.
 export const ACTION_FIELDS = Object.keys(FIELD_ACTION) as ActionField[]
@@ -71,7 +85,7 @@ export const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 're
 // A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
 export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict', 'handover'])
 // What answers without changing the board: the hive shows its caller inspecting.
-export const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention', 'diff']
+export const BOARD_READS = ['read', 'show', 'who', 'status', 'plan', 'attention', 'diff']
 export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 /** A show's arguments from its `member` filter or `seq`, taken as a member would write them; a deny for any other use of the two. */
@@ -90,10 +104,25 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
-  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
-  post: [['text', 'ask'], ['re', 'brief']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
-  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
+  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re', 'options']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
+  post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], who: [[], ['paths']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
+  replace: [['name', 'newName'], ['options']], pause: [[], ['name', 'text', 'options']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
+}
+
+/**
+ * The `--slice=` flags of a brief, or why they are refused. A document outside the project is refused here alone: this
+ * tool reads it with nobody asked, where the same command typed in Bash goes through the person's permissions.
+ */
+export function sliceArgs(slice: unknown): string[] | { deny: string } {
+  if (slice === undefined) return []
+  if (!Array.isArray(slice) || !slice.length || !slice.every((one): one is string => typeof one === 'string' && !!one.trim())) {
+    return { deny: 'slice is a list of a document and what the member needs of it, such as ["AUDIT.md:B7,B10", "docs/spec.md:L40-95"].' }
+  }
+  const outside = slice.find(one => one.trim().startsWith('/') || one.split(':')[0]!.split('/').includes('..'))
+  return outside === undefined
+    ? slice.map(one => `--slice=${one.trim()}`)
+    : { deny: `${outside} is no path inside the project, which is all this tool reads. For a document elsewhere, type the post in Bash with --slice=, from its absolute path.` }
 }
 
 // The longest text the board tool takes for a post, a report or a reason.

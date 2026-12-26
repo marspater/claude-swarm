@@ -218,6 +218,24 @@ def refusal_lines(log, cell):
         for (member, tool, why), count in counts.most_common()), ""]
 
 
+# What the hooks and `account` did about a member or a coordinator that went round in a circle, as their `loop-guard`
+# events name it (`guard`, and its `stage` when it has two), and how `stats` says it.
+LOOP_GUARDS = {
+    "same-result": "same call refused",
+    "same-refusal": "turns ended on a refusal repeated",
+    "nothing-shown ask": "members asked where they stand",
+    "nothing-shown held": "members held",
+    "idle-turns": "runs paused on empty coordinating turns",
+}
+
+
+def loop_guards(log: list) -> "dict[str, int]":
+    """How often each of LOOP_GUARDS stopped something in LOG."""
+    counts = Counter(" ".join(filter(None, (str(entry.get("guard", "")), str(entry.get("stage", "")))))
+                     for entry in log if entry["kind"] == "loop-guard")
+    return {key: counts[key] for key in LOOP_GUARDS}
+
+
 # Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
 # and the host keys usage by model id, so the two share one entry, which only hooks that saw every step of the member
 # can take apart: these did not (a reload, a restart, a step cut off).
@@ -405,7 +423,7 @@ def model_lines(log, members, keys, ran, cell):
 TURN_OUTCOMES = ("decided", "relayed", "noop")  # a `coordinator-turn` event's, as the hooks decide it from its tool calls
 # Board calls that only read the run: a turn's `work_sets` leave them out.
 TURN_READS = frozenset("board " + action for action in (
-    "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats", "goals-read"))
+    "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats", "ledger", "goals-read"))
 WORK_SETS_SHOWN = 12  # the work sets `stats` prints, of the most turns; --json lists them all
 
 
@@ -575,10 +593,37 @@ def verifier_starts_saved(posts):
     return len(red - judged - {None})
 
 
+def check_costs(log: "list[dict]") -> "dict[str, object]":
+    """What the run's checks took and how they ended, off LOG's events: `commands`, {command: its passes, their whole
+    `seconds`, the `slowest`, failures, timeouts, how often it `recovered` (failed, then passed on the same files), and
+    whether it wrote in the `output` folder}, and what each guardrail did, a count each."""
+    commands, flaky = {}, set()
+    for entry in log:
+        if entry["kind"] == "flaky":
+            flaky.add((entry.get("candidate"), entry.get("command")))
+        if entry["kind"] != "check-result" or not isinstance(entry.get("command"), str):
+            continue
+        one = commands.setdefault(entry["command"], dict.fromkeys(
+            ("passes", "seconds", "slowest", "failures", "timeouts", "recovered", "output"), 0))
+        reason, took = entry.get("reason"), entry.get("seconds")
+        one["output"] |= int(entry.get("output") is True)
+        if reason is None:
+            took = math.ceil(took) if isinstance(took, (int, float)) else 0
+            one["passes"], one["seconds"], one["slowest"] = one["passes"] + 1, one["seconds"] + took, max(one["slowest"], took)
+            one["recovered"] += int(entry.get("recovered") is True)
+        else:
+            one["timeouts" if reason == "timeout" else "failures"] += 1
+    count = lambda kind: sum(1 for entry in log if entry["kind"] == kind)
+    return {"commands": commands, "timeouts": sum(one["timeouts"] for one in commands.values()),
+            "stopped": count("checks-stopped"), "skipped": sum(entry["skipped"] for entry in log if entry["kind"] == "checks-stopped"
+                                                               and type(entry.get("skipped")) is int),
+            "reordered": count("checks-order"), "late": count("checks-late"), "flaky": len(flaky)}
+
+
 def candidate_table(path):
     """The run's verification.json as a record, or {} when it is missing, unreadable or no record at all."""
     try:
-        with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:
+        with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in a run folder
             table = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -818,7 +863,7 @@ def run_stats(path):
         roles[LEAD] = tokens[LEAD] - advisor_of({LEAD})
     roles["workers"] = total - sum(roles.values())
     posts = []
-    with open(os.path.join(path, "board.jsonl"), "rb") as f:
+    with open(os.path.join(path, "board.jsonl"), "rb") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in a run folder
         for raw in f:
             try:
                 post = json.loads(raw)
@@ -860,6 +905,7 @@ def run_stats(path):
         "compactions_done": stage("done"), "compactions_failed": stage("failed"),
         "dropped_handbacks": sum(1 for e in log if e["kind"] == "turn-end" and e.get("dropped") is True),
         "refusals": sum(1 for e in log if e["kind"] == "refused"),
+        "loop_guards": loop_guards(log),
         "elapsed_seconds": round(max(seen) - min(seen)) if seen else None,
         "coordinator_steps": usage.get("steps", {}).get(COORDINATOR, 0) if isinstance(usage.get("steps"), dict) else 0,
         "wakes": [(e.get("wake"), e.get("charged")) if e["kind"] == "step" else (e.get("trigger"), None)
@@ -877,7 +923,10 @@ def run_stats(path):
                    "coordinator": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == COORDINATOR)},
         "transitions": dict(Counter(e["what"] for e in log if e["kind"] == "transition" and e.get("what"))),
         "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
-        "gate_failures": gate_failures(posts),
+        "auto_spawn": {"started": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is True),
+                       "failed": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is False)},
+        "verifier_matches": sum(1 for e in log if e["kind"] == "verifier-tier"),
+        "gate_failures": gate_failures(posts), "checks": check_costs(log),
         "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
                   "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
                   "waited": round(sum(e["waited"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
@@ -1171,6 +1220,23 @@ def stats(root, args):
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
     print("coordinator steps: %d" % result["coordinator_steps"])
+    own = [row["auto_spawn"] for row in rows if "auto_spawn" in row]
+    print("members the hooks started (auto_spawn): %d, handed back to the coordinator: %d"
+          % (sum(one["started"] for one in own), sum(one["failed"] for one in own)))
+    gates = [row["gates"] for row in rows if "gates" in row]
+    print("gates run (gate_slots): %d, %.1f s waiting for a slot or the checkout, %.1f s running"
+          % tuple(sum(one[key] for one in gates) for key in ("count", "waited", "seconds")))
+    checks = [row["checks"] for row in rows if "checks" in row]
+    print("checks: %d ended at their limit, %d attempts stopped at a failure (%d checks left unrun), %d run cheap first, "
+          "%d told of as long, %d found flaky"
+          % tuple(sum(one[key] for one in checks) for key in ("timeouts", "stopped", "skipped", "reordered", "late", "flaky")))
+    printed(("run", "check", "passes", "mean s", "slowest s", "failed", "timed out", "came back"),
+            ([[row["name"], command[:60], str(one["passes"]), str(round(one["seconds"] / one["passes"])) if one["passes"] else "-",
+               str(one["slowest"]), str(one["failures"]), str(one["timeouts"]), str(one["recovered"])]
+              for row in rows if "checks" in row for command, one in row["checks"]["commands"].items()]))
+    print("verifiers registered on their writer's model family (verifier_tier): %d" % sum(row.get("verifier_matches", 0) for row in rows))
+    stopped = [row["loop_guards"] for row in rows if "loop_guards" in row]
+    print("loop guards: %s" % ", ".join("%s %d" % (said, sum(one[key] for one in stopped)) for key, said in LOOP_GUARDS.items()))
     turns = result["turns"]
     print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"
           % (turns["turns"], f"{turns['tokens']:,}", turns["decided"], turns["relayed"], turns["noop"]))

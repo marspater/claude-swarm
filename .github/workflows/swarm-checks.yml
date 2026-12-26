@@ -17,7 +17,8 @@ jobs:
   python:
     name: Python engine
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # As the matrix jobs below: 1,011 tests, each command a real process, took 25 minutes on 25 December 2026.
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: plugins/swarm

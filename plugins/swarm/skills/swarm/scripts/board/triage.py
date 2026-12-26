@@ -4,24 +4,25 @@ import os
 import time
 
 from .budget import (
-    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, pause_remedy, spent, usage_key, usage_keys,
+    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, decision_of, envelope_note, heavy, is_held, pause_remedy, spent, usage_key, usage_keys,
     used_by,
 )
 from .candidate import (
-    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
+    LIVE_CHECK, QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
-from .commits import project_is_repo
-from .goals import finished_view, goals_view, landed_view
+from .commits import commit_follows
+from .goals import finished_view, goals_view, landed_view, unowned_goals, unsettled
 from .handover import handover_path
+from .lease import led_by_agent
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
-    SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
+    SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, rework, runnable,
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, cap, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
-    team_of,
+    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, model_of,
+    open_leftovers, policy_of, successor, team_of, writer_above,
 )
 from .wakes import (
     WAKE_ATTEMPTS, ignored, ready_successor, record_suppressed, rejects_ready, suppression_of, unreachable,
@@ -40,7 +41,23 @@ def leftover_list(left):
 
 
 FAILED_IN_A_ROW = "@%s failed verification %d times in a row"
+FAILED_SINCE_ACCEPT = "@%s failed verification %d times since its last pass"
 REWORK_WARNING, REWORK_PAUSE = 2, 3  # failed verification cycles in a row
+
+
+def rework_pause(state, posts):
+    """(why the fail POSTS end with pauses the run or "", the worker it met `rework_cap` for or None). First the defect
+    that came back (`repeated`); then the fails since the last pass whatever they name (`rework`): a verdict that closes
+    each earlier defect and raises a new one starts only the first count again."""
+    seq = posts[-1]["seq"]
+    for name, seqs in repeated(state, posts).items():
+        if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE:
+            return FAILED_IN_A_ROW % (name, len(seqs)), None
+    limit = int(policy_of(state)["rework_cap"])
+    for name, seqs in rework(state, posts).items():
+        if seqs[-1] == seq and len(seqs) >= limit:
+            return FAILED_SINCE_ACCEPT % (name, len(seqs)) + " (rework_cap=%d)" % limit, name
+    return "", None
 
 
 def attention(state, posts, d=None):
@@ -52,7 +69,7 @@ def attention(state, posts, d=None):
     budget, total = budget_usage(state)
     if state.get("paused"):
         items.append({"kind": "paused", "member": COORDINATOR, "seq": 0, "text": "The run is paused: " + state["paused"]
-                      + (envelope_note(state) if state["paused"] == spent(budget) else "")})
+                      + (envelope_note(state) if state["paused"] == spent(budget) else ""), **decision_of(state)})
     if budget and total >= budget and state.get("paused") != spent(budget):  # nobody is woken, whatever the pause says
         items.append({"kind": "paused", "member": COORDINATOR, "seq": 0,
                       "text": "The token budget is spent (%s of %s)%s, so nobody is woken. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume"
@@ -68,6 +85,7 @@ def attention(state, posts, d=None):
                 items.append({"kind": "review", "member": name, "seq": post["seq"],
                               "text": "@%s's finding needs the coordinator to review the evidence" % name})
     found = ledger(state, posts)
+    since_pass, rework_cap = rework(state, posts), int(policy_of(state)["rework_cap"])
     for name, failed in repeated(state, posts, found).items():
         # A replacement that has not failed yet carries its predecessor's count and nothing to act on.
         own = any(p["seq"] == failed[-1] and name in rejected(p) for p in posts)
@@ -80,6 +98,10 @@ def attention(state, posts, d=None):
                               "successor. The count carries over, so the successor's next NOT PASSED pauses the run"
                               % (step.capitalize(), name, step)
                               if step else "Stop the rework and ask the user how to go on")})
+        elif name in team and own and len(since_pass[name]) >= rework_cap:
+            items.append({"kind": "rework", "member": name, "seq": failed[-1],
+                          "text": (FAILED_SINCE_ACCEPT + ", each time on something new. Stop the rework and ask the user how "
+                                   "to go on") % (name, len(since_pass[name]))})
     for finding in disputes(found):
         owners = [name for name in disputers(finding) if name in team]
         if owners:
@@ -105,9 +127,9 @@ def attention(state, posts, d=None):
             if used > whole * share:
                 items.append({"kind": "spend", "member": name, "seq": 0,
                               "text": "@%s has used %s of %s (%d%%)" % (name, f"{used:,}", of % f"{whole:,}", used * 100 // whole)})
-    run_cap = cap(state)
+    policy = policy_of(state)
     for name, member in team.items():
-        if heavy(name, member, posts, run_cap):
+        if heavy(name, member, posts, policy):
             report = max(p["seq"] for p in posts if p["agent"] == name)
             rec_note = (" Its handover record: %s." % handover_path(d, name, member["handover"])) if d is not None and type(member.get("handover")) is int else ""
             items.append({"kind": "heavy", "member": name, "seq": report,
@@ -118,10 +140,23 @@ def attention(state, posts, d=None):
                                       "For any candidate still without a pass" if member.get("role") == "verifier"
                                       else "For more work on its piece", name, name)})
     for name, member in team.items():
+        above = writer_above(state, member) if member.get("role") == "verifier" and not state.get("closed") else None
+        if above:
+            step = above[1].capitalize()
+            if not family_allowed(state, above[1], "verifier"):
+                follows = "The run's limits keep a verifier off %s" % step
+            elif policy["verifier_tier"] == "match":
+                follows = "Its next slot is registered on %s (verifier_tier=match)" % step
+            else:
+                follows = "Its next slot stays where it is unless you name model=%s or set verifier_tier=match" % above[1]
+            items.append({"kind": "tier", "member": name, "seq": 0,
+                          "text": "@%s is on %s and reviews the work of @%s, which is on %s. %s" % (
+                              name, family(model_of(member)).capitalize(), above[0], step, follows)})
+    for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,
-                          "text": "@%s is paused: %s. %s" % (name, member["paused"], pause_remedy(name, member)),
-                          **({"paused_by": member["paused_by"]} if member.get("paused_by") else {})})
+                          "text": "@%s is %s: %s. %s" % (name, "held" if is_held(member) else "paused", member["paused"], pause_remedy(name, member)),
+                          **({"paused_by": member["paused_by"]} if member.get("paused_by") else {}), **decision_of(member)})
         elif member.get("role") in {"worker", "verifier"} and member.get("id"):
             key = usage_key(member)
             mark = usage.get("marks", {}).get(key, [0, 0])  # steps and tokens when it last posted or read
@@ -141,6 +176,14 @@ def attention(state, posts, d=None):
         items.append({"kind": "uncovered", "member": name, "seq": entry["seq"],
                       "text": "@%s's confirmed report left %d item(s) uncovered that nobody has settled: %s. %s" % (
                           name, len(entry["items"]), leftover_list(open_leftovers(name, members, posts)), LEFTOVER_HOW % ((name, entry["seq"]) * 2))})
+    # A writer's own READY, which no `confirm` has taken yet: nobody holds what it left, and no candidate is prepared.
+    for name, seq, undecided in unsettled(members, posts, ready):
+        if undecided and not open_leftovers(name, members, posts):
+            items.append({"kind": "uncovered", "member": name, "seq": seq,
+                          "text": "@%s's READY #%d left %d part(s) uncovered that no member holds, and no candidate is prepared "
+                                  "meanwhile: %s. %s (the candidate then goes ahead without it, and its goal stays open); or "
+                                  "@%s finishes it and reports again with --uncovered='[]'" % (
+                                      name, seq, len(undecided), leftover_list(undecided), LEFTOVER_HOW % ((name, seq) * 2), name)})
     # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
     # the wake rules read the same answer (see `can_receive_turn`).
     startable = set()
@@ -148,9 +191,16 @@ def attention(state, posts, d=None):
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
             startable.add(name)
+            by_hooks = hooks_start(state, name)
+            # The hooks try once for a brief. A try that failed leaves the start to the coordinator until a new one comes.
+            failed = by_hooks and member.get("start_failed") == owed[0]
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
-                          "text": "@%s has a brief and no agent. Start it once with Agent; the hooks record its id "
-                                  "(run member %s id=<agent id> only if status still shows none)" % (name, name)})
+                          "text": "@%s has a brief and no agent. The hooks start it (auto_spawn=on): start it with Agent "
+                                  "only when a wake asks you to" % name if by_hooks and not failed else
+                                  "@%s has a brief and no agent%s. Start it once with Agent; the hooks record its id "
+                                  "(run member %s id=<agent id> only if status still shows none)" % (
+                                      name, ", and the hooks could not start it" if failed else "", name),
+                          **({"start": "failed" if failed else "hooks"} if by_hooks else {})})
     awake = [name for name, member in team.items() if not member.get("paused")]  # a paused member is woken by nobody
     for name in awake:
         if unreachable(name, members, posts):
@@ -215,10 +265,20 @@ def attention(state, posts, d=None):
                           "the lock was free")})
     closed = bool(state.get("closed"))
     is_accepted = isinstance(candidate, dict) and bool(candidate.get("accepted"))
-    # A project that is no Git work tree has no commit to wait for.
-    is_landed = is_accepted and bool(landed_commit(candidate) or not project_is_repo(d))
+    # A project that is no Git work tree and holds none the candidate changed has no commit to wait for.
+    is_landed = is_accepted and bool(landed_commit(candidate) or not commit_follows(d, candidate))
     holds = not any(item["kind"] == "stale" for item in items) and not (closed and isinstance(candidate, dict) and candidate.get("stale"))
     goals = goals_view(state, posts, ready, candidate, holds, is_landed)
+    # A goal no member owns moves only by a command, and nothing ever asked for one (seen 2026-12-24: "tests pass" sat
+    # at todo beside the passed checks, and the run paused at 2 of 6). Asked once the work is in: a candidate accepted,
+    # or every worker reported in a run that prepared none. By the goal's fields, never by what a post says was done.
+    is_reported = all(name in ready for name, member in team.items()
+                      if member.get("role", "worker") == "worker" and member.get("consult") != "1" and not member.get("killed"))
+    for goal in unowned_goals(goals) if (is_accepted or (candidate is None and is_reported and ready)) and not closed else ():
+        items.append({"kind": "goal", "member": COORDINATOR, "seq": 0,
+                      "text": "No member owns goal %s (%s), so only a command says where it stands. Record it: `goals "
+                              "done=%s:<what shows it>` once it is done, or `goals open=%s:<reason>` when it is left for "
+                              "later" % (goal["id"], goal["label"], goal["id"], goal["id"])})
     finished = finished_view(state, posts, items, goals, ready, candidate, has_pending_milestones(state), startable)
     if closed:  # a finished run asks for nothing: what was left open is history
         items, asked = [], {}
@@ -227,7 +287,7 @@ def attention(state, posts, d=None):
                    "ready": name in ready,
                    "blocked_on": [] if closed or name in ready or member.get("killed") else unmet(member, members, ready),
                    "asked": asked.get(name, 0), "unreachable": not closed and name in awake and unreachable(name, members, posts),
-                   "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, cap(state))}
+                   "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, policy_of(state))}
             for name, member in members.items() if name != COORDINATOR}
     # Counted over the whole journal: the pane reads only the newest posts of a board past its read limit.
     sent, unread, through = {}, {}, {}
@@ -249,7 +309,7 @@ def attention(state, posts, d=None):
     last_table = table_of(d) if d is not None else None
     last_cand = (last_table or {}).get("candidate")
     cand_table = None if closed else last_table
-    rta = None if cand_table is None else ready_to_accept(d, posts, cand_table)
+    rta = None if cand_table is None else ready_to_accept(d, posts, cand_table, policy, members)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
@@ -292,13 +352,16 @@ def attention(state, posts, d=None):
     # A project that is no Git work tree has no commit to make: verify.py would refuse the one the step named.
     commit_owed = (cand_table or {}).get("candidate") if (
         isinstance(cand_table, dict) and cand_table.get("accepted") and not cand_table.get("landed")
-        and cand_table.get("mode") == "shared" and project_is_repo(d)) else None
+        and cand_table.get("mode") == "shared" and commit_follows(d, cand_table)) else None
     rests = not commit_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
     # investigator's report, a wake ran `board pause` and nothing else.
     done = idle_complete(state, posts, items, bool(landed_commit(candidate)))
-    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done or commit_owed
+    # A hold is a decision somebody is asked for, as a paused run is: with nothing else to do, no wake settles it.
+    asks = [item for item in items if item["kind"] not in INFORMATIONAL]
+    waits_on_hold = bool(asks) and all(item["kind"] == "member_paused" and item.get("paused_by") == "pause" for item in asks)
+    if (closed or state.get("paused") or waits_on_hold or rta is not None or has_claim or bool(gates) or rests or done or commit_owed
             or (d is not None and (waiter_running(d) or checks_running(d)
                                    or any(gate_waiter_running(d, n) for n, m in members.items()
                                           if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))
@@ -333,7 +396,7 @@ def attention(state, posts, d=None):
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.
-              "repository": project_is_repo(d) if rta else None}
+              "repository": commit_follows(d) if rta else None}
     # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
     report["next_action"] = next_action(report)
     return report
@@ -378,8 +441,8 @@ def accept_step(report, candidate):
         return ("accept candidate %s with verify and land it as its accept prints: this project is no Git repository, "
                 "so no commit follows" % candidate)
     if report.get("candidate_mode") == "shared":
-        return ("accept candidate %s with verify, then commit it by the command its accept prints: a shared candidate "
-                "lands on that commit" % candidate)
+        return ("accept candidate %s with verify, then commit it by each command its accept prints: a shared candidate "
+                "lands on that commit, or on one in each repository its project folder holds" % candidate)
     return "accept candidate %s with verify, then report it landed" % candidate
 
 
@@ -391,13 +454,16 @@ def next_action(report):
     ready = report.get("ready_to_accept")
     if ready:
         return {"kind": "accept", "member": COORDINATOR, "seq": 0, "text": accept_step(report, ready)}
-    item = next((one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL), None)
+    asking = [one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL]
+    item = next((one for one in asking if one.get("start") != "hooks"), None)
     if item is None:
         owed = report.get("commit_owed")
         if owed:
             return {"kind": "commit", "member": COORDINATOR, "seq": 0,
-                    "text": "commit the accepted candidate %s by the command its acceptance printed: the checkout holds "
-                            "it uncommitted until then" % owed}
+                    "text": "commit the accepted candidate %s by each command its acceptance printed (accept again "
+                            "prints what is left): the checkout holds it uncommitted until then" % owed}
+        if asking:
+            return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the hooks start the members that can act"}
         return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
     seq = item.get("seq") or 0
     who = str(item.get("member") or COORDINATOR)
@@ -412,6 +478,31 @@ def next_action_text(report):
     """The `next:` line a read's attention block ends with, and nothing when no item asks anybody to move."""
     action = report["next_action"]
     return "" if action["kind"] == "none" else "next: " + action["text"]
+
+
+def checks_wait(state, posts, d, report=None):
+    """The line that tells the leader of an agent's run that its checks run and when the coordinator is next due, "" at
+    any other time. Seen 2026-12-25: two READYs left for the coordinator's next turn, as they should be, read as a
+    stalled run, and the leader woke it by hand."""
+    if not led_by_agent(state) or state.get("closed") or state.get("paused") or not checks_running(d):
+        return ""
+    check = check_view(d, state)
+    if not check or check["state"] not in LIVE_CHECK:
+        return ""
+    since = check["started"] or check["queued"]
+    clock = " since %s" % time.strftime("%H:%M", time.localtime(since)) if isinstance(since, (int, float)) else ""
+    due = (report or attention(state, posts, d))["coordinator_wake"]
+    if due:
+        # The hooks' ROUTINE_GRACE_MS (register.tsx): the board does not know which posts they call routine.
+        after = "@coordinator is due for #%d: at once, or within ten minutes when that is a routine report." % due["seq"]
+    else:
+        waiting = unread_of(COORDINATOR, state["members"], posts)
+        held = "; until then %s for its next turn, as intended" % (
+            "post #%d waits" % waiting[0] if len(waiting) == 1 else
+            "%d posts from #%d on wait" % (len(waiting), waiting[0])) if waiting else ""
+        after = ("@coordinator is next due when they end in a failure no one worker owns, or at the verifier's verdict"
+                 "%s. The run is not stalled: do not nudge it." % held)
+    return "Checks of candidate %s are %s%s. %s" % (check["candidate"], check["state"], clock, after)
 
 
 def attention_text(report):

@@ -84,6 +84,22 @@ def project_is_repo(d):
     return git(project, "rev-parse", "--git-dir", optional=True) is not None
 
 
+def commit_follows(d, candidate=None):
+    """Whether a shared candidate's acceptance leaves a commit to make: the run's project is a repository, or is none
+    and holds some (`verify.held_repositories`). An accepted CANDIDATE says which of those it changed (`lands_in`):
+    with none, its work lies in the folder and nothing follows. Unreadable, one is taken to follow: `accept` prints
+    what is true, and a run told nothing would rest on work no commit holds."""
+    if project_is_repo(d):
+        return True
+    if isinstance(candidate, dict) and candidate.get("accepted"):
+        return bool(candidate.get("lands_in"))
+    import verify  # late: verify.py imports this module
+    try:
+        return any(verify.repositories_in(os.path.dirname(os.path.dirname(os.path.abspath(d)))))
+    except (OSError, ValueError):
+        return True
+
+
 def project_base(d, repo):
     """The project repository's HEAD commit ID when valid and present in REPO, else None."""
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
@@ -197,16 +213,14 @@ DIFF_LISTED = 300
 
 
 def nested_repository(home: str, base: str) -> "tuple[str | None, str]":
-    """(the folder directly in HOME that BASE names as `folder:ref`, the ref), or (None, BASE) when HOME is in a repository
+    """(the repository in HOME that BASE names as `folder:ref`, the ref), or (None, BASE) when HOME is in a repository
     itself. Raises ValueError, naming the repositories there are, for a base that names none of them."""
     import verify  # late: verify.py imports this module
     if verify.toplevel(home) is not None:
         return None, base
-    with os.scandir(home) as entries:
-        found = sorted(entry.name for entry in entries
-                       if entry.is_dir(follow_symlinks=False) and os.path.exists(os.path.join(entry.path, ".git")))
+    found = verify.held_repositories(home)
     folder, sep, ref = base.partition(":")
-    if sep and folder in found and verify.checked_out(verify.Path(home, folder)):
+    if sep and folder in found:
         return folder, ref
     if not found:
         raise ValueError("the project folder is no Git repository")
@@ -268,16 +282,16 @@ def write_diff(d, name, base):
             *(["Read the ranges you need with offset and limit, never the whole file at once."] if starts else [])]
 
 
-def changed_files(home, revision, base, exclude):
+def changed_files(home, revision, base, exclude, dots="..."):
     """[(name, path)] for each file REVISION changes from BASE, its work's start, and still holds otherwise than each
     of EXCLUDE (`own_range`'s), so a file a dependency's merged commit brought in unchanged is not the member's. The net
     diff, merges included: an edit made inside a merge commit is the member's, a file committed and removed again is
     not. NAME as Git names it from the repository's root, PATH from the project folder, or None for a file outside it.
-    None when Git could not list them."""
+    None when Git could not list them. DOTS ".." compares the two commits themselves, with no work's start between."""
     import verify  # late: verify.py imports this module
     names = None
     for point in (base, *exclude):
-        listed = verify.git(home, "diff", "--no-renames", "--name-only", "-z", "%s...%s" % (point, revision), optional=True)
+        listed = verify.git(home, "diff", "--no-renames", "--name-only", "-z", point + dots + revision, optional=True)
         if listed is None:
             return None
         found = {os.fsdecode(name) for name in listed.split(b"\0") if name}

@@ -1426,6 +1426,17 @@ class VerifyRegressions(Folders):
         run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "still failing"))
         assert json.loads(members_path.read_text())["paused"] == "@w failed verification 3 times in a row"
 
+    def test_a_retest_that_fails_leaves_no_verifiers_of_an_earlier_pass(self):
+        board, post, gate = team(self._folder(), "Stale verifiers")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "false"))["candidate"]
+        path = Path(board) / "verification.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "verifiers": ["v"]}))
+        run(*gate, "test", cand, "v", ok=False)
+        record = json.loads(path.read_text())
+        assert "attempt" in record, record
+        assert "verifiers" not in record, record
+
     def test_negative_verdict_voids_the_pass_until_a_fresh_test(self):
         proj = self._folder()
         (proj / "app.txt").write_text("ok")
@@ -1586,7 +1597,7 @@ class VerifyRegressions(Folders):
             (work / "build" / "out.o").write_text("ignored")
             (work / "pkg").mkdir()
             (work / "pkg" / "new_feature.py").write_text("def feature(): return 42\n")
-            res = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask"], cwd=work / "build", input="added new_feature.py",
+            res = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask", "--uncovered=[]"], cwd=work / "build", input="added new_feature.py",
                                  capture_output=True, text=True)
             assert res.returncode != 0 and "pkg/new_feature.py" in res.stderr, res.stderr
             g("add", "pkg", cwd=work)
@@ -1635,7 +1646,7 @@ class VerifyRegressions(Folders):
             board, post, _ = started(proj, "Subfolder")
             run(*post, "member", "w")
             (proj / "feature.py").write_text("x = 1\n")
-            refused = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask"], cwd=proj, input="added", capture_output=True, text=True)
+            refused = subprocess.run([*post, "ready", "w", "HEAD", "--no-ask", "--uncovered=[]"], cwd=proj, input="added", capture_output=True, text=True)
             assert refused.returncode != 0 and "package/feature.py" in refused.stderr and ".swarm" not in refused.stderr, refused.stderr
             g("add", "package/feature.py")
             g("commit", "-m", "feature")
@@ -1645,7 +1656,7 @@ class VerifyRegressions(Folders):
             try:
                 os.chdir(repo)
                 with mock.patch.object(verify, "toplevel", lambda path: None), self.assertRaises(SystemExit) as stopped:
-                    board_module.main(["board.py", board, "ready", "w", "HEAD", "--no-ask"])
+                    board_module.main(["board.py", board, "ready", "w", "HEAD", "--no-ask", "--uncovered=[]"])
                 assert "HEAD cannot be reported" in str(stopped.exception.code), stopped.exception.code
             finally:
                 os.chdir(here)
@@ -2956,7 +2967,7 @@ class VerifyRegressions(Folders):
         assert first.splitlines()[-1] == again.splitlines()[-1] == f"VERIFIED {cand['candidate']} {cand['digest']}", again
         tested = json.loads((board / "verification.json").read_text())
         # the attempt and the pass are all a test adds, and that the pass's verifier was active when it gave it
-        assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by", "verifier_active")} == prepared
+        assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by", "verifier_active", "verifiers")} == prepared
         assert tested["verified_by"] == "v" and len(tested["attempt"]) == 32
         # one log per attempt, the earlier one kept
         assert sorted(log.name for log in (board / "checks").iterdir()) == [
@@ -3069,7 +3080,7 @@ class DiffHygiene(Folders):
             allowed = verify.allowances(list(flags[1::2]) or None)
             recorded = verify.inputs(board, mode)
             if mode == "isolated":
-                verify.check_hygiene(board, proj, base, commit[0], recorded, [verify.repository(proj)[1]], allowed)
+                verify.check_hygiene(board, [(proj, [verify.repository(proj)[1]], "")], base, commit[0], recorded, allowed)
             else:
                 verify.shared_hygiene(board, proj, recorded, allowed)
         except ValueError as error:
@@ -3443,6 +3454,54 @@ class DiffHygiene(Folders):
         assert verify.imports_symbol("app.go", "package a\n" + "x /* y\n" * lines, "Helper", "a/lib.go") is False
         assert time.monotonic() - start < 3
 
+    def test_a_deleted_test_file_goes_to_its_owner_unless_its_own_ready_declares_it(self):
+        """No check named a test file that was gone: finding it was left to whoever read the diff."""
+        proj = self._folder()
+        g = engine.repository(proj, {"tests/test_a.py": "a\n", "tests/test_b.py": "b\n", "src/a.py": "x\n"})
+        _, post, gate = started(proj, "Deleted tests")
+        run(*post, "member", "a", "paths=tests/test_a.py,src")
+        run(*post, "member", "b", "paths=tests/test_b.py")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "tests" / "test_a.py").rename(proj / "tests" / "test_moved.py")
+        (proj / "src" / "a.py").unlink()
+        prepare = (*gate, "prepare", "shared", "--check=true")
+        run(*post, "ready", "a", text="deleted tests/test_a.py")
+        run(*post, "ready", "b", "--declare=deleted:tests/test_a.py", text="done")
+        refused = attempt(*prepare)
+        assert refused.returncode != 0, refused
+        assert "- @a tests/test_a.py is a test file the candidate deletes" in refused.stderr, refused
+        assert "--declare=deleted:tests/test_a.py" in refused.stderr, refused
+        assert "src/a.py" not in refused.stderr, refused
+        assert "@b" not in refused.stderr, refused
+        allowed = attempt(*prepare, "--allow=deleted:tests/test_a.py")
+        assert allowed.returncode == 0, allowed
+        wrong = attempt(*prepare, "--allow=deleted:tests/test_b.py")
+        assert "--allow deleted:tests/test_b.py names nothing" in wrong.stderr, wrong
+        run(*post, "ready", "a", "--declare=deleted:tests/test_a.py", text="moved it")
+        declared = attempt(*prepare)
+        assert declared.returncode == 0, declared
+        assert g("status", "--porcelain")  # nothing here was committed
+
+    def test_the_owner_of_a_deleted_test_file_is_found_from_a_project_below_its_repository(self):
+        root = self._folder()
+        engine.repository(root, {"app/tests/test_a.py": "a\n", "tests/test_a.py": "a\n"})
+        members, reports = {"a": {"paths": "tests"}, "b": {}}, {"a": {}, "b": {}}
+        said = verify.deletion_issues(["app/tests/test_a.py", "tests/test_a.py"], root / "app", members, reports, [])
+        self.assertRegex(said[0], "^@a app/tests/test_a.py is a test file")
+        members["a"]["files"] = "tests"  # granted as one file: what lies under the name is anybody's
+        said = verify.deletion_issues(["app/tests/test_a.py"], root / "app", members, reports, [])
+        self.assertRegex(said[0], "^app/tests/test_a.py is a test file")
+
+    def test_a_test_file_nobody_claims_may_be_declared_deleted_by_any_worker_whose_work_is_in(self):
+        files: "dict[str, str | None]" = {"tests/logo.png": "\0a", "a.py": "x\n"}
+        changes: "dict[str, str | None]" = {"tests/logo.png": None}
+        with mock.patch.object(verify, "own_claim", lambda member, path: None):
+            refused = self._hygiene(files, changes)
+            assert refused.returncode, refused
+            assert "- tests/logo.png is a test file the candidate deletes" in refused.stderr, refused
+            self._passes(self._hygiene(files, changes, declares=["deleted:tests/logo.png"]), "declared")
+            self._passes(self._hygiene(files, changes, flags=("--allow", "deleted:tests/logo.png")), "allowed")
+
     def test_an_allow_naming_nothing_the_candidate_changed_is_refused(self):
         files, changes = {"cfg.txt": self.BIG}, {"cfg.txt": "".join(f"other {n}\n" for n in range(15)) + self.BIG[self.BIG.index("line 15"):]}
         # The first end to end (`prepare` reaches the allowance check); every other row in this process.
@@ -3569,7 +3628,7 @@ class DiffHygiene(Folders):
         # a READY declares by its `declares` field, whatever its text says
         fields = {"text": "READY\nREWRITE: words.py", "declares": ["REMOVED: helper", "NEWLINE: ./cfg"]}
         assert verify.declared(fields, {"text": "READY\nREWRITE: old.py"}) == {
-            "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}}
+            "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}, "DELETED": set()}
 
     def test_removed_from_index_or_init_with_namesake_and_colon_reason_declared(self):
         ts = {
@@ -4491,7 +4550,7 @@ class LandingDataLoss(Folders):
             raise Read()
 
         with mock.patch.object(verify, "load", spy), self.assertRaises(Read):
-            verify.check_hygiene(board, proj, "HEAD", None, {}, [])
+            verify.check_hygiene(board, [(proj, [], "")], "HEAD", None, {})
         assert seen == ["held"], seen
 
     def test_a_commit_refuses_a_file_the_index_still_holds_as_a_link(self):
@@ -5010,7 +5069,7 @@ class DetachedChecks(Folders):
         self.assertEqual((check["state"], check["reason"]), ("code-failure", "failing-before"))
         self.assertEqual(check["results"][0]["class"], "compile")
         self.assertEqual(check["results"][0]["start_log"], record["checks"][lint]["log"])
-        self.assertIsNone(check["results"][1]["reason"])
+        self.assertEqual(check["results"][1]["reason"], "skipped", "the candidate cannot pass whatever it says")
         self.assertEqual((board / "start-checks.json").read_text(), started)
 
     def test_a_command_that_cannot_run_is_the_works_failure_only_when_the_candidate_took_its_file_away(self):
@@ -5286,6 +5345,72 @@ class DetachedChecks(Folders):
         self._queue(board)
         return board, post
 
+    def _held_run(self, *lines):
+        """A run in a folder that is no repository and holds app and libs/core, whose one check is a script of LINES
+        (`_scripted`'s words), @w's work in app: (board, the board command, `git` in app)."""
+        self.proj = self.root / "held"
+        for folder in ("app", "libs/core"):
+            (self.proj / folder).mkdir(parents=True)
+            engine.repository(self.proj / folder)
+        board, post, self.gate = team(self.proj, "Held")
+        run(*post, "member", "w", "id=id-w")
+        script = self.root / "held.sh"
+        command = " ".join(shlex.quote(str(part)) for part in post)
+        script.write_text("\n".join(line.replace("BOARD", command).replace("STEP", self._step(board)) for line in lines) + "\n")
+        (self.proj / "app" / "file.txt").write_text("the work\n")
+        run(*post, "ready", "w", text="done")
+        run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(script)))
+        self._queue(board)
+        run(*post, "checks", "--owed")
+        return board, post, engine.git_in(self.proj / "app")
+
+    HELD_WRITES = ("echo a > app/shot.png", "echo b > libs/core/log.txt", "echo c > report.xml")
+
+    def test_what_checks_write_in_a_folder_of_repositories_is_set_aside_in_each(self):
+        """Such a file ended the checks `dirty`, and the candidate prepared anew took it as the work and committed it."""
+        board, _, app = self._held_run("STEP", "BOARD rearm 900 id-w", "sleep 0.1", *self.HELD_WRITES)
+        wrote = ["app/shot.png", "libs/core/log.txt", "report.xml"]
+        check = self._check(board)
+        assert check["state"] == "green", check
+        assert check["output"] == {"paths": wrote, "count": 3}, check
+        digest = json.loads((board / "verification.json").read_text())["digest"]
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "held.sh"))))
+        assert again["digest"] == digest, again
+        self._queue(board)
+        run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")  # they may write the same output anew
+        assert self._check(board)["state"] == "green", self._check(board)
+        assert self._check(board)["output"]["count"] == 3, self._check(board)
+        cand = again["candidate"]
+        run(sys.executable, SCRIPTS / "board.py", board, "verdict", "v", text=passing("VERIFIED %s %s" % (cand, digest)))
+        told = run(*self.gate, "accept", cand)
+        assert told.count("Commit with:") == 1, told  # libs/core holds a check's output and no work
+        assert "--in=app" in told, told
+        assert "report.xml" not in told, told
+        assert "COMMITTED" in run(*self.gate, "commit", cand, "--in=app", "-m", "land")
+        assert app("ls-files").split() == ["file.txt"]
+        assert (self.proj / "app" / "shot.png").is_file()
+
+    def test_a_writers_file_in_a_folder_of_repositories_is_never_check_output(self):
+        for name in ("app/new.py", "libs/core/new.py", "new.py"):
+            with self.subTest(name):
+                self.root = self._folder()
+                board, _, _ = self._held_run("STEP", "echo work > " + name, "BOARD rearm 900 id-w", "sleep 0.1", "touch " + name)
+                check = self._check(board)
+                assert check["reason"] == "dirty", check
+                assert "before a writer's last turn had ended" in check["changed"]["why"], check
+                assert name in check["changed"]["paths"], check
+
+    def test_output_in_a_held_repository_is_recorded_under_its_own_lock(self):
+        """A run in that repository itself reads and writes the same record."""
+        board, post, _ = self._held_run("true")
+        run(*self.gate, "prepare", "shared", "--check", "echo a > app/shot.png")
+        self._queue(board)
+        with verify.verification_lock(self.proj / "app" / ".git"):
+            run(*post, "checks", "--owed")
+        check = self._check(board)
+        assert check["reason"] == "dirty", check
+        assert "another verification action is already running" in check["changed"]["why"], check
+
     def _set_aside(self, board):
         return sorted(verify.read_leftovers(self.proj, board)["output"])
 
@@ -5384,7 +5509,7 @@ class DetachedChecks(Folders):
             self.assertEqual(verify.untracked_sources(self.proj), set())
 
     def test_new_files_stay_dirty_when_the_log_cannot_tell(self):
-        for name, command, why in (("gone", "rm %s", "No such file"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):
+        for name, command, why in (("gone", "rm %s", "does not say when the checks started"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):
             with self.subTest(name):
                 script = self.root / (name + ".sh")
                 board, cand = self._run("sh " + shlex.quote(str(script)), name=name)
@@ -6180,7 +6305,7 @@ class GateChecks(Folders):
         self.assertLess(gate2["seconds"], gate2["waited"])
 
     def test_two_gates_run_side_by_side(self):
-        proj, board = self._project("sleep 2")
+        proj, board = self._project("sleep 6")
         c1 = self._commit(proj, "a.py", "a = 1\n")
         c2 = self._commit(proj, "b.py", "b = 1\n")
         t1 = self._queue_gate(board, "w1", c1)
@@ -6195,7 +6320,101 @@ class GateChecks(Folders):
         elapsed = time.monotonic() - t0
         self.assertEqual(p1.returncode, 0, err1)
         self.assertEqual(p2.returncode, 0, err2)
-        self.assertLess(elapsed, 4.0)
+        self.assertLess(elapsed, 12.0)  # one after the other sleeps that long; the rest is room for a busy machine
+
+    def _gates(self, board, proj, names):
+        """Each of NAMES' gates run to its end, all started at once as their waiters start them, each holding its lock."""
+        waiters = [open(board / (".gate-waiter-" + name), "a") for name in names]
+        for waiter in waiters:
+            self.addCleanup(waiter.close)
+            fcntl.flock(waiter, fcntl.LOCK_EX)
+        started = [subprocess.Popen(
+            [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", name, "--token=tok-" + name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in names]
+        for process in started:
+            self.addCleanup(process.kill)
+        for waiter, process in zip(waiters, started):
+            _, err = process.communicate(timeout=60)
+            waiter.close()
+            self.assertEqual(process.returncode, 0, err)
+
+    def test_gate_slots_runs_that_many_gates_at_once_and_the_rest_in_order(self):
+        for slots, order in ((1, ["w3", "w1", "w2"]), (2, ["w1", "w3", "w2"])):
+            ran = self.root / ("ran%d" % slots)
+            ran.mkdir()
+            # A gate ends once as many as there are slots have started: with fewer at once it runs into its time limit.
+            proj, board = self._project("touch %s/$$; until [ $(ls %s | wc -l) -ge %d ]; do sleep 0.1; done; sleep 1"
+                                        % (shlex.quote(str(ran)), shlex.quote(str(ran)), slots), name="slots%d" % slots)
+            for command in ("limit", "gate_slots=%d" % slots), ("member", "w3"):
+                run(sys.executable, str(SCRIPTS / "board.py"), str(board), *command)
+            for number, name in enumerate(("w3", "w1", "w2")):
+                self._queue_gate(board, name, self._commit(proj, "a.py", "a = %d\n" % number), token="tok-" + name)
+            self._gates(board, proj, ("w2", "w1", "w3"))  # started in another order than they were queued in
+            gates = {name: self._gate_state(board, name) for name in order}
+            spans = [(gate["started"], gate["finished"]) for gate in gates.values()]
+            started = sorted(gates, key=lambda name: gates[name]["started"])
+            with self.subTest(slots=slots):
+                self.assertEqual({gate["state"] for gate in gates.values()}, {"green"})
+                self.assertEqual(max(sum(start <= at < end for start, end in spans) for at, _ in spans), slots)
+                # Those that start together start in any order; the last queued waits for a slot.
+                self.assertEqual(sorted(started[:slots]) + started[slots:], order)
+
+    def test_a_gate_whose_waiter_waits_for_a_slot_runs_when_the_one_before_it_ends(self):
+        go = self.root / "go"
+        proj, board = self._project("until [ -e %s ]; do sleep 0.1; done" % shlex.quote(str(go)))
+        script = [sys.executable, str(SCRIPTS / "board.py"), str(board)]
+        run(*script, "limit", "gate_slots=1", "gate=on")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        waiters = []
+        for name, state in (("w1", "running"), ("w2", "queued")):
+            waiters.append(subprocess.Popen([*script, "checks", "--gate=" + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.addCleanup(waiters[-1].wait)
+            self.addCleanup(run, *script, "kill")  # ends a waiter that never gets its slot, and the command of one that did
+            deadline = time.monotonic() + 15
+            while self._gate_state(board, name)["state"] != state and time.monotonic() < deadline:
+                time.sleep(0.05)
+        time.sleep(2)
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["running", "queued"])
+        go.touch()
+        for waiter in waiters:
+            waiter.wait(timeout=30)
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
+        self.assertGreater(self._gate_state(board, "w2")["waited"], 1)
+
+    def test_a_dead_gate_holds_no_slot_and_a_closed_run_ends_the_wait(self):
+        proj, board = self._project("true")
+        run(sys.executable, str(SCRIPTS / "board.py"), str(board), "limit", "gate_slots=1")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        mark = board / ".gate-running-w1.json"
+        mark.write_text(json.dumps({"member": "w1", "token": "killed"}))
+        self._gates(board, proj, ("w2",))  # nobody holds w1's waiter: its mark and its place in the queue count for nothing
+        self.assertEqual(self._gate_state(board, "w2")["state"], "green")
+        self._queue_gate(board, "w2", commit, token="tok-w2")
+        with open(board / ".gate-waiter-w1", "a") as waiter:
+            fcntl.flock(waiter, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w2",
+                                        "--token=tok-w2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(timeout=2)
+            self.assertEqual(self._gate_state(board, "w2")["state"], "queued")
+            roster = json.loads((board / "members.json").read_text())
+            (board / "members.json").write_text(json.dumps(dict(roster, closed=True)))
+            _, err = waiting.communicate(timeout=20)
+        self.assertEqual(waiting.returncode, 3, err)
+
+    def test_a_mark_a_killed_gate_left_is_gone_before_its_member_waits_again(self):
+        proj, board = self._project("true")
+        run(sys.executable, str(SCRIPTS / "board.py"), str(board), "limit", "gate_slots=1")
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        for name in ("w1", "w2"):  # w1 first, and w2's own leftover mark: each would wait for the other
+            self._queue_gate(board, name, commit, token="tok-" + name)
+        (board / ".gate-running-w2.json").write_text(json.dumps({"member": "w2", "token": "killed"}))
+        self._gates(board, proj, ("w1", "w2"))
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
 
     def test_older_commit_void_and_outcomes_and_sigterm(self):
         proj, board = self._project("sleep 2")
@@ -7280,6 +7499,368 @@ class M4VerifyTests(Folders):
             self.assertIsNotNone(verify._stat_follow(dep / "f.txt", dep))
             self.assertIsNone(verify._stat_follow(outside / "f.txt", dep))
             self.assertIsNone(verify._stat_follow(dep / "missing.txt", dep))
+
+
+class HeldRepositories(Folders):
+    """A project folder that is no repository and holds some: each is read as Git lists it and takes a commit of its own."""
+
+    def _held(self, title):
+        """Such a folder with `app` and `deps`, each ignoring `build/`, a file outside both, and a run with @w and @v."""
+        proj, gits = self._folder(), {}
+        for name in ("app", "deps"):
+            (proj / name).mkdir()
+            gits[name] = engine.repository(proj / name, {".gitignore": "build/\n", "file.txt": "v1"})
+        (proj / "notes.md").write_text("in no repository")
+        board, post, gate = started(proj, title)
+        run(*post, "member", "w", "paths=app,deps,notes.md")
+        run(*post, "member", "v", "role=verifier")
+        return proj, gits, post, gate
+
+    def _attention(self, post):
+        return json.loads(run(*post, "attention", "--json"))
+
+    def test_every_git_call_of_a_bounded_listing_is_bounded(self):
+        """Seen in review 2026-12-25: `rearm` lists these files under the board lock, and the calls that find the
+        repositories and the check output outside them had no limit, so a stalled one held the whole board."""
+        proj = self._held("Bounded")[0]
+        real, unbounded = verify.git, []
+
+        def watched(*args, **options):
+            if options.get("timeout") is None:
+                unbounded.append(args[1:])
+            return real(*args, **options)
+        with mock.patch.object(verify, "git", watched):
+            found = verify.untracked_sources(proj, deadline=time.monotonic() + 60)
+        assert unbounded == [], unbounded
+        assert b"notes.md" in found, found
+
+    def test_a_candidate_lands_with_one_commit_in_each_repository_it_changed(self):
+        """Seen 2026-12-24: a project of two repositories under a folder that is none. The engine could commit in
+        neither, the leader's own commit was refused while the run was open, and the pane said Landed over 100
+        uncommitted files. Now `accept` prints one commit a repository, the pass holds across them, and the candidate
+        has landed once the last is made."""
+        proj, gits, post, gate = self._held("Held")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 2, accepted
+        assert "--in=app" in accepted, accepted
+        assert "--in=deps" in accepted, accepted
+        assert "notes.md" in accepted, accepted  # claimed, and in no repository: nothing commits it
+        owed = self._attention(post)
+        assert owed["commit_owed"] == cand, owed
+        assert owed["landed"] is None, owed
+        assert [goal["state"] for goal in owed["goals"]["items"]] == ["verified"], owed["goals"]
+        unnamed = attempt(*gate, "commit", cand, "-m", "land")
+        assert unnamed.returncode != 0, unnamed
+        assert "--in=<folder>" in unnamed.stderr, unnamed
+        first = run(*gate, "commit", cand, "--in=app", "-m", "land app")
+        assert "COMMITTED" in first, first
+        assert "--in=deps" in first, first
+        assert "--in=app" not in first, first
+        assert gits["app"]("show", "HEAD:file.txt") == "v2"
+        assert gits["app"]("log", "-1", "--format=%s") == "land app"
+        between = self._attention(post)  # the first commit moved a HEAD, and voided nothing
+        assert between["commit_owed"] == cand, between
+        assert between["landed"] is None, between
+        assert [goal["state"] for goal in between["goals"]["items"]] == ["verified"], between["goals"]
+        assert not [item for item in between["items"] if item["kind"] == "stale"], between["items"]
+        assert "Already committed in app" in run(*gate, "commit", cand, "--in=app", "-m", "again")
+        last = run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert "COMMITTED" in last, last
+        assert "Commit with:" not in last, last
+        assert gits["deps"]("log", "-1", "--format=%s") == "land deps"
+        landed = self._attention(post)
+        assert landed["commit_owed"] is None, landed
+        assert landed["landed"]["candidate"] == cand, landed
+        assert [goal["state"] for goal in landed["goals"]["items"]] == ["landed"], landed["goals"]
+        assert not [item for item in landed["items"] if item["kind"] == "stale"], landed["items"]
+
+    def test_an_edit_behind_an_index_mark_is_refused_before_the_candidate_is_called_landed(self):
+        """Seen in review 2026-12-25: Git status passes over an entry marked assume-unchanged, so the repository was
+        left out of the landing and the candidate was called landed without its edit."""
+        proj, gits, post, gate = self._held("Marked")
+        gits["deps"]("update-index", "--assume-unchanged", "file.txt")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        refused = attempt(*gate, "accept", cand)
+        assert refused.returncode != 0, refused
+        assert "deps holds an edit no commit would take: file.txt" in refused.stderr, refused
+        gits["deps"]("update-index", "--no-assume-unchanged", "file.txt")
+        accepted = run(*gate, "accept", cand)  # the mark is no source: the same candidate, no new fingerprint
+        assert accepted.count("Commit with:") == 2, accepted
+        assert "--in=deps" in accepted, accepted
+
+    def test_a_bit_the_run_changed_where_git_sees_none_is_refused_before_the_candidate_is_called_landed(self):
+        """Seen in review 2026-12-25: with core.filemode false a script made executable is no change to Git status, so
+        its repository was left out of the landing."""
+        proj, gits, post, gate = self._held("Bits")
+        gits["deps"]("config", "core.filemode", "false")
+        (proj / "app" / "file.txt").write_text("v2")
+        (proj / "deps" / "file.txt").chmod(0o755)
+        cand = passed(post, gate, "true")
+        refused = attempt(*gate, "accept", cand)
+        assert refused.returncode != 0, refused
+        assert "deps holds a change no commit would take: the executable bit of file.txt" in refused.stderr, refused
+        # A run begun before `init` kept that record has no baseline: the bit is refused all the same.
+        members = Path(gate[2]) / "members.json"
+        state = json.loads(members.read_text())
+        del state["mode_drift_in"]
+        members.write_text(json.dumps(state))
+        resumed = attempt(*gate, "accept", cand)
+        assert resumed.returncode != 0, resumed
+        assert "the executable bit of file.txt" in resumed.stderr, resumed
+        gits["deps"]("add", "--chmod=+x", "--", "file.txt")
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 2, accepted
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert gits["deps"]("ls-tree", "HEAD", "file.txt").startswith("100755 ")
+
+    def test_a_record_that_names_a_folder_outside_the_project_and_the_run_is_not_followed(self):
+        proj, _, post, gate = self._held("Elsewhere")
+        (proj / "app" / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        record = Path(gate[2]) / "verification.json"
+        kept = json.loads(record.read_text())
+        with tempfile.TemporaryDirectory() as elsewhere:
+            record.write_text(json.dumps({**kept, "path": elsewhere}))
+            refused = attempt(*gate, "accept", cand)
+        assert refused.returncode != 0, refused
+        assert "names a folder outside the project and the run" in refused.stderr, refused
+
+    def test_a_commit_the_run_could_not_record_is_recovered_and_not_made_twice(self):
+        """Seen in review 2026-12-25: the commit was published and its recovery record dropped before `landed_in` named
+        it, so a stop in between left a commit Swarm did not know, and the next repository's refused as source drift."""
+        proj, gits, post, gate = self._held("Recovered")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        real, calls = verify.save_candidate, []
+
+        def full_disk(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError("no space left")
+            return real(*args)
+        # Called here, not as a command: the suite may run each command as a process, where no patch reaches.
+        with mock.patch.object(verify, "save_candidate", full_disk), self.assertRaises(ValueError) as unrecorded, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(gate[2]).resolve(), Path(gate[3]).resolve(), cand, "land app", within="app")
+        assert "landed in app, but the run could not record it" in str(unrecorded.exception), unrecorded.exception
+        assert "recover-index" in str(unrecorded.exception), unrecorded.exception
+        assert gits["app"]("log", "-1", "--format=%s") == "land app"
+        again = attempt(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert again.returncode != 0, again
+        assert "recover-index" in again.stderr, again
+        assert "RECOVERED INDEX" in run(*gate, "recover-index", cand)
+        assert "Already committed in app" in run(*gate, "commit", cand, "--in=app", "-m", "again")
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_the_last_commit_of_a_landing_the_run_could_not_record_is_recovered(self):
+        """Seen in review 2026-12-25: `landed` was a second write whose failure was only noted, so the recovery record
+        went and a repeated `commit` found nothing to do, with the candidate never landed."""
+        proj, gits, post, gate = self._held("Last")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        run(*gate, "commit", cand, "--in=app", "-m", "land app")
+        real = verify.save_candidate
+
+        def full_disk(run_dir, candidate):
+            if candidate.get("landed"):
+                raise OSError("no space left")
+            return real(run_dir, candidate)
+        with mock.patch.object(verify, "save_candidate", full_disk), self.assertRaises(ValueError) as unrecorded, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(gate[2]).resolve(), Path(gate[3]).resolve(), cand, "land deps", within="deps")
+        assert "landed in deps, but the run could not record it" in str(unrecorded.exception), unrecorded.exception
+        assert gits["deps"]("log", "-1", "--format=%s") == "land deps"
+        assert self._attention(post)["landed"] is None
+        assert "RECOVERED INDEX" in run(*gate, "recover-index", cand)
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_no_candidate_replaces_one_whose_delivery_has_begun_and_can_still_be_finished(self):
+        """Seen in review 2026-12-25: a `prepare` between the commits of two repositories, or before `recover-index`, took
+        the candidate off the table, and neither command could finish it."""
+        proj, gits, post, gate = self._held("Begun")
+        for name in ("app", "deps"):
+            (proj / name / "file.txt").write_text("v2")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        again = (*gate, "prepare", "shared", "--check", "false")  # other checks: never the standing one
+        with mock.patch.object(verify, "save_candidate", side_effect=OSError("no space left")), \
+                self.assertRaises(ValueError), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(gate[2]).resolve(), Path(gate[3]).resolve(), cand, "land app", within="app")
+        pending = attempt(*again)
+        assert pending.returncode != 0, pending
+        assert "Run `recover-index %s` first" % cand in pending.stderr, pending
+        run(*gate, "recover-index", cand)
+        between = attempt(*again)
+        assert between.returncode != 0, between
+        assert "it has landed in app and not yet in deps" in between.stderr, between
+        # A report since then ends what the accepted one can take: with `prepare` refused too, the run could go nowhere.
+        run(*post, "ready", "w", text="more")
+        assert "worker readiness changed" in attempt(*gate, "commit", cand, "--in=deps", "-m", "land deps").stderr
+        assert json.loads(run(*again))["previous_candidate"] == cand
+
+    def test_an_edit_staged_before_its_index_mark_is_no_hidden_one(self):
+        """Seen in review 2026-12-25: the commit takes it, and `accept` refused it as one no commit would take."""
+        proj, gits, post, gate = self._held("Staged")
+        (proj / "deps" / "file.txt").write_text("v2")
+        gits["deps"]("add", "file.txt")
+        gits["deps"]("update-index", "--assume-unchanged", "file.txt")
+        cand = passed(post, gate, "true")
+        assert "--in=deps" in run(*gate, "accept", cand)
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=deps", "-m", "land deps")
+        assert gits["deps"]("show", "HEAD:file.txt") == "v2"
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_work_outside_every_repository_is_named_when_no_repository_changed(self):
+        """Seen in review 2026-12-25: with no commit to print, `accept` said nothing of a claimed file no commit takes."""
+        proj, gits, post, gate = self._held("Outside")
+        (proj / "notes.md").write_text("changed")
+        cand = passed(post, gate, "true")
+        accepted = run(*gate, "accept", cand)
+        assert "Commit with:" not in accepted, accepted
+        assert "no commit takes it: tell the user of notes.md" in accepted, accepted
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_what_a_held_repository_ignores_is_no_source(self):
+        """Seen 2026-12-24: build output under a folder the nested repository ignores was fingerprinted file by file, so
+        six green checks ended dirty and ran again from cold."""
+        proj, gits, post, gate = self._held("Ignored")
+        (proj / "app" / "file.txt").write_text("v2")
+        cand = passed(post, gate, "mkdir -p app/build && date > app/build/out.o")  # the check writes where Git ignores
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 1, accepted
+        assert "--in=app" in accepted, accepted
+        assert "--in=deps" not in accepted, accepted
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=app", "-m", "land")
+        assert gits["app"]("ls-files") == ".gitignore\nfile.txt"
+        entries = {}
+        verify.source_digest(proj, entries=entries)
+        assert "app/file.txt" in entries, entries
+        assert "notes.md" in entries, entries
+        assert not [name for name in entries if "build" in name], entries
+
+    def test_a_repository_nested_deeper_takes_a_commit_of_its_own(self):
+        """Only the folders directly in the project counted: one deeper was fingerprinted file by file, its ignored
+        build output too, and its work was called landed with no commit."""
+        proj = self._folder()
+        (proj / "libs" / "core").mkdir(parents=True)
+        core = engine.repository(proj / "libs" / "core", {".gitignore": "build/\n", "file.txt": "v1"})
+        (proj / "libs" / "README").write_text("in no repository")
+        _, post, gate = started(proj, "Nested")
+        run(*post, "member", "w", "paths=libs")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "libs" / "core" / "file.txt").write_text("v2")
+        cand = passed(post, gate, "mkdir -p libs/core/build && date > libs/core/build/out.o")
+        accepted = run(*gate, "accept", cand)
+        assert accepted.count("Commit with:") == 1, accepted
+        assert "--in=libs/core" in accepted, accepted
+        assert "tell the user" not in accepted, accepted  # nothing outside it changed
+        assert self._attention(post)["commit_owed"] == cand
+        assert "COMMITTED" in run(*gate, "commit", cand, "--in=libs/core", "-m", "land core")
+        assert core("show", "HEAD:file.txt") == "v2"
+        assert self._attention(post)["landed"]["candidate"] == cand
+
+    def test_a_repository_inside_a_held_one_is_that_ones_own(self):
+        proj = self._folder()
+        for folder in ("app", "app/vendor/lib", "deep/er/tool", ".swarm/run"):
+            (proj / folder).mkdir(parents=True)
+            engine.repository(proj / folder)
+        (proj / "link").symlink_to(proj / "deep" / "er", target_is_directory=True)
+        (proj / "broken" / ".git").mkdir(parents=True)  # no repository Git can open
+        assert verify.held_repositories(proj) == ["app", "deep/er/tool"]
+
+    def test_an_isolated_plan_is_refused_before_it_is_recorded(self):
+        """Such a plan was recorded, and could never make a candidate: the refusal came at the READY that completed the
+        team, with the work done."""
+        proj, _, post, gate = self._held("Isolated")
+        plan = Path(gate[2]) / "verification-plan.json"
+        run(*gate, "prepare", "shared", "--when-ready", "--check=true")
+        before = plan.read_bytes()
+        for flags in ([], ["--baseline-diff"], ["--gate=compile:true"], ["--base=HEAD"], ["--symlink=app"]):
+            refused = attempt(*gate, "prepare", "isolated", "--when-ready", "--check=true", *flags)
+            assert refused.returncode != 0, (flags, refused)
+            assert "the project folder is none and holds several (app, deps)" in refused.stderr, (flags, refused)
+            assert "Prepare a shared one instead" in refused.stderr, (flags, refused)
+            assert plan.read_bytes() == before, flags
+
+    def test_an_isolated_candidate_prepared_by_hand_is_refused_once_the_team_is_ready(self):
+        proj, _, post, gate = self._held("By hand")
+        waiting = attempt(*gate, "prepare", "isolated", "--check=true")
+        assert "waiting for READY from @w" in waiting.stderr, waiting  # what `run_plan` reads as nothing to prepare yet
+        run(*post, "ready", "w", text="done")
+        head = engine.git_in(proj / "app")("rev-parse", "HEAD").strip()
+        # Called here, not as a command: the suite may run each command as a process, where no patch reaches.
+        with mock.patch.object(verify, "inputs", lambda *args, **options: {"w": [1, head]}), \
+                self.assertRaises(ValueError) as refused:
+            verify.prepare(Path(gate[2]).resolve(), Path(gate[3]).resolve(), "isolated", ["true"])
+        assert "Prepare a shared one instead" in str(refused.exception), refused.exception
+
+    def test_no_check_is_measured_at_the_start_and_the_plan_says_what_to_do(self):
+        proj, _, post, gate = self._held("Start")
+        said = run(*gate, "prepare", "shared", "--when-ready", "--quick-check=date > app/new.txt")
+        assert "START CHECK not run: `date > app/new.txt`: the project folder is no Git repository" in said, said
+        assert "Run it in the folder yourself before the team starts" in said, said
+        assert not (proj / "app" / "new.txt").exists()
+        with self.assertRaisesRegex(ValueError, "has no one commit to run the check on"):
+            verify.base_checkout(proj, {"path": str(proj), "mode": "shared"})
+
+    def test_the_diff_guards_read_each_held_repository(self):
+        """They compared the project folder's own HEAD, so in a folder that is no repository none of them ever ran."""
+        proj = self._folder()
+        for name in ("app", "deps", "unborn"):
+            (proj / name).mkdir()
+            engine.repository(proj / name, {"a.py": "def gone():\n    pass\n", "b.py": "from a import gone\n", "test_x.py": "",
+                                            "long.txt": "".join("line %d\n" % at for at in range(40))})
+        engine.git_in(proj / "unborn")("update-ref", "-d", "HEAD")  # nothing to compare its files with
+        _, post, gate = started(proj, "Guards")
+        run(*post, "member", "w", "paths=app,deps")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "app" / "long.txt").write_text("rewritten\n")
+        (proj / "deps" / "a.py").write_text("")
+        (proj / "deps" / "test_x.py").unlink()
+        run(*post, "ready", "w", "--declare=deleted:test_x.py", text="done")
+        refused = attempt(*gate, "prepare", "shared", "--check=true")
+        assert "@w deps/test_x.py is a test file the candidate deletes" in refused.stderr, refused
+        run(*post, "ready", "w", "--declare=deleted:deps/test_x.py", text="done")
+        refused = attempt(*gate, "prepare", "shared", "--check=true")
+        assert "test_x.py" not in refused.stderr, refused
+        assert refused.returncode != 0, refused
+        assert "app/long.txt lost 40 of its 40 lines" in refused.stderr, refused
+        assert "--declare=rewrite:app/long.txt" in refused.stderr, refused
+        assert "in deps: " in refused.stderr, refused
+        assert "unborn" not in refused.stderr, refused
+        unnamed = attempt(*gate, "prepare", "shared", "--check=true", "--allow=rewrite:long.txt", "--allow=removed:gone")
+        assert "--allow rewrite:long.txt names nothing" in unnamed.stderr, unnamed
+        allowed = attempt(*gate, "prepare", "shared", "--check=true", "--allow=rewrite:app/long.txt", "--allow=removed:gone")
+        assert allowed.returncode == 0, allowed
+
+    def test_what_changed_outside_every_repository_is_named_whoever_claimed_it(self):
+        """Only the claimed paths were named: a file nobody claimed changed there, and the candidate landed in silence."""
+        proj = self._folder()
+        (proj / "app").mkdir()
+        engine.repository(proj / "app")
+        for name in ("kept.md", "edited.md", "removed.md"):
+            (proj / name).write_text("before")
+        _, post, gate = started(proj, "Unclaimed")
+        run(*post, "member", "w", "paths=app")
+        run(*post, "member", "v", "role=verifier")
+        (proj / "edited.md").write_text("changed")
+        (proj / "removed.md").unlink()
+        (proj / "docs").mkdir()
+        (proj / "docs" / "new.md").write_text("new")
+        cand = passed(post, gate, "true")
+        accepted = run(*gate, "accept", cand)
+        assert "tell the user of docs/new.md, edited.md, removed.md" in accepted, accepted
+        assert "kept.md" not in accepted, accepted
 
 
 if __name__ == "__main__":

@@ -16,8 +16,8 @@ The plugin lives in `plugins/swarm`; run everything below from there. This file 
 - A new regression test must fail with its fix reverted. Revert in a scratch copy, never with `git stash` in this checkout: another session may be editing it.
 
 ## Working here
-- Claude Code loads the plugin from this folder. An edit reaches a session at its next start or `/reload-plugins`. When your own Bash calls are refused for no reason after one, suspect uncommitted edits in `guard.ts` or `command.ts` first.
+- Claude Code loads the plugin from this folder. An edit reaches a session at its next start or `/reload-plugins`. When your own Bash calls are refused for no reason after one, suspect uncommitted edits in `hooks/guard/` or `command.ts` first.
 - Never run a swarm in this checkout: the commit after `accept` would take every uncommitted change.
 
 ## Shipping
-- Two commits on `main`: the fixes, then `Swarm plugin X.Y.Z` bumping `.claude-plugin/plugin.json`; push, then `claude plugin update swarm@swarm-local`.
+- Two commits on a branch that reaches `main` by pull request: the fixes, then `Swarm plugin X.Y.Z` bumping `.claude-plugin/plugin.json`; once merged, `claude plugin update swarm@swarm-local`.

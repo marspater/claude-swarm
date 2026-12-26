@@ -8,8 +8,12 @@ export type Ruling = 'resolved' | 'open'
 export interface FindingAnswer { status: 'fixed' | 'disputed'; evidence: string }
 /** What a failure came from, one of a closed set (tests/parity.json `causes`): a design is a render or redline off the spec, a review a defect found by reading the diff. */
 export type Cause = 'compile' | 'unit' | 'integration' | 'seam' | 'hygiene' | 'spec-miss' | 'design' | 'review' | 'infra'
-/** One defect a verdict raises (no id: a new one, which the board numbers) or resolves; a new one of a fail names its cause. */
-export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string; cause?: Cause }
+/**
+ * One defect a verdict raises (no id: a new one, which the board numbers) or resolves; a new one of a fail names its cause.
+ * From the second verdict on a piece a new one names its file in `path`; `missed` says that file did not change since the
+ * last verdict, so that review missed the defect.
+ */
+export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string; cause?: Cause; path?: string; missed?: boolean }
 /** Where a candidate's detached checks stand (the board's `check.state`): waiting or running, then one terminal state. */
 export type CheckState = 'queued' | 'running' | 'green' | 'code-failure' | 'timeout' | 'infrastructure'
 /** The detached checks of the current unaccepted candidate, as `attention --json` reports them. Times are epoch seconds. */
@@ -52,6 +56,14 @@ export interface Landing { readonly candidate: string; readonly commit: string |
 export type Policy = {
   detached_checks?: 'on' | 'off'
   gate?: 'on' | 'off'
+  /** How many of the run's gates run at once: a count, or `auto` from the machine's CPUs. */
+  gate_slots?: string
+  /** The seconds one check may take, over every other figure ('' = twice the command's slowest recorded pass). */
+  check_timeout?: string
+  /** The seconds an attempt's checks may take before the leader is told ('' = from what they usually take). */
+  checks_notice?: string
+  /** A check that fails leaves the ones still to run unrun. */
+  stop_on_failure?: 'on' | 'off'
   wake_on_ready: 'on' | 'off'
   wake_on_turn_end: 'on' | 'off'
   wake_on_note: 'on' | 'off'
@@ -67,6 +79,18 @@ export type Policy = {
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
   compact_at?: string
   fresh_verifier?: 'on' | 'off'
+  /** A pass that does not say every fix's new test was confirmed to reach its code is refused. */
+  require_guarded?: 'on' | 'off'
+  /** The hooks start a plain worker that can act (board.py `hooks_start`) instead of waking the coordinator to. */
+  auto_spawn?: 'on' | 'off'
+  /** The fails a piece may get since its last pass, whatever they name, before the run pauses. */
+  rework_cap?: '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+  /** The model steps a member may take with no post and no edit before it is asked where it stands, and held at twice that. */
+  stall_steps?: 'off' | '20' | '30' | '40' | '60' | '80' | '120' | '160'
+  /** A candidate passes only when each verifier at work gave a pass of its own. */
+  each_verifier?: 'on' | 'off'
+  /** A verifier on a lower model family than a writer it reviews: said in attention, or its next slot is moved up too. */
+  verifier_tier?: 'warn' | 'match'
   /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
   coordinator?: 'session' | 'agent'
 }
@@ -124,7 +148,7 @@ export type Post = {
   kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
-  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause'> & { id: string })[]
+  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause' | 'missed'> & { id: string })[]
   /** A `raised` list holding an entry no record could be read from: kept as evidence, since the board refuses the
    * whole list once one entry is unreadable and the wake must not be suppressed on what is left. */
   raisedUnreadable?: true
@@ -166,6 +190,8 @@ export type Post = {
   notice?: string
   /** Set on the team-completing READY when no plan is recorded. */
   owes_prepare?: true
+  /** The candidate whose verdict the post asks its verifier for. */
+  requests?: string
   /** Post's milestone transition info. */
   milestone?: { name: string; stage: 'accepted' | 'started'; next?: string | null; landed?: string; record?: string | null }
 }
@@ -232,8 +258,13 @@ export type Member = {
 }
 
 /** One thing that needs someone, and the board post (0 for none) that shows it. */
-/** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts. */
-export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string }
+/** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts, and `pause` on one held by name. */
+/** `start` on an `unstarted` item: the hooks start this member themselves, under `auto_spawn`. */
+/** `options` and `recommend` on a `paused` or `member_paused` item: the answers a `pause` offers the user. */
+export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string; start?: 'hooks' | 'failed' } & Decision
+
+/** The answers a `pause` offers the user, and the one it recommends, in the coordinator's words. */
+export type Decision = { readonly options?: readonly string[]; readonly recommend?: string }
 
 export type Swarm = {
   mood?: 'sleep' | 'forage' | 'inspect' | 'build' | 'verify' | 'relay' | 'paused' | 'attention'
@@ -310,7 +341,7 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' |
+      action: 'read' | 'show' | 'who' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' | 'note' |
         'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks' | 'goals'
       member?: string
       seq?: number
@@ -333,6 +364,8 @@ declare module 'claude-code' {
       re?: number[]
       /** post (the coordinator's): the member this post briefs, or several comma-separated for a shared brief. */
       brief?: string
+      /** post with brief: the parts of a long document the member needs, `DOC:KEY[,KEY]` each, a key a word in it or `L40-95`. */
+      slice?: string[]
       /** ready: what the report left out, [] when it covered everything. */
       uncovered?: string[]
       /** verdict: what the verifier did not read, [] when it read everything. */
@@ -345,7 +378,7 @@ declare module 'claude-code' {
       /** member, limit, replace: `key=value` settings; goals: `id=label`, `done=id:evidence`, `open=id:reason`. */
       options?: string[]
       out?: string
-      /** grant: comma-separated paths. */
+      /** grant, who: comma-separated paths. */
       paths?: string
       /** post with ask=true: files needed beyond paths=. */
       needs?: string[]

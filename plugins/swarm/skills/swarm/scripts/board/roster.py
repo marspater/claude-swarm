@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import sys
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from common import path_covers
 
@@ -147,10 +147,13 @@ def set_reviews(member, asked, members):
 POLICY = {
     "detached_checks": (("on", "off"), "on"),
     "gate": (("on", "off"), "off"),
+    # How many of the run's gates run their commands at once; `auto` reads this machine's CPUs (`candidate.gate_slots`).
+    "gate_slots": (("auto", *map(str, range(1, 17))), "auto"),
     "wake_on_ready": (("on", "off"), "off"),
     "wake_on_turn_end": (("on", "off"), "off"),
     "wake_on_note": (("on", "off"), "off"),
-    "auto_grant": (("on", "off"), "off"),
+    # On in a new run: each of the three coordinator turns that held a `grant` in a measured run cost 20k to 60k tokens.
+    "auto_grant": (("on", "off"), "on"),
     "protected": (None, ""),
     "accept": (("user", "coordinator", "preapproved"), "coordinator"),
     # A new run is the user's to close: one the coordinator closed after its commit left a follow-up nothing to go on
@@ -166,15 +169,47 @@ POLICY = {
     # registered in its place, started only once the next candidate is actionable. Off until a measured run says it
     # saves (0.8.0 Phase 4): on, it retires a verifier the rework rounds used to keep, and every run's loop changes.
     "fresh_verifier": (("on", "off"), "off"),
+    # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
+    "require_guarded": (("on", "off"), "off"),
+    # The hooks start a plain worker that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
+    # 124,840 tokens in the run of 2026-12-24. Off until a live run has shown it.
+    "auto_spawn": (("on", "off"), "off"),
+    # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
+    # pause for a defect that comes back (triage.py REWORK_PAUSE), which so fires first.
+    "rework_cap": (("2", "3", "4", "5", "6", "7", "8", "9"), "4"),
+    # A candidate passes only when each verifier at work gave a pass of its own (`verify.owed_passes`), not on the first.
+    "each_verifier": (("on", "off"), "off"),
+    # A verifier on a lower model family than a writer it reviews (`writer_above`): attention says so, and under `match` its
+    # next slot is registered on that writer's family. Warns alone until a run shows the match pays: one verifier costs
+    # 0.3 to 1.3 million tokens.
+    "verifier_tier": (("warn", "match"), "warn"),
+    # The model steps a member may take with no post and no edit before it is asked where it stands; as many again hold it
+    # for the coordinator (`budget.stalled`). The longest such stretch of five recorded runs was 31. A named set, so a
+    # figure too low to work under cannot be typed.
+    "stall_steps": (("off", "20", "30", "40", "60", "80", "120", "160"), "40"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, ""),
+    # The seconds one check may take, the user's own figure over every other: unset reads as twice the command's slowest
+    # recorded pass (pace.py). Seen 2026-12-25: checks took 75 of 319 minutes, and nothing ended or named a slow one.
+    "check_timeout": (None, ""),
+    # The seconds an attempt's checks may take before the leader is told, once. It ends nothing.
+    "checks_notice": (None, ""),
+    # A check that fails leaves the ones still to run unrun, for the candidate cannot pass any more. Off runs them all.
+    "stop_on_failure": (("on", "off"), "on"),
     # Who coordinates: the user's conversation, or an agent of its own whose id the coordinator's entry then holds.
     "coordinator": (("session", "agent"), "session"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
+CAP_OFF = "off"  # `context_cap=off`, stored as the word: no cap, and no default stop for a writer either
 # The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
 TOKEN_POLICY = ("context_cap", "compact_at")
+# The policy keys that hold seconds, written as the count or "" for none. Mirrors hooks/roster.ts SECONDS_POLICY.
+SECONDS_POLICY = ("check_timeout", "checks_notice")
+# 1 to 99999 with no leading zero: "900" is taken, "0", "09" and "1.5" are not.
+# https://regex101.com/?flavor=python&regex=%5B1-9%5D%5Cd%7B0%2C4%7D&testString=900%0A0%0A09%0A1.5
+SECONDS_FIGURE = re.compile(r"[1-9]\d{0,4}", re.ASCII)
+FIGURE_POLICY = (*TOKEN_POLICY, *SECONDS_POLICY)
 # The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
 # trigger owes a new one at every turn end and the diet becomes a loop. Mirrors hooks/roster.ts COMPACT_FLOOR.
 COMPACT_FLOOR = 50000
@@ -207,11 +242,18 @@ def below_compact_floor(key, val):
     return key == "compact_at" and int(val) < COMPACT_FLOOR
 
 
-def token_policy_value(command, key, val):
-    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), a
+def figure_policy_value(command, key, val):
+    """VAL for policy KEY, one of FIGURE_POLICY, as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), save
+    for `context_cap`, which keeps the word: a run that names none has a writer's default stop, and `off` removes that. A
     count out of range or under the key's floor is refused by name, and only `compact_at` keeps a floor."""
+    if val == "off" and key == "context_cap":
+        return CAP_OFF
     if val == "off":
         return "" if command == "init" else None
+    if key in SECONDS_POLICY:
+        if not SECONDS_FIGURE.fullmatch(val):
+            sys.exit("%s: %s is a count of seconds from 1 to 99999, or off" % (command, key))
+        return val
     if not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
         sys.exit("%s: %s is a token count of %d to 9999999, or off"
                  % (command, key, COMPACT_FLOOR if key == "compact_at" else 10000))
@@ -220,8 +262,11 @@ def token_policy_value(command, key, val):
 
 def policy_value(key, allowed, default, val):
     """Stored VAL for policy KEY when valid, else DEFAULT."""
-    if key in TOKEN_POLICY:
-        valid = isinstance(val, str) and bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
+    if key in SECONDS_POLICY:
+        valid = isinstance(val, str) and bool(SECONDS_FIGURE.fullmatch(val))
+    elif key in TOKEN_POLICY:
+        valid = isinstance(val, str) and (bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
+                                          or key == "context_cap" and val == CAP_OFF)
     elif allowed is None:
         valid = isinstance(val, str)
     else:
@@ -230,8 +275,13 @@ def policy_value(key, allowed, default, val):
 
 
 def cap(state):
-    """Configured context_cap as int, or None when unset or handover is off."""
-    val = policy_of(state).get("context_cap", "")
+    """Configured context_cap as int, or None when unset, `off` or handover is off."""
+    return cap_in(policy_of(state))
+
+
+def cap_in(policy):
+    """The context_cap figure POLICY, as `policy_of` resolves it, names, or None."""
+    val = policy.get("context_cap", "")
     return int(val) if CONTEXT_CAP.fullmatch(val) else None
 
 
@@ -259,16 +309,20 @@ def landed_commit(candidate):
     return isinstance(candidate, dict) and candidate.get("accepted") and (candidate.get("landed") or candidate.get("commit"))
 
 
-def context_stop(kind, cap_val=None):
-    """Token ceiling for KIND under optional integer CAP_VAL, or None. Mirrors hooks/roster.ts contextStop."""
+def context_stop(kind, policy):
+    """Token ceiling for KIND under POLICY, as `policy_of` resolves it, or None. Mirrors hooks/roster.ts contextStop.
+
+    A cap can only lower a read-only member's stop. For a writer it replaces the default, which holds only where the
+    engine hands the rest to a successor: with `auto_handover` off a writer would stop and nobody take it on. Seen
+    2026-12-24: two writers spent 1.42M tokens in the steps they took at 200k or more."""
     if kind == "verifier":
         return VERIFIER_STOP  # no context_cap lowers it
-    stops = []
+    named = cap_in(policy)
     if kind in READ_ONLY:
-        stops.append(CONTEXT_STOP)
-    if isinstance(cap_val, int) and not isinstance(cap_val, bool):
-        stops.append(cap_val)
-    return min(stops) if stops else None
+        return CONTEXT_STOP if named is None else min(CONTEXT_STOP, named)
+    if named is not None or policy.get("context_cap") == CAP_OFF:
+        return named
+    return CONTEXT_STOP if policy.get("handover") == "on" and policy.get("auto_handover") == "on" else None
 
 
 def clean_protected(raw):
@@ -307,6 +361,81 @@ def policy_protects(entry, path, low):
     if any(c in entry for c in "*?["):
         return fnmatch.fnmatchcase(low, entry.lower())
     return path_covers(entry, path)
+
+
+AUTO_GRANT_MAX = 35  # the most files one request may name and still be granted with no coordinator
+GRANT_FAULTS = {  # why a path is not granted (`grant_fault`), in the words the manual `grant` refuses it with
+    "outside": "leads outside the project", "not-a-file": "is no regular file or folder, or lies under something that is no folder"}
+
+
+def grant_fault(project: str, path: str, policy: dict, allow_protected: bool = False) -> "str | None":
+    """Why PATH, relative to the folder PROJECT, cannot be granted, or None: "protected", "outside", "link" or "not-a-file".
+    It may be a file still to be made: its nearest ancestor there is, found without following a link, is then judged in its
+    place, so a dangling link or a file used as a folder is no way through. Real paths are compared on both sides.
+    ALLOW_PROTECTED is the coordinator's own `grant`, which may also name a folder or a path reached by a link inside the
+    project: the engine grants neither, since a link gives a protected or claimed file a second name."""
+    if not allow_protected and is_protected(path, policy):
+        return "protected"
+    root = os.path.realpath(project)
+    full = nearest = os.path.join(root, path)
+    while not os.path.lexists(nearest):
+        nearest = os.path.dirname(nearest)
+    real = os.path.realpath(nearest)
+    if os.path.commonpath([root, real]) != root:
+        return "outside"
+    if real != nearest and not allow_protected:
+        return "link"
+    is_there = nearest == full
+    fits = (is_there and os.path.isfile(full)) or ((allow_protected or not is_there) and os.path.isdir(nearest))
+    return None if fits else "not-a-file"
+
+
+def file_claims(member: dict) -> "list[str]":
+    """The claims of MEMBER's the engine granted as single files (`files`, beside `paths`): each covers that one file,
+    never what lies under its name, so a file a writer turns into a folder gives it nothing more. The write hook
+    holds a write to it (`repositoryRefusal`); the coordinator's `grant` of the same path makes it an ordinary claim."""
+    return [path for path in str(member.get("files") or "").split(",") if path]
+
+
+def own_claim(member: dict, path: str) -> "str | None":
+    """The claim of MEMBER's that covers PATH, or None: one granted as a single file covers itself alone, for its holder
+    and against the others. The twin of the hooks' `ownClaim` (tests/parity.json `own_claim`)."""
+    single = file_claims(member)
+    return next((c for c in claims(member) if path_covers(c, path) and (c not in single or path_covers(path, c))), None)
+
+
+def auto_grant(project: str, name: str, needs: "list[str]", members: dict, policy: dict) -> "tuple[list[str], tuple[str, str] | None]":
+    """(the files NAME's request for NEEDS is granted, None), or ([], (the path refused, why)): all of them or none."""
+    if len(needs) > AUTO_GRANT_MAX:
+        return [], (needs[0], "too-many")
+    if not claims(members[name]):
+        return [], (needs[0], "not-writer")
+    files = []
+    for raw in needs:
+        path = "/".join(part for part in raw.split("/") if part not in ("", "."))
+        fault = request_fault(project, name, raw, path, members, policy)
+        if fault:
+            return [], (raw, fault)
+        files.append(path)
+    return list(dict.fromkeys(files)), None
+
+
+def request_fault(project: str, name: str, raw: str, path: str, members: dict, policy: dict) -> "str | None":
+    """Why the engine does not grant NAME the one path it asked for as RAW (PATH, cleaned), or None."""
+    if raw.startswith("/") or ".." in raw.split("/") or not path:
+        return "broad"
+    if any(c in raw for c in "*?["):
+        return "pattern"
+    # A name with a slash after it asks for a folder, which nothing on disk shows while it is still to be made.
+    fault = "not-a-file" if raw.endswith("/") else grant_fault(project, path, policy)
+    if fault:
+        return fault
+    if any(other not in (name, COORDINATOR) and writes(entry) and (own_claim(entry, path) or any(path_covers(path, c) for c in claims(entry)))
+           for other, entry in members.items()):
+        return "claimed"
+    if any(other != name and known == "on call" for other, known in handlers(members, path)):
+        return "on-call"  # whoever knows it answers a question about it: only the coordinator gives it to another
+    return None if own_claim(members[name], path) is None else "covered"
 
 
 def detached(state):
@@ -379,6 +508,8 @@ LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budg
           *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone", "goals")
+# What a successor takes of its predecessor's entry: `files` and `sliced` are the engine's own records, no field `member` sets.
+HANDED_ON = (*INHERITED, "files", "sliced")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.
@@ -422,17 +553,22 @@ def assignment_scope(member):
             member.get("owns", ""), set(claims(member)), set(dependencies(member)))
 
 
+def is_writer(entry):
+    """Whether ENTRY is registered to write, retired, on call or not."""
+    return (entry.get("role") == "worker" and entry.get("writes") != "0" and entry.get("consult") != "1"
+            and kind_of(entry) not in READ_ONLY)
+
+
 def writes(entry):
     """Whether ENTRY is an active writer, whose paths= keep every other member out: the members the hooks' Edit guard
-    holds a claim against."""
-    return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
-            and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
+    holds a claim against. One on call holds none: its paths= are the record of what it handled."""
+    return is_writer(entry) and not entry.get("killed") and entry.get("on_call") != "1"
 
 
 def may_have_written(member: dict) -> bool:
     """Whether MEMBER, retired since or not, may have written files: anyone but a member that only reads and always did
     (`wrote`). The paths= of one that only reads are what it reads."""
-    return member.get("wrote") == "1" or writes({**member, "killed": None}) or (bool(claims(member)) and not only_reads(member))
+    return member.get("wrote") == "1" or is_writer(member) or (bool(claims(member)) and not only_reads(member))
 
 
 def only_reads(member: dict) -> bool:
@@ -468,6 +604,68 @@ def reading_size(home: str, paths: "list[str]") -> int:
     return int(sum(sizes.values()) / SCOPE_BYTES_PER_TOKEN)
 
 
+def put_on_call(member: dict, changed: "Iterable[str]" = ()) -> None:
+    """MEMBER's work landed: it keeps its agent and answers questions, claims nothing and writes nothing until it is
+    given work again (`back_to_work`). CHANGED are files that landed as its own, for one that claims no paths=."""
+    member["on_call"] = "1"
+    keep_handled(member, changed)
+
+
+def keep_handled(member: dict, paths: "Iterable[str]") -> None:
+    """Add PATHS to what MEMBER handled besides its paths= (`handled`).
+    shortcut: the newest HANDLED_MAX paths, as every hook reads the roster; raise it when a run hits it."""
+    handled = [path for path in dict.fromkeys([*member.get("handled", []), *paths]) if path not in claims(member)]
+    if handled:
+        member["handled"] = handled[-HANDLED_MAX:]
+
+
+HANDLED_MAX = 200
+
+
+def handler_state(member: dict) -> str:
+    """What the roster alone says of a member that handled a file: `seen_as` tells work from rest off the board."""
+    if member.get("killed"):
+        return "retired"
+    if member.get("ceiling"):
+        return "context spent"
+    return "on call" if member.get("on_call") == "1" else "active"
+
+
+def handlers(members: dict, path: str) -> "list[tuple[str, str]]":
+    """(name, `handler_state`) of each worker whose agent handled PATH, a file or a folder: by its paths=, what it was
+    granted, and what landed as its own (`handled`). Never by a post's words, and never a verifier, which owns no file.
+    The twin of the hooks' `handlers` (tests/parity.json `handlers`)."""
+    def did(member: dict) -> bool:
+        return own_claim(member, path) is not None or any(path_covers(one, path) for one in member.get("handled", [])) or any(
+            path_covers(path, one) for one in [*claims(member), *member.get("handled", [])])
+
+    return [(name, handler_state(member)) for name, member in members.items()
+            if name != COORDINATOR and member.get("role") == "worker" and member.get("consult") != "1" and member.get("id") and did(member)]
+
+
+def back_to_work(state: dict, name: str) -> "str | None":
+    """Take NAME off call, its claims its own again, or return why it cannot be. One whose milestone landed goes on in
+    the started one, else in the next planned one, else in none."""
+    member, members = state["members"][name], state["members"]
+    before_counts, before_family = roster_counts(state), set(family_limit_errors(state))
+    del member["on_call"]
+    member.pop("stood", None)
+    clash = claimed_twice(name, member, members)
+    if clash:
+        return ("@%s is on call, and @%s holds %s now: have @%s ask it, or give @%s other work with member %s paths=<P>"
+                % (name, clash[0], clash[1], clash[0], name, name))
+    if keeps_accepted_milestone(member, state):
+        ahead = [m for m in state["milestones"] if isinstance(m, dict) and m.get("stage") in ("started", "planned")]
+        ahead.sort(key=lambda m: m["stage"] != "started")
+        if ahead:
+            member["milestone"] = ahead[0]["name"]
+        else:
+            del member["milestone"]
+    hold_milestones(state)
+    errors = added_limit_errors(state, before_counts, before_family)
+    return "over the run's limits: " + "; ".join(errors) if errors else None
+
+
 def off_claims(name, member, members, files):
     """[(name, why)] for each of FILES (from `changed_files`) that NAME may not change, judged as the hooks' Edit guard
     judges an edit: another active writer's claim keeps it out, and with paths= of its own only what they cover is its."""
@@ -475,11 +673,13 @@ def off_claims(name, member, members, files):
     for shown, path in files:
         other = None if path is None else next(((n, c) for n, e in members.items()
                                                  if n not in (name, COORDINATOR) and writes(e)
-                                                 for c in claims(e) if path_covers(c, path)), None)
+                                                 for c in [own_claim(e, path)] if c), None)
         if other:
             refused.append((shown, "claimed by @%s, paths=%s" % other))
-        elif own and (path is None or not any(path_covers(c, path) for c in own)):
-            refused.append((shown, "outside its paths=%s" % ",".join(own)))
+        elif own and (path is None or own_claim(member, path) is None):
+            under = next((c for c in own if path is not None and path_covers(c, path)), None)
+            refused.append((shown, "outside its paths=%s" % ",".join(own) if under is None else
+                            "under %s, which was granted as one file" % under))
     return refused
 
 
@@ -492,9 +692,10 @@ def claimed_twice(name, member, members):
             continue
         for mine in claims(member):
             for theirs in claims(entry):
-                # A folder claims everything under it.
+                # A folder claims everything under it, a claim granted as one file only itself (`own_claim`).
                 low, other_low = mine.casefold(), theirs.casefold()
-                if low == other_low or low.startswith(other_low + "/") or other_low.startswith(low + "/"):
+                if (low == other_low or (low.startswith(other_low + "/") and theirs not in file_claims(entry))
+                        or (other_low.startswith(low + "/") and mine not in file_claims(member))):
                     return other, mine if len(mine) >= len(theirs) else theirs
     return None
 
@@ -610,6 +811,21 @@ def effort_of(member):
     return sized_effort(kind_of(member), member.get("size")) if effort in (None, "") else effort
 
 
+def hooks_start(state, name):
+    """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model and effort,
+    since a start of theirs can name no effort, in a run whose workers share the checkout. One already started there
+    says so: until then only the charter, which is prose, knows whether the run's writers are isolated."""
+    members = state["members"]
+    member = members[name]
+    if policy_of(state)["auto_spawn"] != "on" or kind_of(member) != "worker" or member.get("consult") == "1" or member.get("paused"):
+        return False
+    # Against the defaults, not for a field's absence: a successor inherits the model its predecessor was started on.
+    if (model_of(member), effort_of(member)) != DEFAULTS["worker"]:
+        return False
+    return (any(one.get("isolated") == "0" for one in members.values() if kind_of(one) == "worker")
+            and not any(one.get("isolated") == "1" for one in members.values()))
+
+
 def started_as(member):
     """Records what MEMBER starts on. A default changed later, or a size, then moves no member already running, and a
     report of the run says what it really ran on."""
@@ -628,7 +844,8 @@ def team_of(members):
 
 
 def roster_counts(state):
-    team = team_of(state["members"])
+    # One on call is given no work, so it takes no place from a member that is.
+    team = {n: m for n, m in team_of(state["members"]).items() if m.get("on_call") != "1"}
     workers = sum(1 for m in team.values() if m.get("role") != "verifier")
     return workers, len(team)
 
@@ -652,6 +869,40 @@ def family_limit_errors(state):
                     errors.append("@%s (%s) would run on %s, which this run allows only for: %s. Register it with another model="
                                   % (member, kind_of(entry), name, ", ".join(sorted(allowed)) or "nobody"))
     return errors
+
+
+def family_allowed(state, step, kind):
+    """Whether the run's limits let any member of KIND run on model family STEP. One that names a member by its own name
+    allows the family to it alone, not to the new name its replacement takes."""
+    limits = state.get("limits", {})
+    return step not in limits or kind in limits[step].split(",")
+
+
+def writer_above(state, verifier):
+    """(name, family) of the writer on the highest model family above VERIFIER's own, among those it reviews, or None. A
+    verifier tests the whole candidate, so it reviews every active writer but another milestone's, whatever its reviews=
+    names. A model of no known family, as `inherit` is, ranks nowhere."""
+    own, found = family(model_of(verifier)), None
+    if own not in FAMILIES:
+        return None
+    for name, entry in state["members"].items():
+        step = family(model_of(entry))
+        if (step not in FAMILIES or not writes(entry) or entry.get("milestone_held") == "1"
+                or len({entry.get("milestone"), verifier.get("milestone")} - {None}) == 2):
+            continue
+        if FAMILIES.index(step) > FAMILIES.index(found[1] if found else own):
+            found = (name, step)
+    return found
+
+
+def match_writer(state, entry):
+    """Put ENTRY, a verifier about to be registered, on the family of the `writer_above` it where `verifier_tier=match` and
+    the run's limits allow; return that writer's (name, family), or None when ENTRY stays as it is."""
+    above = writer_above(state, entry) if entry.get("role") == "verifier" and policy_of(state)["verifier_tier"] == "match" else None
+    if above is None or not family_allowed(state, above[1], "verifier"):
+        return None
+    entry["model"] = above[1]
+    return above
 
 
 def limit_errors(state):
@@ -709,7 +960,8 @@ def member_generation(member):
 
 # A read-only member's context past this is read again whole at every wake, and written again whole, at full price,
 # once its cache has gone cold. Seen live: three investigators resumed at 290k cost about 0.9M before one tool call.
-# The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there.
+# The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there. It is a writer's default too,
+# while the run hands work over by itself (`context_stop`).
 CONTEXT_STOP = 200_000
 # A verifier's own stop. Four verifiers of one run (n=4) peaked at 68k, 115k, 213k and 268k: this is above every one.
 VERIFIER_STOP = 300_000
@@ -806,9 +1058,13 @@ def open_leftovers(name, members, posts):
     return [(number, item["text"]) for number, item in enumerate(left["items"], 1) if not is_settled(item)]
 
 
+IS_A_WRITER = "is a writer"
+
+
 def owes_uncovered(name, members):
     """Why NAME's READY must carry `uncovered`, or None: it stopped at the context ceiling, or it took over the scope of
-    one that did, and its newest report is what says whether that scope is finished, now and after any later report."""
+    one that did, and its newest report is what says whether that scope is finished, now and after any later report; or
+    it is a writer (`writes`, the hooks' `holdsClaim`), whose undone part holds the candidate back until it is settled."""
     if members[name].get("ceiling"):
         return "stopped at the context ceiling"
     for gap, member in members.items():
@@ -818,7 +1074,7 @@ def owes_uncovered(name, members):
                 return "took over @%s's scope, left at the context ceiling" % gap
             seen.add(later)
             later = members.get(later, {}).get("replaced_by")
-    return None
+    return IS_A_WRITER if writes(members[name]) else None
 
 
 def targets(text, members, *, include_killed=False, sender=None):

@@ -12,6 +12,7 @@ import atexit
 import contextlib
 import functools
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -123,13 +124,30 @@ def names_policy(init_args: "Sequence[str]", key: str) -> bool:
     return False
 
 
+def covering(run: str, args: "Sequence[str]") -> "List[str]":
+    """The --uncovered=[] that `ready` ARGS in RUN need: a writer's report must say what it left undone, and a test that is
+    not about that says it left nothing. One that owes the field for another reason (the context ceiling) is left alone."""
+    from board import roster  # late, as `board_module` is
+    name = next((arg.lstrip("@").lower() for arg in args if not arg.startswith("--")), "")
+    try:
+        with open(os.path.join(run, "members.json"), encoding="utf-8") as f:
+            members = json.load(f)["members"]
+    except (OSError, ValueError, KeyError):
+        return []
+    if any(arg.startswith("--uncovered") for arg in args) or not isinstance(members.get(name), dict):
+        return []
+    return ["--uncovered=[]"] if roster.owes_uncovered(name, members) == roster.IS_A_WRITER else []
+
+
 def asking(args: "Sequence[object]") -> "List[str]":
     """ARGS (DIR COMMAND ...) with --no-ask added to a post, ready or revise that gives neither --ask nor --no-ask: the
     board refuses a post or a revise that does not say whether it asks, and a test that is not about questions says it
-    does not. A test of a ready with neither runs board.py as a process."""
+    does not. A test of a ready with neither runs board.py as a process, as does one of a writer's with no --uncovered (`covering`)."""
     args = [str(arg) for arg in args]
     if args[1:2] in (["post"], ["ready"], ["revise"]) and not {"--ask", "--no-ask"} & set(args):
         args.append("--no-ask")
+    if args[1:2] == ["ready"]:
+        args.extend(covering(args[0], args[2:]))
     # A new run is the user's to close (`close=user`): a test that is not about who closes lets the coordinator.
     # It also gets a coordinator agent (`coordinator=agent`): a test that is not about leading a run coordinates it itself.
     if args[1:2] == ["init"]:

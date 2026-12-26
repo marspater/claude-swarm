@@ -7,7 +7,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 ## The start
 
 1. **Plan with the user**, as the skill's steps 1 to 4 say: whether a swarm fits, the limits they named, the split, the verifier's checks, shared or isolated work. Read what the split needs now: the coordinator never reads source, so what you leave out of the charter it cannot look up.
-2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
+2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`: `init` refuses one written after the title (`budget=`, `max_workers=`), so it never ends up in the run's name.
 3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. In the same message, one `goals` call before it registers what the user will check off: each "done means" a goal, and each subtask they named a part of its goal, as `options: ["parser=Dates parse", "parser.iso=ISO dates", "push=Pushed to the PR"]`. A label is a few words, 48 characters at most: the detail belongs in the charter. The board derives where each stands and shows the user, at no cost. A successor coordinator starts from this post, so it has to stand alone:
 
    ```text
@@ -45,9 +45,9 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
 
-**Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
+**Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Checks that run past their usual time wake you once (`late`): tell the user, wake nobody. While checks run, `goals` and `status` say so and when the coordinator is next due: posts it has not read wait for that turn, so do not nudge it. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
 
-**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user as **Talking to the user** says, with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
+**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, a member the coordinator holds for a decision, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user as **Talking to the user** says, with the coordinator's recommendation, and end your turn. When the notice lists answers to offer, make them the choices of your question. A held member is the coordinator's to resume: post the answer to it. Do not answer for them, unless they already said it here.
 
 While the coordinator holds the run, these are yours and the board refuses you its other writes:
 
@@ -62,7 +62,7 @@ While the coordinator holds the run, these are yours and the board refuses you i
 
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
 
-**When the coordinator changes.** At about 120,000 tokens, with no candidate about to land, it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
+**When the coordinator changes.** At about 120,000 tokens, with work still open and no candidate about to land, it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
 
 ## Talking to the user
 

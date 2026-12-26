@@ -2,10 +2,10 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, Decision, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
-import { LEAD, ROLLOVER, standingOf } from './lease'
-import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
+import { LATE_NOTICE, LEAD, ROLLOVER, standingOf } from './lease'
+import { ANSWER_STATUSES, CHECK_LINES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
 
 export { mentions }
 
@@ -91,7 +91,7 @@ export const DEFAULT_POLICY: Policy = {
   wake_on_ready: 'off',
   wake_on_turn_end: 'off',
   wake_on_note: 'off',
-  auto_grant: 'off',
+  auto_grant: 'on',
   protected: '',
   accept: 'coordinator',
   close: 'user',
@@ -101,11 +101,24 @@ export const DEFAULT_POLICY: Policy = {
   milestone_compact: 'off',
   compact_at: '',
   fresh_verifier: 'off',
+  require_guarded: 'off',
+  auto_spawn: 'off',
+  rework_cap: '4',
+  stall_steps: '40',
+  each_verifier: 'off',
+  verifier_tier: 'warn',
   coordinator: 'session',
 }
 
 const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
   val === 'on' || val === 'off' ? val : fallback
+
+// The fails a piece may get since its last pass before the run pauses (board.py POLICY `rework_cap`).
+const REWORK_CAPS = ['2', '3', '4', '5', '6', '7', '8', '9'] as const satisfies readonly NonNullable<Policy['rework_cap']>[]
+
+// The model steps a member may take with no post and no edit before it is asked, and as many again before it is held
+// (board.py POLICY `stall_steps`).
+const STALL_STEPS = ['off', '20', '30', '40', '60', '80', '120', '160'] as const satisfies readonly NonNullable<Policy['stall_steps']>[]
 
 const approvalMode = (val: unknown, fallback: Policy['accept']): Policy['accept'] =>
   val === 'user' || val === 'coordinator' || val === 'preapproved' ? val : fallback
@@ -123,10 +136,25 @@ const TOKEN_MIN = 10_000
 const tokenPolicy = (val: unknown, floor = TOKEN_MIN): string =>
   typeof val === 'string' && POLICY_TOKENS.test(val) && Number(val) >= floor ? val : ''
 
+// `context_cap=off`, stored as the word: no cap, and no default stop for a writer either (board.py CAP_OFF).
+const CAP_OFF = 'off'
+const contextCap = (val: unknown): string => val === CAP_OFF ? CAP_OFF : tokenPolicy(val)
+
+// How many gates run at once (board.py POLICY `gate_slots`): `auto`, or a count from 1 to 16.
+// Matches "1", "9", "16" and "auto"; rejects "0", "17" and "03".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aauto%7C%5B1-9%5D%7C1%5B0-6%5D%29%24&flags=gm&testString=1%0A9%0A16%0Aauto%0A0%0A17%0A03
+const GATE_SLOTS = /^(?:auto|[1-9]|1[0-6])$/
+
+// A policy key's count of seconds (board.py SECONDS_POLICY): 1 to 99999 with no leading zero, else '' for none.
+// Matches "900" and "99999"; rejects "0", "09" and "100000".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B0%2C4%7D%24&flags=gm&testString=900%0A99999%0A0%0A09%0A100000
+const POLICY_SECONDS = /^[1-9]\d{0,4}$/
+const secondsPolicy = (val: unknown): string => typeof val === 'string' && POLICY_SECONDS.test(val) ? val : ''
+
 /** Fill missing or invalid policy keys with the defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const handover = onOff(raw?.handover, DEFAULT_POLICY.handover ?? 'off')
-  const cap = handover === 'on' ? tokenPolicy(raw?.context_cap) : DEFAULT_POLICY.context_cap ?? ''
+  const cap = handover === 'on' ? contextCap(raw?.context_cap) : DEFAULT_POLICY.context_cap ?? ''
   const result: Policy = {
     wake_on_ready: onOff(raw?.wake_on_ready, DEFAULT_POLICY.wake_on_ready),
     wake_on_turn_end: onOff(raw?.wake_on_turn_end, DEFAULT_POLICY.wake_on_turn_end),
@@ -141,10 +169,20 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     milestone_compact: onOff(raw?.milestone_compact, DEFAULT_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
+    require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
+    auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
+    rework_cap: REWORK_CAPS.find(cap => cap === raw?.rework_cap) ?? DEFAULT_POLICY.rework_cap,
+    stall_steps: STALL_STEPS.find(steps => steps === raw?.stall_steps) ?? DEFAULT_POLICY.stall_steps,
+    each_verifier: onOff(raw?.each_verifier, DEFAULT_POLICY.each_verifier ?? 'off'),
+    verifier_tier: raw?.verifier_tier === 'match' ? 'match' : 'warn',
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
+  if (raw?.gate_slots !== undefined) result.gate_slots = typeof raw.gate_slots === 'string' && GATE_SLOTS.test(raw.gate_slots) ? raw.gate_slots : 'auto'
+  if (raw?.check_timeout !== undefined) result.check_timeout = secondsPolicy(raw.check_timeout)
+  if (raw?.checks_notice !== undefined) result.checks_notice = secondsPolicy(raw.checks_notice)
+  if (raw?.stop_on_failure !== undefined) result.stop_on_failure = onOff(raw.stop_on_failure, 'on')
   return result
 }
 
@@ -188,13 +226,24 @@ export function pauseCause(state: BudgetState & { readonly paused?: unknown; rea
   return budget && tokensUsed(state.usage?.tokens) >= budget ? 'budget' : 'other'
 }
 
-/** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
-export function contextStop(kind: string, cap?: number): number | undefined {
+/**
+ * Token ceiling for KIND under POLICY, as `normalizePolicy` resolves it, or undefined. Mirrors board.py context_stop. A cap
+ * can only lower a read-only member's stop. For a writer it replaces the default, which holds only where the engine
+ * hands the rest to a successor (`auto_handover`).
+ */
+export function contextStop(kind: string, policy?: Partial<Policy>): number | undefined {
   if (kind === 'verifier') return VERIFIER_STOP  // no context_cap lowers it
-  const stops: number[] = []
-  if (READ_ONLY_KINDS.has(kind)) stops.push(CONTEXT_STOP)
-  if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) stops.push(cap)
-  return stops.length > 0 ? Math.min(...stops) : undefined
+  const cap = Number(tokenPolicy(policy?.context_cap)) || undefined
+  if (READ_ONLY_KINDS.has(kind)) return Math.min(CONTEXT_STOP, cap ?? CONTEXT_STOP)
+  if (cap || policy?.context_cap === CAP_OFF) return cap
+  return policy?.handover === 'on' && policy.auto_handover === 'on' ? CONTEXT_STOP : undefined
+}
+/** How long a prompt cache stays warm unread, in seconds (board/budget.py CACHE_TTL_SECONDS). */
+const CACHE_TTL_SECONDS = 300
+/** Whether MEMBER's last charged step is further back than its cache lasts (TTL) at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake, which knows the short cache alone. */
+export function coldWake(member: { readonly last_step_at?: unknown }, now: number, ttl = CACHE_TTL_SECONDS): boolean {
+  const last = member.last_step_at
+  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > ttl
 }
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
@@ -209,7 +258,8 @@ export type WakeOccasion =
     rejects_ready?: boolean;
     policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
-  | { on: 'unstarted'; policy: Policy }
+  /** `start`, under `auto_spawn`: the hooks start the member, or tried once and could not. */
+  | { on: 'unstarted'; start?: 'hooks' | 'failed'; policy: Policy }
   | { on: 'idle' }
   | { on: 'pause' }
   | { on: 'closed'; closed_by: string | null }
@@ -218,14 +268,14 @@ type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
 /** What may reach the leader of a run an agent coordinates. */
 export type LeadOccasion =
-  | { readonly on: 'post'; readonly post: Pick<Post, 'to' | 'ask' | 'approval'>; readonly policy: Pick<Policy, 'close'> }
+  | { readonly on: 'post'; readonly post: Pick<Post, 'to' | 'ask' | 'approval' | 'notice'>; readonly policy: Pick<Policy, 'close'> }
   | { readonly on: 'accept'; readonly policy: Pick<Policy, 'accept'> }
   | { readonly on: 'pause'; readonly paused_by: string | null }
   | { readonly on: 'closed'; readonly closed_by: string | null; readonly killed: boolean }
   | { readonly on: 'revoked'; readonly why: string }
   | { readonly on: 'finished' }
 /** Why the leader is woken. */
-export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
+export type LeadTrigger = 'ask' | 'late' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
 const USER_PAUSES: ReadonlySet<string | null> = new Set(['budget', 'milestone-budget', 'pause'])
 
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
@@ -290,7 +340,8 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined,
   // spec miss is not one worker's to settle (board.py OWN_WORK_CAUSES).
   // An entry that is no record is no owned finding either (board.py fail_owned's `isinstance`), and reading its
   // `cause` would throw where the board wakes.
-  if (!raised.every(entry => isRecord(entry) && isOwnWorkCause(entry.cause))) return false
+  // One an earlier review missed is no fault of the rework: whether the piece grows by it is a decision.
+  if (!raised.every(entry => isRecord(entry) && !entry.missed && isOwnWorkCause(entry.cause))) return false
   // A verdict nobody can act on is no wake: waking the rejected worker is the whole of its arrival only when that
   // worker can take a turn (board.py fail_owned).
   if (rejectsReady !== true) return false
@@ -326,6 +377,9 @@ const WAKE_ATTEMPTS = 3
 /** No member's agent can be started, the answer for a caller that reads no scheduling state (board.py `startable`). */
 const NONE_STARTABLE: ReadonlySet<string> = new Set()
 
+/** Whether MEMBER waits for its milestone. One on call answers whatever milestone runs: its own has landed. */
+export const isMilestoneHeld = (member: Roster[string]): boolean => member.milestone_held === '1' && member.on_call !== '1'
+
 /**
  * Whether MEMBER can be given another step now (board.py `can_receive_turn`). A member that never started is no route
  * until the engine can start it — NAME in STARTABLE, which is the board's own `unstarted` attention items, from
@@ -333,7 +387,7 @@ const NONE_STARTABLE: ReadonlySet<string> = new Set()
  */
 function canReceiveTurn(name: string, member: Roster[string] | undefined, startable: ReadonlySet<string>): boolean {
   if (member === undefined) return false
-  if (member.killed || member.ceiling || member.paused || member.milestone_held === '1') return false
+  if (member.killed || member.ceiling || member.paused || isMilestoneHeld(member)) return false
   if (!member.id && !startable.has(name)) return false
   // Told `WAKE_ATTEMPTS` times with what it was told still unread: the wake reaches nothing, whatever its agent id
   // says (board.py ignored). The claim ledger is the hooks' own count of refusals, this one the engine's deliveries.
@@ -394,6 +448,8 @@ export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, 
 export function wakesCoordinator(occasion: WakeOccasion): string | null {
   if (occasion.on === 'post') return postWake(occasion)
   if (occasion.on === 'turn-end') return turnEndWake(occasion)
+  // Under auto_spawn: a start the hooks make asks nothing of the coordinator, and one they could not make asks once.
+  if (occasion.on === 'unstarted' && occasion.start) return occasion.start === 'failed' ? 'spawn' : null
   // With auto_handover the engine itself registers members nobody else tells the coordinator of.
   if (occasion.on === 'unstarted') return occasion.policy.wake_on_ready === 'off' || occasion.policy.auto_handover === 'on' ? 'spawn' : null
   if (occasion.on === 'idle') return 'idle'
@@ -406,6 +462,7 @@ const LEAD_WAKES: { readonly [K in LeadOccasion['on']]: (occasion: Extract<LeadO
   // A landed candidate's close waits on the user. A refused accept names a `why`, which is the coordinator's to settle.
   post: ({ post, policy }) => {
     if (post.ask === true && post.to.includes(LEAD)) return 'ask'
+    if (post.notice === LATE_NOTICE && post.to.includes(LEAD)) return 'late'
     return post.approval?.what === 'close' && policy.close === 'user' ? 'approval' : null
   },
   accept: ({ policy }) => policy.accept === 'user' ? 'approval' : null,
@@ -441,12 +498,12 @@ export const ageOf = (elapsed: number): string => {
   return `${Math.floor(whole / SECONDS_PER_HOUR)}h ${Math.floor((whole % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE)}m`
 }
 
-/** The pane's words for the checks: `checks running 3m` while they work (aged from their start, else their queueing), else `checks green`. */
+/** The pane's words for the checks: `checking the work, 3m` while they work (aged from their start, else their queueing), else `checks passed`. */
 export function checkLabel(swarm: Pick<Swarm, 'check' | 'isClosed'>, nowMs: number): string {
   const check = swarm.check
   if (!check || swarm.isClosed) return ''
   if (!isChecking(swarm)) return `checks ${CHECK_WORDS[check.state]}`
-  return `checks ${check.state} ${ageOf(nowMs / 1000 - (check.started ?? check.queued))}`
+  return CHECK_LINES[check.state === 'queued' ? 'queued' : 'running'](ageOf(nowMs / 1000 - (check.started ?? check.queued)))
 }
 
 /**
@@ -568,8 +625,8 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
  * entry, and charging it as the advisor's would bill its own tokens twice.
  * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
  * With OWN_SPENT, all the member's own steps spent by model, an entry both share is the advisor's less that.
- * shortcut: the host's total also holds the member's compactions and retries on that model, which count as the advisor's
- * here; split them if a member is ever seen to compact.
+ * OWN_SPENT also holds what the host billed the member between its steps (`noteBetween`), such as auto mode's checks of its
+ * tool calls. shortcut: a retry inside the step that consulted still counts as the advisor's; the host tells none apart.
  */
 export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string, ownSpent?: ReadonlyMap<string, Spent>): Spent & { model: string } {
   const total = { ...none(), model: '' }
@@ -603,6 +660,12 @@ export function addSpent(a: Spent | undefined, b: Partial<Spent>): Spent {
   const sum = none()
   for (const kind of KINDS) sum[kind] = (a?.[kind] ?? 0) + positive(b[kind])
   return sum
+}
+/** What a total grew by since BEFORE, by kind. */
+export function grownSince(now: Partial<Spent>, before: Partial<Spent> | undefined): Spent {
+  const rest = none()
+  for (const kind of KINDS) rest[kind] = Math.max(0, positive(now[kind]) - positive(before?.[kind]))
+  return rest
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {
@@ -825,12 +888,20 @@ export type Roster = Record<
     /** How large its piece is (s, m, l): sets its effort when none is named. */
     size?: string
     paths?: string
+    /** The claims among `paths` the engine granted as single files: each covers that file alone. */
+    files?: string
+    /** The documents a brief gave it its part of (`post --slice`): it reads that part, not the whole. */
+    sliced?: readonly string[]
     isolated?: string
     handover?: number
     ceiling?: string
     dead_ends?: string[]
     milestone?: string
     milestone_held?: string
+    /** Its work landed: it keeps its agent, answers questions, claims nothing and writes nothing until it is briefed again. */
+    on_call?: string
+    /** The paths it handled besides its paths= (board.py `keep_handled`). */
+    handled?: readonly string[]
     checks_held?: string
     id?: string
     killed?: string
@@ -843,8 +914,12 @@ export type Roster = Record<
     /** Its own token budget, and why it was paused once that was spent: its tool calls are refused until `resume NAME`. */
     budget?: string
     paused?: string
-    /** `advisor` when its pause is the run's limit on advisor calls, absent when it is its token budget. */
+    /** `advisor` when its pause is the run's limit on advisor calls, `pause` when `pause NAME` holds it, absent when it is its token budget. */
     paused_by?: string
+    /** `coordinator` when the engine held it (board/budget.py `stalled`): the leader is not told of that hold. */
+    held_for?: string
+    /** The answers `pause` offers the user: read it through `decisionOf`. */
+    decision?: unknown
     /** The most advisor calls its requests allow in one turn, fixed when it started (`limit advisor_calls=`). */
     advisor_calls?: number
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
@@ -956,15 +1031,28 @@ export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string 
 // no READY, and its card had no status where every other had one.
 /** Opens a member's detail when it is its last report: the pane colours such a detail by its verdict. */
 export const LAST_REPORT = 'Last report:'
+/** Whether MEMBER is held by the board's `pause NAME`, as the board's `is_held` (parity `holds`). */
+export const isHeldMember = (member: { readonly paused?: unknown; readonly paused_by?: unknown } | undefined): boolean =>
+  Boolean(member?.paused) && member?.paused_by === 'pause'
+/** The answers `pause` recorded on PAUSED, the run or a held member: none for a pause of any other cause. */
+export function decisionOf(paused: { readonly paused?: unknown; readonly paused_by?: unknown; readonly decision?: unknown } | undefined): Decision {
+  const { decision } = paused ?? {}
+  if (!isHeldMember(paused) || !isRecord(decision)) return {}
+  const { options, recommend } = decision
+  return {
+    ...(Array.isArray(options) && { options: options.filter((one): one is string => typeof one === 'string') }),
+    ...(typeof recommend === 'string' && { recommend }),
+  }
+}
 /** What a member the advisor limit paused says: no raised budget lifts that pause. */
-const ADVISOR_SPENT = 'its advisor calls are spent'
+const PAUSED_DETAILS: ReadonlyMap<unknown, string> = new Map([['advisor', 'its advisor calls are spent'], ['pause', 'held for a decision']])
 const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
 
 // What a member that is not working is waiting for, in words.
 export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false, pausedBy: unknown = undefined): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
   // Said while it still works too: its next tool call is refused.
-  if (isMemberPaused) return pausedBy === 'advisor' ? ADVISOR_SPENT : 'its token budget is spent'
+  if (isMemberPaused) return PAUSED_DETAILS.get(pausedBy) ?? 'its token budget is spent'
   if (status === 'working') return ''
   if (status === 'unreachable') return 'cannot be woken'
   if (status === 'stopped') return 'its agent was stopped'
@@ -1021,6 +1109,13 @@ export const NOT_IN_SESSION = 'not in session'
 /** Statuses of a member with an agent that is not at work: `waiting` once its agent ended, `not in session` when none is listed. */
 export const AGENT_AT_REST: ReadonlySet<string> = new Set(['waiting', NOT_IN_SESSION])
 
+/**
+ * Whether AGENT's turn is over while background work of its own still runs. The host lists both as `waiting`; the
+ * task's own status tells it from an agent inside an Agent call, whose task is still `running`.
+ */
+export const isHeldByOwnWork = (agent: Pick<AgentInfo, 'status' | 'taskStatus'> | undefined): boolean =>
+  agent?.status === 'waiting' && agent.taskStatus === 'completed'
+
 export function statusOf(
   role: string,
   member: Roster[string],
@@ -1031,6 +1126,9 @@ export function statusOf(
   if (!member.id) return 'not started'
   const agent = findAgent(agents, member.id)
   if (agent === undefined) return NOT_IN_SESSION
+  // Held by a command of its own, its turn over: nobody is at work until something wakes it. Read as working, it kept
+  // every silence note and idle wake back for 10 and 82 minutes (seen 2026-12-25).
+  if (isHeldByOwnWork(agent)) return 'waiting'
   if (agent.status === 'running' || agent.status === 'pending' || agent.status === 'waiting') return 'working'
 
   // `killed` is the roster's word for a retired member. One still on the roster whose agent someone stopped is
@@ -1041,7 +1139,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone' | 'requests'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -1055,7 +1153,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone, requests } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -1078,7 +1176,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
     if (raised.some(one => !isRecord(one))) kept.raisedUnreadable = true
     kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
       ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }),
-        ...(isOwnWorkCause(one.cause) && { cause: one.cause }) }] : [])
+        ...(isOwnWorkCause(one.cause) && { cause: one.cause }), ...(!!one.missed && { missed: true }) }] : [])
   }
   if (isMode(mode)) kept.mode = mode
   if (isRecord(rulings)) {
@@ -1123,6 +1221,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   }
   if (typeof notice === 'string' && notice) kept.notice = clean(notice)
   if (owes_prepare === true) kept.owes_prepare = true
+  if (typeof requests === 'string' && requests) kept.requests = clean(requests)
   if (milestone && typeof milestone === 'object' && typeof (milestone as { name?: unknown }).name === 'string' && ((milestone as { stage?: unknown }).stage === 'accepted' || (milestone as { stage?: unknown }).stage === 'started')) {
     kept.milestone = milestone as Post['milestone']
   }
@@ -1179,6 +1278,7 @@ export function parse(
     started_at?: unknown
     members?: Roster
     milestones?: unknown
+    accepted_seq?: unknown
   } & BudgetState
   // A roster cut short or edited by hand still draws what it holds: an entry that is no object is left out.
   const roster: Roster = Object.fromEntries(entriesOf(state.members).filter(([, member]) => member && typeof member === 'object'))
@@ -1196,6 +1296,10 @@ export function parse(
   const said = new Map<string, number>()
   const heard = new Map<string, number>()
   // The last report each member made, for a closed run's roster.
+  // Each verifier's last verdict, and the last post to each name that asks it something or requests a verdict.
+  const judged = new Map<string, number>()
+  const asked = new Map<string, number>()
+  const requested = new Map<string, Post>()
   const reported = new Map<string, string>()
   const noteReport = (name: string, seq: number, kind: ReturnType<typeof verdictOf>) => {
     if (!kind) return
@@ -1216,13 +1320,28 @@ export function parse(
   for (const post of posts) {
     counts(post.agent).sent++
     said.set(post.agent, post.seq)
+    if (post.outcome) judged.set(post.agent, post.seq)
     // A post the coordinator wrote about another member (a confirmed finding's READY, an assignment's REVISE) is no
     // report of its writer's.
     if (post.subject === undefined || post.subject === post.agent) noteReport(post.agent, post.seq, reportOf(post))
     for (const name of post.to) {
       heard.set(name, post.seq)
+      if (post.ask) asked.set(name, post.seq)
+      if (post.requests) requested.set(name, post)
       if (post.seq > (memberNamed(roster, name)?.last_read_seq ?? Infinity)) counts(name).unread++
     }
+  }
+  // The last post to NAME that a report of its own should have followed, 0 when one did or none is owed. A verifier owes a
+  // verdict on the candidate it was sent, while that is the one on the table, and an answer to what asked it something:
+  // a worker's READY or a brief it reads on its way to a candidate asks nothing yet.
+  const tabled = checkOf(report?.check)?.candidate
+  const unanswered = (name: string, member: Roster[string]): number => {
+    const spoke = said.get(name) ?? 0
+    const newer = (seq: number, than: number): number => seq > than ? seq : 0
+    if (member.role !== 'verifier') return newer(heard.get(name) ?? 0, spoke)
+    const request = requested.get(name)
+    const isStanding = request !== undefined && request.seq > Number(state.accepted_seq ?? 0) && (tabled === undefined || tabled === request.requests)
+    return newer(isStanding ? request.seq : 0, judged.get(name) ?? 0) || newer(asked.get(name) ?? 0, spoke)
   }
   const isClosed = state.closed === true
   const liveAgents = isClosed ? [] : agents
@@ -1244,21 +1363,23 @@ export function parse(
       })
     }
 
-    // Its agent ended, it has read everything addressed to it, and it answered none of it: no report, no question,
-    // nothing it waits for. While others work nobody notices, and whoever depends on it waits for good.
-    const lastHeard = heard.get(name) ?? 0
+    // Its turn ended, it has read everything addressed to it, and it answered none of it: no report, no question,
+    // nothing it waits for. While others work nobody notices, and whoever depends on it waits for good. An explorer's,
+    // an architect's and a consultant's closing words are their report, which the hooks put on the board themselves.
+    const lastHeard = unanswered(name, member)
     const unreadCount = report?.unread ? countIn(report.unread, name) : counts(name).unread
     const isInvestigatorReview = member.profile === 'investigator' && Boolean(report?.items?.some(item => item.kind === 'review' && item.member === name))
-    if (!isClosed && !state.paused && !member.paused && (member.role ?? 'worker') === 'worker' &&
+    if (!isClosed && !state.paused && !member.paused && member.role !== 'coordinator' &&
+        member.milestone_held !== '1' && member.checks_held !== '1' &&
         member.profile !== 'explorer' && member.profile !== 'architect' && member.consult !== '1' &&
         member.id !== undefined && AGENT_AT_REST.has(status) &&
         hint !== undefined && !hint.ready && !hint.asked && !hint.paused && !hint.heavy && !hint.blocked_on?.length &&
-        !isInvestigatorReview && unreadCount === 0 && lastHeard > 0 && (said.get(name) ?? 0) < lastHeard) {
+        !isInvestigatorReview && unreadCount === 0 && lastHeard > 0) {
       zombieAttention.push({
         kind: 'silent',
         member: name,
         seq: lastHeard,
-        text: `@${name} stopped without reporting: its agent ended after reading #${lastHeard} and it has posted nothing since. Ask it where it stands in a post that mentions it, or replace it.`,
+        text: `@${name} stopped without reporting: its turn ended after reading #${lastHeard}, which still waits for its answer. Ask it where it stands in a post that mentions it, or replace it.`,
       })
     }
 

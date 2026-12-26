@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { ADVISOR_HELD, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { COORDINATOR_TYPE } from './lease'
 import { LATEST } from './models'
 
 // The advisor pin of Phase 1 of the context-bounds plan, as the request handler combines it: `requestAdvisor` is the one
@@ -102,4 +103,125 @@ test('a member keeps the cap it started with: a limit set later would rewrite it
   expect(advisorCap({ id: 'a1' }, limits)).toBeUndefined()  // it started with none
   expect([advisorCap({}, limits), advisorCap(undefined, limits)]).toEqual([5, 5])  // its address is not on the board yet
   expect([advisorCap(undefined, {}), advisorCap(undefined, { advisor_calls: 'many' }), advisorCap(undefined, undefined)]).toEqual([undefined, undefined, undefined])
+})
+
+const SONNET = LATEST.sonnet!
+const asked = (over: Partial<Parameters<typeof memberRules>[0]> = {}) =>
+  memberRules({ name: 'core', type: 'swarm:worker', member: { role: 'worker', id: 'a1', last_read_seq: 1 }, limits: {}, held: 0, now: 10_000, hasLongCache: false, ...over })
+const SMALL = { role: 'worker', id: 'a1', last_read_seq: 1, size: 's' }
+const COLD = { role: 'worker', id: 'a1', last_read_seq: 1, last_step_at: 9_000 }
+const offering = (messages: unknown[] = [{ role: 'user', content: 'go' }], model = SONNET, advisor: Record<string, unknown> = { name: 'advisor', type: 'advisor_20260301', model: OPUS }) =>
+  JSON.stringify({ model, tools: [{ name: 'Read' }, advisor], messages })
+/** What a member's request carries of the advisor, filtered as the handler does, and whether it was dropped midway. */
+const carried = (body: string, rules = asked()) => {
+  let isDropped = false
+  const sent = filterAdvisor(body, [], OPUS, undefined, undefined, undefined, rules?.maxUses, rules, () => { isDropped = true })
+  const tools = (JSON.parse(sent) as { tools: { name: string; model?: string; max_uses?: number }[] }).tools
+  return { sent, isDropped, advisor: tools.find(tool => tool.name === 'advisor') }
+}
+
+test('a member may call the advisor once a turn with no limit set, and the coordinator as often as it likes in either mode', () => {
+  expect(carried(offering()).advisor?.max_uses).toBe(1)
+  // before the board has its address the rules are the same, or its second request would edit its tools
+  expect(asked({ member: undefined })?.maxUses).toBe(1)
+  expect(asked({ limits: { advisor_calls: '3' }, member: { last_read_seq: 0 } })?.maxUses).toBe(3)
+  // a member that started with no limit keeps the default when one is set later
+  expect(asked({ limits: { advisor_calls: '3' } })?.maxUses).toBe(1)
+  // the conversation has no rules at all (no agent id), and an agent that coordinates is known by its name, or by its type while it starts
+  expect(asked({ name: 'coordinator' })).toBeUndefined()
+  expect(asked({ name: '', type: COORDINATOR_TYPE, member: undefined })).toBeUndefined()
+  expect(asked({ name: '', type: undefined, member: undefined })).toBeUndefined()
+  expect(filterAdvisor(offering(), [], OPUS)).toBe(offering())
+})
+
+test('the rules alone take a request past the early return', () => {
+  const sent = filterAdvisor(offering(), [], undefined, undefined, undefined, undefined, undefined, asked({ member: SMALL }))
+  expect(sent).not.toContain('advisor')
+})
+
+test('a member as strong as the advisor goes without one, by the model its request names', () => {
+  expect(carried(offering(undefined, OPUS)).advisor).toBeUndefined()
+  expect(carried(offering(undefined, FABLE)).advisor).toBeUndefined()
+  expect(carried(offering(undefined, SONNET)).advisor?.model).toBe(OPUS)
+  // the advisor is judged as it goes out: a Fable the pin moves to Opus is an Opus
+  expect(carried(offering(undefined, OPUS, { name: 'advisor', model: FABLE })).advisor).toBeUndefined()
+  // a model of no known family ranks nowhere
+  expect(carried(offering(undefined, 'house-model')).advisor?.model).toBe(OPUS)
+})
+
+test('a small or low-effort piece goes without an advisor, as its first request settled it', () => {
+  expect(carried(offering(), asked({ member: SMALL })).advisor).toBeUndefined()
+  expect(carried(offering(), asked({ member: { role: 'worker', last_read_seq: 1, effort: 'low' } })).advisor).toBeUndefined()
+  // a size changed since would edit the tools of a conversation under way, in either direction
+  expect(asked({ member: SMALL, isSpared: false })?.isSpared).toBe(false)
+  expect(asked({ isSpared: true })?.isSpared).toBe(true)
+})
+
+test('no later declaration brings back an advisor the member goes without, nor is one reported', () => {
+  const definition = { name: 'advisor', type: 'advisor_20260301', model: OPUS }
+  const added = { role: 'system', content: [{ type: 'tool_addition', tool: { type: 'tool_definition', definition } }] }
+  const named = { role: 'system', content: [{ type: 'tool_addition', tool: { type: 'tool_reference', name: 'advisor' } }] }
+  const go = { role: 'user', content: 'go' }
+  for (const [model, rules] of [[SONNET, asked({ member: SMALL })], [OPUS, asked()]] as const) {
+    const told: string[] = []
+    const sent = filterAdvisor(offering([go, added, named], model), [], OPUS, undefined, undefined, one => { told.push(one) }, 1, rules)
+    expect(JSON.parse(sent)).toEqual({ model, tools: [{ name: 'Read' }], messages: [go] })
+    expect(told).toEqual([])
+  }
+})
+
+test('a large cold conversation loses an advisor nothing in it holds on to, and for good', () => {
+  const cold = asked({ member: COLD, held: ADVISOR_HELD + 1 })
+  expect(carried(offering(), cold)).toMatchObject({ isDropped: true, advisor: undefined })
+  // every later request goes without it, warm and thinking or not
+  expect(carried(offering([{ role: 'assistant', content: [{ type: 'thinking' }] }]), asked({ isSpared: true })).advisor).toBeUndefined()
+  for (const [why, rules] of [
+    ['at the size', asked({ member: COLD, held: ADVISOR_HELD })], ['warm', asked({ member: { ...COLD, last_step_at: 9_900 }, held: 200_000 })],
+    ['cached for an hour', asked({ member: { ...COLD, last_step_at: 10_000 - 3600 }, held: 200_000, hasLongCache: true })], ['never stepped', asked({ held: 200_000 })],
+  ] as const) expect([why, carried(offering(), rules).advisor?.max_uses]).toEqual([why, 1])
+  // the hour is over too
+  const past = asked({ member: { ...COLD, last_step_at: 10_000 - 3601 }, held: 200_000, hasLongCache: true })
+  expect(carried(offering(), past)).toMatchObject({ isDropped: true, advisor: undefined })
+})
+
+test('two members settled at once are both kept, and a store that fails holds up no later one', async () => {
+  let saved: unknown
+  let isFailing = false
+  const store = {
+    get: async () => { await Promise.resolve(); if (isFailing) throw new Error('no store'); return saved },
+    set: async (_: string, value: unknown) => { await Promise.resolve(); saved = value },
+  }
+  await Promise.all([keepSpared(store, 'run\na', true), keepSpared(store, 'run\nb', false)])
+  expect(saved).toEqual({ 'run\na': true, 'run\nb': false })
+  isFailing = true
+  await keepSpared(store, 'run\nc', true)
+  isFailing = false
+  await keepSpared(store, 'run\nd', true)
+  expect(saved).toEqual({ 'run\na': true, 'run\nb': false, 'run\nd': true })
+})
+
+test('an advisor the conversation still refers to is never dropped from it', () => {
+  const cold = asked({ member: COLD, held: 200_000 })
+  const inside = (block: unknown) => offering([{ role: 'assistant', content: [{ type: 'text', text: 'on it' }, block] }])
+  const traces = {
+    call: { type: 'server_tool_use', name: 'advisor', input: {} },
+    answer: { type: 'advisor_tool_result', content: { type: 'advisor_result', text: 'x' } },
+    refusal: { type: 'advisor_tool_result', content: { type: 'advisor_tool_result_error', error_code: 'max_uses_exceeded' } },
+    nested: { type: 'tool_result', content: [{ type: 'group', content: { type: 'advisor' } }] },
+  }
+  for (const [name, block] of Object.entries(traces)) {
+    expect([name, carried(inside(block), cold)]).toMatchObject([name, { isDropped: false, advisor: { max_uses: 1 } }])
+    // a call may still be open, so neither do the other rules take its tool away
+    expect([name, carried(inside(block), asked({ member: SMALL })).advisor?.max_uses]).toEqual([name, 1])
+  }
+  // thinking written with the tool there is void without it, and a reference names a tool that must exist
+  for (const block of [{ type: 'thinking' }, { type: 'redacted_thinking' }, { type: 'tool_result', content: [{ type: 'tool_reference', tool_name: 'advisor' }] }]) {
+    expect([block.type, carried(inside(block), cold).advisor?.max_uses]).toEqual([block.type, 1])
+  }
+})
+
+test('a refused call past the cap leaves the member\'s next request as it was', () => {
+  const history = [{ role: 'assistant', content: [{ type: 'server_tool_use', name: 'advisor' },
+    { type: 'advisor_tool_result', content: { type: 'advisor_tool_result_error', error_code: 'max_uses_exceeded' } }] }]
+  expect((JSON.parse(carried(offering(history)).sent) as { messages: unknown }).messages).toEqual(history)
 })

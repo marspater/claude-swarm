@@ -5,11 +5,13 @@ import {
   seenChange, type ContextRoom, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
 } from './lead'
 import type { Swarm } from '../types'
+import { GoalsView } from './goals'
 import { RunHeader, type HeaderLead } from './header'
 import { GROW_MS, SUCCESSION_MS, progressBar, successionMark } from './palette'
 import { BOARD, PANE, ROSTER, demoPane } from './register.fixtures'
 import { attentionSentence, compact, estimateRows, formatAttentionKind, pauseLine, visualWidth } from './text'
-import { findKey, type AnyRenderEvent } from './view'
+import { easeInOutAt } from './motion'
+import { findKey, nameInk, type AnyRenderEvent } from './view'
 
 // The components are pure, so a table that hands back each element's name draws them as plain data.
 const $ = { ui: { resolve: () => ({ Box: 'Box', Text: 'Text', Svg: 'Svg', Button: 'Button' }) } } as unknown as EngineInterface
@@ -217,7 +219,9 @@ test('a coordinator being succeeded empties its cell once, and the new one fills
 test('the meter fills from what it showed to what it shows, once', () => {
   const still = progressBar(.6, 'accent', false, 0, 120)
   const growing = (elapsed: number) => progressBar(.6, 'accent', false, 0, 120, false, { from: .3, elapsed })
-  expect(growing(0)).toContain(`.grow{animation:sw-grow ${GROW_MS}ms cubic-bezier(.4,0,.6,1) 0ms 1 both}@keyframes sw-grow{from{transform:scaleX(0.500)}}`)
+  // The used part slides in from where it stood: a scale would stretch its comb and its round end on the way.
+  expect(growing(0)).toContain(`.grow{animation:sw-grow ${GROW_MS}ms cubic-bezier(.4,0,.6,1) 0ms 1 both}@keyframes sw-grow{from{transform:translateX(-36px)}}`)
+  expect(growing(0)).not.toContain('scaleX')
   // The part that is filled is the part that moves.
   expect(growing(0)).toContain('<g class="grow"><rect x="0" y="0" width="72"')
   expect(growing(GROW_MS / 2)).toContain(`-${GROW_MS / 2}ms 1 both`)
@@ -229,12 +233,67 @@ test('the meter fills from what it showed to what it shows, once', () => {
   expect(sourceOf(coordinatorCard({ room: { held: 91_000, restartAt: RESTART }, held: { value: 91_000, from: 80_000, since: NOW } }), 120)).not.toContain('animation')
 })
 
+test('a bar that falls slides back, and one that empties slides out and rests empty', () => {
+  const falling = progressBar(.3, 'accent', false, 0, 120, false, { from: .6, elapsed: 0 })
+  expect(falling).toContain('@keyframes sw-grow{from{transform:translateX(36px)}}')
+  // Longer on the left by what it slides, so the track's start is never bare, with the comb where it will rest.
+  expect(falling).toContain('<g class="grow"><rect x="-36" y="0" width="72"')
+  expect(falling).toContain('M-32 0L-35 6')
+  expect(falling).toContain('M8 0L5 6')
+  const empty = progressBar(0, 'accent', false, 0, 120)
+  const emptying = progressBar(0, 'accent', false, 0, 120, false, { from: .5, elapsed: 0 })
+  expect(emptying).toContain('.grow{transform:translateX(-60px)}')
+  expect(emptying).toContain('@keyframes sw-grow{from{transform:translateX(0px)}}')
+  expect(emptying).toContain('<g class="grow"><rect x="0" y="0" width="60"')
+  // With no motion wanted the emptied part stays out of the track.
+  expect(emptying).toContain('@media(prefers-reduced-motion:reduce){.grow{animation:none}}')
+  expect(progressBar(0, 'accent', false, 0, 120, false, { from: .5, elapsed: GROW_MS })).toBe(empty)
+})
+
+test('a move cut short is carried on from where it stood', () => {
+  const rounded = (value: number): number => Math.round(value * 1e5) / 1e5
+  // The values cubic-bezier(.4,0,.6,1) shows at a seventh, a quarter and a half of its time; the curve reads the same from both ends.
+  expect([0, 100 / GROW_MS, .25, .5, 1, 2, NaN].map(t => rounded(easeInOutAt(t)))).toEqual([0, .04386, .13531, .5, 1, 1, 0])
+  expect(rounded(easeInOutAt(.25) + easeInOutAt(.75))).toBe(1)
+
+  const first = seenChange(seenChange(undefined, 21_000, 10), 42_000, 1000)
+  expect(first).toEqual({ value: 42_000, from: 21_000, since: 1000, cut: undefined })
+  expect(seenChange(first, 63_000, 1350)).toEqual({ value: 63_000, from: 42_000, since: 1350, cut: { from: 21_000, at: 350 } })
+
+  // 21k to 42k of 70k was half way, at 31.5k, when 63k came: the bar goes on from 54 of 120, not from the 72 it never reached.
+  const bar = (cut?: { from: number; at: number }) => sourceOf(coordinatorCard({ room: { held: 63_000, restartAt: RESTART }, held: { value: 63_000, from: 42_000, since: NOW, cut } }), 120)
+  expect(bar({ from: 21_000, at: GROW_MS / 2 })).toContain('from{transform:translateX(-54px)}')
+  expect(bar({ from: 21_000, at: GROW_MS })).toContain('from{transform:translateX(-36px)}')
+  expect(bar()).toContain('from{transform:translateX(-36px)}')
+
+  // The new coordinator arriving 200 ms into the old one's leaving starts 500 ms in: the core is as large in both.
+  const mark = (cut?: { from: CoordinatorState['kind']; at: number }) =>
+    sourceOf(coordinatorCard({ state: { kind: 'succeeding' }, kind: { value: 'succeeding', from: 'changing', since: NOW, cut } }), 12)
+  expect(mark({ from: 'working', at: 200 })).toContain(`-${SUCCESSION_MS - 200}ms 1 both`)
+  expect(mark({ from: 'working', at: SUCCESSION_MS })).toContain(' 0ms 1 both')
+  expect(mark()).toContain(' 0ms 1 both')
+})
+
+test('a name keeps the default ink in the app and its hue in a terminal', () => {
+  const title = (e: AnyRenderEvent) => allOf(coordinatorCard({}, e)).find(one => one.type === 'Text' && wordsOf(one) === '@coordinator')
+  expect(title(DESKTOP)?.props?.color).toBeUndefined()
+  expect(title(TERMINAL)?.props?.color).toBe('claude')
+  expect([nameInk('desktop', 'merged'), nameInk('mobile', 'claude'), nameInk('terminal', 'merged')]).toEqual([undefined, undefined, 'merged'])
+})
+
+test("a bar's warning is a colour of its own", () => {
+  const fillOf = (tone: 'accent' | 'warning' | 'error') => /--fill:(#[0-9a-f]{6})/.exec(progressBar(.8, tone))?.[1]
+  expect(fillOf('warning')).toBe('#b84a12')
+  expect(new Set([fillOf('accent'), fillOf('warning'), fillOf('error')]).size).toBe(3)
+  expect(progressBar(.8, 'warning')).toContain('#fa8f45')
+})
+
 test('a change is one the pane saw: a first sight and an unchanged value never move', () => {
   const first = seenChange(undefined, 'coordinator', 10)
   expect(first).toEqual({ value: 'coordinator' })
   expect(seenChange(first, 'coordinator', 20)).toBe(first)
   const changed = seenChange(first, 'leader', 30)
-  expect(changed).toEqual({ value: 'leader', from: 'coordinator', since: 30 })
+  expect(changed).toEqual({ value: 'leader', from: 'coordinator', since: 30, cut: undefined })
   expect(seenChange(changed, 'leader', 40)).toBe(changed)
   expect(holderOf({ kind: 'changing' }, SOME)).toBe('between')
 })
@@ -285,6 +344,17 @@ test("both cards share the member card's frame, bee and columns, and their icons
     expect(rows.map(row => allOf(row).find(inner => inner.type === 'Svg')?.props?.width)).toEqual([12, 12])
   }
   await ui.unmount()
+})
+
+// The kit keeps an element's `hover` beside its props, and shows none of a mounted pane's: only a card drawn here tells.
+test('a card brightens under the pointer only where a press opens it', () => {
+  const goal = { state: 'todo', owners: [], seq: 0, why: '' } as const
+  const goals = { registered: true, left: {}, items: [
+    { ...goal, id: 'parser', label: 'Dates parse', parts: [{ ...goal, id: 'parser.iso', label: 'ISO dates' }] },
+    { ...goal, id: 'push', label: 'Pushed to the PR', parts: [] }] }
+  const view = GoalsView($, DESKTOP, { goals, isUnavailable: false, columns: 60, onOpenPost: async () => undefined, isOpen: () => false, onToggle: () => undefined })
+  const lit = allOf([leaderCard(), coordinatorCard(), view]).filter(one => 'hover' in one && one.hover)
+  expect(lit.map(one => one.props?.key)).toEqual(['goal-parser'])
 })
 
 test('no card shows an internal word or a missing value, at any width or stage, and a terminal is given no image', () => {

@@ -6,12 +6,12 @@ import re
 import sys
 import time
 
-from common import atomic_write, git
+from common import atomic_write
 
 from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
 from .posts import readiness
-from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned
+from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, policy_of, successor
 from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
@@ -119,11 +119,13 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
     return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
 
 
-def ready_to_accept(d, posts, table=None):
+def ready_to_accept(d, posts, table=None, policy=None, members=None):
     """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
     now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
     post beside it, so POSTS must show one. `verify.py`'s own `files_pass`
-    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take."""
+    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take.
+    POLICY is the run's: under require_guarded=on a pass that left a test unconfirmed is none (`verify.is_guarded`),
+    and under each_verifier=on none of MEMBERS may still owe its own (`verify.owed_passes`)."""
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
@@ -135,7 +137,10 @@ def ready_to_accept(d, posts, table=None):
         return None
     import verify  # late, as this module takes verify: one matcher for the post an accept takes
     cutoff = verify.verdict_cutoff(posts, table)
-    if not any(post["seq"] > cutoff and verify.files_pass(post, table["verified_by"], table) for post in posts):
+    if not any(post["seq"] > cutoff and verify.files_pass(post, table["verified_by"], table)
+               and verify.is_guarded(post, policy or {}) for post in posts):
+        return None
+    if verify.owed_passes(members or {}, posts, table, policy or {}):
         return None
     return cand
 
@@ -162,6 +167,32 @@ def gate_running_record(d, name):
     except (OSError, ValueError):
         return {}
     return running if isinstance(running, dict) else {}
+
+
+CPUS_PER_GATE = 4  # a compile takes about this many: `gate_slots=auto` gives each running gate its own
+
+
+def gate_slots(state):
+    """How many gates of the run may run at once."""
+    slots = policy_of(state)["gate_slots"]
+    return max(1, (os.cpu_count() or 1) // CPUS_PER_GATE) if slots == "auto" else int(slots)
+
+
+def gate_has_slot(d, state, name):
+    """Under the board lock: whether NAME's queued gate may start now, after every gate queued before it. Only a gate
+    whose waiter lives counts: nothing else will end a dead one's turn. A gate a newer READY queued over still runs, so
+    what runs is told by its running mark and not by the member's state."""
+    queued = lambda one: (state["members"][one]["gate"].get("queued") or 0, one)
+    running = before = 0
+    for other, member in state["members"].items():
+        gate_rec = member.get("gate")
+        if other in (COORDINATOR, name) or not isinstance(gate_rec, dict) or not gate_waiter_running(d, other):
+            continue
+        if gate_running_record(d, other):
+            running += 1
+        elif gate_rec.get("state") == "queued" and queued(other) < queued(name):
+            before += 1
+    return running + before < gate_slots(state)
 
 
 def plan_has_gates(d):
@@ -213,7 +244,7 @@ def gate_item(d, state, posts):
 
 
 TURN_FILES = ".turn-files.json"  # {"at_ns", "names"}: `note_turn_files`' record of the last writer's turn end
-TURN_FILES_TIMEOUT = 10  # seconds for each of its Git calls
+TURN_FILES_TIMEOUT = 10  # seconds for its Git calls together
 
 
 def table_of(d):
@@ -235,10 +266,8 @@ def note_turn_files(d: str, at_ns: int) -> None:
         return
     import verify  # late
     with contextlib.suppress(OSError, ValueError):
-        root = os.fsdecode(git(table["path"], "rev-parse", "--show-toplevel", timeout=TURN_FILES_TIMEOUT) or b"").rstrip("\n")
-        listed = git(root, "ls-files", "-z", "--others", "--exclude-standard", timeout=TURN_FILES_TIMEOUT) or b""
-        found = {name for name in listed.split(b"\0") if name}
-        names = sorted(map(os.fsdecode, found - verify.set_aside(root, sorted(found))))
+        found = verify.untracked_sources(verify.Path(table["path"]), deadline=time.monotonic() + TURN_FILES_TIMEOUT)
+        names = sorted(map(os.fsdecode, found))
         atomic_write(os.path.join(d, TURN_FILES), json.dumps({"at_ns": at_ns, "names": names}))
 
 
@@ -308,7 +337,7 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
 def failing_class(check):
     """The class of the first result that is not green, or None."""
     return next((result.get("class") for result in check.get("results") or []
-                 if isinstance(result, dict) and result.get("reason") not in (None, "waived")), None)
+                 if isinstance(result, dict) and result.get("reason") not in (None, "waived", "skipped")), None)
 
 
 def stale_candidate_refusal(candidate: "str | None", why: Exception, has_plan: bool) -> str:
@@ -358,6 +387,45 @@ def mentioned_paths(table, failing):
             text = f.read().decode("utf-8", "replace")
         found.update(filter(None, (relative_word(word, roots) for word in PATH_WORD.findall(text))))
     return found
+
+
+def judged_commits(d, answer, rejects, members, posts):
+    """{worker: the commit a verdict on candidate ANSWER judges its work at} for each of REJECTS: the candidate's own, or,
+    with no candidate, the worker's newest READY's. {} for a shared candidate, whose files are in no commit."""
+    if answer:
+        table = table_of(d) or {}
+        known = [table, *(one for one in table.get("superseded") or [] if isinstance(one, dict))]
+        commit = next((one.get("commit") for one in known if one.get("candidate") == answer), None)
+        return {successor(name, members): commit for name in rejects} if commit else {}
+    ready = {successor(post.get("subject", post["agent"]), members): post.get("revision")
+             for post in posts if post.get("kind") == "ready"}
+    return {name: ready[name] for name in (successor(one, members) for one in rejects) if ready.get(name)}
+
+
+def place_findings(d, raised, pairs):
+    """Hold each new finding of RAISED to the work done since the last review of the piece, and drop a `missed` that says
+    nothing. PAIRS is, for each worker rejected, (the commit the verdict before judged, the one this one does): with either
+    unknown, or both the same, nothing is compared. ValueError names a finding with no `path`, or one in a file no such
+    pair's diff holds that is not `missed`. A diff Git cannot read holds no file."""
+    fresh = [entry for entry in raised if "id" not in entry]
+    if any(not old or not new or old == new for old, new in pairs):
+        for entry in fresh:
+            entry.pop("missed", None)
+        return
+    home, changed = os.path.dirname(os.path.dirname(os.path.abspath(d))), set()
+    for old, new in pairs if any("path" in entry for entry in fresh) else ():
+        changed.update(path for _, path in changed_files(home, new, old, (), dots="..") or () if path is not None)
+    for number, entry in enumerate(fresh, 1):
+        if "path" not in entry:
+            raise ValueError("new finding %d names no file: this is not the first verdict on the piece, so each new finding "
+                             "gives its file in path" % number)
+        if entry["path"] in changed:
+            entry.pop("missed", None)
+        elif not entry.get("missed"):
+            raise ValueError("%s is not among the files changed since %s, which the last verdict on the piece judged. If that "
+                             "review missed the defect, give the finding missed: true (the coordinator then decides on it); "
+                             "a remark that fails nothing goes in the note"
+                             % (entry["path"], " and ".join(sorted(old[:12] for old, _ in pairs))))
 
 
 def changes_by_worker(d, table, posts):
@@ -425,16 +493,26 @@ def route_of(d, table, failing, posts):
     return None, "no-owner", []
 
 
+def failed_anew(check: dict, failing: "list[dict]") -> bool:
+    """Whether FAILING, results of CHECK, fail for the first time on this candidate's files: in its first run, or in a
+    later one that is the first to reach them."""
+    before = {one.get("command") for one in check.get("failed_before") or []}
+    return check.get("tries", 1) == 1 or bool(before) and not any(one.get("command") in before for one in failing)
+
+
 def rerun_no_owner(d, table, posts):
     """Whether the checks on the table are run once more before anyone hears of them: they ended a code failure that
     no worker's change explains, no result failed before the work, it is this candidate's first run, and the candidate
     still holds. The failure is then often the machine's (seen live: an xcodebuild test host crashed, the coordinator
-    paid 216k tokens for it, and the rerun passed)."""
+    paid 216k tokens for it, and the rerun passed). A check the first run left unrun has its first run in the second. One
+    that ran past its limit is never run again unasked."""
     check = check_of(table)
-    if not check or check.get("state") != "code-failure" or check.get("tries", 1) != 1:
+    if not check or check.get("state") != "code-failure":
         return False
-    failing = [one for one in check.get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
-    if not failing or any(one.get("reason") == "failing-before" for one in failing):
+    results = [one for one in check.get("results") or [] if isinstance(one, dict)]
+    failing = [one for one in results if one.get("reason") in FAILING]
+    if (not failing or not failed_anew(check, failing)
+            or any(one.get("reason") in ("failing-before", "timeout") for one in results)):
         return False
     if route_of(d, table, failing, posts)[1] != "no-owner":
         return False
@@ -472,6 +550,42 @@ def check_view(d, state):
     return {"candidate": table.get("candidate"), **view, "class": failing_class(check), "step": step}
 
 
+LIMIT_FROM = {"--timeout": "set with --timeout", "check_timeout": "the run's check_timeout",
+              "SWARM_VERIFY_TIMEOUT": "SWARM_VERIFY_TIMEOUT", "ledger": "from its slowest recorded pass",
+              "default": "the default, for no pass of it is on record"}
+LATE_LINES, LATE_BYTES = 8, 1200  # of the log of a check that ran past its limit
+
+
+def timeout_note(d: str, check: dict) -> str:
+    """What CHECK's record says of each check ended at its limit, with the end of its log, and what can be done; ""
+    where none was. The log's lines are a program's words: quoted, and never read here."""
+    import verify  # late: verify.py imports this module
+    late = [one for one in check.get("results") or [] if one.get("reason") == "timeout" and one.get("limit_from")]
+    if not late:
+        return ""
+    lines = []
+    for one in late:
+        lines.append("`%s` was ended at %g s, %s, with everything it started. Log %s" % (
+            one["command"], one["limit"], LIMIT_FROM.get(one["limit_from"], one["limit_from"]), one.get("log")))
+        try:
+            log = verify.Path(one["log"])
+            end = verify.excerpt(log, verify.lines_in(log), LATE_LINES, LATE_BYTES)[1]
+        except (OSError, ValueError, TypeError):
+            end = ""
+        lines += ["  | " + line for line in end.splitlines()]
+    return "\n%s\nNothing runs it again by itself. Choose: raise the limit with `board.py %s limit check_timeout=SECONDS` " \
+           "(it holds for every check of the run) and run `checks`; drop the check, by recording the plan again without " \
+           "it; or have what makes it slow fixed." % ("\n".join(lines), os.path.abspath(d))
+
+
+def flaky_note(check: dict) -> str:
+    """The line that names CHECK's checks known to be flaky (`flaky`), "" for none."""
+    known = ["`%s` (in %d runs, %d time(s) in this one)" % (one["command"], one["runs"], one["here"])
+             for one in check.get("flaky") or []]
+    return "\nFlaky, no accident of this candidate: %s failed and then passed on the same files before. It still " \
+           "decides; its repair belongs in a piece of its own." % ", ".join(known) if known else ""
+
+
 def paths_said(found):
     """The paths a check's record names (`verify.capped`), and how many more there are."""
     more = found["count"] - len(found["paths"])
@@ -504,7 +618,8 @@ def checks_item(d, state):
     if now in RERUNNABLE and check.get("reason") not in UNPOSTED:
         # As the post of the outcome: `checks` is refused for `dirty`, whose files changed since it was prepared.
         again = ("Run dispatch to prepare it anew from the files as they are now" if check.get("reason") == "dirty"
-                 else "Run checks to run them again")
+                 else "Raise its limit (limit check_timeout=SECONDS), drop the check or have it fixed, then run checks"
+                 if check.get("reason") == "timeout" else "Run checks to run them again")
         text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s%s" % (
             name, now, check.get("reason"), again, tree_note(check))
     elif now in LIVE_CHECK and isinstance(queued, (int, float)) and time.time() - queued > QUEUED_STALE_S and not checks_running(d):
@@ -515,14 +630,23 @@ def checks_item(d, state):
     return {"kind": "checks", "member": COORDINATOR, "seq": 0, "text": text}
 
 
+def came_and_went(table):
+    """The checks of the candidate TABLE that failed and then passed on the same files, once each: its result that failed."""
+    check = (table or {}).get("check") or {}
+    passed = {one.get("command") for one in check.get("results") or [] if one.get("reason") is None}
+    return list({one["command"]: one for one in check.get("failed_before") or [] if one.get("command") in passed}.values())
+
+
 def verified_pass(d, verifier, named):
     """The current candidate when NAMED is its id and this verifier's pass of it holds; else False. With detached
     checks, a pass of a candidate whose checks are green, for this digest, is this verifier's from here on: the caller
-    records `verified_by` once nothing else refuses the verdict."""
+    records `verified_by` once nothing else refuses the verdict. Under each_verifier=on a pass beside another's leaves the
+    record as it is (`verify.joins_pass`)."""
+    import verify  # late: verify.py imports this module
     candidate = table_of(d)
     if not candidate or candidate.get("candidate") != named:
         return False
-    if candidate.get("verified_by") != verifier:
+    if candidate.get("verified_by") != verifier and not verify.joins_pass(verify.Path(d), candidate, verifier):
         candidate = claimed_pass(d, verifier, candidate)
         if not candidate:
             return False
@@ -555,7 +679,7 @@ def claimed_pass(d, verifier, candidate):
         sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
         return False
-    return {**candidate, "verified_by": verifier, "verifier_active": True}
+    return {**candidate, **verify.pass_record(verify.load_state(verify.Path(d)), verifier)}
 
 
 def stale_pass(d, candidate, closed=False):
@@ -625,5 +749,6 @@ def void_pass(d, members, rejected_names=()):
             "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
         candidate.pop("verified_by", None)
         candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
+        candidate.pop("verifiers", None)
         candidate.pop("attempt", None)
         atomic_write(path, json.dumps(candidate, indent=2))

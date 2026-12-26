@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 import type { Post, Swarm } from '../types'
-import { SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphWidth, isBroadcast, labelPx, labelWidth, orderOuterMembers, visibleMembers } from './graph'
+import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphWidth, isBroadcast, labelPx, labelWidth, orderOuterMembers, visibleMembers } from './graph'
 import { hexDivider, memberHex, sectionHex, semanticIcon, statusDot, swarmEmblem } from './palette'
 import { hiveArt } from './hive'
+import { STATUS_LOOP_MS, easeOut, hashSeed, loopDelay } from './motion'
 import { statusLabel } from './text'
 
 test('the graph counts posts the pane no longer keeps', async () => {
@@ -717,11 +718,12 @@ test('a redraw of an unchanged layout reuses its routes, and another layout in b
   drawGraph(swarm, 20, new Set(), true, false, false, 0, false)
   expect(drawGraph(swarm, 36, new Set(), false, true, true, 100, true)).toEqual(first)
   expect(drawGraph(swarm, 36, new Set(['member-3']), false, true, true, 100, true)).toEqual(other)
-  // a status change redraws its member, and the routes stay as they were
-  const moved = drawGraph({ ...swarm, members: swarm.members.map(m => m.name === 'member-4' ? { ...m, status: 'failed' } : m) }, 36, new Set(), false, true, true, 100, true)
+  // a status change redraws its member, and the routes stay as they were: both drawn whole, since the bytes a status takes move the cut
+  const whole = drawGraph(swarm, 36, new Set(), false, true, true, 100, true, Infinity)
+  const moved = drawGraph({ ...swarm, members: swarm.members.map(m => m.name === 'member-4' ? { ...m, status: 'failed' } : m) }, 36, new Set(), false, true, true, 100, true, Infinity)
   expect(moved.svg).not.toBe(first.svg)
   const routesOf = (svg = '') => svg.match(/class="(?:edge|route)[^"]*" d="[^"]*"/g)
-  expect(routesOf(moved.svg)).toEqual(routesOf(first.svg))
+  expect(routesOf(moved.svg)).toEqual(routesOf(whole.svg))
 })
 
 test('graph regression: scoped .node hover, UTF-8 byte SVG_LIMIT, clamped badges, scaled @all ripples, and all status node treatments', () => {
@@ -768,6 +770,23 @@ test('graph regression: scoped .node hover, UTF-8 byte SVG_LIMIT, clamped badges
   expect(liveCenter.svg).toContain('class="node unreachable"')
   expect(liveCenter.svg).toContain('class="node killed"')
   expect(liveCenter.key).toContain('Statuses: coordinating, working, waiting, paused, not started, stopped, failed, unreachable, retired')
+
+  // Each status beats alike on its dot and its node, the node's resume point with it, and a queued one starts bright on both.
+  const NODE_LOOPS = {
+    working: 'gp-ring', coordinating: 'gp-hex', waiting: 'gp-wait', paused: 'gp-pause', 'not started': 'gp-queue', stopped: 'gp-stop', failed: 'gp-alert', unreachable: 'gp-sig',
+  } as const satisfies Record<keyof typeof STATUS_LOOP_MS, string>
+  for (const [status, loop] of Object.entries(NODE_LOOPS)) {
+    const ms = STATUS_LOOP_MS[status as keyof typeof NODE_LOOPS]
+    const member = swarm.members.find(one => one.status === status)
+    const names = [status, liveCenter.svg!.includes(`animation:${loop} ${ms}ms `), statusDot(status).includes(` ${ms}ms `)]
+    expect([...names, liveCenter.svg!.includes(`animation-delay:${loopDelay(120, ms, hashSeed(member?.name ?? '') % ms)}`)]).toEqual([status, true, true, true])
+  }
+  for (const drawn of [liveCenter.svg!, statusDot('not started')]) expect(drawn).toContain('{0%,100%{opacity:.85}50%{opacity:')
+  // Loops and hovers take the shared curves: no keyword easing is left, live, paused or replayed.
+  for (const isPaused of [false, true]) {
+    expect(drawGraph({ ...swarm, isPaused }, 1, new Set(), false, true, true, 120, false).svg).not.toContain(' ease')
+  }
+  expect(liveCenter.svg).toContain(`.edge{stroke:var(--edge);transition:stroke .18s ${easeOut}}`)
 
   // Paused run gates p-ping while keeping the 2.6s latest-post breathing loop and paused treatment on live workers
   const pausedRun = drawGraph({ ...swarm, isPaused: true }, 1, new Set(), false, true, true, 120, false)
@@ -829,7 +848,7 @@ test('Bug 9 & Bug 10: closed renders inline on Row 2 right-aligned, legendHeight
   const stageH = vh - gClosed.legendHeight
   const row2Y = stageH + 14 + 21
   // 'run closed' is right-aligned on Row 2 (y = row + 21) and excluded from Row 3 (y = row + 42)
-  expect(gClosed.svg).toContain(`<text x="${(vw - 16).toFixed(1)}" y="${row2Y}" dy=".35em" text-anchor="end">run closed</text>`)
+  expect(gClosed.svg).toMatch(new RegExp(`<text x="[\\d.]+" y="${row2Y}" dy=".35em">run closed</text>`))
   expect(gClosed.svg).toContain(`<g transform="translate(0 ${row2Y})">`)
   expect(gClosed.svg).not.toContain(`y="${stageH + 14 + 42}" dy=".35em">run closed</text>`)
   // graphHeight(columns, members, legendHeight) matches actual viewBox aspect ratio
@@ -844,7 +863,7 @@ test('Bug 9 & Bug 10: closed renders inline on Row 2 right-aligned, legendHeight
   expect(gMixed.key).toContain('Statuses: run closed, retired')
   const [, mVw = 0, mVh = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(gMixed.svg!)?.map(Number) ?? []
   const mStageH = mVh - gMixed.legendHeight
-  expect(gMixed.svg).toContain(`<text x="${(mVw - 16).toFixed(1)}" y="${mStageH + 35}" dy=".35em" text-anchor="end">run closed</text>`)
+  expect(gMixed.svg).toMatch(new RegExp(`<text x="[\\d.]+" y="${mStageH + 35}" dy=".35em">run closed</text>`))
   expect(gMixed.svg).toContain(`y="${mStageH + 56}" dy=".35em">retired</text>`)
   expect(Math.abs(graphHeight(60, mixedMembers, gMixed.legendHeight) - 60 * 8.77 * mVh / mVw)).toBeLessThan(1)
 
@@ -868,12 +887,44 @@ test('the key\'s closed entry says what statusLabel says, and its glyph stands c
   const rowY = vh - drawn.legendHeight + 14 + 21
   const label = statusLabel('closed')
   expect(['the pane\'s word for a closed run', label]).toEqual(['the pane\'s word for a closed run', 'run closed'])
-  expect(drawn.svg).toContain(`y="${rowY}" dy=".35em" text-anchor="end">${label}</text>`)
-  // The glyph's hexagon reaches 3.4 either side of its centre: the word starts labelWidth before the key's right edge.
+  const wordX = Number(new RegExp(`<text x="([\\d.]+)" y="${rowY}" dy=".35em">${label}</text>`).exec(drawn.svg!)?.[1])
+  // The word ends inside the drawing at the largest size it is drawn at, and the glyph's hexagon reaches 3.4 either side of its centre.
+  expect(wordX + labelWidth(label) * 14 / 12).toBeLessThanOrEqual(vw - 12)
   const glyph = /<g transform="translate\(0 [\d.]+\)"><path class="presence closed" d="M([\d.]+) -3\.4/.exec(drawn.svg ?? '')
   expect(['the closed glyph drawn', glyph?.[1] !== undefined]).toEqual(['the closed glyph drawn', true])
-  const gap = vw - 16 - labelWidth(label) - (Number(glyph?.[1]) + 3.4)
+  const gap = wordX - (Number(glyph?.[1]) + 3.4)
   expect(['px between the closed glyph and its word', gap > 4]).toEqual(['px between the closed glyph and its word', true])
+})
+
+test('the counts and the key are never drawn smaller than a name may be, and nothing in the key runs into the next', () => {
+  const statuses = ['coordinating', 'working', 'waiting', 'paused', 'failed', 'stopped', 'unreachable', 'not started', 'closed']
+  const members = teamOf(statuses.map(status => `m-${status.replace(' ', '-')}`)).map((member, index) => ({ ...member, status: statuses[index]! }))
+  const posts: Post[] = Array.from({ length: 12 }, (_, index) => ({ seq: index + 1, agent: members[1]!.name, to: [members[0]!.name], text: '@all go', time: '2026-11-16T14:03:22+0100' }))
+  const drawn = drawGraph({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts, members }, 12, new Set(), false, true, false, 0, false, Infinity)
+  const svg = drawn.svg!
+  const [, below, small] = /@media\(max-width:(\d+)px\)\{\.count,\.chip text,\.legend>text\{font-size:(\d+)px\}\}/.exec(svg)?.map(Number) ?? []
+  const fontOf = (name: string): number => Number(new RegExp(`${name}\\{[^}]*font-size:([\\d.]+)px`).exec(svg)?.[1])
+  for (let columns = 30; columns <= 160; columns++) {
+    const names = labelPx(columns, members, drawn.legendHeight)
+    if (names < MIN_LABEL_PX) continue
+    const scale = names / fontOf('\\.name')
+    for (const one of ['}\\.count', '\\.chip text', '\\.legend>text']) {
+      const units = graphWidth(columns, members, drawn.legendHeight) <= below! ? small! : fontOf(one)
+      expect([columns, one, units * scale >= MIN_LABEL_PX - 0.05]).toEqual([columns, one, true])
+    }
+  }
+  // Where each word of the key ends at the larger size, against the drawing's own edge and the next thing on its row.
+  const legend = svg.slice(svg.indexOf('<g class="legend">'))
+  const words = [...legend.matchAll(/<text x="([\d.]+)" y="([\d.]+)" dy="\.35em">([^<]+)</g)].map(match => ({ x: Number(match[1]), y: Number(match[2]), end: Number(match[1]) + labelWidth(match[3]!) * 14 / 12 }))
+  expect(words.length).toBeGreaterThan(statuses.length)
+  const [, vw = 0] = /viewBox="0 0 (\d+)/.exec(svg)?.map(Number) ?? []
+  for (const word of words) {
+    const next = words.find(one => one.y === word.y && one.x > word.x)
+    // The next entry's glyph reaches 13 left of its word, and stands clear of this one.
+    expect(word.end).toBeLessThanOrEqual(next ? next.x - 13 - 7 : vw - 12)
+  }
+  // A chip holds its words: `@all 12` is 47.3 units wide at the larger size (measured in system-ui, 2026-12-25).
+  expect(Number(/<g class="chip[^>]*><rect[^>]* width="([\d.]+)"[^>]*\/><text[^>]*>@all 12</.exec(legend)?.[1])).toBeGreaterThanOrEqual(47.3 + 8)
 })
 
 test('wide-panel graphBox scales up to MAX_GRAPH_SCALE (1.2) via graphWidth, graphHeight, and labelPx', () => {
