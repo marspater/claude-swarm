@@ -763,6 +763,29 @@ def close_by_policy(d):
         return True
 
 
+def still_accepted(d: str, state: dict, posts: list, plan: list, table: dict) -> "dict | None":
+    """The READY reports the accepted candidate TABLE stands for now, by worker, or None when there is work no accepted
+    candidate holds: other files, another plan or worker, an open finding, or a report that is itself the product. Read
+    off the recorded inputs, the roster and the digest of the files, never off what a report says. Seen in a run: a
+    READY that had nothing to delete was prepared, checked and reviewed as a candidate of its own. Raises what `verify`
+    raises for a team that is not ready."""
+    import verify  # late: verify.py imports this module
+    members, held = state["members"], table["inputs"]
+    if any(found["open"] for found in ledger(state, posts).values()) or not verify.same_plan(plan, table):
+        return None
+    now = verify.inputs_in(state, posts, table["mode"])
+    # A replacement carries on the piece its predecessor landed: no worker the candidate never held.
+    if set(now) != {successor(name, members) for name in held}:
+        return None
+    since = {name: report for name, report in now.items() if report != held.get(name)}
+    # A read-only member's report is counted only where others build on it, or where reports are all the run makes.
+    if any(not writes(members[name]) for name in since):
+        return None
+    if any(revision and not is_ancestor(table["project"], revision, table["commit"]) for _, revision in since.values()):
+        return None
+    return now if verify.stands(verify.Path(os.path.abspath(d)), {**table, "inputs": now, "members": list(now)}) else None
+
+
 def main(argv):
     if len(argv) < 3:
         sys.exit(USAGE)
@@ -1304,25 +1327,20 @@ def main(argv):
                 standing_table = None
             if isinstance(standing_table, dict) and standing_table.get("accepted"):
                 # The accepted record stays on the table after its commit, so it holds the plan back only while it still
-                # describes the reports and the files: a later READY or edit is new work. Seen in a test: after the
-                # commit, no candidate of the run's was ever prepared again.
-                held_in = standing_table.get("inputs") if isinstance(standing_table.get("inputs"), dict) else {}
-                # `stands` reads the accepted candidate's own workers alone: a worker registered since, or a
-                # report or withdrawal posted since, is new work it does not see.
-                # An observer the candidate left out, by verify.observers' own rule, is no worker registered since.
-                left_out = [name for name, entry in team_of(members).items()
-                            if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1" and name not in held_in]
-                owing = {owner for found in ledger(state, posts).values() if found["open"] for owner in found["owners"]}
-                watching = verify.observers(members, [*(n for n in held_in if n in members), *left_out], owing)
-                is_new = (any(p["seq"] > state.get("accepted_seq", 0) and p.get("kind") in {"ready", "revise"} for p in posts)
-                          or any(name not in watching for name in left_out))
+                # describes the work: another tree, plan or team is new work. Seen in a test: after the commit, no
+                # candidate of the run's was ever prepared again.
                 try:
-                    # A plan recorded since asks for other checks, and those have not run.
-                    is_new = is_new or not (verify.same_plan(plan, standing_table)
-                                            and verify.stands(verify.Path(os.path.abspath(d)), standing_table))
+                    held = still_accepted(d, state, posts, plan, standing_table)
                 except Exception:  # what it cannot judge is prepared, as before this check
-                    is_new = True
-                if not is_new:
+                    held = None
+                if held is not None:
+                    if held != standing_table["inputs"]:
+                        # A report over the very files that landed: it landed with them. Left unsettled it would read as
+                        # work no candidate holds, and its writer would never go on call.
+                        standing_table.update(inputs=held, members=list(held))
+                        verify.mark_accepted(state, posts, standing_table, verify.Path(standing_table["project"]))
+                        save(d, state)
+                        write_table(d, standing_table)  # last: cut short before it, the next plan settles them again
                     print("candidate %s was already accepted and nothing has changed since: no new candidate is prepared"
                           % standing_table.get("candidate"))
                     return "done"
@@ -1474,6 +1492,16 @@ def main(argv):
             return "failed"
 
         failure = {"why": ""}
+
+        def only_watches(name, before):
+            """Whether NAME's READY can change no candidate, by `verify.observers` on the board BEFORE it. In a team of
+            such members alone the reports are the product, and each may be the one the plan waits for."""
+            import verify  # late: verify.py imports this module
+            team = [one for one, entry in team_of(members).items()
+                    if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1"]
+            watching = verify.observers(members, team, {
+                owner for found in ledger(state, before).values() if found["open"] for owner in found["owners"]})
+            return name in watching and len(watching) < len(team)
 
         def owe_dispatch(author, waiter):
             """Record, under the board lock, that the plan's dispatch waits for the verification lock, and start the one
@@ -3920,7 +3948,11 @@ def main(argv):
                         except OSError:
                             member["gate"]["published"] = True  # passed through by the run_plan below
                             end_gate(d, state, sender, "spawn-error")
-                run_plan(sender)
+                # Its report changes no candidate, so it asks for none: run for it, the plan would read the files as
+                # they are now, a writer's half-made edit included. Seen in a run: an issue filer's READY replaced the
+                # candidate under verification. What it answered counts as open here: only its READY lets the plan go on.
+                if not only_watches(sender, posts[:-1]):
+                    run_plan(sender)
 
         elif cmd == "sync":
             name = known(args[0])
