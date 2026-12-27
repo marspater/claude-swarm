@@ -5607,3 +5607,11 @@ test('programsOf names the programs of a command and nothing it was given', () =
     ['time -f FORMAT true; timeout --verbose 5 ls; env --chdir=/private ls', ['true', 'ls']],
   ] as const) expect([command, programsOf(command)]).toEqual([command, [...programs]])
 })
+
+test('the estimate the pane shows is the board\'s own figure, read as a budget is, and absent where there is none', () => {
+  const read = (estimate: unknown): Swarm => parse('/project/.swarm/demo-20261116-101010', '', JSON.stringify({ title: 'Demo', estimate, limits: { budget: '5000000' }, members: {} }), [])
+  for (const [kept, shown] of [[1_400_000, 1_400_000], ['1400000', 1_400_000], [undefined, undefined], [null, undefined], [0, undefined], [-1, undefined], ['', undefined], ['soon', undefined], [{}, undefined]] as const) {
+    expect([kept, read(kept).estimate]).toEqual([kept, shown])
+  }
+  expect('estimate' in read(0)).toBe(false)
+})
