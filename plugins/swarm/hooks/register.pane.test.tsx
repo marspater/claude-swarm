@@ -4216,7 +4216,7 @@ test('hardening: runtime file edit guards, shared git commit guard, coordinator 
   expect((await toolCall($, { tool: 'Edit', file_path: '/worktrees/wt1/src/bob/b.ts', old_string: 'a', new_string: 'b', agentId: 'bob-1' })).deny).toBeUndefined()
 
   // A wait on a substring process match is refused; an exact one runs
-  expect((await toolCall($, { tool: 'Bash', command: 'while pgrep -f xcodebuild >/dev/null; do sleep 10; done', agentId: 'alice-1' })).deny).toContain('pgrep -x NAME')
+  expect((await toolCall($, { tool: 'Bash', command: 'while pgrep -f xcodebuild >/dev/null; do sleep 10; done', agentId: 'alice-1' })).deny).toMatch(/pgrep -x NAME.*you started\.$/)
   expect((await toolCall($, { tool: 'Bash', command: 'while pgrep -x xcodebuild >/dev/null; do sleep 10; done', agentId: 'alice-1' })).deny).toBeUndefined()
 
   // Shared git commit guard

@@ -251,6 +251,10 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // the rerun the guard's refusal of a hand-run `verify.py checks` names is an action of the tool. Seen 2026-12-07: it was none
   expect((await tool({ action: 'checks' })).deny).toBeUndefined()
   expect(last('checks')?.args).toBe('checks')
+  // and so is the end of those that run, its one option: any other is refused before the board runs
+  expect((await tool({ action: 'checks', options: ['--stop'] })).deny).toBeUndefined()
+  expect(last('checks')?.args).toBe('checks --stop')
+  for (const options of [['--owed'], ['stop=1'], ['--stop', '--stop']]) expect((await tool({ action: 'checks', options })).deny).toContain('checks takes no option')
   await tool({ action: 'member', name: '@Lexer', options: ['role=worker', 'owns=the lexer, its tests'] })
   expect(last('member')).toEqual({ dir: OWNED, args: 'member lexer role=worker owns=the lexer, its tests', stdin: undefined })
   expect((await tool({ action: 'post', text: '@parser go on' })).result).toContain('posted #2')
@@ -3710,6 +3714,9 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
     expect([command, await bash(command)]).toEqual([command, expect.stringContaining('Register a worker')])
   }
   expect(['inline', await bash(`python3 -c 'open("/project/src/a.ts", "w")'`)]).toEqual(['inline', expect.stringContaining('inline program')])
+  expect(await bash('python3 -c "print(1)"')).toContain('checks --stop')
+  expect(await bash('while pgrep -f xcodebuild; do sleep 5; done')).toContain('the board wakes you when they end')
+  expect(await bash('python3 /p/verify.py /r /p checks')).toContain('checks --stop ends the ones that run')
   expect(['commit', await bash('git commit -am "done"')]).toEqual(['commit', expect.stringContaining('does not commit')])
   expect(['hidden', await bash('X="echo x > /project/src/a.ts"; eval "$X"')]).toEqual(['hidden', expect.stringContaining('cannot be read')])
   // A folder named like a cache is no permission: a tracked `src/dist/index.ts` and anything under a run are project files.

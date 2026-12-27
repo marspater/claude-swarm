@@ -3095,7 +3095,9 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   ]
   if (reasons.length) {
     const rule = [...when(writes.unreadable && !isBoardInit, 'unnamed-file'), ...when(runsCommit(command), 'commit'), ...when(runsInlineProgram(command), 'inline-program')].join('+')
-    return { deny: `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`, rule }
+    // After what `leaderEditDenial` cuts off: the leader may not run `checks`.
+    const hint = runsInlineProgram(command) ? ` To see what the checks are doing read \`attention\`; to end them run \`board.py <run> checks ${CHECKS_STOP}\`.` : ''
+    return { deny: `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}${hint}`, rule }
   }
   if (writes.byGit) {
     let variable: string | undefined
@@ -6321,6 +6323,10 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
 }
 
 const COORDINATOR_EDIT_UNCHECKED = `Swarm could not check this edit against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
+// The option that ends the checks that run: the only one the board's `checks` takes.
+const CHECKS_STOP = '--stop'
+// What a coordinator that waits on a process is told besides, as it may be waiting for its own run's checks.
+const CHECKS_WAKE = ` The run's own checks need no wait and no PID: the board wakes you when they end, and \`board.py <run> checks ${CHECKS_STOP}\` ends them now.`
 const COORDINATOR_BASH_UNCHECKED = `Swarm could not check this command against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
 
 const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
@@ -7186,7 +7192,10 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // The same for `goals`, whose key may name a part: matches "parser=Dates" and "parser.iso=ISO dates"; rejects "parser." and ".iso=x".
   // https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%28%3F%3A%5C.%5BA-Za-z_%5D%5Cw%2A%29%3F%3D%5B%5E%5Cn%5D%2A%24&flags=gm&testString=parser%3DDates%0Aparser.iso%3DISO%20dates%0Aparser.%0A.iso%3Dx
   const optionForm = action === 'goals' ? /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?=[^\n]*$/ : /^[A-Za-z_]\w*=[^\n]*$/
-  if (!isReadView && (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((allowRaise && option === '--raise') || optionForm.test(option))))) {
+  if (action === 'checks' && (!Array.isArray(options) || options.length > 1 || options.some(option => option !== CHECKS_STOP))) {
+    return { deny: `checks takes no option, or options ["${CHECKS_STOP}"] alone, which ends the checks that run.` }
+  }
+  if (!isReadView && action !== 'checks' && (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((allowRaise && option === '--raise') || optionForm.test(option))))) {
     return { deny: allowRaise
       ? 'options are key=value strings (or "--raise"), such as "budget=3000000" or "max_workers=4".'
       : 'options are key=value strings, such as "role=verifier" or "paths=src/a,src/b".' }
@@ -7269,6 +7278,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'resume': return [action, ...when(name, name)]
       case 'handover': return [action, name]
       case 'export': return [action, ...when(e.out, `--out=${e.out?.trim()}`)]
+      case 'checks':
       case 'goals': return [action, ...options]
       default: return [action]
     }
@@ -7681,7 +7691,7 @@ export const register: Register = on => {
       // The board command(s) this call runs, if any: each run folder and subcommand.
       const command = e.tool === 'Bash' ? String(e.command) : ''
       if (command && waitsOnLooseMatch(command) && await read($, run)) {
-        return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.', rule: 'loose-wait' }
+        return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.' + (memberId === undefined && !isLeading(e) ? CHECKS_WAKE : ''), rule: 'loose-wait' }
       }
       if (command && memberId !== undefined && killsByName(command)) {
         return { deny: 'Nothing ran: this ends every process of that name, a teammate\'s and the user\'s own among them. End a process you started by its PID (`kill PID`; take it from `$!` when you start it), or your own children with `pkill -P $$ NAME`.', rule: 'kill-by-name' }

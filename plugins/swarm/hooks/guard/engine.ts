@@ -271,7 +271,7 @@ function approveUnnamed(text: string, words: readonly string[], script: string, 
 }
 
 // Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.
-export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
+export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action, and checks --stop ends the ones that run. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
 const VERIFY_SCRIPT = 'verify.py'
 // verify.py as a word of its own or a path's last part, never `test_verify.py`.
 // verify.py as a word of its own or a path's last part. Matches "verify.py", "/p/scripts/verify.py"; rejects "test_verify.py", "verify.pyc".

@@ -107,7 +107,7 @@ export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]>
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re', 'options']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
   post: [['text', 'ask'], ['re', 'brief', 'slice']], read: [[], ['options']], show: [[], ['member', 'seq']], who: [[], ['paths']], confirm: [['seq'], ['name', 'options']], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['name', 'text', 'options']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
-  export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
+  export: [[], ['out']], checks: [[], ['options']], goals: [[], ['options']],
 }
 
 /**
