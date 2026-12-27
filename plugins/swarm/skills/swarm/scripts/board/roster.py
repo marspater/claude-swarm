@@ -172,9 +172,11 @@ POLICY = {
     "fresh_verifier": (("on", "off"), "off"),
     # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
     "require_guarded": (("on", "off"), "off"),
-    # The hooks start a plain worker or a handover's successor that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
-    # 124,840 tokens in the run of 2026-12-24. Off until a live run has shown it.
-    "auto_spawn": (("on", "off"), "off"),
+    # The hooks start a plain worker or a handover's successor that can act (`hooks_start`) instead of waking the
+    # coordinator to: such wakes cost 124,840 tokens in the run of 2026-12-24. On since a live run (tests/live_canary.py
+    # `handover`): a worker handed over at 140,590 tokens held, and the hooks started its successor two seconds after it
+    # was registered, in a run of 254,266 tokens. A verifier's successor started by the hooks has not been seen live.
+    "auto_spawn": (("on", "off"), "on"),
     # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
     # pause for a defect that comes back (triage.py REWORK_PAUSE), which so fires first.
     "rework_cap": (("2", "3", "4", "5", "6", "7", "8", "9"), "4"),

@@ -7277,6 +7277,15 @@ class PieceHandover(unittest.TestCase):
         assert (members["b"]["depends"], members["a-2"]["generation"]) == ("a-2", 1), members
         assert "spawn @a-2 as swarm:worker" in said.getvalue(), said.getvalue()
 
+    def test_replace_names_who_starts_the_successor(self):
+        for policy, fields, expect in (("on", (), "the hooks start @a-2"), ("on", ("model=opus",), "spawn @a-2 as swarm:worker"),
+                                       ("off", (), "spawn @a-2 as swarm:worker")):
+            d = run(os.path.join(engine.folder(self), ".swarm", "direct"), "init", "Direct auto_spawn=" + policy).strip()
+            enroll(d, "a id=a1 paths=src isolated=0")
+            run(d, "post", "coordinator", "--brief=a", "--no-ask", stdin="@a BRIEF\nThe parser")
+            said = run(d, "replace", "a", "a-2", *fields)
+            assert expect in said and ("the hooks start" in said) is expect.startswith("the hooks"), (policy, fields, said)
+
     def _hand_over(self, d, name, post_message):
         state, posts = board.load(d)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -7341,7 +7350,7 @@ class PieceHandover(unittest.TestCase):
         shared, on = {"isolated": "0"}, "auto_spawn=on"
         cases = (("a shared worker", (on,), shared, {}, "hooks"),
                  ("the key off", ("auto_spawn=off",), shared, {}, None),
-                 ("no such key", (), shared, {}, None),
+                 ("a new run that names no key", (), shared, {}, "hooks"),
                  ("its type's own effort and model, named", (on,), shared, {"model": "sonnet", "effort": "medium", "size": "m"}, "hooks"),
                  ("an exact model", (on,), shared, {"model": "claude-sonnet-5-5"}, None),
                  ("another model", (on,), shared, {"model": "opus"}, None),
@@ -7447,8 +7456,10 @@ class PieceHandover(unittest.TestCase):
             items = json.loads(run(d, "attention", "--json"))["items"]
             assert next((one.get("start") for one in items if one["kind"] == "unstarted" and one["member"] == "v-2"), None) == expect, (name, items)
 
-    def test_auto_spawn_off_reports_what_a_roster_without_the_key_does(self):
-        d = self.crew("auto_spawn=off", isolated="0")
+    def test_a_roster_without_auto_spawn_reports_what_a_new_run_does_and_off_is_kept(self):
+        d = self.crew(isolated="0")
+        assert saved(d)["policy"]["auto_spawn"] == "on"
+        assert saved(self.crew("auto_spawn=off", isolated="0"))["policy"]["auto_spawn"] == "off"
         run(d, "member", "n", "paths=docs")
         run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
         reports = [json.loads(run(d, "attention", "--json"))]
