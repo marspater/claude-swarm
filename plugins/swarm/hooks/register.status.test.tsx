@@ -411,11 +411,14 @@ test('an estimate over the unspent budget offers its raises at once, and a press
   await pane.press({ key: 'run-details' })
   const raises = async (): Promise<(string | undefined)[]> => [await textAt(pane, 'run-raise-250000'), await textAt(pane, 'run-raise-500000')]
   const tokens = (): Promise<string | undefined> => textAt(pane, 'fact-Tokens')
-  // No estimate, or one no board writes: nothing is said of it.
-  for (const estimate of [undefined, '7000000', -1, 0, 1.5, null]) {
+  // No estimate, or one that is no positive figure: nothing is said of it.
+  for (const estimate of [undefined, 'soon', -1, 0, null]) {
     await run.next(() => { run.state.estimate = estimate })
     expect([estimate, (await tokens())?.includes('estimate'), await raises()]).toEqual([estimate, false, [undefined, undefined]])
   }
+  // A figure written as text counts, as it does for the budget.
+  await run.next(() => { run.state.estimate = '7000000' })
+  expect([(await tokens())?.includes('estimate 7.0M'), await raises()]).toEqual([true, ['+250k', '+500k']])
   await run.next(() => { run.state.estimate = 4_900_000 })
   expect([(await tokens())?.includes('2.9M of 5.0M · estimate 4.9M'), await raises()]).toEqual([true, [undefined, undefined]])
   await run.next(() => { run.state.estimate = 5_400_000 })
