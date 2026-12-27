@@ -4118,6 +4118,37 @@ test('a replacement is not started while the member it replaces is still running
   expect(started.agentId).toBe('new')
 })
 
+for (const [how, lost] of [['fails', () => { throw new Error('the list is unavailable') }], ['never answers', () => new Promise<never>(() => {})]] as const) {
+  test(`a list of agents that ${how} holds back a member with a retired one to wait for, and nobody else`, async ($, on) => {
+    const state = swarmOf({
+      parser: { role: 'worker', id: 'old', killed: '1', isolated: '0', replaced_by: 'parser-2', paths: 'src/parser', last_read_seq: 1 },
+      'parser-2': { role: 'worker', last_read_seq: 1 },
+      grammar: { role: 'worker', paths: 'src/parser/grammar.ts', last_read_seq: 1 },
+      docs: { role: 'worker', paths: 'docs', last_read_seq: 1 },
+    })
+    served(on, { board: () => posts({ agent: 'coordinator', to: ['parser-2'], text: '@parser-2 BRIEF' }), roster: () => JSON.stringify(state) })
+    let isLost = false
+    on('agent.list', () => isLost ? lost() : { value: [{ id: 'old', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never })
+    on('agent.spawn', () => ({ model: 'sonnet', agentId: 'new' }))
+    on('tool.call', () => ({ result: {} }))
+    const clock = mock.clock(on)
+    const start = async (name: string): Promise<string | undefined> => {
+      const started = $.agent.spawn({ tool_use_id: `t-${name}`, prompt: 'Use the board.', description: `@${name}: go`, subagentType: 'swarm:worker',
+        provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false })
+      for (let i = 0; i < 4; i++) await clock.advance(2000)
+      return (await started).deny
+    }
+    await drives($)
+    await clock.advance(2000)
+    isLost = true
+    expect(await start('parser-2')).toContain('whether retired @parser still runs beside @parser-2 is unknown')
+    expect(await start('grammar')).toContain('whether retired @parser still runs beside @grammar is unknown')
+    expect(await start('docs')).toBeUndefined()
+    isLost = false
+    expect(await start('parser-2')).toBeUndefined()
+  })
+}
+
 test('hardening: retired enforcement, immediate sync after coordinator commands, and zombie replace notice', async ($, on) => {
   const state: Record<string, unknown> = {
     title: 'Swarm',

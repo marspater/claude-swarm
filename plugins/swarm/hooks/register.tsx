@@ -1128,7 +1128,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
     await Promise.all(ids.filter(id => agents.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))).map(id => retireLateSpawn($, id)))
     unseenStarts.delete(named)
   }
-  const liveAgents = e.resume ? [] : await listAgents($).catch(() => [])
+  // Undefined when the list could not be had: no word on who still runs, and never that nobody does.
+  const liveAgents = e.resume ? [] : await listAgents($).catch(() => undefined)
   if (!e.resume && requestedUnder !== generation) {
     // Another first start may have bound the run selected by both requests.
     const joined = await withOwnership(async () => ({ dir: ownedPath, generation }))
@@ -1304,8 +1305,10 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       }
     }
   }
+  const unlisted = (retiredName: string): AgentSpawnResult => ({ deny: `Swarm could not list the agents, so whether retired @${retiredName} still runs beside @${named} is unknown. Start @${named} again in a moment.` })
   for (const [prevName, entry] of predecessors) {
     if (!entry.id) continue
+    if (!liveAgents) return unlisted(prevName)
     const before = findAgent(liveAgents, entry.id)
     if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
       return { deny: `@${prevName}, which @${named} replaces, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
@@ -1317,6 +1320,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
     for (const [killedName, entry] of Object.entries(state.members)) {
       if (!entry.killed || !entry.id || visited.has(killedName) || !(entry.wrote === '1' || isWriter(entry))) continue
       if (!pathsOverlap(memberPaths, parsePaths(entry.paths))) continue
+      if (!liveAgents) return unlisted(killedName)
       const before = findAgent(liveAgents, entry.id)
       if (before && ['running', 'pending', 'waiting'].includes(before.status)) {
         return { deny: `@${killedName}, which previously owned overlapping paths, is still ${before.status} as agent ${before.id}. Stop that agent first, and wait for any build or test it started to end, then start @${named} again.` }
@@ -1398,7 +1402,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   pendingStarts.set(key, pending)
   try {
     if (member.id) {
-      const existing = findAgent(liveAgents, member.id)
+      const existing = findAgent(liveAgents ?? [], member.id)
       if (!existing || (existing.status !== 'killed' && existing.status !== 'failed')) {
         return { deny: `@${named} already has an agent. Resume it with SendMessage or replace its assignment.` }
       }
