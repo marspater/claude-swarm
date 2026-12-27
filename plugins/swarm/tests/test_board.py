@@ -9313,7 +9313,7 @@ class DetachedChecks(unittest.TestCase):
         d, project, _git = self._git_project()
         enroll(d, "w", "v role=verifier")
         run(d, "ready", "w", stdin="done")
-        self._prepare(d, project, "shared", "--check", "cat %s/a.py" % os.path.realpath(project), "--check", "echo FAILED a.py:1; exit 1")
+        self._prepare(d, project, "shared", "--check", "cat %s/a.py" % shlex.quote(os.path.realpath(project)), "--check", "echo FAILED a.py:1; exit 1")
         self._check(d, "queued")
         self._waiter(d)
         failed = table(d)["check"]["results"][1]
@@ -9518,7 +9518,7 @@ class DetachedChecks(unittest.TestCase):
                 with open(log, encoding="utf-8") as f:
                     return len(f.readlines())
             return 0
-        return "echo ran >> %s; exit %d" % (log, ends), times
+        return "echo ran >> %s; exit %d" % (shlex.quote(log), ends), times
 
     def _passed_once(self, d, tier=None):
         """The board once the checks of TIER ended and their waiter is done: the candidate on the table."""
@@ -9632,6 +9632,28 @@ class DetachedChecks(unittest.TestCase):
         until(lambda: gone(again["check_pgid"]), 5)
         assert table(d)["check"]["reason"] == "stopped", table(d)["check"]
 
+    def test_checks_stop_keeps_the_record_of_a_command_it_could_not_end(self):
+        """Its shell is gone, so nothing proves the group is the check's: it was left running and called stopped."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        waiter = self._hold(d)  # nothing starts the checks: what a dead waiter leaves is written by hand
+        cand = self._prepare(d, project)
+        token = self._check(d, "running", [])
+        shell = subprocess.Popen(["/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE,
+                                 text=True, start_new_session=True)
+        shell.communicate()
+        self.addCleanup(lambda: gone(shell.pid) or os.killpg(shell.pid, signal.SIGKILL))
+        write(os.path.join(d, ".checks-running.json"), json.dumps(
+            {"candidate": cand, "token": token, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": shell.pid}))
+        waiter.close()
+        with engine.patched("checks_running", return_value=False), engine.patched("recover_checks"):
+            out = run(d, "checks", "--stop")
+        assert not gone(shell.pid), "a group it could not tell was the check's was signalled"
+        assert "stopped the checks" not in out and "`pgrep -lg %d`" % shell.pid in out, out
+        assert board.running_record(d).get("check_pgid") == shell.pid, "the one record that names it is gone"
+        assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "stopped"), table(d)["check"]
+
     def test_checks_stop_keeps_the_running_record_of_another_candidate(self):
         """Seen in a review: a crash left candidate A's command running, and stopping B's checks deleted the one record
         that names it."""
@@ -9654,9 +9676,9 @@ class DetachedChecks(unittest.TestCase):
             assert not gone(first["check_pgid"]), "stopping %s ended the checks of %s" % (second, first["candidate"])
         waiter.close()
 
-    def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true"):
+    def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true", flags=()):
         """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project). FINAL
-        and NARROW may be lists of them."""
+        and NARROW may be lists of them, and FLAGS go to an isolated plan."""
         narrows = ["--check=unit:" + one for one in ([narrow] if isinstance(narrow, str) else narrow)]
         finals = ["--final-check=unit:" + one for one in ([final] if isinstance(final, str) else final)]
         if mode == "shared":
@@ -9671,7 +9693,7 @@ class DetachedChecks(unittest.TestCase):
             d = run(os.path.join(project, ".swarm", "final"), "init", "Final", *policy).strip()
             self.addCleanup(self._settle, d)
             enroll(d, "w id=a1 isolated=1 paths=a.py", "v role=verifier id=a2")
-            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *narrows, *finals)
+            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *flags, *narrows, *finals)
             assert code == 0, (out, err)
             run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-work", ["a.py"], "two"), stdin="done")
         self._passed_once(d)
@@ -9680,7 +9702,7 @@ class DetachedChecks(unittest.TestCase):
     def test_a_final_check_runs_once_on_the_candidate_that_passed(self):
         counted, times = self._counted("final")
         release = os.path.join(engine.folder(self), "release")
-        final = "until test -e %s; do sleep 0.05; done; %s" % (release, counted)
+        final = "until test -e %s; do sleep 0.05; done; %s" % (shlex.quote(release), counted)
         narrow, narrow_times = self._counted("narrow")
         d, project = self._final_run(final=final, narrow=narrow)
         self.addCleanup(write, release, "")  # after the run's own cleanup, so before it: that one waits for the check
@@ -9785,6 +9807,15 @@ class DetachedChecks(unittest.TestCase):
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             assert "Waived as failing on the base in the same way: echo FAILED a.py::test_old" in f.read()
 
+    def test_a_final_check_red_before_the_work_lands_nothing_by_itself_with_a_baseline_diff_either(self):
+        """The base comparison waived it without saying so, and a red suite landed under `accept=preapproved`."""
+        d, _ = self._final_run("accept=preapproved", final="echo FAILED a.py::test_old; exit 1", mode="isolated", flags=["--baseline-diff"])
+        verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+        now = self._passed_once(d, "final")
+        assert (now["check"]["state"], now["verified_by"], now.get("accepted")) == ("green", "v", None), now
+        assert now["check"]["results"][0].get("start_same") is True, now["check"]
+        assert last_post(d, agent="coordinator")["route"] == "failing-before"
+
     def test_a_final_check_runs_on_the_starting_commit_once_in_a_run(self):
         count, times = self._counted("final", ends=1)
         final = "echo FAILED t.py::test_old in $PWD; grep -q three a.py && echo FAILED t.py::test_new; " + count
@@ -9822,6 +9853,19 @@ class DetachedChecks(unittest.TestCase):
             # Once on the start in the run; on a candidate once, and again in the engine's rerun of a failure no change explains.
             assert times() == ran, text
 
+    def test_a_final_check_that_reads_what_an_ordinary_one_left_is_compared_with_both_run_on_the_start(self):
+        """The start had no build of its own, so it failed in the same words, and a regression was waived as old."""
+        reads = 'test "$(cat .swarm/built 2>/dev/null)" = one || { echo FAILED t.py::test_value; exit 1; }'
+        for name, builds, why in (("built", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built", "it passes on the base"),
+                                  ("unlike", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built; ! grep -qx one .swarm/built", "not set up alike")):
+            with self.subTest(name):
+                d, _ = self._final_run(final=reads, narrow=builds, mode="isolated")
+                verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+                now = self._passed_once(d, "final")
+                failed = now["check"]["results"][0]
+                assert (now["check"]["state"], failed["reason"]) == ("code-failure", "exit"), now["check"]
+                assert why in failed["start_why"], failed
+
     def test_a_final_check_that_was_a_quick_one_and_failed_at_the_start_is_compared_like_any_other(self):
         """Its entry from the first plan marked the failure `failing-before`, which was then never compared."""
         for change, state, reason in (("two", "green", "waived"), ("three", "code-failure", "exit")):
@@ -9845,7 +9889,7 @@ class DetachedChecks(unittest.TestCase):
         """The place of a result is one among the final checks, never among those every candidate runs."""
         first, firsts = self._counted("first")
         fails_once = os.path.join(engine.folder(self), "failed")
-        second = "test -e %s || { touch %s; exit 1; }" % (fails_once, fails_once)
+        second = "test -e %s || { touch %s; exit 1; }" % (shlex.quote(fails_once), shlex.quote(fails_once))
         d, _ = self._final_run(final=[first, second], narrow=["echo a", "echo b", "echo c"])
         assert table(d)["final_checks"] == [first, second], table(d)
         verdict(d, "v", "pass", candidate=table(d)["candidate"])
@@ -9855,6 +9899,22 @@ class DetachedChecks(unittest.TestCase):
         assert [one["command"] for one in table(d)["check"]["results"]] == [first, second], table(d)["check"]
         assert table(d)["verified_by"] == "v", "a failure that came and went voided the pass"
         assert last_post(d, agent="coordinator")["check"]["state"] == "green"
+
+    def test_a_final_check_run_again_finds_what_an_earlier_one_left_in_the_output_folder(self):
+        """After a failure of its own, and after a stop between the two: its own want of the file would void the pass."""
+        for name, ends in (("failed", "exit 3"), ("stopped", "sleep 30")):
+            with self.subTest(name):
+                makes, made = self._counted("makes")
+                once = os.path.join(engine.folder(self), "once")
+                reads = 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token" && { test -e %s || { touch %s; %s; }; }' % (shlex.quote(once), shlex.quote(once), ends)
+                d, _ = self._final_run(final=['echo built > "$SWARM_VERIFY_OUTPUT_DIR/token"; ' + makes, reads])
+                verdict(d, "v", "pass", candidate=table(d)["candidate"])
+                if name == "stopped":
+                    until(lambda: os.path.exists(once))
+                    run(d, "checks", "--stop")
+                    run(d, "checks")
+                until(lambda: table(d)["check"]["state"] == "green")
+                assert (made(), self._passed_once(d, "final")["verified_by"]) == (2, "v"), table(d)["check"]
 
     def test_nothing_is_ready_to_accept_while_the_final_checks_run(self):
         d, _ = self._final_run("accept=user", final=["echo a", "sleep 30"])

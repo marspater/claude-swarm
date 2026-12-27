@@ -349,24 +349,27 @@ def end_group(d, running, waiter_file=CHECKS_WAITER):
 
 def stop_checks(d, reason):
     """Under the board lock: end the checks of the candidate on the table, their processes first, then their state.
-    Whether there were any to end."""
+    Whether there were any to end. A command that may still run keeps its record, and is named in what this prints."""
     check = check_of(table_of(d))
     if not check:
         return False
     running = running_record(d)
     ours = running.get("token") == check.get("token")
-    stopped = ours and checks_running(d) and end_group(d, running)
+    stopped, is_left = ours and checks_running(d) and end_group(d, running), False
     if ours and not stopped and check.get("state") in LIVE_CHECK:
         # A waiter that is gone can leave the command it ran: each runs in a session of its own.
-        stop_recovered_group(running, record_written(os.path.join(d, CHECKS_RUNNING)))
+        is_left = not stop_recovered_group(running, record_written(os.path.join(d, CHECKS_RUNNING)))
     table = table_of(d)  # read again: verify.py may have written while it was stopped
     check = check_of(table)
     if check and check.get("state") in LIVE_CHECK:
         end_check(d, table, reason)
         stopped = True
-    if ours:
+    if ours and not is_left:
         drop_running_record(d, running.get("token"))
-    if stopped:
+    if is_left:
+        print("the checks of candidate %s are over on the board, but a command of theirs may still run: nothing here can end "
+              "it safely. `pgrep -lg %s` lists it; end it by hand" % ((table or {}).get("candidate"), running.get("check_pgid") or running.get("pgid")))
+    elif stopped:
         print("stopped the checks of candidate %s" % (table or {}).get("candidate"))
     return stopped
 

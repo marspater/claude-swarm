@@ -3067,19 +3067,26 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     that commit's log and `start_same`, or say why it is not the same (`start_why`).
 
     Nobody tried it there before the work, so a suite that was red already would void every pass. Whatever file it
-    names, it is measured: a red suite may name one that a worker changed. The final checks before it run there first,
-    as they did here: alone, it could fail for want of a file one of them makes. That run is made once
+    names, it is measured: a red suite may name one that a worker changed. The checks before it run there first, as they
+    did here, those every candidate runs and then the final ones: alone, it could fail for want of a file one of them
+    makes, in the words of a new failure. Without a log of each, nothing is waived. That run is made once
     (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
     if not failed or not began:
         return
-    ran = ran_of(results)
+    first = (first_check(candidate) or {}).get("results") or []
+    before = ran_of(first)
+    if len(before) != len(candidate["checks"]) or not all(log.is_file() for _, _, log in before):
+        for result in failed:
+            result["start_why"] = "how the checks before the final ones ended here is not on record, so the start was not set up alike"
+        return
+    ran = before + ran_of(results)
     needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
     measured = final_start(run, needed)
-    verdicts = placed(results, same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline, output_dir,
-                                            on_start=on_start, measured=measured))
-    for index, result in enumerate(results):
+    verdicts = placed([*first, *results], same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
+                                                       output_dir, on_start=on_start, measured=measured))
+    for index, result in enumerate(results, len(first)):
         if result["reason"] not in ("exit", "signal"):
             continue
         same, why = verdicts.get(index, (False, "a check before it ended with no exit code, so the start was not set up alike"))
@@ -4925,10 +4932,10 @@ def detached_checks(run, project, identifier, token):
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
-                if candidate.get("baseline") else {})
+                if candidate.get("baseline") and not is_final else {})
     # A final check's failure is compared with the start itself, which says more than an old entry of the same command.
     settle(results, placed(results, verdicts), {} if is_final else started_failing(run, candidate, project))
-    if is_final and not candidate.get("baseline"):
+    if is_final:  # whatever the plan compares the others with: `start_same` is what keeps a waived one from landing
         final_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     elif not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
         # A failure no worker's change explains is run once on the start commit, so the board can say it was already
