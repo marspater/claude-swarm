@@ -34,7 +34,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import candidate, roster, triage, waiters  # noqa: E402
+from board import candidate, commands, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
@@ -7002,6 +7002,43 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", "@%s One more case" % name)
         self.hold(d, name, last_step_at=int(time.time()) - 301, **fields)
         return board_posts(d)[-1]["seq"]
+
+    def _replace(self, d, *args):
+        """`replace_member` called with stand-ins for what it takes from `main`: (its state, what each was called with)."""
+        state, posts = board.load(d)
+        calls = []
+        commands.replace_member(
+            d, state, posts, *args,
+            post_message=lambda *given, **fields: calls.append(("post", saved(d), given, fields)),
+            run_plan=lambda author: calls.append(("plan", author)), tell_match=lambda new, above: calls.append(("match", new, above)))
+        return state, calls
+
+    def test_replace_member_refuses_before_it_writes(self):
+        d = run(os.path.join(engine.folder(self), ".swarm", "direct"), "init", "Direct").strip()
+        enroll(d, "a id=a1", "b id=b1 depends=a")
+        before = saved(d)
+        for args, why in ((("a", "b", []), "a new, unused name"), (("a", "a-2", ["depends=nobody"]), "dependencies must be")):
+            with self.assertRaises(SystemExit) as refused:
+                self._replace(d, *args)
+            assert why in str(refused.exception), refused.exception
+        assert saved(d) == before
+        assert not [e for e in board_events(d) if e["kind"] == "handover"], "a refused replacement left a record"
+
+    def test_replace_member_saves_nothing_before_the_brief(self):
+        d = run(os.path.join(engine.folder(self), ".swarm", "direct"), "init", "Direct").strip()
+        enroll(d, "a id=a1", "b id=b1 depends=a")
+        run(d, "post", "coordinator", "--brief=a", "--no-ask", stdin="@a BRIEF\nThe parser")
+        before = saved(d)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            state, calls = self._replace(d, "a", "a-2", ["model=opus"])
+        (_, on_disk, (sender, text, to), fields), match = calls  # a worker's replacement runs no plan
+        assert on_disk == before, "the roster was saved before the post that carries the brief"
+        assert (sender, to, fields) == ("coordinator", ["a-2"], {"save_roster": True, "told": True, "brief": "a-2"}), fields
+        assert "The parser" in text and match[:2] == ("match", "a-2"), calls
+        members = state["members"]
+        assert (members["a"]["killed"], members["a"]["replaced_by"], members["a-2"]["model"]) == ("1", "a-2", "opus"), members
+        assert (members["b"]["depends"], members["a-2"]["generation"]) == ("a-2", 1), members
+        assert "spawn @a-2 as swarm:worker" in said.getvalue(), said.getvalue()
 
     def test_a_ready_that_leaves_work_over_hands_the_piece_on(self):
         for policy in (("auto_handover=on",), ("auto_handover=on", "wake_on_ready=on", "wake_on_note=off")):
