@@ -143,9 +143,9 @@ test('the poll leaves a heartbeat with what it decides on, and says once why a w
 test('a poll whose call the host never answers is logged and freed, and the next one still wakes, alone', async ($, on) => {
   const run = await atWorker($, on)
   const hung = gate()
-  run.reach.listHeld = hung.wait()
+  run.reach.recordHeld = hung.wait()
   await wait(run, 4)
-  delete run.reach.listHeld
+  delete run.reach.recordHeld
   await wait(run, 56)
   expect(run.events('poll-stuck')).toHaveLength(1)
   await run.endsIn('k3', RESTS[0][1])

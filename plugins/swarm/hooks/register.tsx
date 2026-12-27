@@ -617,6 +617,20 @@ async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly
 const stepsOpen = new Map<string, Promise<void>>()
 // shortcut: a call whose step streams on for longer is judged on the step before it, as when no step is open; raise this if one slips.
 const STEP_WAIT_MS = 5000
+// As long as a board lookup may take.
+const LIST_WAIT_MS = 5000
+/** The host's agents. A list that does not answer in LIST_WAIT_MS fails as one that cannot be read does: no caller waits on it for good. */
+async function listAgents($: EngineInterface): Promise<AgentInfo[]> {
+  let timer: { cancel: () => void } | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = $.clock.after(LIST_WAIT_MS, () => reject(new Error(`the agent list gave no answer in ${LIST_WAIT_MS} ms`)))
+  })
+  try {
+    return await Promise.race([$.agent.list(), late])
+  } finally {
+    timer?.cancel()
+  }
+}
 /** Waits until the step a member's call belongs to is measured. Seen live: a Write ran at 50k held under a cap of 30k. */
 async function stepMeasured($: EngineInterface, agentId: string): Promise<void> {
   const open = stepsOpen.get(agentId)
@@ -688,7 +702,7 @@ async function touchNotes($: EngineInterface, agentId: string, tool: string, tar
     const touched = await touch($, roster.dir, reader[0], { tool, target, root, result })
     const holders = touched && reader[1].role !== 'verifier' ? holdersToAsk(reader[0], touched) : []
     if (!touched || !holders.length) return []
-    const agents = await $.agent.list()
+    const agents = await listAgents($)
     const free = holders.filter(name => {
       const member = roster.members[name]
       if (!member?.id || member.killed || member.ceiling || member.role === 'verifier') return false
@@ -1021,7 +1035,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   }
   const activeRun = await read($, run)
   const current = activeRun || closedRun
-  const running = e.resume ? findAgent(await $.agent.list(), e.resume.agentId) : undefined
+  const running = e.resume ? findAgent(await listAgents($), e.resume.agentId) : undefined
   const resumedRun = e.resume ? await agentRun($, e.resume.agentId, running) : ''
   // A member of a run this conversation no longer drives: every tool call it made would be refused as the run's.
   if (resumedRun && activeRun && resumedRun !== activeRun) {
@@ -1080,13 +1094,13 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   }
   const unseen = e.resume || !named ? undefined : unseenStarts.get(named)
   if (named && unseen) {
-    const agents = await $.agent.list().catch(() => undefined)
+    const agents = await listAgents($).catch(() => undefined)
     if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
     const { ids } = startedWorker({ model: '' }, agents, { mark: unseen, plugin: $.plugin.name, model: '' })
     await Promise.all(ids.filter(id => agents.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))).map(id => retireLateSpawn($, id)))
     unseenStarts.delete(named)
   }
-  const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
+  const liveAgents = e.resume ? [] : await listAgents($).catch(() => [])
   if (!e.resume && requestedUnder !== generation) {
     // Another first start may have bound the run selected by both requests.
     const joined = await withOwnership(async () => ({ dir: ownedPath, generation }))
@@ -1464,7 +1478,7 @@ async function endLaunch($: EngineInterface, launch: Launch, launching: Promise<
       if (answer) looks = 0
     }
     if (answer?.deny !== undefined) return
-    const listed = await $.agent.list().catch(() => undefined)
+    const listed = await listAgents($).catch(() => undefined)
     const { ids } = startedWorker(answer ?? { model: '' }, listed ?? [], { mark: launch.mark, plugin: $.plugin.name, model: '' })
     const isAtWork = (id: string): boolean => !listed || listed.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))
     if (asked.size && ![...asked, ...ids].some(isAtWork)) return
@@ -1508,9 +1522,9 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   if (launched.deny !== undefined) return launched
   // The agent is at work by now. A list that fails is asked once more, since an answer with no id leaves nothing else to
   // know the agent by; one that fails again must not lose the id the host did answer with.
-  const listed = await $.agent.list().catch(async () => {
+  const listed = await listAgents($).catch(async () => {
     await $.clock.sleep(RELIST_MS)
-    return $.agent.list().catch(() => undefined)
+    return listAgents($).catch(() => undefined)
   })
   const { ids, model, isRight } = startedWorker(launched, listed ?? [], { mark: launch.mark, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
@@ -2175,7 +2189,7 @@ async function refreshTalk($: EngineInterface): Promise<void> {
   try {
     // An agent that has ended says nothing more: it is read one last time, and again only if it runs again.
     // The main conversation never ends while this session runs.
-    const agent = open.agentId ? (await $.agent.list()).find(one => one.id === open.agentId) : undefined
+    const agent = open.agentId ? (await listAgents($)).find(one => one.id === open.agentId) : undefined
     const isOver = open.agentId !== '' && (!agent || ['completed', 'failed', 'killed'].includes(agent.status))
     if (isOver && open.isOver) return
     const messages = open.agentId ? await $.session.messages({ agentId: open.agentId }) : await $.session.messages()
@@ -2448,7 +2462,7 @@ async function syncOwnedState(
     ownedRoster = { dir, closed: isClosed, policy: (state as { policy?: Partial<Policy> }).policy, members: state.members }
   }
   if (state.members) {
-    const live = agents ?? await $.agent.list().catch(() => [])
+    const live = agents ?? await listAgents($).catch(() => [])
     if (!isOwner()) return false
     // A retired member stays refused after the close, while its agent may still run; a budget pause ends with the run.
     if (rev >= appliedRev) {
@@ -3201,7 +3215,7 @@ const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call
 async function looksLikeMember($: EngineInterface, agentId: string): Promise<boolean> {
   if (agentRuns.has(agentId) || teammates.has(agentId)) return true
   if (strangers.has(agentId)) return false
-  const agents = await $.agent.list().catch(() => undefined)
+  const agents = await listAgents($).catch(() => undefined)
   if (agents === undefined) return agentRuns.size > 0 || teammates.size > 0
   const agent = agents.find(one => one.id === agentId)
   return agent !== undefined && SWARM_AGENTS.has(agent.type)
@@ -3608,7 +3622,7 @@ async function viewAgent($: EngineInterface, member: Member | undefined): Promis
     agentId = ''
     messages = await $.session.messages().catch(() => ({ deny: 'its conversation could not be read' }))
   } else {
-    const agent = findAgent(await $.agent.list().catch(() => []), member.id)
+    const agent = findAgent(await listAgents($).catch(() => []), member.id)
     if (await isStale()) return true
     if (agent && !(await $.ui.view({ agentId: agent.id }).catch(() => ({ deny: 'no main view' }))).deny) return true
     // No main view to move (the desktop app draws none) or no live agent: the pane shows what the session holds
@@ -4100,7 +4114,7 @@ async function refresh($: EngineInterface): Promise<void> {
       return
     }
     // The candidate's record: a change of its detached checks reruns the attention report, whose `check` reads it.
-    const [board, agents, verification] = await Promise.all([readBoard($, dir), $.agent.list(), $.fs.read(`${dir}/verification.json`).catch(() => '')])
+    const [board, agents, verification] = await Promise.all([readBoard($, dir), listAgents($), $.fs.read(`${dir}/verification.json`).catch(() => '')])
     if (epoch !== generation) return
     const state = JSON.parse(rosterText) as { binding?: string; policy?: Partial<Policy>; members: Roster; paused?: string; paused_by?: string; closed?: boolean; killed?: string; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[] } & BudgetState
     if (owned && state.binding && state.binding !== await lookupKey($)) {
@@ -4941,7 +4955,7 @@ async function keepFromBusy($: EngineInterface, e: { readonly agentId: string; r
   const end = await turnEnd($, { origin: { kind: 'peer' }, text: `<agent-message from="${e.agentId}">` })
   const write = end && closingWrite(end)
   const beside = end && (write?.seq ?? readOnlyAfter(end))
-  if (!end || beside === undefined || !othersWork(end) || !isRoleBusy(await $.agent.list(), holder)) return undefined
+  if (!end || beside === undefined || !othersWork(end) || !isRoleBusy(await listAgents($), holder)) return undefined
   const kept = await keepClosing($, end, beside, e.text.trim())
   if (!kept || end.owner !== generation || isEnding) return undefined
   notesOwed.push(write ? reportedPointer(end, write.seq, kept) : readOnlyPointer(end, kept))
@@ -5676,7 +5690,7 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   if (isLatest()) dismiss($)
   if (isOurs()) $.clock.after(0, () => void refresh($))
   const lines = [`The Swarm run is closed: ${/^killed: (\d+)/m.exec(result.stdout)?.[1] ?? members.length} member(s) retired.`]
-  const live = await $.agent.list().catch((): AgentInfo[] => { unread.push('the agent list'); return [] })
+  const live = await listAgents($).catch((): AgentInfo[] => { unread.push('the agent list'); return [] })
   retire(live)
   const running = members.filter(([, m]) => ['running', 'pending', 'waiting'].includes(findAgent(live, m.id)?.status ?? ''))
   if (running.length > 0) lines.push(`Still running: ${running.map(([name]) => `@${name}`).join(', ')}. Each stops at its next tool call, which is refused.`)
@@ -6150,7 +6164,7 @@ interface UsageReading { readonly agent?: AgentInfo; readonly perModel?: NonNull
  * the host counts a step before these hooks do, so a total read at the charge would hold a step missing from the other.
  */
 async function readUsage($: EngineInterface, agentId: string): Promise<UsageReading> {
-  const agents = await $.agent.list().catch((): AgentInfo[] => [])
+  const agents = await listAgents($).catch((): AgentInfo[] => [])
   const agent = agents.find(one => one.id === agentId)
   // `AgentInfo.usage` is there from host 2.1.334 on; the declarations this plugin is type-checked against are older, hence the cast.
   const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage?.map(entry => ({ ...entry }))
@@ -6343,7 +6357,7 @@ async function account(
   if (!isCurrent()) return undefined
   if (!Number.isSafeInteger(amount) || amount <= 0 || (agentId && strangers.has(agentId) && !agentRuns.has(agentId))) return undefined
 
-  const agents = agentId ? await $.agent.list().catch(() => undefined) : []
+  const agents = agentId ? await listAgents($).catch(() => undefined) : []
   const listFailed = agents === undefined
   const agent = agents?.find(one => one.id === agentId)
   if (!isCurrent()) return undefined
@@ -6616,7 +6630,7 @@ async function refusal($: EngineInterface, agentId: string | undefined, reportin
     if (strangers.has(agentId) && !agentRuns.has(agentId)) return undefined
     try {
       let listFailed = false
-      const agents = await $.agent.list().catch(() => { listFailed = true; return [] as AgentInfo[] })
+      const agents = await listAgents($).catch(() => { listFailed = true; return [] as AgentInfo[] })
       if (sEpoch !== sessionEpoch || owner !== generation || isEnding) return undefined
       const agent = agents.find(one => one.id === agentId)
       const dir = agentRuns.get(agentId) ?? await agentRun($, agentId, agent, listFailed, sEpoch, owner)
@@ -6648,7 +6662,7 @@ async function refusal($: EngineInterface, agentId: string | undefined, reportin
     // has nobody left to guard its agents, whatever tool they call. Asked of the board once per agent, so a resume,
     // which forgets the runs driven before, forgets none of this.
     const dir = agentRuns.get(agentId) ?? (strangers.has(agentId) ? '' :
-      await agentRun($, agentId, (await $.agent.list()).find(one => one.id === agentId), false, sEpoch, owner))
+      await agentRun($, agentId, (await listAgents($)).find(one => one.id === agentId), false, sEpoch, owner))
     if (sEpoch !== sessionEpoch || owner !== generation || isEnding) return undefined
     if (dir && active && dir !== active) return OVER
     if (dir !== halted?.dir || reporting) return undefined
@@ -6919,7 +6933,7 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
           .map(c => c.subarg?.trim())
           .filter((n): n is string => Boolean(n))
         if (retiredNames.length > 0 && ownedRoster && ownedRoster.dir === resolvedSyncDir && !ownedRoster.closed) {
-          const liveAgents = await $.agent.list().catch(() => [])
+          const liveAgents = await listAgents($).catch(() => [])
           const zombieNotices: string[] = []
           // Every process's working folder, read once for the command however many members it retires. lsof exits 1
           // when it could not read every process and still lists the rest; -b keeps it off a mount that does not answer.
@@ -7063,7 +7077,7 @@ async function readRun($: EngineInterface, dir: string, roster: string, isClosed
     return ''
   })
   const report = await reportOf($, dir)
-  const agents = isClosed ? [] : await $.agent.list().catch(() => [])
+  const agents = isClosed ? [] : await listAgents($).catch(() => [])
   const parsed = parse(dir, board, roster, agents, KEPT, report)
   const mood: Mood = parsed.isClosed ? 'sleep'
     : parsed.isPaused ? 'paused'
@@ -7171,7 +7185,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   // Before anything runs: a post with no `ask` would only be refused by the board after the agent lookups.
   const asked = questionArgs(e)
   if ('deny' in asked) return asked
-  const agents = await $.agent.list()
+  const agents = await listAgents($)
   const agent = findAgent(agents, e.agentId)
   if (agent?.type === COORDINATOR_TYPE) return { deny: ROLE_NOT_HELD }
   if (!agent || !SWARM_AGENTS.has(agent.type)) {
@@ -7980,7 +7994,7 @@ export const register: Register = on => {
           if (!activeDir && memberId !== undefined) {
             // After a resume the run this conversation drove and closed is known to the board alone: its members are
             // still guarded by its roster. Only a Swarm agent can be one, so no other agent costs a lookup.
-            const agent = (await $.agent.list().catch(() => [])).find(one => one.id === memberId)
+            const agent = (await listAgents($).catch(() => [])).find(one => one.id === memberId)
             if (agent && SWARM_AGENTS.has(agent.type)) activeDir = await agentRun($, memberId, agent).catch(() => '')
           }
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
@@ -8017,7 +8031,7 @@ export const register: Register = on => {
               }
             } else {
               let listFailed = false
-              const agents = await $.agent.list().catch(() => { listFailed = true; return [] as AgentInfo[] })
+              const agents = await listAgents($).catch(() => { listFailed = true; return [] as AgentInfo[] })
               const agent = agents.find(one => one.id === memberId)
               // A member the owned roster names is identified before any lookup that can throw, so a failure fails closed.
               const address = teammateOf($, memberId, agent)
@@ -8307,7 +8321,7 @@ export const register: Register = on => {
     const epoch = sessionEpoch
     const at = await $.clock.now()
     // Resolve the optional host identity before reading the policy used for this send.
-    const live = id && !memberOfAgent(id) ? findAgent(await $.agent.list(), id) : undefined
+    const live = id && !memberOfAgent(id) ? findAgent(await listAgents($), id) : undefined
     const state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as BudgetState & { members: Roster; closed?: boolean }
     if (state.closed) return withBody(pinned())
     const sonnetOnly = ['haiku', 'opus', 'fable'].every(family => state.limits?.[family] === 'none')
@@ -8545,7 +8559,7 @@ export const register: Register = on => {
       const turn = delta > 0 ? stepped.of(e.turnId) : undefined
       if (stepped.running > TURNS_KEPT) {
         // An agent that ended without ending its turn leaves it running: such turns go, and no live one does.
-        void $.agent.list().then(agents => stepped.prune(id => agents.some(agent => agent.id === id && !['completed', 'failed', 'killed'].includes(agent.status)), now)).catch(() => undefined)
+        void listAgents($).then(agents => stepped.prune(id => agents.some(agent => agent.id === id && !['completed', 'failed', 'killed'].includes(agent.status)), now)).catch(() => undefined)
       }
       if (spent && turn) {
         const at = owner ?? (e.agentId === undefined ? undefined : rGen)
@@ -8749,7 +8763,7 @@ export const register: Register = on => {
       if (sEpoch === sessionEpoch && !isEnding && rGen === generation && e.agentId !== undefined &&
           (typeof owner === 'string' || owner === rGen)) {
         // A member that was woken and ended its turn without reading is owed the wake again.
-        const agent = findAgent(await $.agent.list(), e.agentId)
+        const agent = findAgent(await listAgents($), e.agentId)
         if (sEpoch === sessionEpoch && !isEnding && rGen === generation) {
           const dir = typeof owner === 'string' ? owner : await agentRun($, e.agentId, agent, false, sEpoch, rGen)
           if (sEpoch === sessionEpoch && !isEnding && rGen === generation && dir && !retiredRuns.has(dir)) {
@@ -8971,7 +8985,7 @@ export const register: Register = on => {
   // tools= leave those servers out read again at every step. The conversation keeps its own.
   on('prompt.attachment', { type: 'mcp_instructions_delta' }, async ($, e, next) => {
     if (e.agentId === undefined) return next(e)
-    const type = (await $.agent.list().catch((): AgentInfo[] => [])).find(one => one.id === e.agentId)?.type ?? ''
+    const type = (await listAgents($).catch((): AgentInfo[] => [])).find(one => one.id === e.agentId)?.type ?? ''
     return NO_SERVER_TYPES.has(type) ? { text: null } : next(e)
   })
   // A report the host's review warns of is delivered, with its warning.

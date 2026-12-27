@@ -2123,7 +2123,11 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   on('tool.call', () => ({ result: {} }))
   let status = 'running'
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] as never }))
+  let listHeld: Promise<void> | undefined
+  on('agent.list', async () => {
+    await listHeld
+    return { value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] as never }
+  })
   // the desktop app draws no main view
   on('ui.view', () => ({ value: { deny: 'no main view here' } }))
   const use = (tool: string, input: Record<string, unknown> = {}, isError?: true) => ({ tool_use_id: tool, tool, input, ...(isError && { isError }) })
@@ -2177,6 +2181,14 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   status = 'running'
   await clock.advance(2000)
   expect(reads).toBe(1)
+  // an agent list that never answers holds the conversation back for five seconds, not for good
+  listHeld = gate().wait()
+  await clock.advance(2000)
+  listHeld = undefined
+  await clock.advance(4000)
+  expect(reads).toBe(1)
+  await clock.advance(4000)
+  expect(reads).toBeGreaterThan(1)
   // back to the cards, and nothing is read behind them
   await ui.press({ key: 'talk-back' })
   expect(await ui.find({ type: 'Text', text: /Active · \d/ })).toBeDefined()

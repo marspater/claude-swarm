@@ -2164,15 +2164,19 @@ test('what members read and change is kept once each, and a member that begins a
   } }
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [agent('p1', 'p', 'completed'), agent('q1', 'q'), agent('b1', 'busy'), agent('r1', 'r'), agent('v1', 'v', 'running', 'verifier')] as never }))
+  let listHeld: Promise<void> | undefined
+  on('agent.list', async () => {
+    await listHeld
+    return { value: [agent('p1', 'p', 'completed'), agent('q1', 'q'), agent('b1', 'busy'), agent('r1', 'r'), agent('v1', 'v', 'running', 'verifier')] as never }
+  })
   on('tool.call', (_, e) => {
     const call = e as { tool: string; offset?: number; limit?: number }
     const startLine = call.offset ?? 1
     return { result: call.tool === 'Read' ? { type: 'text', file: { startLine, numLines: Math.min(call.limit ?? 1200, 2000 - startLine + 1), totalLines: 2000 } } : {} } as never
   })
-  mock.clock(on)
+  const clock = mock.clock(on)
   await drives($)
-  const read = async (agentId: string, offset?: number, limit?: number) => (await toolCall($, { tool: 'Read', agentId, file_path: '/project/src/big.ts', ...offset ? { offset } : {}, ...limit ? { limit } : {} })).context ?? []
+  const read = async (agentId: string, offset?: number, limit?: number, file = 'big.ts') => (await toolCall($, { tool: 'Read', agentId, file_path: `/project/src/${file}`, ...offset ? { offset } : {}, ...limit ? { limit } : {} })).context ?? []
   const touches = () => seen.commands.filter(command => command.startsWith('event touched ')).map(command => JSON.parse(command.slice('event touched '.length)) as Record<string, string>)
   // Half of the file makes nobody its reader; the second half does, and nothing is said while nobody at rest holds it.
   expect(await read('p1')).toEqual([])
@@ -2196,6 +2200,16 @@ test('what members read and change is kept once each, and a member that begins a
   await toolCall($, { tool: 'mcp__swarm__board', agentId: 'q1', action: 'post', text: '@p why?', ask: true })
   await toolCall($, { tool: 'Edit', agentId: 'q1', file_path: '/project/src/q.ts', old_string: 'c', new_string: 'd' })
   expect(touches().filter(one => one.how === 'edit')).toHaveLength(2)
+  // An agent list that never answers holds the read for five seconds, and the read stands without the line.
+  await read('p1', 1, 2000, 'large.ts')
+  listHeld = gate().wait()
+  let context: readonly string[] | undefined
+  const reading = read('q1', undefined, undefined, 'large.ts').then(told => { context = told })
+  await clock.advance(4000)
+  expect(context).toBeUndefined()
+  await clock.advance(1000)
+  expect(context).toEqual([])
+  await reading
 })
 
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {

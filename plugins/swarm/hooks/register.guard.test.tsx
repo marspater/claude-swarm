@@ -4788,6 +4788,36 @@ test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, o
   expect(await report('posted #2')).toBe(false)
 })
 
+/** What each caller that asks the host for its agents does when the list never answers: what it does when the list cannot be read. */
+const LIST_CALLERS: readonly (readonly [caller: string, act: ($: Parameters<typeof toolCall>[0]) => Promise<unknown>, expected: unknown])[] = [
+  ['the resume of a member', $ => $.agent.spawn({ tool_use_id: 't', prompt: 'Go on.', description: '@parser: go on', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'a1' } } as never),
+  { deny: expect.stringContaining('the member was not started') }],
+  ['a call of an agent the roster does not name', $ => toolCall($, { tool: 'Read', agentId: 'x9', file_path: '/project/src/a.ts' }), { result: {} }],
+  ['a member\'s board call', $ => asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' }), { deny: expect.stringContaining('The board tool failed (the agent list gave no answer in 5000 ms)') }],
+  ['the hand-back of a member to a busy coordinator', $ => $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker', provider: { kind: 'engine' }, status: 'completed', text: 'posted #2' } as never), { text: 'posted #2' }],
+  ['the end of a member\'s turn', async $ => { await turnOf($, 'a1-last', 'a1'); return { isOver: true } }, { isOver: true }],
+]
+for (const [caller, act, expected] of LIST_CALLERS) {
+  test(`${caller} waits five seconds and no longer for an agent list that never answers`, async ($, on) => {
+    on('agent.report', (_, e) => ({ text: e.text }))
+    const led = await reportingRun($, on)
+    await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+    led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+    await led.post()
+    await led.clock.advance(2000)
+    led.reach.listHeld = gate().wait()
+    let answer: unknown = 'waits'
+    const acting = act($).then(value => { answer = value })
+    for (let i = 0; i < 4; i++) await led.clock.advance(1000)
+    expect(answer).toBe('waits')
+    // One caller may ask twice, each time under the limit.
+    for (let i = 0; i < 8 && answer === 'waits'; i++) await led.clock.advance(1000)
+    expect(answer).toMatchObject(expected as never)
+    await acting
+  })
+}
+
 // Seen 2026-12-25: a verifier woken by a note it could only read handed back "nothing to do now" to a busy coordinator,
 // which answered it with a turn of its own (22k).
 test('a hand-back after a turn that only read the board is kept from a coordinator agent that is mid-turn', async ($, on) => {
