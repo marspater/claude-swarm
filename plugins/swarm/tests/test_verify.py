@@ -5497,6 +5497,53 @@ class DetachedChecks(Folders):
         self.assertEqual(narrows(), 1)
         self.assertEqual(finals(), 3)
 
+    OLD_FAILURE = "echo FAILED t.py::test_old; exit 1"
+
+    def _red_final(self, narrow, name, final=OLD_FAILURE):
+        """The result of a FINAL check after NARROW, which passes only on the changed file.txt, in a new repository NAME."""
+        board, _ = self._run("true", name=name)
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+        (self.proj / "file.txt").write_text("changed\n")
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", narrow, "--final-check", "unit:" + final))["candidate"]
+        self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["check"]["state"], "green", record["check"])
+        (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+        self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        return self._check(board)["results"][0]
+
+    def test_a_final_check_red_before_the_work_is_waived_past_a_test_the_work_turned_green(self):
+        # What a test runner leaves of its own on either side is no setup.
+        for name, narrow in (("plain", "unit:grep -qx changed file.txt"),
+                             ("cache", "hygiene:mkdir -p __pycache__; date > __pycache__/a; grep -qx changed file.txt")):
+            with self.subTest(name):
+                result = self._red_final(narrow, name)
+                self.assertEqual(result["reason"], "waived", result)
+                self.assertIs(result["start_same"], True)
+
+    def test_a_final_check_is_not_waived_past_one_that_may_have_set_it_up(self):
+        green = "grep -qx changed file.txt"
+        for name, narrow in (("ignored", "unit:mkdir -p build; echo x > build/a; " + green),
+                             ("output", 'unit:echo x > "$SWARM_VERIFY_OUTPUT_DIR/a"; ' + green),
+                             ("here", "unit:%s && mkdir -p build" % green),
+                             ("base", "unit:%s || { mkdir -p build; exit 1; }" % green),
+                             ("swarm", "unit:echo x > .swarm/a; " + green),
+                             ("compile", "compile:" + green),
+                             ("bare", green)):
+            with self.subTest(name):
+                result = self._red_final(narrow, name)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn("not set up alike", result["start_why"])
+
+    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
+        for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
+                                 ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):
+            with self.subTest(name):
+                result = self._red_final("unit:grep -qx changed file.txt", name, final)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn(why, result["start_why"])
+
     def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
         board, _ = self._run("true")
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
