@@ -9333,6 +9333,22 @@ class DetachedChecks(unittest.TestCase):
         run(d, "confirm", "w", seq, "accept=1:the user leaves it out")
         self._running(d)
         assert offered() == [], "offered while the checks run"
+        run(d, "checks", "--stop")
+
+    def test_a_verifier_is_not_offered_while_a_gate_holds_the_plan_back(self):
+        d, _ = self._fresh("gate=on")
+        enroll(d, "w id=w1 paths=a.py", "v role=verifier")
+        run(d, "post", "coordinator", "--brief=v", "--no-ask", stdin="@v review what @w builds")
+        run(d, "ready", "w", stdin="done")
+        put_plan(d, ["isolated", "--check=true", "--gate=true"])
+
+        def offered():
+            return [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        assert offered() == ["v"]
+        state = saved(d)
+        state["members"]["w"]["gate"] = {"seq": last_post(d, agent="w")["seq"], "state": "infrastructure", "reason": "timeout"}
+        put(d, "members.json", state)
+        assert offered() == [], "offered with no candidate prepared"
         run(d, "kill")
 
     def test_a_held_verifier_is_woken_for_a_candidate_alone(self):

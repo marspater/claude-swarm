@@ -378,8 +378,8 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     plan that queues checks. The plan's `prepare` runs with the board lock let go and writes the check record only
     when it returns: a poll in between saw a ready team and no check, and the verifier was started with no candidate
     to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody. The same
-    while the team is ready and that plan prepares nothing because a READY left a part unsettled (`unsettled`): the
-    coordinator, woken for the part, was told to start the verifier too, minutes before any green (seen 2026-12-27).
+    while the team is ready and that plan prepares nothing because a READY left a part unsettled (`unsettled`)
+    or has a gate that has not passed: the coordinator, woken for the part, was told to start the verifier too, minutes before any green (seen 2026-12-27).
     Not while a candidate it could take stands, nor before the team is ready, when `reviews=` starts one early. Also a
     verifier's successor, until the dispatch owed to it (`for`) has brought its command or failed."""
     owed, held = state.get("owed_dispatch"), held_verifiers(d, state)
@@ -394,7 +394,7 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     members, posts, table = state["members"], loaded_posts(d), table_of(d)
     ready = readiness(members, posts)
     is_testable = bool(actionable_candidate(table)) and candidate_stands(table, ready)
-    is_unprepared = not is_testable and is_team_ready(members, ready) and bool(unsettled(members, posts, ready))
+    is_unprepared = not is_testable and is_team_ready(members, ready) and bool(unsettled(members, posts, ready) or open_gates(state, posts))
     return held | holding(members, True) if is_unprepared or verification_running(d) else held
 
 
