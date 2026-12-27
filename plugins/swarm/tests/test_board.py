@@ -12259,6 +12259,29 @@ class M3BoardTests(unittest.TestCase):
         assert mine["workers"] == 1
         assert mine["reconstruction"] == [{"member": "w2", "predecessor": "w", "tokens": 350, "steps": 3, "shed": 180000}]
 
+    def test_reconstruction_ends_where_a_successors_own_work_begins(self):
+        # Seen 2026-12-27: a writer's whole follow-up task was counted as catching up, 276,562 tokens for 103,537 shed.
+        def step(name, **tools):
+            return {"kind": "step", "actor": name, "charged": 100, "tools": {tool: {"calls": 1, "bytes": 9} for tool in tools}}
+
+        def command(name, *args, **fields):
+            return {"kind": "command", "command": name, "args": list(args), **fields}
+        members = {"w": {"role": "worker", "replaced_by": "w2"}, "w2": {"role": "worker"},
+                   "v": {"role": "verifier", "replaced_by": "v2"}, "v2": {"role": "verifier"}}
+        start = [step("w2"), step("w2", Read=1), step("v2"), step("v2", Bash=1), step("v2", Read=1)]
+        post, judged = command("post", "w2", "--no-ask"), command("verdict", "v2")
+        for said, log, writer, verifier in (
+                ("an edit and a test", [step("w2", Edit=1), post, command("test", "c1", "v2", tool="verify"), step("v2"), judged],
+                 (200, 2), (300, 3)),
+                ("a new file", [step("w2", Bash=1), step("w2", Write=1), post], (300, 3), (None, None)),
+                ("a post before any edit, and a verdict", [post, step("w2", Edit=1), judged, step("v2")], (200, 2), (300, 3)),
+                ("another's edit and test, and a verifier's question",
+                 [step("w", Edit=1), command("test", "c1", "v", tool="verify"), command("prepare", "shared", tool="verify"),
+                  command("post", "v2", "--ask")], (None, None), (None, None))):
+            with self.subTest(said):
+                rows = {row["member"]: (row["tokens"], row["steps"]) for row in board.metrics.reconstruction_stats(members, start + log)}
+                assert rows == {"w2": writer, "v2": verifier}, rows
+
 
 class M4BoardTests(unittest.TestCase):
     def setUp(self):
@@ -13134,6 +13157,37 @@ class M4BoardTests(unittest.TestCase):
                 assert "(lines 3)" in ev, ev
             else:
                 assert "(lines " not in ev, ev
+
+    def test_a_verifier_that_failed_one_owner_and_never_closed_is_succeeded_once_the_checks_ran(self):
+        # The default path: the engine runs the checks, and only their result asks the verifier.
+        d, _ = self._git_init()
+        assert (board.policy_of(saved(d))["detached_checks"], board.policy_of(saved(d))["auto_handover"]) == ("on", "on")
+        enroll(d, "a id=a-1", "b id=b-1", "v role=verifier id=v-1")
+        run(d, "post", "coordinator", "--no-ask", "--brief=a,b,v", "@a @b @v BRIEF")
+        self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
+
+        def asked(*ready):
+            """The post that asks v to judge the candidate the READYs make, once its checks ran."""
+            before = len(board_posts(d))
+            for name, *words in ready:
+                run(d, "ready", name, *words, stdin="done")
+            run(d, "checks", "--owed")
+            found = [post for post in board_posts(d)[before:] if post.get("requests") and "v" in post["to"]]
+            assert len(found) == 1, board_posts(d)[before:]
+            assert found[0]["check"]["state"] == "green", found
+            return found[0]
+        first = asked(["a"], ["b"])
+        run(d, "read", "v")
+        self._step(d, "v", 234_000)
+        fail(d, "v", ["a"], "a.py:1 drops the row", candidate=first["requests"])
+        assert "replaced_by" not in saved(d)["members"]["v"]  # its closing verdict may still come
+        second = asked(["a", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "a test"}})])
+        assert second["requests"] != first["requests"]
+        said = engine.board(d, "claim", "v", "v-1", str(second["seq"]))
+        assert saved(d)["members"]["v"].get("replaced_by") == "v-2", said
+        given = run(d, "read", "v-2")
+        assert second["requests"] in given, given
+        assert "F1" in given, given
 
 
 class TaskGoals(unittest.TestCase):
@@ -15277,6 +15331,45 @@ class RunLedger(unittest.TestCase):
         self.assertEqual(line["sent_back"], {"w-2": 2})
         self.assertEqual(line["causes"], {"unit": 1})
         self.assertEqual(line["failed_verdicts"], 2)
+
+    def test_a_line_holds_what_the_handovers_cost_and_the_paths_rejected_together(self):
+        d = self._open("r")
+        enroll(d, "a paths=src/a.ts id=a1", "b paths=src/b.ts id=b1", "free id=f1", "v role=verifier id=v1")
+        found = {"findings": [{"evidence": "src/a.ts:1 wrong", "cause": "seam"}]}
+        for rejects, said in ((["b", "a", "free"], found), (["a"], {"rulings": {"F1": "open"}})):
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": rejects, "note": "n", **said}))
+        run(d, "replace", "a", "a-2")
+        with open(os.path.join(d, "events.jsonl"), "a", encoding="utf-8") as f:
+            for at, event in enumerate((
+                    {"kind": "step", "actor": "a", "charged": 50, "held": 90_000, "cold": 0},
+                    {"kind": "step", "actor": "a", "charged": 50, "held": 103_537, "cold": 1},
+                    {"kind": "transition", "what": "handover", "member": "a", "successor": "a-2", "held": 103_537, "trigger": "cold", "why": ""},
+                    {"kind": "transition", "what": "handover-refused", "member": "b", "successor": "", "held": 1, "trigger": "cold", "why": "x"},
+                    {"kind": "step", "actor": "a-2", "charged": 700, "held": 20_000, "cold": 0},
+                    {"kind": "step", "actor": "a-2", "charged": 900, "held": 30_000, "cold": 0, "tools": {"Edit": {"calls": 1, "bytes": 9}}})):
+                f.write(json.dumps({"time": "2026-12-27T10:00:%02d+0100" % at, **event}) + "\n")
+        run(d, "kill")
+        line = self._lines()[0]
+        self.assertEqual(line["reconstruction"], [{"member": "a-2", "predecessor": "a", "tokens": 700, "steps": 1, "shed": 103_537}])
+        self.assertEqual(line["reconstruction"], json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["reconstruction"])
+        self.assertEqual(line["reread_tax"], {"a": 90_000, "a-2": 0})
+        self.assertEqual(line["changed_hands"], [{"member": "a", "successor": "a-2", "trigger": "cold", "held": 103_537}])
+        self.assertEqual(line["rejected_together"], [{"paths": ["src/a.ts", "src/b.ts"], "count": 1}])
+        rows = [text.split() for text in run(d, "ledger").splitlines()]
+        for row in ([line["run"], "@a-2", "@a", "700", "1", "103,537"], [line["run"], "@a", "@a-2", "cold", "103,537"],
+                    [line["run"], "@a", "90,000"], ["1", "1", "src/a.ts", "src/b.ts"]):
+            self.assertIn(row, rows)
+
+    def test_ledger_reads_a_line_without_the_newer_fields_as_absent(self):
+        d = self._open("now")
+        self._record("old", roles={"workers": 5})
+        self._record("odd", reconstruction=[7, {"member": "w-2", "predecessor": "w", "tokens": None, "steps": "x"}],
+                     changed_hands={"a": 1}, reread_tax=[1], rejected_together=[{"paths": ["a"], "count": 1}, {"paths": 3}])
+        text = run(d, "ledger")
+        self.assertEqual(text.count("(recorded by 1 of 2 run(s))"), 4, text)
+        rows = [line.split() for line in text.splitlines()]
+        self.assertIn(["odd", "@w-2", "@w", "-", "-", "-"], rows)
+        self.assertEqual([row for row in rows if row[:1] == ["old"]], [])
 
 
 class OnCallTests(unittest.TestCase):

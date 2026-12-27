@@ -1019,17 +1019,28 @@ def milestone_stats(state, log):
     return rows
 
 
-def reconstruction_cost(log, succ):
-    """(tokens, steps, found) SUCC spent in LOG before its first substantive command; found is False when it made none."""
+EDITS = frozenset(("Edit", "Write", "NotebookEdit"))  # hooks/touched.ts EDITS
+
+
+def reconstruction_cost(log: "list[dict]", succ: str, verifies: bool) -> "tuple[int, int, bool]":
+    """(tokens, steps, found) SUCC spent in LOG catching up, before its own work began; found is False when it did not.
+
+    A writer's begins at its first edit of a file or its first post, a verifier's (VERIFIES) at its first `test` or its
+    verdict. A step's `tools` are the calls whose results it read, so the step that names an edit came after it and is
+    not counted. shortcut: an edit made through Bash is in no field of the log, so such a writer is counted up to its
+    first post; stop there too once the hooks log what a shell command wrote."""
     tokens = 0
     steps = 0
     for ev in log:
         kind = ev.get("kind")
         if kind == "step" and ev.get("actor") == succ:
+            tools = ev.get("tools")
+            if not verifies and isinstance(tools, dict) and not EDITS.isdisjoint(tools):
+                return tokens, steps, True
             if type(ev.get("charged")) is int:
                 tokens += ev["charged"]
             steps += 1
-        elif kind == "command" and substantive_by(ev, succ):
+        elif kind == "command" and (judged_by if verifies else substantive_by)(ev, succ):
             return tokens, steps, True
     return tokens, steps, False
 
@@ -1043,8 +1054,15 @@ def substantive_by(ev, succ):
     return first_pos == succ and "--handback" not in cargs
 
 
+def judged_by(ev: dict, succ: str) -> bool:
+    """Whether command event EV is verifier SUCC's `verify.py test`, or its verdict."""
+    if ev.get("tool") == "verify":
+        return ev.get("command") == "test" and succ in (ev.get("args") or [])
+    return ev.get("command") == "verdict" and substantive_by(ev, succ)
+
+
 def reconstruction_stats(members, log):
-    """Per-replacement reconstruction tokens/steps before first substantive command, plus predecessor shed."""
+    """Per replacement, what the successor spent catching up (`reconstruction_cost`), and the context its predecessor shed."""
     rows = []
     for pred, member in members.items():
         succ = member.get("replaced_by")
@@ -1054,12 +1072,12 @@ def reconstruction_stats(members, log):
         for ev in log:
             if ev.get("kind") == "step" and ev.get("actor") == pred and type(ev.get("held")) is int:
                 shed = ev["held"]
-        tokens, steps, found_cmd = reconstruction_cost(log, succ)
+        tokens, steps, found = reconstruction_cost(log, succ, kind_of(members.get(succ, {})) == "verifier")
         rows.append({
             "member": succ,
             "predecessor": pred,
-            "tokens": tokens if found_cmd else None,
-            "steps": steps if found_cmd else None,
+            "tokens": tokens if found else None,
+            "steps": steps if found else None,
             "shed": shed,
         })
     return rows

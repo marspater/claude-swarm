@@ -213,7 +213,7 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `outputs/` | members' command outputs past 12,000 characters, whole | hooks |
 | `touched.jsonl` | one line for each file a member read whole or edited | hooks |
 
-Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`).
+Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`). Beside the summary it keeps what tuning needs, from the figures `stats` prints: what each successor spent catching up, the reread tax by member, each automatic handover's trigger and held tokens, and the `paths=` whose owners a verdict rejected together. A line from an older plugin lacks these, which reads as absent and never as zero.
 
 Two locks matter: the board lock for the run, and `<git dir>/.verification.lock` for the checkout. Detached waiters hold a lock while they live, so a lock and not a process id says one is running.
 
@@ -252,12 +252,14 @@ python3 -B tests/check.py --all
 
 ## Known weak spots
 
-- **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session. Neither has anything 0.12.0 added: the plan before the first writer, the READY that prepares no candidate, the reuse of a pass, the moved check output and the pane's kept tree.
+- **Not proven live.** The verifier stop at 200,000 and 300,000 tokens, the moved check output (one unattended run refuted it, through a defect) and the pane's kept tree still count as unproven. What a real session has shown, all on 0.12.0 on 2026-12-27:
+  - In a run on another project (`pr80-seven-issues`): automatic handover on a cold wake, of a writer and of a verifier, each with its record; the coordinator's restart at about 122,000 held; one reused pass; the plan recorded before the first brief.
+  - In unattended sessions (`tests/live_canary.py`, on a branch not merged yet): `auto_spawn=on` starting a plain worker, the READY that prepares no candidate, and a writer's stop at `context_cap` with its successor's record.
 - **A class is a claim.** A reused pass rests on the lead's `unit:`, `hygiene:` or `compile:`, on the source digest and on the order of the checks. Nothing fingerprints the toolchain, the dependencies or a service, so a classed check that reads one can be reused stale.
-- **Thin measurements.** The handover figures come from one run with 15 cold steps. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
+- **Thin measurements.** The earlier handover figures come from one run with 15 cold steps. Two automatic handovers have been measured since, both on a cold wake in one run: a writer that held 103,537 tokens and a verifier that held 138,305. The verifier's successor spent 137,396 tokens in 8 steps before its verdict. The writer's has no figure for catching up: it edited through Bash, which no field of the log shows, so its 276,562 tokens in 18 steps run up to its READY and hold the whole follow-up. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
 - **Large files.** `board/commands.py` is about 5,000 lines, some 4,200 of them `main`, and `hooks/register.tsx` about 10,600. `replace_member` is a closure inside `main`, so it can only be tested through commands.
 - **Two languages.** Wake, policy and context rules exist in both Python and TypeScript. Only a parity vector shows when they drift.
-- **Verifier past its stop.** One that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held.
+- **Verifier past its stop.** Only under `auto_handover=off`: one that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held. By default (`on`) a successor takes that candidate.
 - **A 2-second gap.** Hooks learn of a retirement at the next poll, so a retired member can finish a call it already began.
 - **One kept pane tree.** While the pane's window scrolls the hooks return the tree as last built (`paneKept`), one for all surfaces. With the pane open on two, a whole draw on one voids the redraw the other still waits for.
 - **Missing `lsof`.** Without it, a successor starts without the check for processes left in its predecessor's worktree; the coordinator gets a note.
