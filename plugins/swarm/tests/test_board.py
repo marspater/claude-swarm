@@ -9302,6 +9302,53 @@ class DetachedChecks(unittest.TestCase):
         assert not [p for p in board_posts(d) if p.get("check")]  # a superseded check is no news
         run(d, "kill")
 
+    def test_a_verifier_is_not_offered_while_the_plan_waits_for_a_part_nobody_settled(self):
+        """Seen 2026-12-27: the last READY completed the team, one before it had left two parts open, so the plan
+        prepared nothing, and the wake for those parts told the coordinator to start the verifier as well: it started
+        before the candidate's checks had run, and four minutes before the first green."""
+        d, project = self._fresh()
+        enroll(d, "w id=w1 paths=a.py", "v role=verifier")
+        run(d, "post", "coordinator", "--brief=v", "--no-ask", stdin="@v review what @w builds")
+
+        def offered():
+            return [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        run(d, "ready", "w", "--uncovered=" + json.dumps(["the call"]), stdin="half of it")
+        seq = str(last_post(d, agent="w")["seq"])
+        assert offered() == ["v"], "with no plan it is the coordinator's to start"
+        put_plan(d, ["shared", "--check=sleep 30"])
+        assert offered() == [], "offered with no candidate prepared"
+        put_table(d, {"candidate": "part", "path": project, "mode": "shared", "partial": True, "inputs": {"w": [int(seq)]}})
+        assert offered() == ["v"], "a candidate that stands is work for it"
+        os.remove(os.path.join(d, "verification.json"))
+        enroll(d, "x id=x1 paths=b.py")
+        run(d, "member", "v", "reviews=w")
+        assert offered() == ["v"], "while others work, reviews= starts it on the piece that is ready"
+        run(d, "member", "x", "killed=1")
+        assert offered() == [], "offered with the team ready and no candidate prepared"
+        run(d, "member", "v", "after_checks=0")
+        assert offered() == ["v"], "one that waits for no checks is started for the reports"
+        run(d, "member", "v", "after_checks=1")
+        run(d, "confirm", "w", seq, "accept=1:the user leaves it out")
+        self._running(d)
+        assert offered() == [], "offered while the checks run"
+        run(d, "checks", "--stop")
+
+    def test_a_verifier_is_not_offered_while_a_gate_holds_the_plan_back(self):
+        d, _ = self._fresh("gate=on")
+        enroll(d, "w id=w1 paths=a.py", "v role=verifier")
+        run(d, "post", "coordinator", "--brief=v", "--no-ask", stdin="@v review what @w builds")
+        run(d, "ready", "w", stdin="done")
+        put_plan(d, ["isolated", "--check=true", "--gate=true"])
+
+        def offered():
+            return [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        assert offered() == ["v"]
+        state = saved(d)
+        state["members"]["w"]["gate"] = {"seq": last_post(d, agent="w")["seq"], "state": "infrastructure", "reason": "timeout"}
+        put(d, "members.json", state)
+        assert offered() == [], "offered with no candidate prepared"
+        run(d, "kill")
+
     def test_a_held_verifier_is_woken_for_a_candidate_alone(self):
         d, project = self._fresh()
         enroll(d, "w id=w1", "v role=verifier id=v1")

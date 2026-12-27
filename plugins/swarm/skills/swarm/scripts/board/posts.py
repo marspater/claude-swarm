@@ -318,6 +318,12 @@ def unanswered(members, posts):
                   if not members.get(asker, {}).get("killed"))
 
 
+def is_team_ready(members: dict, ready: dict) -> bool:
+    """Whether every worker whose turn has come has a READY that counts, what `readiness` finds."""
+    return all(name in ready for name, member in team_of(members).items()
+               if member.get("role") == "worker" and member.get("consult") != "1" and member.get("milestone_held") != "1")
+
+
 def runnable(name, members, posts, ready, held=()):
     """Whether NAME can act now, so starting its agent costs no idle wait: a worker once its dependencies are READY,
     a verifier once every non-consultant worker is, once a worker its reviews= names is, or once a post after its
@@ -331,8 +337,7 @@ def runnable(name, members, posts, ready, held=()):
         return True
     if member.get("role") != "verifier":
         return not unmet(member, members, ready)
-    if all(n in ready for n, e in team_of(members).items()
-           if e.get("role") == "worker" and e.get("consult") != "1" and e.get("milestone_held") != "1"):
+    if is_team_ready(members, ready):
         return True
     # With reviews= it reviews each named worker's READY as it arrives: one of them standing is work for it.
     watched = set(filter(None, member.get("reviews", "").split(",")))
