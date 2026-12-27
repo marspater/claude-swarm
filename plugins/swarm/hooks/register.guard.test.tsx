@@ -4135,7 +4135,7 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(await brought('b4')).toContain('the coordinator is told')
 })
 
-// Seen 2026-12-27: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
+// Seen live: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
 // command in the background was refused as a watcher.
 test('a CI watch that ends by itself runs in the coordinator\'s background and wakes it once, and every other watcher is refused', async ($, on) => {
   on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))

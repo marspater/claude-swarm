@@ -1612,7 +1612,7 @@ function takeActorTools(actor: string): string {
 }
 // A background Bash command that watches or polls: refused to the coordinator, whom every event would wake.
 const WATCHER_BG_RE = /\b(sleep|watch|tail\s+-f|while|until|pgrep|lsof)\b|\bboard\.py\b|\bverify\.py\b|\.swarm\b|\.lock\b/
-// GitHub's own wait for a CI result: it ends once, by itself, so it wakes its starter once. Seen 2026-12-27: held in the
+// GitHub's own wait for a CI result: it ends once, by itself, so it wakes its starter once. Seen live: held in the
 // foreground, it kept a coordinator from hearing anybody for seven minutes.
 // Matches "gh pr checks 685 --watch" → ("gh pr checks 685 ") and "gh run watch" → (none, "gh run "); rejects "gh pr checks 685" and "gh pr checks $(cat a) --watch".
 // https://regex101.com/?flavor=javascript&regex=%28%5Cbgh%5Cs%2Bpr%5Cs%2Bchecks%5Cb%5B%5E%3B%26%7C%5Cn%60%28%29%3C%3E%5D%2A%3F%5Cs%29--watch%5Cb%7C%28%5Cbgh%5Cs%2Brun%5Cs%2B%29watch%5Cb&flags=g&testString=gh%20pr%20checks%20685%20--watch%0Agh%20run%20watch%0Agh%20pr%20checks%20685%0Agh%20pr%20checks%20%24%28cat%20a%29%20--watch
@@ -4379,7 +4379,9 @@ async function refresh($: EngineInterface): Promise<void> {
     // Nobody works, and the host said so of every member that took a turn here: what is owed now waits out no grace.
     const isTeamOver = !isTeamAtWork && turnsOver.size > 0 && team.every(({ agent }) => agent === undefined || turnsOver.has(agent.id) || !memberTurns.has(agent.id))
     // At rest on a command of its own, with work still to report: its end may bring the member back.
-    const heldByOwn = team.filter(({ name, agent }) => isHeldByOwnWork(agent) && !lastReport?.report.members[name]?.ready).map(({ name }) => name)
+    // The coordinator's agent counts too: at rest on a CI watch of its own, it has nothing to unblock until that ends.
+    const isRoleHeld = holder !== undefined && isHeldByOwnWork(findAgent(agents, holder))
+    const heldByOwn = [...(isRoleHeld ? [COORDINATOR] : []), ...team.filter(({ name, agent }) => isHeldByOwnWork(agent) && !lastReport?.report.members[name]?.ready).map(({ name }) => name)]
     // What the wakes below inline a phase reference from: the board's structured fields, and never a post's wording.
     const phaseSignal: PhaseSignal = {
       items: full.attention, checks: full.check, gates: full.gates, boundary: state.milestone_boundary,
