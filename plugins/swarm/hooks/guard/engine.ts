@@ -303,8 +303,9 @@ const SPELLED = /[$`*?[{]/
  * The action is verify.py's third positional word (run, project, action). It counts when it may be `checks`: one xargs
  * may append, a `--` (argparse reads past it), or a word up to it that a variable, a substitution or a glob may spell
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
- * A run or project folder the line, or an earlier line of assignments alone, holds in a name (`R=/run; verify.py "$R" …`)
- * is read as `heldStatements` spells it.
+ * A run or project folder the same line holds in a name (`R=/run; verify.py "$R" …`) is read as `heldStatements` spells
+ * it. One from an earlier line is not: where the name is read-only that assignment fails, and bash runs the next line
+ * with the old value, which unquoted may split into the action too.
  */
 export function runsVerifyChecks(command: string): boolean {
   if (isOverlong(command)) return true
@@ -313,7 +314,7 @@ export function runsVerifyChecks(command: string): boolean {
   if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
-  const held = heldStatements(command, true)
+  const held = heldStatements(command)
   return statements.some(({ text, words: given, script }, index) => {
     // An rtk form no reader here can place may run the verifier among its words: refused as one.
     const rtk = withoutRtk(given)

@@ -357,8 +357,8 @@ let ownedRoster: { dir: string; closed: boolean; policy?: Partial<Policy>; membe
 // Agents of the owned run that its roster file, as stamped, names nowhere: its next change, or a start this
 // conversation records, has them looked for again.
 let rosterMiss: { dir: string; stamp: string; ids: Set<string> } | undefined
-// The roster file as the member guard last read it, by its size and time: `freshRoster`.
-let rosterSeen: { dir: string; stamp: string } | undefined
+// The roster file as the member guard last read it, by its text: `freshRoster`.
+let rosterSeen: { dir: string; text: string } | undefined
 // The run this conversation drove until it closed: its members are still refused by name.
 let closedRun = ''
 // What /swarm-kill ended: its run, and the agents of the members it retired, whose hand-backs are dropped. While
@@ -1802,6 +1802,9 @@ interface LandingSeen { readonly key: string; readonly source: string; readonly 
 // Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
 // the unread ones the notice is made from.
 const landingsSeen = new Map<string, LandingSeen>()
+// The board's last post when a run's landings were first looked at: a later landing is told whether the coordinator has
+// read its post or not, and one it had read by then is not told again after a reload.
+let landingsFrom: { readonly dir: string; readonly seq: number } | undefined
 let leadPause = ''
 let leadHold = 0
 /** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
@@ -2240,6 +2243,7 @@ function resetMonitoring(): void {
   idleRun = 0
   leadTold.clear()
   landingsSeen.clear()
+  landingsFrom = undefined
   leadPause = ''
   leadHold = 0
   windingDown = ''
@@ -2303,16 +2307,16 @@ async function restore($: EngineInterface, cwd: string): Promise<void> {
 
 
 /**
- * Reads DIR's roster again if its file changed since a member's write was last checked: the poll is up to 2 s behind, and
- * a member retired by another process meanwhile would finish one more write. False when the file could not be read. The
- * stamp is taken before the read, so a change between the two is read next time; a stat that throws is the caller's.
+ * Publishes DIR's roster again if its file changed since a member's call was last checked: the poll is up to 2 s behind,
+ * and a member retired by another process meanwhile would finish one more write. By its text, since a file replaced within
+ * one tick of the clock keeps its size, its time and the host's `version`. False when it could not be published; a read
+ * that throws is the caller's. A change between the two reads is seen next time.
  */
 async function freshRoster($: EngineInterface, dir: string, owner: number): Promise<boolean> {
-  const { size, mtimeMs } = await $.fs.stat(`${dir}/members.json`)
-  const stamp = `${size}:${mtimeMs}`
-  if (rosterSeen?.dir === dir && rosterSeen.stamp === stamp) return true
+  const text = await $.fs.read(`${dir}/members.json`)
+  if (rosterSeen?.dir === dir && rosterSeen.text === text) return true
   if (!await syncOwnedState($, dir, undefined, undefined, owner)) return false
-  rosterSeen = { dir, stamp }
+  rosterSeen = { dir, text }
   return true
 }
 
@@ -2990,8 +2994,15 @@ async function inLinkedGit($: EngineInterface, realRoot: string, realTarget: str
   return folders.some(folder => reaches(realTarget, folder, isTree))
 }
 
-/** What no member writes under the home folder: the person's own Claude, SSH, Git and shell settings. A denylist: the rest of what lies outside the repository passes. */
-const HOME_SETTINGS: readonly string[] = ['.claude', '.ssh', '.config', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
+/**
+ * What no member writes under the home folder: the person's own Claude, SSH, Git, shell, package manager and cloud settings,
+ * and their credentials. A denylist: the rest of what lies outside the repository passes. The README's Limits names each.
+ */
+const HOME_SETTINGS: readonly string[] = [
+  '.claude', '.claude.json', '.ssh', '.config', '.gitconfig', '.git-credentials', '.netrc', '.gnupg', '.aws', '.kube', '.docker',
+  '.zshrc', '.zprofile', '.zshenv', '.zlogin', '.zlogout', '.bashrc', '.bash_profile', '.bash_login', '.bash_logout', '.profile', '.inputrc',
+  '.npmrc', '.yarnrc', '.yarnrc.yml', '.pypirc', '.vimrc',
+]
 /**
  * Whether REAL_TARGET is one of HOME_SETTINGS, by the name in the home folder or by where a link of that name leads. In a
  * repository, at REPOSITORY, they are the person's only where it holds the home folder: a project under `~/.config` is a project.
@@ -3004,19 +3015,21 @@ async function inHomeSettings($: EngineInterface, realTarget: string, isTree: bo
   const realHome = await resolveRealPath($, normalizePath(home))
   if (repository !== undefined && !pathCovers(repository, realHome)) return false
   const named = HOME_SETTINGS.map(name => `${realHome === '/' ? '' : realHome}/${name}`)
-  const led = await Promise.all(named.map(path => resolveRealPath($, path)))
-  return [...named, ...led].some(path => reaches(realTarget, path, isTree))
+  if (named.some(path => reaches(realTarget, path, isTree))) return true
+  // The home folder is resolved, so one look at each name says where a link of that name leads.
+  const led = await Promise.all(named.map(async path => (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath))
+  return led.some(path => path !== undefined && reaches(realTarget, normalizePath(path), isTree))
 }
 
 /** What is refused of a write to REAL_TARGET, outside the repository at REAL_ROOT, or nothing. */
 async function outsideRefusal($: EngineInterface, who: Writer, realRoot: string, realTarget: string, isTree: boolean): Promise<{ deny?: string }> {
   if (await inLinkedGit($, realRoot, realTarget, isTree)) return { deny: gitFolderDenial(who, realTarget) }
-  return await inHomeSettings($, realTarget, isTree) ? { deny: settingsDenial(who, realTarget) } : {}
+  return await inHomeSettings($, realTarget, isTree) ? { deny: settingsDenial(who, `"${realTarget}"`) } : {}
 }
 const settingsDenial = (who: Writer, path: string): string =>
-  `@${who.name} cannot write "${path}": the person's own settings (${HOME_SETTINGS.map(name => `~/${name}`).join(', ')}) are not a member's to change. Say in your report what should change there.`
+  `@${who.name} cannot write ${path}: the person's own settings (~/.claude, ~/.ssh, ~/.config, the Git, shell and package manager files, credentials) are not a member's to change. Say in your report what should change there.`
 const gitFolderDenial = (who: Writer, path: string): string =>
-  `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) changes only through git commands.`
+  `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) is not a member's to change by a file it names or by git config. Say in your report what should change there.`
 
 /**
  * What the roster says of one file a member writes: a refusal, or nothing. TARGET is an Edit, Write or NotebookEdit
@@ -3032,7 +3045,8 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   // The project's folder, which a shell `cd` does not move: the claims are named from it.
   const normRoot = who.root ? normalizePath(who.root) : normCwd
   const realRoot = normRoot === normCwd ? realCwd : await resolveRealPath($, normRoot)
-  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName))
+  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName), true)
+  if (!realTarget) return { deny: `@${who.name} cannot write "${target.raw}": it is, or lies under, a link that leads nowhere the guard can see, so where the write would land is unknown. Write to the file itself.` }
   // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
   if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
   const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
@@ -3041,7 +3055,7 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   if (GIT_SEGMENT.test(found.rel)) return { deny: gitFolderDenial(who, found.rel) }
   // The project's own worktrees stay the claims' to judge, a home folder that is the project included.
   const repository = realTarget.slice(0, realTarget.length - found.rel.length).replace(TRAILING_SLASHES, '')
-  if (!IN_WORKTREE.test(found.rel) && await inHomeSettings($, realTarget, isTree, repository)) return { deny: settingsDenial(who, realTarget) }
+  if (!IN_WORKTREE.test(found.rel) && await inHomeSettings($, realTarget, isTree, repository)) return { deny: settingsDenial(who, `"${realTarget}"`) }
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
@@ -3062,6 +3076,13 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
   const main = UNDER_WORKTREE.exec(root)?.[1] ?? root
   const worktree = `${main}/${WORKTREES_DIR}/agent-${agent}`
   return inRepository ? `${worktree}/${inRepository}` : worktree
+}
+
+/** Whether a call is a Bash of the member's own safe board commands, by the roster of DIR as last read. */
+function reportsAsItself(tool: string, command: string, agentId: string, dir: string): boolean {
+  if (tool !== 'Bash' || ownedRoster?.dir !== dir) return false
+  const [name, member] = Object.entries(ownedRoster.members).find(([, one]) => one.id === agentId) ?? []
+  return name !== undefined && member !== undefined && isSafeMemberBoardBash(command, name, member)
 }
 
 const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.'
@@ -3216,7 +3237,9 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
           return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.`, rule: 'git-variable' }
         }
       }
-      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, writes)
+      const who = { call, name: memberName, member, members, isIsolated, isShared, cwd, root }
+      if (writes.settings) return { deny: settingsDenial(who, 'the file this command changes'), rule: 'path' }
+      const refused = await refusedTarget($, who, writes)
       if (refused.deny) return { ...refused, rule: 'path' }
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
@@ -3737,7 +3760,7 @@ function nameTurn(holder: string | undefined, trigger: string, source: string): 
   wakeNext = trigger
   wakeSource = source
 }
-/** The board's posts that wait on the user, among those the coordinator has not read. */
+/** The posts among POSTS that wait on the user. */
 const closesOf = (posts: readonly Post[], policy: Policy): readonly Post[] => posts.filter(post => wakesLead({ on: 'post', post, policy }) === 'approval')
 // The attention kinds the Attention tab draws as an error, and as a warning.
 const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'])
@@ -4374,7 +4397,10 @@ async function refresh($: EngineInterface): Promise<void> {
     }
     if (owned && isFresh() && isAgentLed(ownedRoster)) {
       const running = holder !== undefined && isRoleBusy(agents, holder) ? coordinatorTurn?.turn ?? '' : undefined
-      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closesOf(allUnread, policy), running)))
+      if (landingsFrom?.dir !== dir) landingsFrom = { dir, seq: full.posts.at(-1)?.seq ?? 0 }
+      const { seq } = landingsFrom
+      const closes = closesOf(full.posts.filter(post => post.seq > seq || allUnread.includes(post)), policy)
+      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closes, running)))
       if (epoch !== generation || isEnding) return
     }
     // A roster older than a pause set since queues no wake or relay: the next poll reads the one that stands.
@@ -6147,11 +6173,13 @@ function chargedRun(text: string): { closed: boolean; policy?: Partial<Policy>; 
  * The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the
  * coordinator, a member by its address. By its TYPE too: an agent answers its first step before the board has its role,
  * and under its address the run's log held a writer nobody knew, at work for good (seen live: a check's output was then
- * left in the checkout and committed).
+ * left in the checkout and committed). With ISUNLISTED, a list of agents that failed or came empty and so names no type,
+ * an address the roster does not know is taken for it too.
  */
-async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined, type: string | undefined): Promise<string> {
+async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined, type: string | undefined, isUnlisted: boolean): Promise<string> {
   if (!address) return isAgentLed(charged) ? LEAD : COORDINATOR
-  const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && type === COORDINATOR_TYPE)
+  const isUnknown = isUnlisted && !Object.values(charged?.members ?? {}).some(one => one.id === address)
+  const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && (type === COORDINATOR_TYPE || isUnknown))
   return isCoordinators ? COORDINATOR : digest(`swarm-agent:${address}`)
 }
 // A usage detail's figures before the context held, which an agent that lost the role leaves out: it is not its successor's.
@@ -6186,8 +6214,9 @@ async function account(
   if (!isCurrent()) return undefined
   if (!Number.isSafeInteger(amount) || amount <= 0 || (agentId && strangers.has(agentId) && !agentRuns.has(agentId))) return undefined
 
-  let listFailed = false
-  const agent = agentId ? await $.agent.list().then(agents => agents.find(one => one.id === agentId)).catch(() => { listFailed = true; return undefined }) : undefined
+  const agents = agentId ? await $.agent.list().catch(() => undefined) : []
+  const listFailed = agents === undefined
+  const agent = agents?.find(one => one.id === agentId)
   if (!isCurrent()) return undefined
   const address = agentId && (teammateOf($, agentId, agent) ?? agentId)
   // AT is the run the actor drove when it spent this: a charge that waits is not another run's by the time it lands.
@@ -6221,7 +6250,7 @@ async function account(
   }
   const [turn, actor] = await Promise.all([
     digest(`swarm-turn:${report}`),
-    chargedActor(charged, address, agent?.type),
+    chargedActor(charged, address, agent?.type, !agents?.length),
   ])
   // What another agent than the role's holder holds is not the coordinator's context.
   const holder = holderOf(charged)
@@ -7823,10 +7852,11 @@ export const register: Register = on => {
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
             await syncOwnedState($, activeDir, undefined, undefined, owner).catch(() => undefined)
           }
-          // Before a member's write, the roster as it is on disk now. A stat or a read that fails refuses the member; any
-          // other agent is no concern of the roster's.
-          if (isMemberGuard && memberId !== undefined && activeDir && (e.tool !== 'Bash' || mayWriteBash(command)) &&
-              !await freshRoster($, activeDir, owner).catch(() => false) && (memberOfAgent(memberId) || await looksLikeMember($, memberId))) {
+          // Before a member's edit or Bash call, the roster as it is on disk now: any command may write, whatever its text
+          // shows (`bash -c '…'`, a script, curl). A read that fails refuses the member all but a board command of its own,
+          // so it can report; any other agent is no concern of the roster's.
+          if (isMemberGuard && memberId !== undefined && activeDir &&
+              !await freshRoster($, activeDir, owner).catch(() => false) && !reportsAsItself(e.tool, command, memberId, activeDir) && (memberOfAgent(memberId) || await looksLikeMember($, memberId))) {
             return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
           }
           // A member whose run cannot be resolved, or whose roster cannot be read, cannot have its name, paths, claims

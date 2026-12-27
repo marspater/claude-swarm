@@ -158,7 +158,7 @@ from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, f
 from .store import load, save
 from .team import ROW_HEAD, add_touch, circling, cold_removal, cold_takeover, record_takeover, team_lines, team_rows, who_handled
 from .text import (
-    NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
+    MENTION, NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
 from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause, checks_wait
 from .waiters import (
@@ -3392,6 +3392,9 @@ def main(argv):
             # A brief reaches the members it is for, and only them: a member its prose names has nothing briefed to it
             # and was woken for it (seen in #24 and #25: @fix-swift twice, 54k tokens, named only in the text).
             recipients = briefs or recipients
+            if briefs and not slices and not MENTION.sub("", text).strip():
+                sys.exit("the brief to %s says nothing but whom it is for: it would start an agent with no work. Write the task in it. "
+                         "Nothing was posted" % " and ".join("@" + name for name in briefs))
             if cmd == "post" and led_by_agent(state) and LEAD in mentions(text):
                 recipients = [*recipients, LEAD]
             if sender == COORDINATOR and not given and not recipients:

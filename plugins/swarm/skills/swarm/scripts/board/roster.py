@@ -816,12 +816,15 @@ def hooks_start(state, name, testable=True):
     successor the engine registered by a handover (`handed_over`), worker or verifier, on the model the roster gives it.
     Either on its type's own effort, since a start of theirs can name none, and in a run whose workers share the
     checkout. One already started there says so: until then only the charter, which is prose, knows whether the run's
-    writers are isolated. A verifier only while a candidate is TESTABLE. Mirrors hooks/lease.ts hooksStart, which reads
-    the roster and leaves the policy and the candidate to this answer."""
+    writers are isolated. A writer with no paths= is the coordinator's to start, and so is any member of a roster over
+    the run's limits. A verifier only while a candidate is TESTABLE. Mirrors hooks/lease.ts hooksStart, which reads
+    the roster and leaves the policy, the limits and the candidate to this answer."""
     members = state["members"]
     member = members[name]
     kind, model = kind_of(member), model_of(member)
     if policy_of(state)["auto_spawn"] != "on" or kind not in ("worker", "verifier") or member.get("consult") == "1" or member.get("paused"):
+        return False
+    if (is_writer(member) and not claims(member)) or limit_errors(state):
         return False
     # Against the defaults, not for a field's absence: a successor inherits what its predecessor was started on.
     if effort_of(member) != DEFAULTS[kind][1]:

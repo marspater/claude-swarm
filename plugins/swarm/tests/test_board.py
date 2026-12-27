@@ -7113,6 +7113,30 @@ class PieceHandover(unittest.TestCase):
             assert ("The hooks start it" in item["text"]) is bool(expect), (name, item)
             assert (report["next_action"]["kind"] == "none") is bool(expect), (name, report["next_action"])
 
+    def test_auto_spawn_starts_nobody_over_the_runs_limits_or_with_nothing_to_write(self):
+        def item(*fields, limit=""):
+            d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
+            run(d, "member", "n", *fields)
+            if limit:
+                run(d, "limit", limit)
+            run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
+            return next(one for one in json.loads(run(d, "attention", "--json"))["items"] if one["kind"] == "unstarted")
+        assert item("paths=docs", limit="max_workers=2").get("start") == "hooks"
+        over = item("paths=docs", limit="max_workers=1")
+        assert "start" not in over, over
+        assert "2 workers, but this run allows 1" in over["text"], over
+        assert "Start it once" not in over["text"], over
+        assert "start" not in item("paths=")
+
+    def test_a_brief_that_names_only_whom_it_is_for_is_not_posted(self):
+        d = self.crew("auto_spawn=on", isolated="0")
+        run(d, "member", "n", "paths=docs")
+        before = len(board_posts(d))
+        for text in ("@n", "@n ", " @n\n@n "):
+            assert "says nothing but whom it is for" in engine.board(d, "post", "coordinator", "--no-ask", "--brief=n", text)[2], text
+        assert len(board_posts(d)) == before
+        run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Go")
+
     def test_a_start_the_hooks_could_not_make_is_the_coordinators_until_a_new_brief(self):
         d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
         run(d, "member", "n", "paths=docs")

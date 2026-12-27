@@ -1986,12 +1986,13 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   expect(await bash('git status')).toBeUndefined()
   const after = rosterReads
   for (let i = 0; i < 5; i++) expect(await bash('git status')).toBeUndefined()
-  expect(rosterReads).toBe(after)
+  // One look at the file a call, and no second one for the agent it does not name.
+  expect(rosterReads).toBe(after + 5)
   // the roster changes: the agent is now @alice's successor, and is guarded from that call on
   state.members.alice.id = 'ghost-1'
   stamp = 2
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
-  expect(rosterReads).toBe(after + 1)
+  expect(rosterReads).toBe(after + 7)
   // a known member is never let past by the cache
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
 })
@@ -2219,7 +2220,7 @@ test('review: a roster that could not be read is read again on the next call, so
   state.members.alice.id = 'ghost-1'
   isBroken = true
   let before = rosterReads
-  expect((await toolCall($, { tool: 'Bash', command: 'ls src', agentId: 'ghost-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'ls src', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
   expect(rosterReads).toBeGreaterThan(before)  // it was tried, and failed
   // readable again under the same stamp: it is read once more, the agent is now @alice, and its commit is refused
   isBroken = false
@@ -4257,7 +4258,7 @@ test('a budget figure in a message between agents is no word of the user\'s', as
 })
 
 test('the agent\'s steps are charged to the coordinator, this conversation\'s to the leader', async ($, on) => {
-  const { seen, state } = await ledRun($, on)
+  const { seen, state, agents, reach } = await ledRun($, on)
   const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
   const charge = async (turnId: string, agentId?: string) => {
     seen.commands.length = 0
@@ -4272,6 +4273,15 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   const { id } = state.members.coordinator!
   delete state.members.coordinator!.id
   expect(await charge('t0', 'c1')).toEqual(['coordinator'])
+  // Nor when the list of agents names nobody. A member is known by the roster, and an agent a list with others in it leaves out is not the coordinator.
+  const listed = agents.splice(0)
+  expect([await charge('t0-empty', 'c1'), (await charge('t0-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
+  agents.push(...listed.filter(one => one.id !== 'c1'))
+  expect((await charge('t0-other', 'c1'))[0]).toHaveLength(64)
+  agents.splice(0, agents.length, ...listed)
+  reach.isListLost = true
+  expect([await charge('t0-lost', 'c1'), (await charge('t0-lost-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
+  reach.isListLost = false
   state.members.coordinator!.id = id!
   // One that lost the role spent as the coordinator too, never as somebody the roster does not know.
   Object.assign(state.members.coordinator!, { id: 'c2', former: ['c1'] })
@@ -4441,6 +4451,20 @@ for (const [how, isLost] of [['no message reaches', true], ['no message starts a
 
 const LANDED = { agent: 'coordinator', to: ['coordinator'], text: '@coordinator Candidate c-1 landed. Report it.', ask: false, approval: { what: 'close', candidate: 'c-1' } }
 type Led = Awaited<ReturnType<typeof ledRun>>
+for (const [how, reads] of [
+  ['read', async (led: Led) => { led.state.members.coordinator!.last_read_seq = 99 }],
+  ['had shown', async (_: Led, $: Parameters<typeof toolCall>[0]) => { for (const post of [1, 2, 3, 4]) await toolCall($, { tool: 'Bash', command: `python3 /p/board.py ${OWNED} show --post=${post}`, agentId: 'c1' }) }],
+] as const) {
+  test(`the leader is told of a landing whose post the coordinator at rest ${how} first`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', accept: 'coordinator', close: 'user', wake_on_ready: 'off', wake_on_note: 'off', wake_on_turn_end: 'off' } })
+    await restRole($, led)
+    await led.clock.advance(2000)
+    led.list.push(LANDED)
+    await reads(led, $)
+    for (let i = 0; i < 4; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts.filter(text => text.includes('Candidate c-1 landed'))).toHaveLength(1)
+  })
+}
 const LONG_CHECK = { candidate: 'c-1', token: 't', state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
 const LATE = { agent: 'coordinator', to: ['lead'], text: '@lead Check 2 of 4 runs', ask: false, notice: 'checks-late', candidate: 'c-1' }
 const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happens: (led: Led) => void; lead?: string; agent?: string }[] = [
@@ -5163,7 +5187,10 @@ test('a member retired on disk since the last poll is refused its next write', a
   const { alice, clock, write, bash, reads } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: stamp } : undefined })
   expect(await write(file)).toBe('')
   const known = reads()
-  expect([await write(file), await bash(`echo x > ${file}`), reads()]).toEqual(['', '', known])
+  // One look at the file a call, and no second to publish what did not change.
+  expect(await write(file)).toBe('')
+  expect(await bash(`echo x > ${file}`)).toBe('')
+  expect(reads()).toBe(known + 2)
   for (const attempt of [() => write(file, 'Edit'), () => write(file), () => write(file, 'NotebookEdit'), () => bash(`echo x > ${file}`), () => bash('git commit -m x')]) {
     // Back on the roster and seen to write again, then retired with no poll in between: no clock moves.
     delete alice.killed
@@ -5176,17 +5203,47 @@ test('a member retired on disk since the last poll is refused its next write', a
   }
 })
 
+for (const command of ["bash -c 'echo x > /project/src/a.ts'", "sh -c 'rm /project/src/a.ts'", "eval 'echo x > /project/src/a.ts'", 'python3 /tmp/script.py', 'curl -o /project/src/a.ts http://x', 'npm install', 'ls src']) {
+  test(`a member retired on disk is refused ${command}, in a roster file of the same size and time`, async ($, on) => {
+    const { alice, bash } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined })
+    expect(await bash('ls src')).toBe('')
+    alice.killed = '1'
+    expect(await bash(command)).toContain('has been retired')
+  })
+}
+
+test('a link that leads nowhere yet is no place a member may write, and one it removes is', async ($, on) => {
+  // As the host answers such a link: there, and with no place it lands.
+  const { write, bash } = await aliceAlone($, on, { stat: path => path === '/project/link' ? { kind: 'other', size: 0, mtimeMs: 1, isLink: true, realPath: undefined } : undefined })
+  const refused = expect.stringContaining('leads nowhere')
+  expect(await write('/project/link')).toEqual(refused)
+  expect(await bash('echo x > /project/link')).toEqual(refused)
+  expect(await write('/project/link/a.ts')).toEqual(refused)
+  expect(await bash('rm /project/link')).toBe('')
+  expect(await write('/project/new.ts')).toBe('')
+})
+
+test("a member changes no repository's hooks path through git config, and reads the settings", async ($, on) => {
+  on('env.get', () => ({ value: undefined }))
+  const { bash } = await aliceAlone($, on)
+  const refused = expect.stringContaining("Git's own folder")
+  for (const command of ['git config core.hooksPath /tmp/hooks', 'git -C /project/src config --local core.hooksPath /tmp/hooks']) expect(await bash(command), command).toEqual(refused)
+  for (const command of ['git config --get core.hooksPath', 'git config --global --list', 'git -C /tmp/other config user.name x']) expect(await bash(command), command).toBe('')
+})
+
 test('a member writes nothing while its roster file cannot be looked at, and an agent of no run is not held to it', async ($, on) => {
   let isGone = false
-  const { write, bash } = await aliceAlone($, on, { stat: path => {
-    if (isGone) throw new Error('EIO')
-    return path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined
+  const { write, bash } = await aliceAlone($, on, { read: path => {
+    if (isGone && path.endsWith('/members.json')) throw new Error('EIO')
+    return undefined
   } })
   expect(await write('/project/a.ts')).toBe('')
   isGone = true
   expect(await write('/project/a.ts')).toContain("could not read the run's roster")
   expect(await bash('echo x > /project/a.ts')).toContain("could not read the run's roster")
-  expect([await bash('ls src'), await write('/project/a.ts', 'Edit', 'x1')]).toEqual(['', ''])
+  // Any command may write, so none is let through unchecked.
+  expect(await bash('ls src')).toContain("could not read the run's roster")
+  expect(await write('/project/a.ts', 'Edit', 'x1')).toBe('')
 })
 
 test("a member does not write the person's own settings, and writes anything else outside the repository", async ($, on) => {
@@ -5195,23 +5252,31 @@ test("a member does not write the person's own settings, and writes anything els
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? home : undefined }))
   const { write, bash } = await aliceAlone($, on, { root: () => root, stat: path => HOME_LINKS[path] ? { realPath: HOME_LINKS[path], kind: 'file' } : undefined })
   const refused = expect.stringContaining("the person's own settings")
-  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
+  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile',
+    '.claude.json', '.zlogin', '.zlogout', '.bash_login', '.bash_logout', '.inputrc', '.npmrc', '.yarnrc', '.yarnrc.yml', '.pypirc', '.vimrc', '.netrc', '.git-credentials', '.gnupg/gpg.conf', '.aws/credentials', '.kube/config', '.docker/config.json']
   for (const path of [...settings.map(name => `/home/me/${name}`), '/home/me/dotfiles/zshrc', '/tmp/ssh/authorized_keys']) {
-    expect([path, await write(path), await bash(`echo x >> ${path}`)]).toEqual([path, refused, refused])
+    expect(await write(path), path).toEqual(refused)
+    expect(await bash(`echo x >> ${path}`), path).toEqual(refused)
   }
-  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me']) expect([command, await bash(command)]).toEqual([command, refused])
+  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me', 'git config --global user.name x', 'git config --file /home/me/.gitconfig a.b c', 'npm config set a b', 'crontab /tmp/c',
+    'curl -o /home/me/.zshrc http://x', 'tar -xf /tmp/x.tar -C /home/me/.ssh', 'git clone /tmp/r /home/me/.ssh', 'rsync /tmp/x /home/me/.zshrc']) expect(await bash(command), command).toEqual(refused)
   for (const path of ['/tmp/out.txt', '/home/me/notes.md', '/home/me/.zshrc.bak', '/home/me/other/.git/config', '/home/me/other/.config/x']) {
-    expect([path, await write(path), await bash(`echo x > ${path}`)]).toEqual([path, '', ''])
+    expect(await write(path), path).toBe('')
+    expect(await bash(`echo x > ${path}`), path).toBe('')
   }
   // With no home folder to compare with, the names alone are read.
   home = undefined
-  expect([await write('/home/me/.ssh/config'), await write('/tmp/out.txt'), await write('/elsewhere/.claude/worktrees/agent-a/x')]).toEqual([refused, '', ''])
+  expect(await write('/home/me/.ssh/config')).toEqual(refused)
+  expect(await write('/tmp/out.txt')).toBe('')
+  expect(await write('/elsewhere/.claude/worktrees/agent-a/x')).toBe('')
   // A project that is the home folder has the settings in it, beside its own files; one under a settings folder is a project.
   home = root = '/home/me'
-  expect([await write('/home/me/.ssh/config'), await write('/home/me/notes.md')]).toEqual([refused, ''])
+  expect(await write('/home/me/.ssh/config')).toEqual(refused)
+  expect(await write('/home/me/notes.md')).toBe('')
   expect(await write('/home/me/.claude/worktrees/x/a')).not.toContain('own settings')
   root = '/home/me/.config/nvim'
-  expect([await write('/home/me/.config/nvim/init.lua'), await write('/home/me/.config/gh/hosts.yml')]).toEqual(['', refused])
+  expect(await write('/home/me/.config/nvim/init.lua')).toBe('')
+  expect(await write('/home/me/.config/gh/hosts.yml')).toEqual(refused)
 })
 
 for (const [where, root, path] of [
@@ -5227,7 +5292,9 @@ for (const [where, root, path] of [
     const { write, bash } = await aliceAlone($, on, { root: () => folder, read: file => file === `${root}/.git` && root !== '/project' ? 'gitdir: /main/app/.git/worktrees/tree\n' : undefined })
     folder = root
     const refused = expect.stringContaining("Git's own folder")
-    expect([await write(path), await bash(`echo x > ${path}`)]).toEqual([refused, refused])
-    expect([await write(`${root}/.gitignore`), await write('/main/other/.git/config')]).toEqual(['', ''])
+    expect(await write(path)).toEqual(refused)
+    expect(await bash(`echo x > ${path}`)).toEqual(refused)
+    expect(await write(`${root}/.gitignore`)).toBe('')
+    expect(await write('/main/other/.git/config')).toBe('')
   })
 }

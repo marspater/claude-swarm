@@ -225,7 +225,7 @@ Check these first when assessing a change.
 |---|---|
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
 | Only `replace_member` changes who holds a piece, and every refusal comes before its first write | `replace_member`, `hand_over`; `test_replace_member_refuses_before_it_writes`, `test_replace_member_saves_nothing_before_the_brief` |
-| The coordinator starts the members. The hooks start a coordinator's successor, and under `auto_spawn=on` a member the board leaves to them: a plain worker, or the successor, worker or verifier, the engine registered by a handover. Never a specialist | the two `$.agent.spawn(` calls in `hooks/register.tsx`, in `succeed` and `launchWorker`; `hooks_start` in `board/roster.py` and `hooksStart` in `hooks/lease.ts` (parity `hooks_start`) |
+| The coordinator starts the members. The hooks start a coordinator's successor, and under `auto_spawn=on` a member the board leaves to them: a plain worker, or the successor, worker or verifier, the engine registered by a handover. Never a specialist, a writer with no `paths=`, or anyone while the roster is over the run's limits | the two `$.agent.spawn(` calls in `hooks/register.tsx`, in `succeed` and `launchWorker`; `hooks_start` in `board/roster.py` and `hooksStart` in `hooks/lease.ts` (parity `hooks_start`) |
 | A member or a coordinator that goes round in a circle is stopped on counts and digests, never on words | `hooks/repeats.ts`, `stalled` in `board/budget.py`, `pauseIdle` |
 | Guards refuse when they cannot read a command | `hooks/guard/`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |

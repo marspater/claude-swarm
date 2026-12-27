@@ -3814,6 +3814,43 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
   expect(isCachePath('src/a.ts')).toBe(false)
 })
 
+// Each command run in /p, and the paths it writes; SETTINGS for the person's own, which no path names; UNREAD for one that cannot be named.
+const SETTINGS = 'settings'
+const UNREAD_TARGET = 'unread'
+const TOOL_WRITES: readonly (readonly [command: string, ...writes: string[]])[] = [
+  ['git config --global user.name x', SETTINGS], ['git config --global core.hooksPath /tmp/hooks', SETTINGS], ['git config --global --unset user.name', SETTINGS],
+  ['git config set --global user.name x', SETTINGS], ['git config --file /home/me/.gitconfig user.name x', '/home/me/.gitconfig'], ['git config -f a.cfg user.name x', '/p/a.cfg'],
+  ['git config core.hooksPath /tmp/hooks', '/p/.git/config'], ['git config --local core.hooksPath /tmp/hooks', '/p/.git/config'], ['git config --unset core.hooksPath', '/p/.git/config'],
+  ['git config -e', '/p/.git/config'], ['git config --worktree a.b c', '/p/.git/config.worktree'], ['git -C /tmp/r config user.name x', '/tmp/r/.git/config'],
+  ['git -C sub -C deep config a.b c', '/p/sub/deep/.git/config'], ['git --git-dir=/r/.git config a.b c', '/r/.git/config'], ['git config --system a.b c', '/etc/gitconfig'],
+  ["bash -c 'git config --global a.b c'", SETTINGS], ['find . -exec git config --global a.b c \\;', SETTINGS, '/p/.'],
+  ['git config --get user.name'], ['git config user.name'], ['git config --global --list'], ['git config -l'], ['git config get user.name'], ['git config --global --get-regexp a b'], ['git status'],
+  ['git clone /tmp/repo /home/me/.ssh', '/home/me/.ssh'], ['git clone --depth 1 https://h/o/lib.git', '/p/lib'], ['git clone git@h:o/lib.git/', '/p/lib'], ['git clone --bare https://h/o/lib', '/p/lib.git'],
+  ['git init /home/me/.ssh', '/home/me/.ssh/.git'], ['git init -b main', '/p/./.git'], ['git init --bare /tmp/r', '/tmp/r'], ['git worktree add -b x /home/me/.ssh HEAD', '/home/me/.ssh'], ['git worktree list'],
+  ['npm config set registry http://x', SETTINGS], ['npm set registry http://x', SETTINGS], ['npm --prefix a c delete x', SETTINGS], ['yarn config set a b', SETTINGS], ['pnpm config set a b', SETTINGS],
+  ['pip config set a.b c', SETTINGS], ['python3 -m pip config unset a.b', SETTINGS], ['gh config set editor vi', SETTINGS], ['npm config set a b --location=project', '/p/.npmrc'],
+  ['npm config get registry'], ['npm config list'], ['npm test'], ['npm run config'], ['gh pr view 1'], ['pip install x'], ['pip3.12 install --target /home/me/.ssh x', '/home/me/.ssh'], ['python3 -m pip install -t lib x', '/p/lib'], ['python3 -m pytest -q'],
+  ['curl -o /home/me/.zshrc http://x', '/home/me/.zshrc'], ['curl -fsSLo a http://x', '/p/a'], ['curl -oa http://x', '/p/a'], ['curl --output=a http://x', '/p/a'], ['curl --outp a http://x', '/p/a'],
+  ['curl http://x -o a -o b', '/p/a', '/p/b'], ['curl -sSLO "http://h/d/a.tgz?t=1"', '/p/a.tgz'], ['curl --output-dir /tmp/d -O http://h/a', '/tmp/d/a'], ['curl -D h -c jar http://x', '/p/h', '/p/jar'],
+  ['curl -K cfg', UNREAD_TARGET], ['curl -o "$F" http://x', UNREAD_TARGET], ['curl -O http://h/', UNREAD_TARGET], ['curl -s http://x'], ['curl -o - http://x'], ['curl -b jar -d @-O http://x'], ['curl -so /dev/null http://x'], ['curl http://x | jq .'], ['ls | xargs curl -s'],
+  ['wget -O /home/me/.zshrc http://x', '/home/me/.zshrc'], ['wget -qO- http://x'], ['wget http://h/d/a.tgz', '/p/./a.tgz'], ['wget -P /tmp/d http://h/', '/tmp/d/index.html'], ['wget -r http://h/', '/p/.'], ['wget -i urls', UNREAD_TARGET], ['wget --spider http://h/a'],
+  ["ssh-keygen -t ed25519 -f /home/me/.ssh/id -N ''", '/home/me/.ssh/id', '/home/me/.ssh/id.pub'], ['ssh-keygen -t rsa', SETTINGS], ['ssh-keygen -R host', SETTINGS], ['ssh-keygen -lf key.pub'], ['ssh-keygen -Y sign -f k -n git a', '/p/a.sig'],
+  ['tar -xf /tmp/x.tar -C /home/me/.ssh', '/home/me/.ssh'], ['tar xzf x.tgz', '/p/.'], ['tar xfC x.tar /tmp/d', '/tmp/d'], ['tar -C a -C b -xf x', '/p/./a/b'], ['tar -xPf x', UNREAD_TARGET], ['tar -czf out.tgz src', '/p/out.tgz'], ['tar cf - src'], ['tar -tzf x.tgz'], ['tar -xOf x a'],
+  ['rsync /tmp/x /home/me/.zshrc', '/home/me/.zshrc', '/home/me/.zshrc/x'], ['rsync -av --exclude y a/ /tmp/d', '/tmp/d', '/tmp/d/a'], ['rsync -a a /tmp/d --exclude y', '/tmp/d', '/tmp/d/a'], ['rsync -a a h:/d'], ['rsync -an a b'],
+  ['rsync --remove-source-files a h:/d', '/p/a'], ['rsync --log-file=l a h:/d', '/p/l'],
+  ['patch -o /home/me/.zshrc /tmp/x.patch', '/home/me/.zshrc'], ['patch a.ts x.patch', '/p/a.ts', '/p/a.ts.orig', '/p/a.ts.rej'], ['patch -p1 < x.patch', UNREAD_TARGET], ['patch --dry-run -p1 -i x.patch'],
+  ['sort -o /home/me/.zshrc /tmp/x', '/home/me/.zshrc'], ['sort -uo a b', '/p/a'], ['sort --output=a b', '/p/a'], ['sort -k 2 b'], ['sort -to b'],
+  ['split -l 1 /tmp/x /home/me/.zshrc', '/home/me/.zshrc', '/home/me/.zshrcaa'], ['split x', '/p/x', '/p/xaa'], ["split --filter='cat > a' x", UNREAD_TARGET],
+  ['crontab /tmp/c', SETTINGS], ['crontab -', SETTINGS], ['crontab -r', SETTINGS], ['crontab -l'],
+]
+test('bashWriteTargets reads the tools that write a file their words name, and passes what they only read', () => {
+  const read = (command: string): string[] => {
+    const { settings, unreadable, targets } = bashWriteTargets(command, '/p')
+    return [...(settings ? [SETTINGS] : []), ...(unreadable ? [UNREAD_TARGET] : []), ...targets]
+  }
+  expect(TOOL_WRITES.map(([command]) => [command, ...read(command)])).toEqual(TOOL_WRITES.map(row => [...row]))
+})
+
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
 function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees' | 'heldInit'> {
   const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, strays: _strays, ...rest } = bashWriteTargets(...args)
@@ -4145,10 +4182,12 @@ test('runsVerifyChecks: a run or project folder held on the same line hides no a
     ['R=/r*; python3 /p/verify.py $R /p prepare', true], ['R=.swarm/r; python3 /p/verify.py "$R" /p prepare', false],
     ['V=/p/verify.py; R=/r; python3 $V "$R" /p gate', true],
   ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
-  // On an earlier line only a line of plain assignments counts, and only while nothing in the command may change the name.
+  // On an earlier line it is not read: with R read-only and holding "/run /p checks", bash fails the assignment, runs the
+  // next line all the same, and `verify.py $R` is a hand-run check. On one line the failure ends the line.
   const call = 'python3 /p/verify.py "$R" /p prepare shared'
-  for (const command of [`R=/r\n${call}`, `B='/p/board.py'; R='/r'\nls\n${call}`, `R=.swarm/r\n${call}`]) expect([command, runsVerifyChecks(command)]).toEqual([command, false])
+  expect(runsVerifyChecks(call.replace('"$R"', '/r'))).toBe(false)
   for (const command of [
+    'R=run\npython3 /engine/verify.py $R', `R=/r\n${call}`, `B='/p/board.py'; R='/r'\nls\n${call}`, `R=.swarm/r\n${call}`,
     `R=/r\n${call.replace('prepare shared', 'checks')}`, `R=/r; ls\n${call}`, `readonly R=/r\n${call}`, `declare R=/r\n${call}`, `local R=/r\n${call}`, `export -n R=/r\n${call}`,
     `R=/r\nR=/q\n${call}`, `R=/r\n${call}\nR=/q`, `R=/r\nunset R\n${call}`, `R=/r\nreadonly R\n${call}`, `R=/r\nread R < f\n${call}`, `R=/r\nprintf -v R x\n${call}`,
     `R=/r\nfor R in a b; do ${call}; done`, `R=/r\nsource ./x\n${call}`, `R=/r\neval "$X"\n${call}`, `R=$(cat f)\n${call}`, `if true; then\nR=/r\nfi\n${call}`,

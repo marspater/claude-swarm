@@ -58,9 +58,13 @@ test('#5: isolated writer cannot edit main checkout, empty cwd falls back to act
 
 test('#6: member Bash fails closed on guard error except for safe own-member board.py commands', async ($, on) => {
   const state = swarmOf({ alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } })
+  let isUnread = false
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
-    roster: () => JSON.stringify(state),
+    roster: () => {
+      if (isUnread) throw new Error('EIO')
+      return JSON.stringify(state)
+    },
   })
   let failState = false
   let B = ''
@@ -73,6 +77,13 @@ test('#6: member Bash fails closed on guard error except for safe own-member boa
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
+
+  // With the roster unreadable, its own board command is how it reports, and stays open; one beside another command does not.
+  isUnread = true
+  const report = `python3 "${B}" "${OWNED}" read alice`
+  expect((await toolCall($, { tool: 'Bash', command: report, agentId: 'alice-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `${report}; ls src`, agentId: 'alice-1' })).deny).toContain("could not read the run's roster")
+  isUnread = false
 
   // Force tool.call hook to throw into its outer .catch fallback while alice-1 is a known member in ownedRoster
   failState = true

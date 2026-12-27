@@ -4258,10 +4258,7 @@ test('guard regressions: commit wrappers, worktree paths, ignored claims, case, 
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     read: path => (path === '/project/.claude/worktrees/w/.git' ? 'gitdir: /project/.git/worktrees/w\n' : undefined),
-    roster: () => {
-      if (lookupFails) throw new Error('roster unreadable')
-      return JSON.stringify(state)
-    },
+    roster: () => JSON.stringify(state),
   })
   on('process.run', async (_, e) => {
     if (lookupFails && e.argv.includes('agent-run')) throw new Error('lookup failed')

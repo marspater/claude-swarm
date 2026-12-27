@@ -197,13 +197,15 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
 const HOOK_STARTED: readonly string[] = ['worker', 'verifier']
 /**
  * Whether the hooks may start NAME themselves, off the roster alone: a worker on its type's own model, or the successor
- * the engine registered by a handover on the family the roster names, on its type's own effort and in a shared checkout.
- * As board.py `hooks_start` (parity `hooks_start`), which also reads the policy and, for a verifier, the candidate.
+ * the engine registered by a handover on the family the roster names, on its type's own effort and in a shared checkout,
+ * and never a writer with no paths=. As board.py `hooks_start` (parity `hooks_start`), which also reads the policy, the
+ * run's limits and, for a verifier, the candidate.
  */
 export function hooksStart(members: Roster, name: string): boolean {
   const member = Object.hasOwn(members, name) ? members[name] : undefined
   const kind = member?.profile || member?.role || 'worker'
   if (!member || !HOOK_STARTED.includes(kind) || member.consult === '1' || member.paused) return false
+  if (kind === 'worker' && member.writes !== '0' && !member.paths?.split(',').some(Boolean)) return false
   if ((member.effort || sizedEffort(kind, member.size)) !== DEFAULT_EFFORT[kind]) return false
   const everyone = Object.values(members)
   const own = familyOf(DEFAULT_MODEL[kind] ?? '')

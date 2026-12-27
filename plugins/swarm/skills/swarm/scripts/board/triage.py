@@ -21,7 +21,7 @@ from .posts import (
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, model_of,
+    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, limit_errors, model_of,
     open_leftovers, policy_of, successor, team_of, writer_above,
 )
 from .wakes import (
@@ -192,6 +192,7 @@ def attention(state, posts, d=None):
     # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
     # the wake rules read the same answer (see `can_receive_turn`).
     startable = set()
+    over = limit_errors(state) if policy_of(state)["auto_spawn"] == "on" else []
     for name, member in team.items():  # briefed, but no agent: a spawn that never happened or was cut off
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
@@ -202,6 +203,8 @@ def attention(state, posts, d=None):
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
                           "text": "@%s has a brief and no agent. The hooks start it (auto_spawn=on): start it with Agent "
                                   "only when a wake asks you to" % name if by_hooks and not failed else
+                                  "@%s has a brief and no agent, and the roster is over the run's limits: %s. Retire a member or raise the limit first, "
+                                  "then the start is made" % (name, "; ".join(over)) if over else
                                   "@%s has a brief and no agent%s. Start it once with Agent; the hooks record its id "
                                   "(run member %s id=<agent id> only if status still shows none)" % (
                                       name, ", and the hooks could not start it" if failed else "", name),
