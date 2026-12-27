@@ -6735,7 +6735,8 @@ function noteTurnCall(name: string): void {
  * `source`), the tokens the run was charged for it (`charged`: what the board took, less what it counted apart), whose
  * turn it was (`actor`, the leader's own beside a coordinator's agent) and what it did
  * (`outcome`, read off the names of the calls that ran: turns.ts). Logged in the run the turn was charged to, else the
- * one this conversation drives, so a turn outside an owned, open run logs nothing. A turn this module did not see
+ * one this conversation drives, so a turn outside an owned, open run logs nothing, nor does one that ends after the
+ * run's close: `stats` counts none dated after it either. A turn this module did not see
  * start (a reload mid-turn) is not logged, nor is an end reported twice: `takeCoordinatorTurn` hands the record out
  * once, at the start of the turn's end, so a next turn that starts meanwhile cannot take its place.
  */
@@ -6752,6 +6753,10 @@ async function logCoordinatorTurn($: EngineInterface, ended: NonNullable<typeof 
   const owner = turnRuns.get(turnId)
   const dir = typeof owner === 'string' ? owner : await read($, run)
   // A /clear while the run was read: the run read is the new session's, and the turn is not its.
+  if (epoch !== sessionEpoch || isEnding) return
+  // Read from the roster itself: a close by the user, or by policy, may be newer than the last poll. The turn that
+  // closed the run ends after it too. A roster that cannot be read says nothing of a close, so the turn is logged.
+  if (dir && await isClosedRun($, dir)) return
   if (epoch !== sessionEpoch || isEnding) return
   const spent = stepped.of(turnId)
   const actor = ended.agentId === undefined && isAgentLed(ownedRoster) ? LEAD : COORDINATOR

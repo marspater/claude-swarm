@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, served, swarmOf, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
+import { ends, BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, served, swarmOf, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
 
 test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
   const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
@@ -559,6 +559,34 @@ test('a coordinator turn is logged though a read after its charge fails, and a m
   await $.turn.complete({ ...done, turnId: 'u4' })
   await clock.advance(0)
   expect(['u4 charged', charges()]).toEqual(['u4 charged', sent + 2])
+})
+
+test('a turn that ends after the run closed is logged in it no more, whether it started before the close or after', async ($, on) => {
+  const state = { title: 'Demo swarm', closed: false, members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } }
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  seen.restore = OWNED
+  on('process.run', (_, e) => answer(board(e)))
+  idleHost(on)
+  const clock = mock.clock(on)
+  const logged = () => seen.commands.filter(command => command.startsWith('event coordinator-turn ')).map(command => (JSON.parse(command.slice('event coordinator-turn '.length)) as { turn: string }).turn)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+  await $.turn.start({ text: 'go', turnId: 'before' })
+  await $.turn.complete({ ...ends, turnId: 'before' })
+  await clock.advance(0)
+  expect(logged()).toEqual(['before'])
+  // No poll runs between the close and the turn's end: the roster alone says the run is closed.
+  await $.turn.start({ text: 'close it', turnId: 'spans' })
+  state.closed = true
+  await $.turn.complete({ ...ends, turnId: 'spans' })
+  await clock.advance(0)
+  expect(logged()).toEqual(['before'])
+  // The conversation goes on after the run, as it did for 22 minutes in the run this was found in.
+  await clock.advance(4000)
+  await $.turn.start({ text: 'and now something else', turnId: 'after' })
+  await $.turn.complete({ ...ends, turnId: 'after' })
+  await clock.advance(2000)
+  expect(logged()).toEqual(['before'])
 })
 
 test('each coordinator turn logs what woke it and what it did: decided, relayed or noop, by the calls that ran', async ($, on) => {
