@@ -1864,6 +1864,21 @@ test('guard: every git command that makes a commit is refused, and aliases are f
   ]) expect(await deny(command), command).toBeUndefined()
 })
 
+// Seen 2026-12-27: a coordinator's accept and commit, refused for `"$PWD"` alone, were told of checks it never ran.
+test('a verify.py command refused for a folder in a variable names the variable, and runs once the folder is typed', async ($, on) => {
+  await ledRun($, on)
+  const line = (project: string, action = 'accept c1'): string => `R='${OWNED}'; S='/p/verify.py'; python3 "$S" "$R" ${project} ${action} && python3 "$S" "$R" ${project} commit c1 -m 'fix: resolve the bugs\n\n- keep an overflow (as before) from marking it' && git status --short | head; git log --oneline origin/main..HEAD`
+  const deny = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'c1' })).deny
+  for (const project of ['"$PWD"', '$PWD', '"${PWD}"']) {
+    const why = await deny(line(project))
+    expect(why, project).toContain("is in a variable this guard cannot read ($PWD): type the folder's path plainly")
+    expect(why, project).not.toContain('checks')
+  }
+  expect(await deny(line('/project'))).toBeUndefined()
+  // An action that is `checks`, or may be, is still told whose it is.
+  for (const action of ['checks c1', '$ACT c1', '"$(cat a)" c1']) expect(await deny(line('"$PWD"', action)), action).toContain('verify.py checks is run by the board alone')
+})
+
 test('guard: a member\'s board and verify commands are read through cd, env, python flags, quoting, shells and eval, and refused when hidden', async ($, on) => {
   const state = { title: 'Guard swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
