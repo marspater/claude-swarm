@@ -72,6 +72,9 @@ export const ROSTER = JSON.stringify({
 })
 
 // The engine beneath a conversation that owns RUN, as the tests below share it.
+// The check plan a run has before its first writer starts.
+export const CHECK_PLAN = '["shared", "--check=true"]'
+export const isPlanFile = (path: string): boolean => path.endsWith('/verification-plan.json')
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
 export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean) }) {
@@ -85,8 +88,9 @@ export function owning(on: On, files: { board: () => string; roster: () => strin
   // The project's folder, which a shell `cd` does not move; a test that moves only the shell gives `root` apart.
   on('session.root', () => ({ value: files.root?.() ?? files.cwd?.() ?? '/project' }))
   on('fs.exists', (_, e) => ({ value: typeof files.exists === 'function' ? files.exists(e.path) : (files.exists ?? false) }))
-  // The run's two files by their names' tails; any other file reads empty.
-  const runFiles: readonly (readonly [string, () => string])[] = [['/board.jsonl', files.board], ['/members.json', files.roster]]
+  // The run's files by their names' tails; any other file reads empty.
+  const runFiles: readonly (readonly [string, () => string])[] = [['/board.jsonl', files.board], ['/members.json', files.roster],
+    ['/verification-plan.json', () => CHECK_PLAN]]
   const runFile = (path: string): string => runFiles.find(([tail]) => path.endsWith(tail))?.[1]() ?? ''
   on('fs.read', async (_, e) => {
     // A read the test holds answers once it lets go, with the file as it is then.

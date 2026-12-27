@@ -245,6 +245,15 @@ export function coldWake(member: { readonly last_step_at?: unknown }, now: numbe
   const last = member.last_step_at
   return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > ttl
 }
+/** Whether TEXT, a run's `verification-plan.json`, is a recorded plan: a list of the arguments `prepare` takes. Mirrors board/roster.py planned; a file that cannot be read is none. */
+export function isPlan(text: string): boolean {
+  try {
+    const plan: unknown = JSON.parse(text)
+    return Array.isArray(plan) && plan.length > 0 && plan.every(arg => typeof arg === 'string')
+  } catch {
+    return false
+  }
+}
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
