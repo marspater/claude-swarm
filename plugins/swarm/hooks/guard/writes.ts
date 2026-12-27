@@ -1197,8 +1197,9 @@ function commandWriteOperands(words: readonly string[]): { operands: string[]; u
  * A letter in OWN_VALUE takes the rest of its cluster as its own (sed's `-i.bak`), so no letter after it is read.
  * Everything after `--` is an operand. GIVEN holds each option as often as it is given, VALUES the last of each.
  */
-function splitOptions(rest: readonly string[], valued: readonly string[] = [], ownValue = ''): { operands: string[]; values: Map<string, string>; given: [name: string, value: string][] } {
+function splitOptions(rest: readonly string[], valued: readonly string[] = [], ownValue = ''): { operands: string[]; values: Map<string, string>; given: [name: string, value: string][]; flags: string[] } {
   const operands: string[] = []
+  const flags: string[] = []
   const given: [string, string][] = []
   for (let j = 0; j < rest.length; j++) {
     const word = rest[j]!
@@ -1207,10 +1208,11 @@ function splitOptions(rest: readonly string[], valued: readonly string[] = [], o
       break
     }
     const option = word.startsWith('-') ? valuedOption(word, valued, ownValue) : undefined
+    if (word.startsWith('-')) flags.push(word)
     if (option) given.push([option.name, option.value ?? rest[++j] ?? ''])
     else if (!word.startsWith('-')) operands.push(word)
   }
-  return { operands, values: new Map(given), given }
+  return { operands, values: new Map(given), given, flags }
 }
 
 /** The option of VALUED that WORD gives, with the value WORD itself carries (`--size=0`, `-tdir`); none means the next word is it. */
@@ -1482,7 +1484,8 @@ const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
   ['split', (_cmd, rest) => splitWrites(rest)],
   ['crontab', (_cmd, rest) => rest.includes('-l') ? undefined : [OWN_SETTINGS]],
   ['pip', (_cmd, rest) => pipWrites(rest)],
-  ...['npm', 'yarn', 'pnpm', 'gh'].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => configWrites(rest)]),
+  ...['npm', 'pnpm'].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => configWrites(rest, true)]),
+  ...['yarn', 'gh'].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => configWrites(rest)]),
 ])
 
 /** The operands CMD writes among REST, or undefined when CMD is no command read here. */
@@ -1528,7 +1531,7 @@ function readOptions(rest: readonly string[], short: string, long: readonly stri
     const whole = name.length > 3 && name.startsWith('--') && !long.includes(name) ? long.find(one => one.startsWith(name)) : undefined
     return whole === undefined ? word : whole + word.slice(name.length)
   })
-  const { operands, given } = splitOptions(words, [...[...short].map(letter => `-${letter}`), ...long])
+  const { operands, given, flags: typed } = splitOptions(words, [...[...short].map(letter => `-${letter}`), ...long])
   const isIn = (word: string, flag: string): boolean => {
     if (flag.startsWith('--') || !word.startsWith('-') || word.startsWith('--')) return word === flag
     const letters = word.slice(1)
@@ -1539,7 +1542,7 @@ function readOptions(rest: readonly string[], short: string, long: readonly stri
   return {
     operands,
     valuesOf: (...names) => given.filter(([name]) => names.includes(name)).map(([, value]) => value),
-    has: (...flags) => words.some(word => flags.some(flag => isIn(word, flag))),
+    has: (...flags) => typed.some(word => flags.some(flag => isIn(word, flag))),
   }
 }
 
@@ -1556,7 +1559,8 @@ const CURL_SIDE_FILES: readonly string[] = ['--dump-header', '--cookie-jar', '--
 const WRITE_OUT_FILE = '%output'
 /** What `curl` writes: `-o`, `-O` under the URL's name, and the files beside them (headers, cookies, a trace). */
 function curlWrites(rest: readonly string[]): string[] | undefined {
-  const { operands, valuesOf, has } = readOptions(rest, 'AbcCdDeEFHKmoPQrtTuUwxXyYz', [...CURL_OUTPUTS, ...CURL_SIDE_FILES, '--output-dir', '--config', '--cookie', '--url', '--write-out'])
+  const { operands, valuesOf, has } = readOptions(rest, 'AbcCdDeEFHKmoPQrtTuUwxXyYz', [...CURL_OUTPUTS, ...CURL_SIDE_FILES, '--output-dir', '--config', '--cookie', '--url', '--write-out',
+    '--data', '--data-raw', '--data-binary', '--data-ascii', '--data-urlencode', '--json', '--form', '--form-string', '--user', '--user-agent', '--referer', '--request'])
   // Options read from a file, which may name any output.
   if (valuesOf('-K', '--config').length || valuesOf('-w', '--write-out').some(format => format.includes(WRITE_OUT_FILE))) return [UNREAD_WORD]
   const folder = valuesOf('--output-dir').at(-1)
@@ -1583,6 +1587,7 @@ function wgetWrites(rest: readonly string[]): string[] | undefined {
   return [...(isTree ? tree([folder]) : operands.map(url => under(folder, downloadName(url, 'index.html')))), ...logs]
 }
 
+const PUBLIC_KEY = '.pub'
 /** What `ssh-keygen` writes: the key `-f` names and its `.pub`, or with no `-f` one of the person's own. */
 function keygenWrites(rest: readonly string[]): string[] | undefined {
   const { operands, valuesOf, has } = readOptions(rest, 'abCDEfFImMnNOPrRstVwYz', [])
@@ -1590,10 +1595,10 @@ function keygenWrites(rest: readonly string[]): string[] | undefined {
   if (signs !== undefined) return signs === 'sign' ? operands.map(file => `${file}.sig`) : undefined
   // They print a key, a fingerprint or a host's line, and write none.
   if (has('-l', '-y', '-B', '-e', '-i', '-L', '-Q', '-F')) return undefined
-  // A certificate goes beside the key it signs.
-  if (valuesOf('-s').length) return [...operands]
+  // A certificate goes beside the key it signs: `client.pub` and `client` both get `client-cert.pub`.
+  if (valuesOf('-s').length) return operands.map(file => `${file.endsWith(PUBLIC_KEY) ? file.slice(0, -PUBLIC_KEY.length) : file}-cert${PUBLIC_KEY}`)
   const files = valuesOf('-f')
-  return files.length ? files.flatMap(file => [file, `${file}.pub`]) : [OWN_SETTINGS]
+  return files.length ? files.flatMap(file => [file, `${file}${PUBLIC_KEY}`]) : [OWN_SETTINGS]
 }
 
 const TAR_VALUED = 'fCTXbgIKNVFLH'
@@ -1659,11 +1664,12 @@ const CONFIG_WORDS: readonly string[] = ['config', 'c']
 const CONFIG_CHANGES: readonly string[] = ['set', 'unset', 'delete', 'rm', 'del', 'edit', 'fix']
 /**
  * What a package manager's or gh's `config set` and its like change: the person's own settings, or the project's `.npmrc`
- * with npm's `--location=project`. Read off any two such words in a row: an option before them may take a value.
+ * with npm's `--location=project`. Read off any two such words in a row: an option before them may take a value. With
+ * SETALONE the tool takes a bare `set` for `config set`; yarn's (`yarn set version`) changes the project.
  */
-function configWrites(rest: readonly string[]): string[] | undefined {
+function configWrites(rest: readonly string[], setAlone = false): string[] | undefined {
   const { operands, valuesOf } = readOptions(rest, 'L', ['--location'])
-  const isChange = operands[0] === 'set' || operands.some((word, k) => CONFIG_WORDS.includes(word) && CONFIG_CHANGES.includes(operands[k + 1] ?? ''))
+  const isChange = (setAlone && operands[0] === 'set') || operands.some((word, k) => CONFIG_WORDS.includes(word) && CONFIG_CHANGES.includes(operands[k + 1] ?? ''))
   if (!isChange) return undefined
   return valuesOf('-L', '--location').at(-1) === 'project' ? ['.npmrc'] : [OWN_SETTINGS]
 }

@@ -3841,6 +3841,10 @@ const TOOL_WRITES: readonly (readonly [command: string, ...writes: string[]])[] 
   ['patch -o /home/me/.zshrc /tmp/x.patch', '/home/me/.zshrc'], ['patch a.ts x.patch', '/p/a.ts', '/p/a.ts.orig', '/p/a.ts.rej'], ['patch -p1 < x.patch', UNREAD_TARGET], ['patch --dry-run -p1 -i x.patch'],
   ['sort -o /home/me/.zshrc /tmp/x', '/home/me/.zshrc'], ['sort -uo a b', '/p/a'], ['sort --output=a b', '/p/a'], ['sort -k 2 b'], ['sort -to b'],
   ['split -l 1 /tmp/x /home/me/.zshrc', '/home/me/.zshrc', '/home/me/.zshrcaa'], ['split x', '/p/x', '/p/xaa'], ["split --filter='cat > a' x", UNREAD_TARGET],
+  // A value another option took is no flag, nor is a word after `--`.
+  ["curl -d '-O' -o /tmp/r http://h/peer.txt", '/tmp/r'], ["curl --data '-O' -o /tmp/r http://h/peer.txt", '/tmp/r'], ['curl -d x -O http://h/peer.txt', '/p/peer.txt'], ['curl --head -O http://h/peer.txt', '/p/peer.txt'],
+  ['ssh-keygen -s ca -I id keys/client.pub', '/p/keys/client-cert.pub'], ['ssh-keygen -s ca -I id keys/plain', '/p/keys/plain-cert.pub'],
+  ['yarn set version 4.5.3'], ['pnpm set a b', SETTINGS],
   ['crontab /tmp/c', SETTINGS], ['crontab -', SETTINGS], ['crontab -r', SETTINGS], ['crontab -l'],
 ]
 test('bashWriteTargets reads the tools that write a file their words name, and passes what they only read', () => {
