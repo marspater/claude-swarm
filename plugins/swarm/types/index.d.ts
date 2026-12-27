@@ -295,6 +295,8 @@ export type Swarm = {
   budget: number
   /** The total the user let the budget rise to by itself; absent when that is no more than the budget. */
   budgetEnvelope?: number
+  /** What the board estimates the registered team will spend; absent with no budget. */
+  estimate?: number
   tokens: Record<string, number>
   /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
   check?: CandidateCheck | null

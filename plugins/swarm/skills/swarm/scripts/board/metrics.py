@@ -1,9 +1,11 @@
 """What a run cost and how it went, read off its log and roster: the summary's tables and `stats`."""
+import itertools
 import json
 import math
 import os
 import re
 import sys
+import typing
 from collections import Counter
 
 from .budget import (
@@ -451,13 +453,16 @@ def wake_label(name: str, wake: str) -> str:
     return "(no trigger recorded)" if name == COORDINATOR and wake == "wake" else wake
 
 
+def until_close(log: "list[dict]") -> "typing.Iterator[dict]":
+    """The entries of LOG up to the run's close: what the user's conversation did afterwards is none of the run's."""
+    return itertools.takewhile(lambda entry: entry["kind"] != "transition" or entry.get("what") != "closed", log)
+
+
 def noop_turns(log: list, conversation: str, led: "dict[str, object]") -> "dict[tuple[str, str], list[int]]":
     """{(name, wake): [turns, tokens]} of the coordinating turns that decided and relayed nothing, up to the run's close.
     A turn logged before its event named the `actor` is the CONVERSATION's when only its usage (LED) has such a wake."""
     found: "dict[tuple[str, str], list[int]]" = {}
-    for entry in log:
-        if entry["kind"] == "transition" and entry.get("what") == "closed":
-            break
+    for entry in until_close(log):
         if entry["kind"] != "coordinator-turn" or entry.get("outcome") != "noop":
             continue
         wake = str(entry.get("wake") or "unknown")
@@ -468,7 +473,8 @@ def noop_turns(log: list, conversation: str, led: "dict[str, object]") -> "dict[
 
 
 def turn_outcomes(log):
-    """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events.
+    """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events, up to
+    the run's close.
 
     Each turn's `charged` tokens and its `actions` (the calls that ran) are grouped into exact `action_sets` and into
     `work_sets` with the board reads left out. A turn without `actions` is grouped under the empty
@@ -478,7 +484,7 @@ def turn_outcomes(log):
              "action_sets": {}, "work_sets": {}}
     tokens = []
     by_wake_tokens = {}
-    for entry in log:
+    for entry in until_close(log):
         if entry["kind"] != "coordinator-turn" or entry.get("outcome") not in TURN_OUTCOMES:
             continue
         outcome = entry["outcome"]

@@ -548,6 +548,9 @@ export const DEFAULT_BUDGET = 3_000_000
 /** The total the user let the budget rise to by itself; 0 when they named none. */
 export const envelopeOf = (state: { readonly limits?: Readonly<Record<string, unknown>> }): number => positive(state.limits?.budget_envelope)
 
+/** What the board estimates the registered team will spend (`estimate` in members.json, board/budget.py `keep_figures`); 0 when it kept none. */
+export const estimateOf = (state: { readonly estimate?: unknown }): number => positive(state.estimate)
+
 /**
  * What the run may spend before its budget pauses it: the budget, or the envelope above it; 0 with no budget. What is
  * judged ahead of the board, the 80% note and an estimated halt, is judged by this. Mirrors board/budget.py `budget_bound`.
@@ -1292,6 +1295,7 @@ export function parse(
     closed?: boolean
     paused?: string
     paused_by?: string
+    estimate?: unknown
     started_at?: unknown
     members?: Roster
     milestones?: unknown
@@ -1458,6 +1462,7 @@ export function parse(
     attention: [...(report?.items ?? []).filter(item => (item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null) && !(finished && item.kind === PAUSED_ITEM)), ...zombieAttention],
     budget: budgetOf(state),
     ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
+    ...(estimateOf(state) && { estimate: estimateOf(state) }),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
     ...standingOfTask(state, report, posts, roster),
