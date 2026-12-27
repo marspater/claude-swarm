@@ -1496,7 +1496,7 @@ def main(argv):
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
             fcntl.flock(lock, fcntl.LOCK_UN)
-            named = CANDIDATE_ID.fullmatch(cand)
+            named = CANDIDATE_ID.fullmatch(str(cand))
             try:
                 if not named:  # `accept --help` exits 0, which is no landing
                     raise OSError("its record names an id `prepare` never makes")
