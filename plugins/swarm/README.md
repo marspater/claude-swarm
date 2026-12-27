@@ -123,7 +123,6 @@ The pane's **Attention** tab, and `board.py attention` for the coordinator, list
 | Ready for you | (With a coordinator agent, as are the six below) The work is verified and waits for your `/swarm-approve accept`, or **Accept** at the top of the pane |
 | Ready to close | The work is over. Type `/swarm-approve close` or press **Close run**, or ask for more in the chat |
 | Question for you | A member or the coordinator asked the leader something that only you can settle. Open the post and answer in the chat |
-| Run complete | The run is complete and the leader reports the result in the chat. The label exists, but this version raises no such item |
 | Coordinator lost | The coordinator could not be reached, and the leader has the run again |
 | Coordinator replaced | The coordinator was replaced and no new one has started, so the leader has the run again |
 | Coordinator gone | The coordinator no longer has the run and no reason was recorded. The leader has the run again |

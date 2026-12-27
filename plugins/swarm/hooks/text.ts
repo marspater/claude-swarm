@@ -530,7 +530,6 @@ const ATTENTION_VIEWS = {
   'lead-accept': { label: 'READY FOR YOU', say: () => 'The work is verified and waits for your approval. Type /swarm-approve accept.' },
   'lead-close': { label: 'READY TO CLOSE', say: () => 'The work is over. Type /swarm-approve close to end the run, or ask for more in the chat.' },
   'lead-question': { label: 'QUESTION FOR YOU', say: who => `${who} asked the leader a question. Open the post to read it, then answer in the chat.` },
-  'lead-complete': { label: 'RUN COMPLETE', say: () => 'The run is complete. The leader reports the result in the chat.' },
   'lead-unreachable': { label: 'COORDINATOR LOST', say: () => 'The coordinator could not be reached. The leader has the run again.' },
   'lead-replaced': { label: 'COORDINATOR REPLACED', say: () => 'The coordinator was replaced and no new one has started. The leader has the run again.' },
   'lead-unknown': { label: 'COORDINATOR GONE', say: () => 'The coordinator no longer has the run, and no reason was recorded. The leader has the run again.' },
