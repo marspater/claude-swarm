@@ -12917,6 +12917,10 @@ class M3BoardTests(unittest.TestCase):
                 ("a read with its flag first", [woke, {**read, "args": ["--max-bytes=48000", "w"]}, *bare[2:]], {"mention": {"turns": 1, "tokens": 1000}}),
                 ("a read of @w", [woke, {**read, "args": ["@w"]}, *bare[2:]], {"mention": {"turns": 1, "tokens": 1000}}),
                 ("a read of W", [woke, {**read, "args": ["W"]}, *bare[2:]], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("a read and a call that was refused", [woke, read, step(900), {"kind": "refused", "member": "w", "tool": "Edit"},
+                                                        step(100, calls=board_once), step(50), over], {}),
+                ("another member's refused call", [woke, read, {"kind": "refused", "member": "x", "tool": "Edit"}, *bare[2:]],
+                 {"mention": {"turns": 1, "tokens": 1000}}),
                 ("two reads the steps name once", [woke, read, step(900), read, step(100, calls=board_once), over], {}),
                 # A line that holds a list where a word belongs is skipped, and the turns beside it are still counted.
                 ("events that hold no word", [{**woke, "member": []}, {**read, "args": [[]]}, {**read, "args": "w"}, {**step(1), "actor": []},

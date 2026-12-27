@@ -1083,7 +1083,7 @@ def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict
     that step was logged. A turn that asked its advisor did more than read, and a read typed in Bash is left out, as what
     else that command did is in no field."""
     def turn_of(name: "str | None") -> dict:
-        return turns.setdefault(name, {"tokens": 0, "first": None, "calls": Counter(), "reads": 0, "cause": None})
+        return turns.setdefault(name, {"tokens": 0, "first": None, "calls": Counter(), "reads": 0, "refused": False, "cause": None})
 
     if not any(ev.get("kind") == "turn-over" for ev in log):
         return None
@@ -1098,6 +1098,10 @@ def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict
             name = named_first(ev.get("args"))
             if name is not None:
                 turn_of(name)["reads"] += 1
+        elif kind == "refused":
+            # The steps count only the calls that ran: a turn that tried something and was refused did more than read.
+            if isinstance(ev.get("member"), str):
+                turn_of(ev["member"])["refused"] = True
         elif kind == "step" and isinstance(ev.get("actor"), str) and ev["actor"] in members and ev["actor"] != COORDINATOR:
             name = ev["actor"]
             turn = turn_of(name)
@@ -1116,7 +1120,7 @@ def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict
         elif kind == "turn-over":
             turn = turns.pop(ev["member"], None) if isinstance(ev.get("member"), str) else None
             # Two reads one step names once are no bare read: the second ended the turn before its step was logged.
-            if turn and turn["reads"] == 1 and (turn["calls"] or turn["first"]) == {BOARD_TOOL: 1}:
+            if turn and turn["reads"] == 1 and not turn["refused"] and (turn["calls"] or turn["first"]) == {BOARD_TOOL: 1}:
                 row = found.setdefault(turn["cause"], {"turns": 0, "tokens": 0})
                 row["turns"] += 1
                 row["tokens"] += turn["tokens"]
