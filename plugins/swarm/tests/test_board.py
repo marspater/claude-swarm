@@ -13682,8 +13682,8 @@ class M4BoardTests(unittest.TestCase):
         before = len(board_posts(d))
         for name, *words in ready:
             run(d, "ready", name, *words, stdin="done")
-        run(d, "checks", "--owed")
-        found = [post for post in board_posts(d)[before:] if post.get("requests") and verifier in post["to"]]
+        run(d, "checks", "--owed")  # returns at once when the waiter the READY started already serves them
+        found = until(lambda: [post for post in board_posts(d)[before:] if post.get("requests") and verifier in post["to"]])
         assert len(found) == 1, board_posts(d)[before:]
         assert found[0]["check"]["state"] == "green", found
         return found[0]
