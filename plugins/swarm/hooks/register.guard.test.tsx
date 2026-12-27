@@ -5063,96 +5063,94 @@ test('three coordinating turns in a row that do nothing pause the run for the us
   expect(paused()).toHaveLength(1)
 })
 
-test('a member retired on disk since the last poll is refused its next write, and one whose roster cannot be checked too', async ($, on) => {
-  const state = { title: 'Guard swarm', members: {
-    coordinator: { role: 'coordinator', last_read_seq: 1 },
-    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } as Record<string, unknown>,
-  } }
-  let stamp = 1
-  let isGone = false
-  let rosterReads = 0
-  served(on, {
-    board: () => '',
-    roster: () => { rosterReads++; return JSON.stringify(state) },
-    stat: path => {
-      if (!path.endsWith('/members.json')) return undefined
-      if (isGone) throw new Error('EIO')
-      return { size: 10, mtimeMs: stamp }
-    },
-  })
+/** A run of one shared member, @alice, and what a write or a command of its own is refused with, '' for nothing. */
+async function aliceAlone($: Parameters<typeof toolCall>[0], on: On, files: Partial<Parameters<typeof owning>[1]> = {}) {
+  const alice: Record<string, unknown> = { role: 'worker', id: 'alice-1', isolated: '0', last_read_seq: 1 }
+  let reads = 0
+  served(on, { board: () => '', roster: () => { reads++; return JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice } }) }, ...files })
   on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'x1', description: 'a plain helper', type: 'general-purpose', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
   await settle(clock, $)
-  const file = '/project/src/alice/a.ts'
-  // No clock moves from here on: the poll reads nothing, so what is refused is refused by the guard's own look.
-  const write = async (tool: 'Edit' | 'Write' | 'NotebookEdit', agentId = 'alice-1') =>
-    (await toolCall($, { tool, agentId, file_path: file, notebook_path: file, old_string: 'a', new_string: 'b', content: '', new_source: '' } as never)).deny
-  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command })).deny
-  expect(await write('Edit')).toBeUndefined()
-  const known = rosterReads
-  expect([await write('Edit'), await bash(`echo x > ${file}`), rosterReads]).toEqual([undefined, undefined, known])
-  isGone = true
-  expect(await write('Edit')).toContain("could not read the run's roster")
-  expect(await bash(`echo x > ${file}`)).toContain("could not read the run's roster")
-  // what writes nothing is not held to the file, and an agent the run does not know is no concern of its roster's
-  expect([await bash('ls src'), await write('Edit', 'x1')]).toEqual([undefined, undefined])
-  isGone = false
-  for (const attempt of [() => write('Edit'), () => write('Write'), () => write('NotebookEdit'), () => bash(`echo x > ${file}`), () => bash('git commit -m x')]) {
-    // Each one is the first call after a change on disk: @alice is back, seen, then retired.
-    delete state.members.alice.killed
+  const write = async (path: string, tool = 'Write', agentId = 'alice-1') =>
+    (await toolCall($, { tool, agentId, file_path: path, notebook_path: path, old_string: 'a', new_string: 'b', content: '', new_source: '' } as never)).deny ?? ''
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command })).deny ?? ''
+  return { alice, clock, write, bash, reads: () => reads }
+}
+// ~/.zshrc is a link into a folder of dotfiles, as many keep it; /tmp/ssh leads into the settings.
+const HOME_LINKS: Record<string, string> = { '/home/me/.zshrc': '/home/me/dotfiles/zshrc', '/tmp/ssh': '/home/me/.ssh' }
+
+test('a member retired on disk since the last poll is refused its next write', async ($, on) => {
+  const file = '/project/src/a.ts'
+  let stamp = 1
+  const { alice, clock, write, bash, reads } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: stamp } : undefined })
+  expect(await write(file)).toBe('')
+  const known = reads()
+  expect([await write(file), await bash(`echo x > ${file}`), reads()]).toEqual(['', '', known])
+  for (const attempt of [() => write(file, 'Edit'), () => write(file), () => write(file, 'NotebookEdit'), () => bash(`echo x > ${file}`), () => bash('git commit -m x')]) {
+    // Back on the roster and seen to write again, then retired with no poll in between: no clock moves.
+    delete alice.killed
     stamp++
-    await settle(clock, $)
-    state.members.alice.killed = '1'
+    await clock.advance(2000)
+    expect(await write(file)).toBe('')
+    alice.killed = '1'
     stamp++
     expect(await attempt()).toContain('has been retired')
   }
 })
 
-test('a member writes neither the person\'s own settings nor Git\'s own folder, and anything else outside the repository', async ($, on) => {
-  // /home/me/.zshrc is a link into a folder of dotfiles, as many keep it; /tmp/ssh leads into the settings.
-  const links: Record<string, string> = { '/home/me/.zshrc': '/home/me/dotfiles/zshrc', '/tmp/ssh': '/home/me/.ssh' }
-  let root = '/project'
+test('a member writes nothing while its roster file cannot be looked at, and an agent of no run is not held to it', async ($, on) => {
+  let isGone = false
+  const { write, bash } = await aliceAlone($, on, { stat: path => {
+    if (isGone) throw new Error('EIO')
+    return path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined
+  } })
+  expect(await write('/project/a.ts')).toBe('')
+  isGone = true
+  expect(await write('/project/a.ts')).toContain("could not read the run's roster")
+  expect(await bash('echo x > /project/a.ts')).toContain("could not read the run's roster")
+  expect([await bash('ls src'), await write('/project/a.ts', 'Edit', 'x1')]).toEqual(['', ''])
+})
+
+test("a member does not write the person's own settings, and writes anything else outside the repository", async ($, on) => {
   let home: string | undefined = '/home/me'
-  served(on, {
-    board: () => '',
-    roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', isolated: '0', last_read_seq: 1 } } }),
-    stat: path => links[path] ? { realPath: links[path], kind: 'file' } : undefined,
-    root: () => root,
-    read: path => path === '/work/tree/.git' ? 'gitdir: /main/app/.git/worktrees/tree\n' : undefined,
-  })
+  let root = '/project'
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? home : undefined }))
-  on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
-  on('tool.call', () => ({ result: {} }))
-  const clock = mock.clock(on)
-  await settle(clock, $)
-  const edit = async (path: string) => (await toolCall($, { tool: 'Write', agentId: 'alice-1', file_path: path, content: '' })).deny ?? ''
-  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command })).deny ?? ''
-  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile'].map(name => `/home/me/${name}`)
-  for (const path of [...settings, '/home/me/dotfiles/zshrc', '/tmp/ssh/authorized_keys']) {
-    expect([path, await edit(path)]).toEqual([path, expect.stringContaining("the person's own settings")])
-    expect([path, await bash(`echo x >> ${path}`)]).toEqual([path, expect.stringContaining("the person's own settings")])
+  const { write, bash } = await aliceAlone($, on, { root: () => root, stat: path => HOME_LINKS[path] ? { realPath: HOME_LINKS[path], kind: 'file' } : undefined })
+  const refused = expect.stringContaining("the person's own settings")
+  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
+  for (const path of [...settings.map(name => `/home/me/${name}`), '/home/me/dotfiles/zshrc', '/tmp/ssh/authorized_keys']) {
+    expect([path, await write(path), await bash(`echo x >> ${path}`)]).toEqual([path, refused, refused])
   }
-  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me']) expect([command, await bash(command)]).toEqual([command, expect.stringContaining("the person's own settings")])
+  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me']) expect([command, await bash(command)]).toEqual([command, refused])
   for (const path of ['/tmp/out.txt', '/home/me/notes.md', '/home/me/.zshrc.bak', '/home/me/other/.git/config', '/home/me/other/.config/x']) {
-    expect([path, await edit(path), await bash(`echo x > ${path}`)]).toEqual([path, '', ''])
+    expect([path, await write(path), await bash(`echo x > ${path}`)]).toEqual([path, '', ''])
   }
-  for (const path of ['/project/.git/hooks/pre-commit', '/project/.GIT/config', '/project/lib/sub/.git/config']) {
-    expect([path, await edit(path)]).toEqual([path, expect.stringContaining("Git's own folder")])
-    expect([path, await bash(`echo x > ${path}`)]).toEqual([path, expect.stringContaining("Git's own folder")])
-  }
-  expect([await edit('/project/.gitignore'), await edit('/project/src/a.ts')]).toEqual(['', ''])
   // With no home folder to compare with, the names alone are read.
   home = undefined
-  expect(await edit('/home/me/.ssh/config')).toContain("the person's own settings")
-  expect(await edit('/tmp/out.txt')).toBe('')
-  // From a linked worktree elsewhere, the main checkout's Git folder is its own; the main checkout's files are not.
-  home = '/home/me'
-  root = '/work/tree'
-  expect(await edit('/main/app/.git/hooks/pre-commit')).toContain("Git's own folder")
-  expect(await bash('echo x > /main/app/.git/config')).toContain("Git's own folder")
-  expect(await edit('/main/other/.git/config')).toBe('')
-  // A project that is the home folder itself keeps its own files, its worktrees among them, to the rules of the repository.
-  root = '/home/me'
-  expect(await edit('/home/me/.claude/worktrees/x/a')).not.toContain("the person's own settings")
+  expect([await write('/home/me/.ssh/config'), await write('/tmp/out.txt'), await write('/elsewhere/.claude/worktrees/agent-a/x')]).toEqual([refused, '', ''])
+  // A project that is the home folder has the settings in it, beside its own files; one under a settings folder is a project.
+  home = root = '/home/me'
+  expect([await write('/home/me/.ssh/config'), await write('/home/me/notes.md')]).toEqual([refused, ''])
+  expect(await write('/home/me/.claude/worktrees/x/a')).not.toContain('own settings')
+  root = '/home/me/.config/nvim'
+  expect([await write('/home/me/.config/nvim/init.lua'), await write('/home/me/.config/gh/hosts.yml')]).toEqual(['', refused])
 })
+
+for (const [where, root, path] of [
+  ['the repository', '/project', '/project/.git/hooks/pre-commit'],
+  ['the repository, in another case', '/project', '/project/.GIT/config'],
+  ['a repository inside it', '/project', '/project/lib/sub/.git/config'],
+  ['the main checkout, from a worktree elsewhere', '/work/tree', '/main/app/.git/hooks/pre-commit'],
+  ['the main checkout, from a worktree under it', '/main/app/.claude/worktrees/tree', '/main/app/.git/hooks/pre-commit'],
+] as const) {
+  test(`a member does not write Git's own folder of ${where}`, async ($, on) => {
+    // The run is bound under /project; from then on the session's folder is ROOT.
+    let folder = '/project'
+    const { write, bash } = await aliceAlone($, on, { root: () => folder, read: file => file === `${root}/.git` && root !== '/project' ? 'gitdir: /main/app/.git/worktrees/tree\n' : undefined })
+    folder = root
+    const refused = expect.stringContaining("Git's own folder")
+    expect([await write(path), await bash(`echo x > ${path}`)]).toEqual([refused, refused])
+    expect([await write(`${root}/.gitignore`), await write('/main/other/.git/config')]).toEqual(['', ''])
+  })
+}

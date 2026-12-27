@@ -2973,13 +2973,17 @@ async function inLinkedGit($: EngineInterface, realRoot: string, realTarget: str
 
 /** What no member writes under the home folder: the person's own Claude, SSH, Git and shell settings. A denylist: the rest of what lies outside the repository passes. */
 const HOME_SETTINGS: readonly string[] = ['.claude', '.ssh', '.config', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
-/** Whether REAL_TARGET is one of HOME_SETTINGS, by the name in the home folder or by where a link of that name leads. */
-async function inHomeSettings($: EngineInterface, realTarget: string, isTree: boolean): Promise<boolean> {
+/**
+ * Whether REAL_TARGET is one of HOME_SETTINGS, by the name in the home folder or by where a link of that name leads. In a
+ * repository, at REPOSITORY, they are the person's only where it holds the home folder: a project under `~/.config` is a project.
+ */
+async function inHomeSettings($: EngineInterface, realTarget: string, isTree: boolean, repository?: string): Promise<boolean> {
   const home = await $.env.get('HOME').catch(() => undefined)
   // With no home folder to compare with, a path that holds one of the names anywhere is taken for it, but for a
   // project's worktrees: a member's own may lie where `locateTarget` does not find it.
-  if (!home?.startsWith('/')) return realTarget.toLowerCase().replace(`/${WORKTREES_DIR}/`, '/').split('/').some(part => HOME_SETTINGS.includes(part))
+  if (!home?.startsWith('/')) return repository === undefined && realTarget.toLowerCase().replace(`/${WORKTREES_DIR}/`, '/').split('/').some(part => HOME_SETTINGS.includes(part))
   const realHome = await resolveRealPath($, normalizePath(home))
+  if (repository !== undefined && !pathCovers(repository, realHome)) return false
   const named = HOME_SETTINGS.map(name => `${realHome === '/' ? '' : realHome}/${name}`)
   const led = await Promise.all(named.map(path => resolveRealPath($, path)))
   return [...named, ...led].some(path => reaches(realTarget, path, isTree))
@@ -2988,9 +2992,10 @@ async function inHomeSettings($: EngineInterface, realTarget: string, isTree: bo
 /** What is refused of a write to REAL_TARGET, outside the repository at REAL_ROOT, or nothing. */
 async function outsideRefusal($: EngineInterface, who: Writer, realRoot: string, realTarget: string, isTree: boolean): Promise<{ deny?: string }> {
   if (await inLinkedGit($, realRoot, realTarget, isTree)) return { deny: gitFolderDenial(who, realTarget) }
-  if (!await inHomeSettings($, realTarget, isTree)) return {}
-  return { deny: `@${who.name} cannot write "${realTarget}": the person's own settings (${HOME_SETTINGS.map(name => `~/${name}`).join(', ')}) are not a member's to change. Say in your report what should change there.` }
+  return await inHomeSettings($, realTarget, isTree) ? { deny: settingsDenial(who, realTarget) } : {}
 }
+const settingsDenial = (who: Writer, path: string): string =>
+  `@${who.name} cannot write "${path}": the person's own settings (${HOME_SETTINGS.map(name => `~/${name}`).join(', ')}) are not a member's to change. Say in your report what should change there.`
 const gitFolderDenial = (who: Writer, path: string): string =>
   `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) changes only through git commands.`
 
@@ -3013,9 +3018,11 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
   const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
   const found = await locateTarget($, place, who.isIsolated)
-  // The project's own `.claude/worktrees` is found in the repository, a home folder that is the project included.
   if (!found) return outsideRefusal($, who, realRoot, realTarget, isTree)
   if (GIT_SEGMENT.test(found.rel)) return { deny: gitFolderDenial(who, found.rel) }
+  // The project's own worktrees stay the claims' to judge, a home folder that is the project included.
+  const repository = realTarget.slice(0, realTarget.length - found.rel.length).replace(TRAILING_SLASHES, '')
+  if (!IN_WORKTREE.test(found.rel) && await inHomeSettings($, realTarget, isTree, repository)) return { deny: settingsDenial(who, realTarget) }
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
