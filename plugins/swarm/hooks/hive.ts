@@ -16,6 +16,23 @@ const boardAction = (command: string) => {
   const loose = /\bboard\.py\S*\s+\S+\s+([a-z-]+)/.exec(command)?.[1]
   return boardCalls(command)[0]?.action ?? (loose && BOARD_ACTIONS.has(loose) ? loose : undefined)
 }
+// A command that only looks is a lookup whatever its arguments are called: `cat test.py` runs no test. Any `cd` and
+// any variable set in front of it change nothing of that: "cd app && cd sub && git status", "FOO=1 git status" and
+// "git -C app status" look; "cd app && make" does not.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Acd%20%5B%5E%26%3B%5D%2B%28%3F%3A%26%26%7C%3B%29%5Cs*%7C%5Cw%2B%3D%5CS*%5Cs%2B%29*%28%3F%3Agit%28%3F%3A%20-C%20%5CS%2B%29%3F%20%28%3F%3Adiff%7Clog%7Cshow%7Cstatus%7Cblame%7Cbranch%29%7Ccat%7Crg%7Cls%7Cfind%7Cgrep%7Chead%7Ctail%7Cwc%7Ctree%7Cstat%29%5Cb&flags=gm&testString=cd%20app%20%26%26%20cd%20sub%20%26%26%20git%20status%0AFOO%3D1%20git%20status%0Agit%20-C%20app%20status%0Acd%20app%20%26%26%20make
+const LOOKUP = /^(?:cd [^&;]+(?:&&|;)\s*|\w+=\S*\s+)*(?:git(?: -C \S+)? (?:diff|log|show|status|blame|branch)|cat|rg|ls|find|grep|head|tail|wc|tree|stat)\b/
+// Where one command of a line ends and the next begins: "cd app && npm test; echo done" is three.
+// https://regex101.com/?flavor=javascript&regex=%26%26%7C%5C%7C%5C%7C%7C%5B%3B%7C%5D&flags=g&testString=cd%20app%20%26%26%20npm%20test%3B%20echo%20done
+const COMMAND_BREAK = /&&|\|\||[;|]/
+// A command that tests, lints or type-checks verifies: "npm test", "bunx tsc --noEmit" and "ruff check ." do;
+// "mkdir attestation" does not.
+// https://regex101.com/?flavor=javascript&regex=%5Cbverify%5C.py%5Cb%7C%5Cb%28test%7Cpytest%7Cvitest%7Cjest%7Cunittest%7Ccheck%7Cverify%7Cvalidate%7Ctsc%7Ceslint%7Cruff%7Cmypy%7Cpyright%7Clint%7Ctypecheck%7Cclippy%7Cvet%29%5Cb&flags=gm&testString=npm%20test%0Abunx%20tsc%20--noEmit%0Aruff%20check%20.%0Amkdir%20attestation
+const CHECK = /\bverify\.py\b|\b(test|pytest|vitest|jest|unittest|check|verify|validate|tsc|eslint|ruff|mypy|pyright|lint|typecheck|clippy|vet)\b/
+// A command whose words are only words to it, whatever they say: "echo check", "mkdir test" and
+// 'git commit -m "fix the test"' verify nothing; "npm test" is no such command.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5Cw%2B%3D%5CS*%5Cs%2B%29*%28%3F%3Aecho%7Cprintf%7Cmkdir%7Ctouch%7Crm%7Ccp%7Cmv%7Ccd%7Cgit%29%5Cb&flags=gm&testString=echo%20check%0Amkdir%20test%0Agit%20commit%20-m%20%22fix%20the%20test%22%0Anpm%20test
+const NO_CHECK = /^(?:\w+=\S*\s+)*(?:echo|printf|mkdir|touch|rm|cp|mv|cd|git)\b/
+
 // The state a tool by itself stands for. A tool that is not here (planning, a connector's) is `forage`: at work, and
 // nothing more is known. A new host tool belongs in a row here.
 const TOOL_MOODS: ReadonlyMap<string, Mood> = new Map(
@@ -32,14 +49,8 @@ export function toolMood(tool: string, command = ''): Mood {
   // The board first, by its subcommand: a post that mentions tests or reading is still a post.
   const board = tool === 'Bash' ? boardAction(command) : undefined
   if (board) return ['read', 'show', 'who', 'status', 'plan', 'attention', 'wake', 'tail', 'export', 'diff', 'ledger'].includes(board) ? 'inspect' : 'relay'
-  // A command that only looks is a lookup whatever its arguments are called: `cat test.py` runs no test. A `cd` in
-  // front of it changes nothing of that: "cd app && git status" looks; "cd app && make" does not.
-  // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Acd%20%5B%5E%26%3B%5D%2B%28%3F%3A%26%26%7C%3B%29%5Cs*%29%3F%28%3F%3Agit%20%28%3F%3Adiff%7Clog%7Cshow%7Cstatus%7Cblame%7Cbranch%29%7Ccat%7Crg%7Cls%7Cfind%7Cgrep%7Chead%7Ctail%7Cwc%7Ctree%7Cstat%29%5Cb&flags=gm&testString=cd%20app%20%26%26%20git%20status%0Acat%20test.py%0Acd%20app%20%26%26%20make
-  if (tool === 'Bash' && /^(?:cd [^&;]+(?:&&|;)\s*)?(?:git (?:diff|log|show|status|blame|branch)|cat|rg|ls|find|grep|head|tail|wc|tree|stat)\b/.test(command.trim())) return 'inspect'
-  // A command that tests, lints or type-checks verifies: "npm test", "bunx tsc --noEmit" and "ruff check ." do;
-  // "git checkout main" and "mkdir attestation" do not.
-  // https://regex101.com/?flavor=javascript&regex=%5Cbverify%5C.py%5Cb%7C%5Cb%28test%7Cpytest%7Cvitest%7Cjest%7Cunittest%7Ccheck%7Cverify%7Cvalidate%7Ctsc%7Ceslint%7Cruff%7Cmypy%7Cpyright%7Clint%7Ctypecheck%7Cclippy%7Cvet%29%5Cb&flags=gm&testString=npm%20test%0Abunx%20tsc%20--noEmit%0Aruff%20check%20.%0Agit%20checkout%20main%0Amkdir%20attestation
-  if (tool === 'Bash' && /\bverify\.py\b|\b(test|pytest|vitest|jest|unittest|check|verify|validate|tsc|eslint|ruff|mypy|pyright|lint|typecheck|clippy|vet)\b/.test(command)) return 'verify'
+  if (tool === 'Bash' && LOOKUP.test(command.trim())) return 'inspect'
+  if (tool === 'Bash' && command.split(COMMAND_BREAK).some(part => !NO_CHECK.test(part.trim()) && CHECK.test(part))) return 'verify'
   return TOOL_MOODS.get(tool) ?? 'forage'
 }
 // A run of tool calls as one line, by what they did, as the desktop app folds them: "Searched code, read 13 files, 1 failed".
@@ -255,19 +266,22 @@ type BeeArt = {
   right: string
 }
 
-// The art's own grid: a bee of 8x6 pixels, the member bee brought down to them. Its front has to read at a glance,
-// so the head is a darker block of its own with the eye on it, a light pixel for the face before the eye and the
-// antenna above; the stripes are on the body behind it, and the tail ends in one pixel. At this grain an eye is one
-// pixel, open or shut.
+// The art's own grid: the fine bee brought down to 8x6 pixels, part for part where a pixel can hold one: the honey
+// body with its light top and dark underside, two stripes, two antennae, the blush under the eye, the stinger at the
+// tail's tip, and an eye that is open with its glint above it and shut without. What the grid cannot hold is the
+// outline (a ring of ink would leave the body two rows) and the wings' edge; the fine bee's body is also two thirds
+// of a pixel taller, the height of its outline.
 const COARSE_BEE: BeeArt = {
   figure:
-    '<path fill="var(--honey)" d="M2 2h5v1h1v1H7v1H6v1H2z"/>' +
-    '<path fill="var(--spark)" fill-opacity=".42" d="M2 2h4v1H2z"/>' +
-    '<path fill="var(--ink)" d="M3 2h1v4H3zM5 2h1v4H5z"/>' +
-    '<path fill="var(--wax)" d="M1 2h1v4H1V5H0V3h1z"/>' +
-    '<path fill="var(--spark)" d="M0 4h1v1H0z"/>' +
-    '<path fill="var(--antennae)" d="M0 1h1v1H0z"/>',
-  eyeOpen: '<path fill="var(--ink)" d="M1 3h1v1H1z"/>',
+    '<path fill="var(--ink)" d="M7 3h1v1H7z"/>' +
+    '<path fill="var(--honey)" d="M1 2h6v3H6v1H1V5H0V3h1z"/>' +
+    '<path fill="#fff" fill-opacity=".32" d="M1 2h6v1H1z"/>' +
+    '<path fill="var(--ink)" fill-opacity=".22" d="M1 5h5v1H1z"/>' +
+    '<path fill="var(--ink)" d="M3 3h1v3H3zM5 3h1v3H5z"/>' +
+    '<path fill="var(--ink)" fill-opacity=".75" d="M3 2h1v1H3zM5 2h1v1H5z"/>' +
+    '<path fill="var(--blush)" fill-opacity=".78" d="M0 4h1v1H0z"/>' +
+    '<path fill="var(--antennae)" d="M0 1h1v1H0zM2 1h1v1H2z"/>',
+  eyeOpen: '<path fill="var(--ink)" d="M1 3h1v1H1z"/><path fill="#fff" d="M1 2h1v1H1z"/>',
   eyeShut: '<path fill="var(--ink)" d="M1 3h1v1H1z"/>',
   backUp: '',
   backFolded: '',
@@ -322,6 +336,25 @@ const RESTING: readonly SceneMood[] = ['sleep', 'paused']
 // How long a new state takes to come in, and in how many steps its prop and glow come up.
 const ENTER_MS = 480
 const ENTER_FADE_STEPS = 4
+
+/**
+ * The scene of the hive's clock: the run and its state. The clock starts again when either changes, so the time a
+ * drawing is given runs from the change of state, which is when a new state comes in. With the run alone the time ran
+ * from the run's first drawing, and every state came in already over.
+ */
+export const hiveScene = (dir: string, mood: string): string => `${dir}/${mood}`
+
+/** The run and state the hive shows, and the state it showed before that one. */
+export type HiveShown = { dir: string; mood: Mood; before: Mood | undefined }
+
+/** Nothing shown yet: where a session starts, so that its first drawing comes in from nothing. */
+export const HIVE_UNSEEN: HiveShown = { dir: '', mood: 'sleep', before: undefined }
+
+/** What the hive shows after a drawing of `mood` for the run in `dir`: another run has no state before it. */
+export function hiveSeen(shown: HiveShown, dir: string, mood: Mood): HiveShown {
+  if (shown.dir !== dir) return { dir, mood, before: undefined }
+  return shown.mood === mood ? shown : { dir, mood, before: shown.mood }
+}
 
 /** The bee in a pose: at rest its wings are folded and its eye shut; in flight the wings beat between up and folded. */
 function beeBody(resting: boolean, art: BeeArt): string {
@@ -1208,7 +1241,8 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0, isFin
   const before: SceneMood | undefined = from !== undefined && from !== mood && Object.hasOwn(scenes, from) ? (from as SceneMood) : undefined
   const seats = BEE_SEATS[resting ? 'rest' : 'flight']
   const seatsBefore = before === undefined ? seats : BEE_SEATS[RESTING.includes(before) ? 'rest' : 'flight']
-  const entered = Math.min(ENTER_MS, Math.max(0, Math.round(elapsed)))
+  // A time that is no number is the start: `Math.round(NaN)` would go into the stylesheet as it is.
+  const entered = Number.isFinite(elapsed) ? Math.min(ENTER_MS, Math.max(0, Math.round(elapsed))) : elapsed > 0 ? ENTER_MS : 0
   // A bee comes in from its last seat in whole pixels of the art, the longer way's count of them.
   const enterBee = (side: 'left' | 'right'): string => {
     const [dx, dy] = [seatsBefore[side][0] - seats[side][0], seatsBefore[side][1] - seats[side][1]]

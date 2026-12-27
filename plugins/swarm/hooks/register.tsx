@@ -11,7 +11,7 @@ import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type P
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
 import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
-import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
+import { HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, hooksStart, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
@@ -324,7 +324,7 @@ const WINDOW_REST_MS = 150
 // beside the hive too, so the hive fills the room beside the title and that line. There the art is the fine drawing
 // (`hiveArt`'s `isFine`), whose cell is one CSS pixel at that multiple alone: at 3x a pixel of the art is a block.
 const HIVE_ART = { width: 44, height: 22 } as const
-let hiveShown: { dir: string; mood: Mood; before: Mood | undefined } = { dir: '', mood: 'sleep', before: undefined }
+let hiveShown = HIVE_UNSEEN
 const HIVE_SIZES = [
   { from: 56, scale: 3, columns: 17, isLineBeside: true, isFine: true },
   { from: 36, scale: 2, columns: 11, isLineBeside: false, isFine: false },
@@ -7503,6 +7503,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     poller?.cancel()
     clocks.clear()
+    hiveShown = HIVE_UNSEEN
     userFigures.clear()
     userIncrements.clear()
     userLiftedBudget = false
@@ -8632,6 +8633,7 @@ export const register: Register = on => {
     // the old session's id, and after an exit nothing is left to poll for.
     isEnding = true
     clocks.clear()
+    hiveShown = HIVE_UNSEEN
     isRefreshOwed = false
     isPaneOpen = false
     sessionEpoch++
@@ -9284,12 +9286,11 @@ export const register: Register = on => {
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
     // The state the hive of this run showed before the one it shows now, for the new one to come in from.
-    if (hiveShown.dir !== shown.dir) hiveShown = { dir: shown.dir, mood, before: undefined }
-    else if (hiveShown.mood !== mood) hiveShown = { dir: shown.dir, mood, before: hiveShown.mood }
+    hiveShown = hiveSeen(hiveShown, shown.dir, mood)
     const hiveSize = HIVE_SIZES.find(size => columns >= size.from) ?? HIVE_SIZES[2]
     const hiveWidth = HIVE_ART.width * hiveSize.scale
     const hiveHeight = HIVE_ART.height * hiveSize.scale
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${hiveSize.scale}`, now)
+    const hiveOffset = phase(slot('hive'), hiveScene(shown.dir, mood), `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${hiveSize.scale}`, now)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
