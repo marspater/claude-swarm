@@ -9686,6 +9686,18 @@ class DetachedChecks(unittest.TestCase):
                  if e["kind"] == "check" and e["state"] == "green" or e.get("what") in ("ready-to-accept", "accepted")]
         assert kinds == [("check", None), ("check", "final"), ("transition", "ready-to-accept"), ("transition", "accepted")], kinds
 
+    def test_an_id_prepare_never_made_is_accepted_by_nobody(self):
+        """`verify.py accept --help` exits 0, which the board read as a landing."""
+        d, project = self._fresh("accept=preapproved")
+        enroll(d, "w id=a1", "v role=verifier id=a2")
+        run(d, "ready", "w", "--no-ask", stdin="done")
+        self._prepare(d, project)
+        run(d, "checks")
+        self._passed_once(d)
+        put_table(d, {**table(d), "candidate": "--help"})
+        verdict(d, "v", "pass", candidate="--help", unguarded=[])
+        assert [e["what"] for e in board_events(d) if e.get("what") in ("accepted", "accept-refused")] == ["accept-refused"]
+
     def test_a_start_log_outside_the_run_is_neither_read_nor_believed(self):
         outside = os.path.join(engine.folder(self), "secret")
         write(outside, "FAILED a.py::test_old\n")

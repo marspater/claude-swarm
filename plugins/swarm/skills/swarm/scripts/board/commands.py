@@ -162,7 +162,7 @@ from .text import (
 )
 from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause, checks_wait
 from .waiters import (
-    VERIFY_SCRIPT, check_event, checks_late, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
+    CANDIDATE_ID, VERIFY_SCRIPT, check_event, checks_late, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, start_final, stop_checks, stop_gate, stop_gates,
     unpublished_gate,
 )
@@ -1496,8 +1496,11 @@ def main(argv):
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
             fcntl.flock(lock, fcntl.LOCK_UN)
+            named = CANDIDATE_ID.fullmatch(cand)
             try:
-                done = subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, project, "accept", cand],
+                if not named:  # `accept --help` exits 0, which is no landing
+                    raise OSError("its record names an id `prepare` never makes")
+                done = subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, project, "accept", named.group()],  # NOSONAR pythonsecurity:S6350: this package's own script, an id CANDIDATE_ID matched
                                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
             except OSError as error:  # the pass is saved: the coordinator hears of it below, as of any refusal
                 done = subprocess.CompletedProcess([], 1, "", str(error))
