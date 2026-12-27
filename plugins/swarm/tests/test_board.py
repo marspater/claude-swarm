@@ -8866,6 +8866,35 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--owed")  # the post step again: one post per token
         assert len(board_posts(d)) == count
 
+    def test_the_green_post_tells_the_verifier_what_the_revert_probe_found(self):
+        d, project, _ = self._git_project()
+        enroll(d, "w", "v role=verifier")
+        write(os.path.join(project, "shared.py"), "two\n")
+        os.makedirs(os.path.join(project, "tests"))
+        write(os.path.join(project, "tests", "shared_test.sh"), "test -f shared.py\n")  # passes with or without the change
+        run(d, "ready", "w", stdin="done")
+        command = "sh tests/shared_test.sh"
+        cand = self._prepare(d, project, "shared", "--check", command, "--revert-probe", command)
+
+        def sent():
+            return [p["text"] for p in board_posts(d) if p.get("requests") == cand]
+
+        assert table(d)["revert_probe"] == {"command": command}
+        run(d, "checks")
+        told = until(sent)[0]
+        assert "Revert probe: `%s` passes on " % command in told and "these tests do not guard the change (log: " in told, told
+        self._settle(d)
+        # The recorded field alone decides: the next outcome is told what the record says then.
+        for probe, line in (({"command": command, "skipped": "it did not end in time"},
+                             "\nRevert probe not judged: `%s`: it did not end in time\n" % command),
+                            ({"command": command}, "")):
+            put_table(d, {**table(d), "revert_probe": probe})
+            count = len(sent())
+            self._check(d, "green", [{"command": command, "class": "unit", "exit": 0, "seconds": 0.1, "log": "/tmp/check01.log", "reason": None}])
+            run(d, "checks", "--owed")
+            assert len(sent()) == count + 1, sent()
+            assert line in sent()[-1] and ("Revert probe" in sent()[-1]) == bool(line), sent()[-1]
+
     def test_a_check_that_ended_without_a_result_is_posted_to_the_coordinator_and_rerun_by_it(self):
         d, project = self._fresh()
         enroll(d, "w", "v role=verifier")

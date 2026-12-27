@@ -2039,6 +2039,9 @@ def main(argv):
                           "depends on order, or shows a race in the work. Read what failed in its log, and raise it as a finding "
                           "unless you can name a cause outside the work." % "\n".join(
                               result_line(one) + failure_note(one) for one in unsteady)) + flaky_note(table["check"])
+            import verify  # late: verify.py imports this module
+            probed = verify.revert_note(table)
+            lines += "\n" + probed if probed else ""
             return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
                                 "passed: run nothing. Review the diff and the READY reports, then post your verdict.%s" % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
