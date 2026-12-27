@@ -13,7 +13,7 @@ import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTI
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, hooksStart, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from './touched'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
@@ -1065,7 +1065,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   if (named && unseen) {
     const agents = await $.agent.list().catch(() => undefined)
     if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
-    const { ids } = startedWorker({ model: '' }, agents, unseen, { name: named, type: WORKER_TYPE, plugin: $.plugin.name, model: '' })
+    const { ids } = startedWorker({ model: '' }, agents, unseen.before, { name: named, type: unseen.type, plugin: $.plugin.name, model: '' })
     await Promise.all(ids.map(id => retireLateSpawn($, id)))
     unseenStarts.delete(named)
   }
@@ -1407,16 +1407,15 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // The starts the hooks made themselves under `auto_spawn`, by run, member and the post it is owed: one attempt each, and
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
-const WORKER_TYPE = 'swarm:worker'
-// The hooks' own starts whose agent no list showed, by member name, with the agents listed before each: one may be at
+// The hooks' own starts whose agent no list showed, by member name, with its type and the agents listed before it: one may be at
 // work outside the roster, so the next start of that name stops it first.
-const unseenStarts = new Map<string, ReadonlySet<string>>()
+const unseenStarts = new Map<string, { readonly type: string; readonly before: ReadonlySet<string> }>()
 // The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
 const PIECE_CHARS = 60
 // How long a start of the hooks' own waits before it asks again for a list of agents that failed.
 const RELIST_MS = 1000
 /**
- * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
+ * Asks the host for the member START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
  * another model than the roster's is stopped here, before the board records it.
  */
@@ -1434,13 +1433,14 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   })
   const { ids, model, isRight } = startedWorker(launched, listed ?? [], before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
-  if (!ids.length) unseenStarts.set(name, before)
+  if (!ids.length) unseenStarts.set(name, { type: subagentType, before })
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
-/** Starts the worker an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
-async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, member: Roster[string], key: string): Promise<void> {
+/** Starts the member an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
+async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, members: Roster, key: string): Promise<void> {
   ownStarts.set(key, 'starting')
+  const member = memberNamed(members, name)
   const epoch = generation
   const id = `auto:${key}`
   // As the coordinator's own call with no `isolation`: the board records the shared checkout.
@@ -1452,9 +1452,9 @@ async function startWorker($: EngineInterface, dir: string, title: string, { mem
     const parentAgentId = holderOf(ownedRoster)
     answer = await memberSpawn($, {
       tool_use_id: id, prompt: workerPrompt(name, title, `${$.plugin.root}/skills/swarm/scripts`, dir),
-      description: `@${name}: ${head(clean(member.paths || 'its piece'), PIECE_CHARS)}`, subagentType: WORKER_TYPE,
+      description: `@${name}: ${head(clean(member?.paths || 'its piece'), PIECE_CHARS)}`, subagentType: `swarm:${member?.profile || member?.role || 'worker'}`,
       provider: { plugin: $.plugin.name, tier: 'user' }, parentModel: '', background: true, fork: false, ...(parentAgentId && { parentAgentId }),
-    }, start => launchWorker($, name, start))
+    }, start => hooksStart(members, name) ? launchWorker($, name, start) : Promise.resolve({ deny: `The roster does not leave @${name}'s start to the hooks.` }))
   } catch (error) {
     answer = { deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }
   } finally {
@@ -4416,8 +4416,7 @@ async function refresh($: EngineInterface): Promise<void> {
       return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : item.start }
     }
     for (const item of canStart) {
-      const member = memberNamed(state.members, item.member)
-      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, member, ownKey(item))
+      if (memberNamed(state.members, item.member) && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, state.members, ownKey(item))
     }
     const unstartedItems = canStart.filter(item => wakesCoordinator({ on: 'unstarted', ...startOf(item), policy }) === 'spawn')
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')

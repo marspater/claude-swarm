@@ -938,7 +938,7 @@ export type Roster = Record<
     /** The UTC epoch second of its last charged step: a wake over the cache's TTL after it reads its context cold. */
     last_step_at?: number
     replaced_by?: string
-    /** Set when the engine itself handed its piece to `replaced_by`: `ready` or `cold` (board.py `handover_due`). */
+    /** Set when the engine itself handed its piece to `replaced_by`: `ready`, `heavy` or `cold` (board.py `handover_due`). */
     handed_over?: string
     last_read_seq: number
     last_nudged_seq?: number

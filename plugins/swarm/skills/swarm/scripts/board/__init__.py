@@ -35,7 +35,7 @@ from .posts import (
 )
 from .roster import (
     CONTEXT_STOP, DEFAULTS, LATEST, MEMBER_CAP, POLICY, POLICY_TAIL, accept_policy, assigned, assignment_start,
-    briefed, claims, context_stop, dependencies, detached, gate_on, landed_commit, may_have_written, member_generation, open_gaps,
+    briefed, claims, context_stop, dependencies, detached, gate_on, hooks_start, landed_commit, may_have_written, member_generation, open_gaps,
     own_report, planned, policy_of, sized_effort, successor, targets, validate_member, writes,
 )
 from .store import load, save
@@ -58,7 +58,7 @@ __all__ = [
     "cold_wake", "commit_before", "context_ledger", "context_stop", "decision_args", "decision_of", "dependencies", "detached", "edges", "end_gate",
     "event", "events_of", "fail_owned", "fenced", "foreign_group", "gate_event", "gate_file", "gate_has_slot", "gate_on",
     "gate_waiter_running", "handover_due", "handover_next_check", "heavy", "held_band", "held_name", "held_verifiers",
-    "idle_complete", "is_ancestor", "is_held", "is_post", "journal_view", "land_milestone", "landed_commit", "latest_reports",
+    "hooks_start", "idle_complete", "is_ancestor", "is_held", "is_post", "journal_view", "land_milestone", "landed_commit", "latest_reports",
     "ledger", "load", "load_state", "lock_held", "main", "member_generation", "next_action", "open_gaps",
     "open_gates", "own_report", "parse_tools_detail", "path_covers", "peak_held_share", "peeked_line", "planned",
     "policy_of", "predecessor_work", "priced_loops", "private", "project_is_repo", "queue_checks", "readiness", "ready_successor",

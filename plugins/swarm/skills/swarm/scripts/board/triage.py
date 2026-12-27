@@ -8,7 +8,7 @@ from .budget import (
     used_by,
 )
 from .candidate import (
-    LIVE_CHECK, QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
+    LIVE_CHECK, QUEUED_STALE_S, actionable_candidate, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import commit_follows
@@ -191,7 +191,7 @@ def attention(state, posts, d=None):
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
             startable.add(name)
-            by_hooks = hooks_start(state, name)
+            by_hooks = hooks_start(state, name, actionable_candidate(table_of(d) if d is not None else None) is not None)
             # The hooks try once for a brief. A try that failed leaves the start to the coordinator until a new one comes.
             failed = by_hooks and member.get("start_failed") == owed[0]
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],

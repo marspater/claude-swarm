@@ -5309,7 +5309,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "board_names", "board_folders", "plans", "edit_mark", "handlers"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "board_names", "board_folders", "hooks_start", "plans", "edit_mark", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5318,6 +5318,9 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone
             assert board.is_held(case["entry"]) == case["held"], case
             assert board.decision_of(case["entry"]) == case["decision"], case
+        for case in vectors["hooks_start"]:  # whom the hooks start themselves, by the roster alone
+            run_state = {"policy": {"auto_spawn": "on"}, "members": case["members"]}
+            assert board.hooks_start(run_state, "n") is case["expect"], case
         for case in vectors["held_names"]:  # which member a `pause` holds, its --options and --recommend taken out first
             assert board.held_name(board.decision_args(case["args"])[0], {"coordinator", "parser"}) == case["expect"], case
         run_folder = self.init_run()
@@ -7096,10 +7099,35 @@ class PieceHandover(unittest.TestCase):
         assert saved(d)["members"]["n"].get("start_failed") is None, "a member with an agent has no failed start"
 
     def test_auto_spawn_starts_the_successor_of_a_piece_that_changed_hands(self):
+        for model, effort, expect in (("sonnet", "medium", "hooks"), ("opus", "medium", "hooks"), ("opus", "high", None)):
+            d = self.crew("auto_spawn=on", isolated="0", model=model, effort=effort, sized="")  # an effort somebody named
+            run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+            items = json.loads(run(d, "attention", "--json"))["items"]
+            assert [(one["member"], one.get("start")) for one in items if one["kind"] == "unstarted"] == [("w-2", expect)], (model, effort, items)
+
+    def test_auto_spawn_starts_a_verifiers_successor_only_on_a_candidate_it_can_test(self):
         d = self.crew("auto_spawn=on", isolated="0", model="sonnet", effort="medium", sized="1")
-        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
-        items = json.loads(run(d, "attention", "--json"))["items"]
-        assert [(one["member"], one.get("start")) for one in items if one["kind"] == "unstarted"] == [("w-2", "hooks")], items
+        run(d, "member", "v", "role=verifier", "id=v1", "model=opus")
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v Test the candidate")
+        run(d, "ready", "w", stdin="parser done")
+        run(d, "replace", "v", "v-2")
+        run(d, "post", "coordinator", "--no-ask", "--brief=v-2", "@v-2 Test the candidate")
+        green = {"state": "green"}
+        for name, handed, table, expect in (
+                ("handed on, nothing to test", "heavy", None, None),
+                ("handed on, checks running", "heavy", {"candidate": "c", "check": {"state": "running"}}, None),
+                ("handed on, already accepted", "heavy", {"candidate": "c", "accepted": True, "check": green}, None),
+                ("handed on, checks green", "heavy", {"candidate": "c", "check": green}, "hooks"),
+                ("replaced by the coordinator", "", {"candidate": "c", "check": green}, None)):
+            self.hold(d, "v", handed_over=handed)
+            table_path = os.path.join(d, "verification.json")
+            if table is None:
+                assert not os.path.exists(table_path)
+            else:
+                with open(table_path, "w", encoding="utf-8") as f:
+                    json.dump(table, f)
+            items = json.loads(run(d, "attention", "--json"))["items"]
+            assert next((one.get("start") for one in items if one["kind"] == "unstarted" and one["member"] == "v-2"), None) == expect, (name, items)
 
     def test_auto_spawn_off_reports_what_a_roster_without_the_key_does(self):
         d = self.crew("auto_spawn=off", isolated="0")
