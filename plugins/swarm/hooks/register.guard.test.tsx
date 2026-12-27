@@ -5098,6 +5098,79 @@ for (const { name, lost, turn } of HANDOFFS) {
   })
 }
 
+// Found by reading, 2026-12-27: the end of a CI watch resumed a coordinator that had handed over, was refused, and nobody heard.
+const watched = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1], entry: Record<string, unknown>): Promise<{ led: Led; ends: () => Promise<string | undefined> }> => {
+  const printed = { value: { stdout: '', backgroundTaskId: 'w1' } as Record<string, unknown> }
+  const led = await ledRun($, on, entry, {}, () => printed.value)
+  await asked($, { tool: 'Bash', command: 'gh pr checks 685 --watch', run_in_background: true, agentId: 'c1' })
+  printed.value = { stdout: '' }
+  await restRole($, led)
+  const ends = async (): Promise<string | undefined> => (await $.agent.spawn({
+    tool_use_id: '', prompt: '<task-notification>\n<task-id>w1</task-id>\n<output-file>/tmp/w1.output</output-file>\n<status>completed</status>\n</task-notification>',
+    description: '@coordinator: runs the board', subagentType: 'swarm:coordinator', provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'c1' },
+  } as never)).deny
+  return { led, ends }
+}
+const LEFT = 'A background command of the coordinator before you (task w1, `gh pr checks 685 --watch`) ended, and nobody has read its result. Its output: /tmp/w1.output'
+
+test('the end of a replaced coordinator\'s own command reaches the agent that has the role now, once', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(20_000)
+  expect(led.sends.filter(send => send.text.includes(LEFT)).map(send => send.to)).toEqual(['c2'])
+  expect(led.seen.prompts.join('\n')).not.toContain('task w1')
+})
+
+/** The role handed over and nobody in it: c1's command ends now. */
+const endsBetween = async ($: Parameters<typeof toolCall>[0], { led, ends }: Awaited<ReturnType<typeof watched>>, more: Record<string, unknown> = {}): Promise<void> => {
+  delete led.state.members.coordinator!.id
+  Object.assign(led.state.members.coordinator!, { former: ['c1'], revoked: 'rollover' })
+  Object.assign(led.state, more)
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  expect(await saidHere($)).not.toContain('task w1')
+}
+const saidHere = async ($: Parameters<typeof toolCall>[0]): Promise<string> => ((await toolCall($, { tool: 'Bash', command: 'true' })).context ?? []).join('\n')
+
+test('a command that ended between two coordinators is told to the successor as it takes the role', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'c2' }))
+  const run = await watched($, on, { id: 'c1' })
+  // Paused, so that no successor of the hooks' own is on its way: the kit answers such a start with no agent.
+  await endsBetween($, run, { paused: 'the user asked' })
+  delete run.led.state.paused
+  run.led.agents.push({ ...run.led.agents[0], id: 'c2' })
+  expect((await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false } as never)).deny).toBeUndefined()
+  await run.led.clock.advance(20_000)
+  expect(run.led.sends.filter(send => send.text.includes(LEFT)).map(send => send.to)).toEqual(['c2'])
+  expect(await saidHere($)).not.toContain('task w1')
+})
+
+test('a command that ended between two coordinators is told to this conversation when no successor comes', async ($, on) => {
+  const isStarting = gate()
+  on('agent.spawn', async (_, e) => {
+    if (!e.resume) await isStarting.wait()
+    return { model: 'sonnet', ...(e.resume && { agentId: e.resume.agentId }) }
+  })
+  const run = await watched($, on, { id: 'c1' })
+  await endsBetween($, run)
+  isStarting.open()
+  await run.led.clock.advance(4000)
+  expect(await saidHere($)).toContain(LEFT)
+})
+
+test('a coordinator that still has the role is woken by its own command, and nothing is said of it twice', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  expect(await ends()).toBeUndefined()
+  await led.clock.advance(20_000)
+  expect([...led.sends.map(send => send.text), ...led.seen.prompts].join('\n')).not.toContain('task w1')
+})
+
 test('while a successor is starting no second one is, and nobody else is woken for the run', async ($, on) => {
   let asked = 0
   on('agent.spawn', () => {
