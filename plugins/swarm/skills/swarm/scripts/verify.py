@@ -576,9 +576,12 @@ def board_busy(lock: Path, record: Path) -> str:
 
 
 @contextmanager
-def board_lock(run: Path) -> "Iterator[None]":
-    """The board's lock, waited for BOARD_WAIT seconds at most. Who holds it is in `<the lock file>.holder` meanwhile, for
-    the refusal alone: the lock itself says whether it is held. `board/commands.py` writes and reads the same record."""
+def board_lock(run: Path, patient: bool = False) -> "Iterator[None]":
+    """The board's lock, waited for BOARD_WAIT seconds at most, or for good when PATIENT: a take that puts on record what
+    was done since the lock was let go would lose that by giving up, and so would one of `checks` or `gate`, which only
+    the board's waiter starts: nobody reads their refusal, and the waiter ends what they were to run as crashed.
+    Who holds it is in `<the lock file>.holder` meanwhile, for the refusal alone: the lock itself says whether it is
+    held. `board/commands.py` writes and reads the same record, and takes the lock again by the same rule."""
     path = run / ".lock"
     record = path.with_name(path.name + ".holder")
     with path.open("a") as lock:
@@ -588,7 +591,7 @@ def board_lock(run: Path) -> "Iterator[None]":
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                if not patient and time.monotonic() >= deadline:
                     raise BoardBusy(board_busy(path, record)) from None
             time.sleep(BOARD_POLL)
         # Folders by their name alone, so the action is still in the part that is kept.
@@ -604,8 +607,9 @@ def board_lock(run: Path) -> "Iterator[None]":
 
 def read_board(run):
     """The roster and the posts, read under the board's lock: a load completes a post its writer has saved and not yet
-    appended, so beside that writer it would append the post a second time. For a caller that does not hold the lock."""
-    with board_lock(run):
+    appended, so beside that writer it would append the post a second time. For a caller that does not hold the lock,
+    in the middle of its work: `prepare`, with the candidate built."""
+    with board_lock(run, patient=True):
         return load(run)
 
 
@@ -2318,7 +2322,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
                                      subset, baseline, allowed, finals, probe)
         if mode != "isolated":
             shared_hygiene(run, project, recorded, allowed)
-        with board_lock(run):
+        with board_lock(run, patient=True):
             previous, standing, comparison = settle_candidate(run, project, mode, subset, keep_standing, identifier,
                                                               candidate, recorded, entries, commit)
         if standing is not None:
@@ -2941,8 +2945,48 @@ def base_log_of(log):
     return log.with_name(log.stem + "-base.log")
 
 
-def replay_on_base(ran, asked, verdicts, run_base, printed, short):
-    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED."""
+TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}  # what a runner keeps for itself, no check's setup
+NO_SETUP = ("unit", "hygiene")  # a `compile` check builds what others read, and an `integration` one may start or fill anything
+
+
+def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
+    """What is under ROOTS, ignored files included: two of them differ once a check left, changed or removed something
+    there. Left out are Git's own folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change
+    meanwhile. None when it cannot be read whole, which says nothing."""
+    def unreadable(error):
+        raise error
+
+    found: "set[tuple[Any, ...]]" = set()
+    try:
+        for root in filter(None, roots):
+            apart = {os.path.join(root, os.fsdecode(b"/".join(path))) for path in linked_worktrees(root)}
+            for home, folders, files in os.walk(root, onerror=unreadable):
+                in_swarm = os.path.basename(home) == ".swarm"
+                folders[:] = [name for name in folders if name not in TEST_CACHES and name != ".git"
+                              and os.path.join(home, name) not in apart
+                              and not (in_swarm and os.path.exists(os.path.join(home, name, "members.json")))]
+                found.update((os.path.join(home, name),) for name in folders)  # by name: its times change with a cache in it
+                for name in files:
+                    info = os.lstat(os.path.join(home, name))
+                    found.add((os.path.join(home, name), info.st_mode, info.st_size, info.st_ctime_ns))
+    except (OSError, ValueError):
+        return None
+    return found
+
+
+def left_something(before: "set[tuple[Any, ...]] | None", after: "set[tuple[Any, ...]] | None") -> bool:
+    """Whether a check left something between two `folder_state`s; one that could not be read counts as something."""
+    return before is None or before != after
+
+
+def sets_up_nothing(result: "dict[str, Any]") -> bool:
+    """Whether RESULT's check gave no later one anything to read: by its class, and by the files as they were around it."""
+    return result.get("class") in NO_SETUP and result.get("left") is False
+
+
+def replay_on_base(ran, asked, verdicts, run_base, printed, short, harmless=lambda index: False):
+    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED.
+    HARMLESS says, once a check ran there, whether it can end otherwise and still leave both sides set up alike."""
     diverged = None
     for index, (command, returncode, log) in enumerate(ran[:asked[-1] + 1]):
         if diverged is not None:
@@ -2955,7 +2999,7 @@ def replay_on_base(ran, asked, verdicts, run_base, printed, short):
         here, there = printed(log), printed(base_log)
         # One that passes on both sides left the same setup, whatever it printed: a formatter counts the files it read.
         if on_base != returncode or returncode and (here is None or here != there):
-            diverged = command
+            diverged = None if on_base is not None and harmless(index) else command
         if index in asked:
             verdicts[index] = base_verdict(returncode, on_base, overran, here, there, short, base_log)
 
@@ -2976,7 +3020,8 @@ def names_project(command, project):
     return False
 
 
-def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None):
+def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None,
+                 quiet=()):
     """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
@@ -2984,7 +3029,9 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     no output stays failed. Once a check ends with another code on the base, or fails there with other output, the two
     runs are no longer set up alike, and nothing after it is waived; one that passes on both is alike whatever it printed. A check that names PROJECT by an absolute path is judged false outright: the replay
     would run the candidate's own files and compare it with itself. MEASURED, {command: how it ended on this base}, is
-    read before a check is run there and gets each one that was."""
+    read before a check is run there and gets each one that was. QUIET holds the places in RAN of the checks that set up
+    nothing here (`sets_up_nothing`): one that left nothing on the base either may end otherwise there, as a test does
+    that the work turned green, and what comes after it is still compared."""
     ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
     verdicts = unjudgeable_verdicts(ran)
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
@@ -3030,12 +3077,15 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
                         base_log.write_bytes(Path(known["log"]).read_bytes())
                     return known["exit"], known["overran"]
                 had_all = deadline - time.monotonic() >= timeout
+                before = None if measured is None else folder_state(baseline, Path(output_dir))
                 on_base, overran = run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start)
                 if measured is not None and (on_base is not None or overran or had_all):  # else cut short: it says nothing
                     measured[command] = {"exit": on_base, "overran": overran, "log": str(base_log),
+                                         "left": left_something(before, folder_state(baseline, Path(output_dir))),
                                          "roots": [str(baseline), str(baseline.resolve()), output_dir]}
                 return on_base, overran
-            replay_on_base(ran, asked, verdicts, run_base, printed, short)
+            replay_on_base(ran, asked, verdicts, run_base, printed, short, lambda index: (
+                index in quiet and ((measured or {}).get(ran[index][0]) or {}).get("left") is False))
         except (OSError, ValueError) as error:  # no such folder on the base, a worktree Git could not make: no comparison
             for index in asked:
                 verdicts.setdefault(index, (False, "the base could not be checked: %s" % error))
@@ -3195,7 +3245,8 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     Nobody tried it there before the work, so a suite that was red already would void every pass. Whatever file it
     names, it is measured: a red suite may name one that a worker changed. The checks before it run there first, as they
     did here, those every candidate runs and then the final ones: alone, it could fail for want of a file one of them
-    makes, in the words of a new failure. Without a log of each, nothing is waived. That run is made once
+    makes, in the words of a new failure. Without a log of each, nothing is waived, and nothing after one that ends
+    otherwise there, unless it set up nothing on either side (`sets_up_nothing`). That run is made once
     (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
@@ -3210,8 +3261,9 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     ran = before + ran_of(results)
     needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
     measured = final_start(run, needed)
+    quiet = {at for at, result in enumerate(one for one in (*first, *results) if one["reason"] not in NOT_RUN) if sets_up_nothing(result)}
     verdicts = placed([*first, *results], same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
-                                                       output_dir, on_start=on_start, measured=measured))
+                                                       output_dir, on_start=on_start, measured=measured, quiet=quiet))
     for index, result in enumerate(results, len(first)):
         if result["reason"] not in ("exit", "signal"):
             continue
@@ -4363,6 +4415,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
     candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
     check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    a candidate with final checks `left`, whether it left anything in the checkout or OUTPUT_DIR (`folder_state`), and
     `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
     read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
@@ -4372,6 +4425,10 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     commands, classes = candidate["checks"], candidate["classes"]
     results: "list[dict[str, Any]]" = [{} for _ in commands]  # each is filled in its turn
     held = set()  # the output folder is new to this run
+    checkout = None
+    if detached and candidate.get("final_checks"):  # `final_on_start` alone asks
+        checkout = Path(candidate.get("worktree") or (repository(Path(candidate["path"])) or (candidate["path"],))[0])
+    around = folder_state(checkout, output_dir) if checkout else None
     for turn, index in enumerate(range(len(commands)) if order is None else order, 1):
         command, (timeout, limit_from) = commands[index], limits[index]
         if index < len(kept) and kept[index]:
@@ -4403,6 +4460,9 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
             result.update(limit=round(timeout, 3), limit_from=limit_from)
         if detached and (now := files_in(output_dir)) != held:
             result["output"], held = True, now
+        if checkout:
+            earlier, around = around, folder_state(checkout, output_dir)
+            result["left"] = left_something(earlier, around)
         if on_result is not None:
             on_result(result)
         stopped = stop and reason in STOPS
@@ -4539,7 +4599,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     probed = (revert_probe(run, project, candidate, longest(limits), deadline, probe_log(logs, identifier, number))
               if candidate.get("revert_probe") else None)
 
-    with board_lock(run):
+    with board_lock(run, patient=True):
         # Before the candidate is read: a rejection cut short while the checks ran is completed here, and withdraws
         # this attempt as it would have. Read first, the attempt it withdrew was published as a pass.
         load(run)
@@ -5010,7 +5070,7 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
     began_at = time.monotonic()
-    with board_lock(run):
+    with board_lock(run, patient=True):
         candidate = checks_in(run, project, identifier, token, "queued")
         tested = tier_tested(candidate)
         commands = tested["checks"]
@@ -5079,7 +5139,7 @@ def detached_checks(run, project, identifier, token):
               if candidate.get("revert_probe") and not is_final and outcome(results)[0] == "green" else None)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
     changed, output = judge_tree(run, candidate, start)
-    with board_lock(run):
+    with board_lock(run, patient=True):
         candidate = checks_in(run, project, identifier, token, "running")
         written, moved = [], {}
         if changed is None and candidate["mode"] == "shared":
@@ -5108,7 +5168,7 @@ def detached_checks(run, project, identifier, token):
 def lock_waited(run, project, identifier, token):
     """The queued checks TOKEN names, which did not get the verification lock in time: queued again once, then
     infrastructure. The exit code."""
-    with board_lock(run):
+    with board_lock(run, patient=True):
         return conclude(run, checks_in(run, project, identifier, token, "queued"), "infrastructure", "lock-wait", [])
 
 
@@ -5118,7 +5178,7 @@ def checks_action(run, project, identifier, token):
     process that sent it records the checks)."""
     previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        with board_lock(run):
+        with board_lock(run, patient=True):
             # Named before the wait for the lock, which can last an hour: a kill or close meanwhile stops this
             # process, and one that came first leaves the checks no longer queued.
             checks_in(run, project, identifier, token, "queued")
@@ -5326,7 +5386,7 @@ def gate_turn(run, name, token):
     as long as the gates before it run, each within its own time limit, and ends as Stale when the run closes or a newer
     READY takes its place."""
     while True:
-        with board_lock(run):
+        with board_lock(run, patient=True):
             found = gate_in(run, name, token, "queued")
             # NAME's waiter runs one gate at a time: a mark still here is one a killed gate left, and would hold a slot.
             with suppress(OSError):
@@ -5366,7 +5426,8 @@ def gate_action(run, project, name, token):
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
                 waited = round(time.monotonic() - t0, 3)
-                with board_lock(run):  # a newer READY may have replaced this gate while it waited: run nothing then
+                # A newer READY may have replaced this gate while it waited: run nothing then.
+                with board_lock(run, patient=True):
                     gate_in(run, name, token, "running")
                 cause, folder = gate_worktree_add(project, work, commit)
                 created = folder is not None
@@ -5378,7 +5439,7 @@ def gate_action(run, project, name, token):
             results, cause = run_gate_commands(run, project, (name, token, commit), cmds, base, folder)
         term_state, term_reason = outcome(results, cause)
         seconds = round(sum(r.get("seconds") or 0 for r in results), 3)
-        with board_lock(run):
+        with board_lock(run, patient=True):
             state, _, gate_rec = gate_in(run, name, token, "running")
             gate_rec.update(state=term_state, reason=term_reason, results=results,
                             finished=time.time(), waited=waited, seconds=seconds)
@@ -6061,7 +6122,7 @@ def commit(run, project, identifier, message, within=None):
         revision = git(root, "commit-tree", tree, *(("-p", parent) if parent else ()),
                        *(("-S",) if signing else ()), "-F", str(msg)).decode().strip()
         # The hooks ran outside the board lock. Check the acceptance and source again before the ref update.
-        with board_lock(run):
+        with board_lock(run, patient=True):
             if candidate_for(run, project, identifier) != candidate:
                 raise ValueError("the accepted candidate changed during the commit")
             check_current(run, candidate, allow_closed=True)

@@ -105,6 +105,35 @@ def verified(d, proj, mode):
 class Folders(unittest.TestCase):
     """The temporary folders and repositories a test works in, removed when it ends."""
 
+    def _hold_board(self, board):
+        """Have another process hold the board's lock for 1.5 seconds from now."""
+        program = ("import sys, time; sys.path.insert(0, %r); import verify\n"
+                   "with verify.board_lock(verify.Path(sys.argv[1])):\n"
+                   "    print('held', flush=True); time.sleep(1.5)\n" % str(SCRIPTS))
+        holder = subprocess.Popen([sys.executable, "-B", "-c", program, str(board)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.communicate)
+        assert holder.stdout
+        self.assertEqual(holder.stdout.readline(), "held\n")
+
+    @contextlib.contextmanager
+    def _board_held_past_the_limit(self, board, name=None):
+        """The board's lock held by another process for longer than a typed command asks for it: from the end of verify's
+        NAME on, or from now."""
+        with mock.patch.object(verify, "BOARD_WAIT", 0.2), contextlib.redirect_stdout(io.StringIO()):
+            if name is None:
+                self._hold_board(board)
+                yield
+                return
+            work, held = getattr(verify, name), []
+
+            def then_held(*args, **kwargs):
+                done = work(*args, **kwargs)
+                held.append(self._hold_board(board))
+                return done
+            with mock.patch.object(verify, name, then_held):
+                yield
+        self.assertEqual(len(held), 1, "the board was held once, after the work")
+
     def _folder(self):
         return Path(engine.folder(self)).resolve()
 
@@ -5497,6 +5526,80 @@ class DetachedChecks(Folders):
         self.assertEqual(narrows(), 1)
         self.assertEqual(finals(), 3)
 
+    OLD_FAILURE = "echo FAILED t.py::test_old; exit 1"
+
+    def _red_final(self, narrow, name, final=OLD_FAILURE):
+        """The result of a FINAL check after NARROW, which passes only on the changed file.txt, in a new repository NAME."""
+        board, _ = self._run("true", name=name)
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+        (self.proj / "file.txt").write_text("changed\n")
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", narrow, "--final-check", "unit:" + final))["candidate"]
+        self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["check"]["state"], "green", record["check"])
+        (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+        self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        return self._check(board)["results"][0]
+
+    def test_a_final_check_red_before_the_work_is_waived_past_a_test_the_work_turned_green(self):
+        # What a test runner leaves of its own on either side is no setup.
+        for name, narrow in (("plain", "unit:grep -qx changed file.txt"),
+                             ("cache", "hygiene:mkdir -p __pycache__; date > __pycache__/a; grep -qx changed file.txt")):
+            with self.subTest(name):
+                result = self._red_final(narrow, name)
+                self.assertEqual(result["reason"], "waived", result)
+                self.assertIs(result["start_same"], True)
+
+    def test_a_final_check_is_not_waived_past_one_that_may_have_set_it_up(self):
+        green = "grep -qx changed file.txt"
+        for name, narrow in (("ignored", "unit:mkdir -p build; echo x > build/a; " + green),
+                             ("output", 'unit:echo x > "$SWARM_VERIFY_OUTPUT_DIR/a"; ' + green),
+                             ("here", "unit:%s && mkdir -p build" % green),
+                             ("base", "unit:%s || { mkdir -p build; exit 1; }" % green),
+                             ("swarm", "unit:echo x > .swarm/a; " + green),
+                             ("compile", "compile:" + green),
+                             ("bare", green)):
+            with self.subTest(name):
+                result = self._red_final(narrow, name)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn("not set up alike", result["start_why"])
+
+    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
+        for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
+                                 ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):
+            with self.subTest(name):
+                result = self._red_final("unit:grep -qx changed file.txt", name, final)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn(why, result["start_why"])
+
+    def test_a_board_held_past_the_limit_loses_no_finished_checks(self):
+        board, cand = self._run("true")
+        token = self._queue(board)
+        with self._board_held_past_the_limit(board, "run_checks"):
+            self.assertEqual(verify.detached_checks(board, self.proj, cand, token), 0)
+        check = self._check(board)
+        self.assertEqual((check["state"], [one["exit"] for one in check["results"]]), ("green", [0]))
+
+    def test_checks_a_waiter_started_wait_for_the_board_past_the_limit(self):
+        board, cand = self._run("true")
+        token = self._queue(board)
+        with self._board_held_past_the_limit(board):
+            self.assertEqual(verify.checks_action(board, self.proj, cand, token), 0)
+        self.assertEqual(self._check(board)["state"], "green")
+
+    def test_a_board_held_past_the_limit_loses_no_verifiers_test_and_no_prepared_candidate(self):
+        board, cand = self._run("true")
+        with self._board_held_past_the_limit(board, "run_checks"):
+            verify.test_candidate(board, self.proj, cand, "v")
+        self.assertEqual(json.loads((board / "verification.json").read_text())["verified_by"], "v")
+        for step in ("candidate_record", "shared_hygiene"):  # before the scan reads the board, and before the record
+            (self.proj / "file.txt").write_text(step)
+            with self.subTest(step), self._board_held_past_the_limit(board, step):
+                verify.prepare(board, self.proj, "shared", ["true"])
+            last, cand = cand, json.loads((board / "verification.json").read_text())["candidate"]
+            self.assertNotEqual(cand, last)
+
     def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
         board, _ = self._run("true")
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
@@ -6450,6 +6553,21 @@ class GateChecks(Folders):
         gate = self._gate_state(board, "w1")
         self.assertEqual(gate["state"], "code-failure")
         self.assertEqual(gate["results"][0]["reason"], "failing-before")
+
+    def test_a_board_held_past_the_limit_loses_no_finished_gate(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "x = 1\n"))
+        with self._board_held_past_the_limit(board, "run_gate_commands"):
+            self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
+        gate = self._gate_state(board, "w1")
+        self.assertEqual((gate["state"], [one["exit"] for one in gate["results"]]), ("green", [0]))
+
+    def test_a_gate_a_waiter_started_waits_for_the_board_past_the_limit(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "x = 1\n"))
+        with self._board_held_past_the_limit(board):
+            self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
+        self.assertEqual(self._gate_state(board, "w1")["state"], "green")
 
     def test_gate_resolves_a_base_ref_to_its_commit(self):
         proj, board = self._project()
@@ -7660,6 +7778,13 @@ class M4VerifyTests(Folders):
         with mock.patch.object(verify.os, "replace", side_effect=replace):
             with self.assertRaisesRegex(ValueError, "recover-index"):
                 verify.commit(run_folder, project, cand, "land a")
+
+    def test_a_board_held_past_the_limit_while_the_commit_hooks_ran_stops_no_commit(self):
+        proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
+        before = git("rev-parse", "HEAD")
+        with self._board_held_past_the_limit(Path(d), "pending_commit_hooks"):
+            verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
+        self.assertNotEqual(git("rev-parse", "HEAD"), before)
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
