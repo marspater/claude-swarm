@@ -2942,6 +2942,15 @@ test('a tool call is the state of the work it does, whatever the command is wrap
     ['Bash', 'git commit -m "fix the test"', 'build'],
     ['Bash', 'echo start && npm test', 'verify'],
     ['Bash', 'CI=1 npm test', 'verify'],
+    // Each command of a line is classed by itself: a lookup in front never hides a later test, and a line of
+    // lookups only stays a lookup, a bar inside a quoted pattern included.
+    ['Bash', 'cd app && git status && npm test', 'verify'],
+    ['Bash', 'git status; bunx tsc --noEmit', 'verify'],
+    ['Bash', 'ls tests | head -3 && ruff check .', 'verify'],
+    ['Bash', 'git log --oneline | grep test', 'inspect'],
+    ['Bash', 'cd app && cat test.py && ls tests', 'inspect'],
+    ['Bash', 'rg "lint|test" src', 'inspect'],
+    ['Bash', 'git commit -m "mend; npm test"', 'build'],
     // A name every object has is no tool: a plain object for the table answered `constructor` with a function.
     ['constructor', '', 'forage'],
   ] as const

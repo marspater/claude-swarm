@@ -24,6 +24,16 @@ const LOOKUP = /^(?:cd [^&;]+(?:&&|;)\s*|\w+=\S*\s+)*(?:git(?: -C \S+)? (?:diff|
 // Where one command of a line ends and the next begins: "cd app && npm test; echo done" is three.
 // https://regex101.com/?flavor=javascript&regex=%26%26%7C%5C%7C%5C%7C%7C%5B%3B%7C%5D&flags=g&testString=cd%20app%20%26%26%20npm%20test%3B%20echo%20done
 const COMMAND_BREAK = /&&|\|\||[;|]/
+// A quoted argument is one word of its command, whatever it holds: in 'rg "lint|test" src' the bar is the pattern's.
+// Matches "lint|test" and 'a; b'; rejects a bare word.
+// https://regex101.com/?flavor=javascript&regex=%27%5B%5E%27%5D*%27%7C%22%5B%5E%22%5D*%22&flags=g&testString=rg%20%22lint%7Ctest%22%20src%0Aecho%20%27a%3B%20b%27%0Anpm%20test
+const QUOTED = /'[^']*'|"[^"]*"/g
+/** The commands of a line, each trimmed; a break inside quotes ends none. */
+const commandsOf = (line: string): readonly string[] =>
+  line
+    .replace(QUOTED, quoted => quoted.split(COMMAND_BREAK).join(' '))
+    .split(COMMAND_BREAK)
+    .map(part => part.trim())
 // A command that tests, lints or type-checks verifies: "npm test", "bunx tsc --noEmit" and "ruff check ." do;
 // "mkdir attestation" does not.
 // https://regex101.com/?flavor=javascript&regex=%5Cbverify%5C.py%5Cb%7C%5Cb%28test%7Cpytest%7Cvitest%7Cjest%7Cunittest%7Ccheck%7Cverify%7Cvalidate%7Ctsc%7Ceslint%7Cruff%7Cmypy%7Cpyright%7Clint%7Ctypecheck%7Cclippy%7Cvet%29%5Cb&flags=gm&testString=npm%20test%0Abunx%20tsc%20--noEmit%0Aruff%20check%20.%0Amkdir%20attestation
@@ -49,8 +59,9 @@ export function toolMood(tool: string, command = ''): Mood {
   // The board first, by its subcommand: a post that mentions tests or reading is still a post.
   const board = tool === 'Bash' ? boardAction(command) : undefined
   if (board) return ['read', 'show', 'who', 'status', 'plan', 'attention', 'wake', 'tail', 'export', 'diff', 'ledger'].includes(board) ? 'inspect' : 'relay'
+  // Each command of the line by itself, the check first: a lookup in front of a test must not hide the test.
+  if (tool === 'Bash' && commandsOf(command).some(part => !LOOKUP.test(part) && !NO_CHECK.test(part) && CHECK.test(part))) return 'verify'
   if (tool === 'Bash' && LOOKUP.test(command.trim())) return 'inspect'
-  if (tool === 'Bash' && command.split(COMMAND_BREAK).some(part => !NO_CHECK.test(part.trim()) && CHECK.test(part))) return 'verify'
   return TOOL_MOODS.get(tool) ?? 'forage'
 }
 // A run of tool calls as one line, by what they did, as the desktop app folds them: "Searched code, read 13 files, 1 failed".
