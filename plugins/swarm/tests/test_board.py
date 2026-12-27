@@ -9632,6 +9632,28 @@ class DetachedChecks(unittest.TestCase):
         until(lambda: gone(again["check_pgid"]), 5)
         assert table(d)["check"]["reason"] == "stopped", table(d)["check"]
 
+    def test_checks_stop_keeps_the_record_of_a_command_it_could_not_end(self):
+        """Its shell is gone, so nothing proves the group is the check's: it was left running and called stopped."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        waiter = self._hold(d)  # nothing starts the checks: what a dead waiter leaves is written by hand
+        cand = self._prepare(d, project)
+        token = self._check(d, "running", [])
+        shell = subprocess.Popen(["/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE,
+                                 text=True, start_new_session=True)
+        shell.communicate()
+        self.addCleanup(lambda: gone(shell.pid) or os.killpg(shell.pid, signal.SIGKILL))
+        write(os.path.join(d, ".checks-running.json"), json.dumps(
+            {"candidate": cand, "token": token, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": shell.pid}))
+        waiter.close()
+        with engine.patched("checks_running", return_value=False), engine.patched("recover_checks"):
+            out = run(d, "checks", "--stop")
+        assert not gone(shell.pid), "a group it could not tell was the check's was signalled"
+        assert "stopped the checks" not in out and "`pgrep -lg %d`" % shell.pid in out, out
+        assert board.running_record(d).get("check_pgid") == shell.pid, "the one record that names it is gone"
+        assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "stopped"), table(d)["check"]
+
     def test_checks_stop_keeps_the_running_record_of_another_candidate(self):
         """Seen in a review: a crash left candidate A's command running, and stopping B's checks deleted the one record
         that names it."""
