@@ -2801,6 +2801,155 @@ test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill 
   expect(relaySvg).toContain('<g transform="translate(9 1)"><g class="prop">')
 })
 
+const HIVE_MOODS = ['sleep', 'paused', 'attention', 'inspect', 'build', 'verify', 'relay', 'forage'] as const
+const HIVE_RESTING: readonly string[] = ['sleep', 'paused']
+const HIVE_ELAPSED = 350
+// The fine drawing's cells are a third of a pixel of the art.
+const FINE_CELL = `scale(${1 / 3})`
+// The contents of every group of one class, which holds paths alone: '<g class="bee-eye"><path d="M1 3h1v1H1z"/></g>'
+// gives '<path d="M1 3h1v1H1z"/>'; '<g class="bee left">' is no such group and gives nothing.
+// https://regex101.com/?flavor=javascript&regex=%3Cg%20class%3D%22bee-eye%22%3E%28.*%3F%29%3C%5C%2Fg%3E&flags=g&testString=%3Cg%20class%3D%22bee-eye%22%3E%3Cpath%20d%3D%22M1%203h1v1H1z%22%2F%3E%3C%2Fg%3E%0A%3Cg%20class%3D%22bee%20left%22%3E
+const groupsOf = (svg: string, name: string): string[] => [...svg.matchAll(new RegExp(`<g class="${name}">(.*?)</g>`, 'g'))].map(match => match[1] ?? '')
+
+test('the fine hive is every scene of the art in whole cells, under the same stylesheet', () => {
+  // "<style>…</style>" gives the stylesheet between the tags; a string with no style element gives undefined.
+  // https://regex101.com/?flavor=javascript&regex=%3Cstyle%3E%28.*%3F%29%3C%5C%2Fstyle%3E&flags=&testString=%3Csvg%3E%3Cstyle%3E.a%7Bb%3Ac%7D%3C%2Fstyle%3E%3C%2Fsvg%3E%0A%3Csvg%3E%3C%2Fsvg%3E
+  const styleOf = (svg: string) => /<style>(.*?)<\/style>/.exec(svg)?.[1]
+  // Every class attribute: 'class="bee left"' matches whole, 'fill="none"' does not.
+  // https://regex101.com/?flavor=javascript&regex=class%3D%22%5B%5E%22%5D%2B%22&flags=g&testString=%3Cg%20class%3D%22bee%20left%22%3E%0A%3Cg%20fill%3D%22none%22%3E
+  const classesOf = (svg: string) => [...new Set(svg.match(/class="[^"]+"/g))].sort()
+  // The data of every path: ' d="M3 4h2v1h-2z"' gives 'M3 4h2v1h-2z'; 'id="hg"' gives nothing.
+  // https://regex101.com/?flavor=javascript&regex=%5Csd%3D%22%28%5B%5E%22%5D*%29%22&flags=g&testString=%3Cpath%20d%3D%22M3%204h2v1h-2z%22%2F%3E%0A%3CradialGradient%20id%3D%22hg%22%3E
+  const pathsOf = (svg: string) => [...svg.matchAll(/\sd="([^"]*)"/g)].map(match => match[1] ?? '')
+  HIVE_MOODS.forEach(mood => {
+    const pixel = hiveArt(mood, HIVE_ELAPSED)
+    const fine = hiveArt(mood, HIVE_ELAPSED, true)
+    // The motion is the stylesheet's alone, and it finds its shapes by class: both must be the art's own.
+    expect(styleOf(fine)).toBe(styleOf(pixel))
+    expect(classesOf(fine)).toEqual(classesOf(pixel))
+    expect(fine).toContain('viewBox="0 0 44 22" shape-rendering="crispEdges"')
+    expect(fine).toContain(FINE_CELL)
+    expect(pixel).not.toContain(FINE_CELL)
+    expect(fine).not.toContain('M19 7h6v1h2v2h2v3h1v7H14v-7h1v-3h2V8h2z')
+    // Pixel art: nothing round and no line with a width, the glow behind the skep apart, which the art has at every
+    // size. '<ellipse class="aura" cx="22"/>' and '<defs><radialGradient id="hg"/></defs>' go; '<path d="M1 2z"/>' stays.
+    // https://regex101.com/?flavor=javascript&regex=%3Cdefs%3E.*%3F%3C%5C%2Fdefs%3E%7C%3Cellipse%20class%3D%22aura%22%5B%5E%3E%5D*%3E&flags=g&testString=%3Cdefs%3E%3CradialGradient%20id%3D%22hg%22%2F%3E%3C%2Fdefs%3E%3Cellipse%20class%3D%22aura%22%20cx%3D%2222%22%2F%3E%3Cpath%20d%3D%22M1%202z%22%2F%3E
+    const drawn = fine.slice(fine.indexOf('</style>')).replace(/<defs>.*?<\/defs>|<ellipse class="aura"[^>]*>/g, '')
+    // A round or stroked shape: '<circle cx="1"', '<rect rx="1"' and 'stroke-width="1"' match; '<path fill="var(--ink)"' does not.
+    // https://regex101.com/?flavor=javascript&regex=%3C%28%3F%3Acircle%7Cellipse%7Crect%7Cline%7Cpolygon%29%5Cb%7C%5Cbrx%3D%7Cstroke&flags=&testString=%3Ccircle%20cx%3D%221%22%0A%3Crect%20rx%3D%221%22%0Astroke-width%3D%221%22%0A%3Cpath%20fill%3D%22var%28--ink%29%22
+    expect(drawn).not.toMatch(/<(?:circle|ellipse|rect|line|polygon)\b|\brx=|stroke/)
+    const paths = pathsOf(drawn)
+    expect(paths.length).toBeGreaterThan(0)
+    // Whole cells and straight edges: 'M15 -1h4v1h-4z' is such a path; 'M14 20.5h16' and 'M1 2a1 1 0 0 1 2 0' are not.
+    // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5BMhvz%5D%7C-%3F%5Cd%2B%7C%20%29%2B%24&flags=gm&testString=M15%20-1h4v1h-4z%0AM14%2020.5h16%0AM1%202a1%201%200%200%201%202%200
+    paths.forEach(path => expect(path).toMatch(/^(?:[Mhvz]|-?\d+| )+$/))
+  })
+})
+
+test('the hive has one bee, in every scene, on both sides and both grids: a pose is its wings and its eye', () => {
+  const variants = [false, true]
+  variants.forEach(isFine => {
+    const scenes = HIVE_MOODS.map(mood => ({ mood, svg: hiveArt(mood, HIVE_ELAPSED, isFine) }))
+    // One body, stripes and face: two bees a scene, and the same figure in all of them.
+    const figures = scenes.flatMap(({ svg }) => groupsOf(svg, 'bee-figure'))
+    expect(figures.length).toBe(scenes.length * variants.length)
+    expect(new Set(figures).size).toBe(1)
+    // The eye is shut at rest and open in flight, and nothing else: at the art's own grain both are the one pixel.
+    const eyesAt = (isResting: boolean) => new Set(scenes.filter(({ mood }) => HIVE_RESTING.includes(mood) === isResting).flatMap(({ svg }) => groupsOf(svg, 'bee-eye')))
+    const [shut] = [...eyesAt(true)]
+    const [open] = [...eyesAt(false)]
+    expect(eyesAt(true).size).toBe(1)
+    expect(eyesAt(false).size).toBe(1)
+    expect(open === shut).toBe(!isFine)
+    // The wings beat between two frames, and a bee at rest wears the folded one: there is no third wing.
+    const folded = new Set(scenes.flatMap(({ svg }) => groupsOf(svg, 'hw-b')))
+    const up = new Set(scenes.flatMap(({ svg }) => groupsOf(svg, 'hw-a')))
+    expect(folded.size).toBe(up.size)
+    scenes.forEach(({ mood, svg }) => {
+      const isResting = HIVE_RESTING.includes(mood)
+      expect(groupsOf(svg, 'hw-a').length > 0).toBe(!isResting)
+      ;[...folded].forEach(wing => expect(svg).toContain(wing))
+      // It faces left as drawn, so the bee left of the hive is the mirrored one: both look at the hive.
+      expect(svg).toContain(isFine ? `<g class="bee left"><g transform="translate(8 0) scale(${-1 / 3} ${1 / 3})">` : '<g class="bee left"><g transform="translate(8 0) scale(-1 1)">')
+      expect(svg).toContain(isFine ? `<g class="bee right"><g transform="${FINE_CELL}">` : '<g class="bee right"><g class="bee-figure">')
+    })
+  })
+})
+
+test('a tool call is the state of the work it does, whatever the command is wrapped in', () => {
+  const cases = [
+    // Looking, also behind a `cd` and through the host's own lookup tools.
+    ['Bash', 'cd plugins/swarm && git status', 'inspect'],
+    ['Bash', 'head -20 tests/check.py', 'inspect'],
+    ['TaskOutput', '', 'inspect'],
+    ['ToolSearch', '', 'inspect'],
+    ['Skill', '', 'inspect'],
+    // Linting and type-checking verify as tests do; a word that only holds "check" does not.
+    ['Bash', 'bunx -p typescript@7.1.2 tsc --noEmit', 'verify'],
+    ['Bash', 'ruff check .', 'verify'],
+    ['Bash', 'cd app && npm run lint', 'verify'],
+    ['Bash', 'git checkout main', 'build'],
+    ['Bash', 'cd app && make', 'build'],
+    // Asking the person or sending them something is talk; planning tools say only that work goes on.
+    ['AskUserQuestion', '', 'relay'],
+    ['SendUserFile', '', 'relay'],
+    ['TodoWrite', '', 'forage'],
+    ['mcp__other__tool', '', 'forage'],
+    // A name every object has is no tool: a plain object for the table answered `constructor` with a function.
+    ['constructor', '', 'forage'],
+  ] as const
+  cases.forEach(([tool, command, mood]) => expect([tool, command, toolMood(tool, command)]).toEqual([tool, command, mood]))
+})
+
+test('a new hive state comes in from the one before it, once, and a state shown with none before it is as it was', () => {
+  const enterMs = 480
+  HIVE_MOODS.forEach(mood => {
+    const plain = hiveArt(mood, 0, true)
+    // No state before, or the same one: nothing comes in.
+    expect(hiveArt(mood, 0, true, mood)).toBe(plain)
+    expect(plain.includes('.enter{') || plain.includes('class="enter')).toBe(false)
+    const before = HIVE_RESTING.includes(mood) ? 'build' : 'sleep'
+    const fresh = hiveArt(mood, 0, true, before)
+    // The prop or marks come up from nothing, and the bees move in from the seats the last state had them in, in
+    // whole pixels of the art: between the ground and the air that is 1 and 3 for the left bee, 1 and 6 for the right.
+    expect(fresh).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -0ms both}`)
+    expect(fresh).toContain('<g class="enter">')
+    const sign = HIVE_RESTING.includes(mood) ? -1 : 1
+    expect(fresh).toContain(`@keyframes enter-left{from{transform:translate(${sign}px,${sign * 3}px)}to{transform:none}}`)
+    expect(fresh).toContain(`@keyframes enter-right{from{transform:translate(${-sign}px,${sign * 6}px)}to{transform:none}}`)
+    expect(fresh).toContain(`.enter-right{animation:enter-right ${enterMs}ms steps(6,end) -0ms both}`)
+    expect(fresh).toContain('<g class="enter-left"><g transform="translate(')
+    expect(fresh).toContain('.enter,.enter-left,.enter-right{animation:none!important}')
+    // Drawn again later, the entry is where it would be by then, and over for good after its time.
+    expect(hiveArt(mood, 200, true, before)).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -200ms both}`)
+    expect(hiveArt(mood, 60_000, true, before)).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -${enterMs}ms both}`)
+    // The art's own grid comes in the same way.
+    expect(hiveArt(mood, 0, false, before)).toContain('<g class="enter-right"><g transform="translate(')
+  })
+  // Two states in flight share their seats: the bees stay, and only the prop comes in.
+  const flying = hiveArt('verify', 0, true, 'build')
+  expect(flying).toContain('<g class="enter">')
+  expect(flying).not.toContain('@keyframes enter-left')
+  // A state before that is no state of the hive is none.
+  expect(hiveArt('build', 0, true, 'unknown' as never)).toBe(hiveArt('build', 0, true))
+})
+
+test('the build scene is a hammer swung onto the skep: upright, then down on its top with sparks', () => {
+  const coarse = hiveArt('build', 100)
+  // Upright: the head across the top of the handle. Down: the handle flat from the same end, which is the hand that
+  // swings it, and the head on the row above the skep's top (row 7).
+  expect(coarse).toContain('<path class="prop prop-a" fill="var(--wing)" d="M23 0h3v2h-3zM24 2h1v3h-1z"/>')
+  expect(coarse).toContain('<g class="prop-b"><path fill="var(--wing)" d="M20 4h2v3h-2zM22 5h3v1h-3z"/>')
+  expect(coarse).not.toContain('M19 0h6v2h-6zM21 2h2v3h-2z')
+  // The two frames change places at the strike, and the sparks rise with it.
+  expect(coarse).toContain('@keyframes signal{0%,55%,100%{opacity:1}35%{opacity:0}}')
+  expect(coarse).toContain('@keyframes strike{0%,55%,100%{opacity:0}35%{opacity:1}}')
+  // The fine drawing is the same hammer, three cells to the pixel: its head ends on the cell above the skep's top.
+  const fine = hiveArt('build', 100, true)
+  expect(fine).toContain('M61 12h4v1h-4zM60 13h6v7h-6zM61 20h4v1h-4zM66 15h9v3h-9z')
+  expect(fine).toContain('M70 0h7v1h-7zM69 1h9v4h-9zM70 5h7v1h-7zM72 6h3v9h-3z')
+})
+
 test('a waiting bee ends its bob on the frame it starts on', () => {
   const bobbing = ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map(seed => memberBee('#9a5b7a', 'waiting', 0, seed)).filter(svg => svg.includes('w-bob'))
   expect(bobbing.length).toBeGreaterThan(0)

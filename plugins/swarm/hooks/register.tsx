@@ -321,12 +321,14 @@ let windowMoves = 0
 const WINDOW_REST_MS = 150
 // The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
 // columns, widest first: the multiple, and the columns the hive and its gap then take. At the widest the run's line is
-// beside the hive too, so the hive fills the room beside the title and that line.
+// beside the hive too, so the hive fills the room beside the title and that line. There the art is the fine drawing
+// (`hiveArt`'s `isFine`), whose cell is one CSS pixel at that multiple alone: at 3x a pixel of the art is a block.
 const HIVE_ART = { width: 44, height: 22 } as const
+let hiveShown: { dir: string; mood: Mood; before: Mood | undefined } = { dir: '', mood: 'sleep', before: undefined }
 const HIVE_SIZES = [
-  { from: 56, scale: 3, columns: 17, isLineBeside: true },
-  { from: 36, scale: 2, columns: 11, isLineBeside: false },
-  { from: 0, scale: 1, columns: 6, isLineBeside: false },
+  { from: 56, scale: 3, columns: 17, isLineBeside: true, isFine: true },
+  { from: 36, scale: 2, columns: 11, isLineBeside: false, isFine: false },
+  { from: 0, scale: 1, columns: 6, isLineBeside: false, isFine: false },
 ] as const
 // Whether the pane is up at all, minimised included: only then is a run this conversation does not drive read.
 let isWatched = false
@@ -9178,6 +9180,9 @@ export const register: Register = on => {
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
+    // The state the hive of this run showed before the one it shows now, for the new one to come in from.
+    if (hiveShown.dir !== shown.dir) hiveShown = { dir: shown.dir, mood, before: undefined }
+    else if (hiveShown.mood !== mood) hiveShown = { dir: shown.dir, mood, before: hiveShown.mood }
     const hiveSize = HIVE_SIZES.find(size => columns >= size.from) ?? HIVE_SIZES[2]
     const hiveWidth = HIVE_ART.width * hiveSize.scale
     const hiveHeight = HIVE_ART.height * hiveSize.scale
@@ -9242,7 +9247,7 @@ export const register: Register = on => {
           paddingX="md"
           paddingY="md"
         >
-          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt('sleep', hiveOffset), alt: 'Sleeping bees', width: hiveWidth, height: hiveHeight })}
+          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt('sleep', hiveOffset, hiveSize.isFine), alt: 'Sleeping bees', width: hiveWidth, height: hiveHeight })}
           <Text size="heading" weight="semibold" color={error ? 'warning' : undefined}>{error || 'No swarm in this project'}</Text>
           {!error && <Text dimColor>Start one with /swarm:swarm and a task.</Text>}
         </Box>
@@ -10523,7 +10528,7 @@ export const register: Register = on => {
               })}
             </Box>
           ),
-          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
+          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset, hiveSize.isFine, hiveShown.before), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
           budgetBar: shown.budget > 0 && wideBar($, e, {
             source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth),
             alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,
