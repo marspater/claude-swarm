@@ -530,6 +530,16 @@ class VerifyRegressions(Folders):
         run(*post, "verdict", "v", text=passing(line))
         run(*gate, "accept", cand["candidate"])
 
+    def test_a_prepare_of_many_arguments_is_logged_whole(self):
+        """Seen live: the log kept the first eight, and a run's fourth check was not in it."""
+        proj, _ = self._repo()
+        board, post, gate = team(proj, "Logged")
+        run(*post, "ready", "w", text="done")
+        typed = ["shared", *(arg for n in range(4) for arg in ("--check", "echo %d" % n)), "--check", "echo " + "x" * 200]
+        run(*gate, "prepare", *typed)
+        logged = [e["args"] for e in board_module.events_of(str(board)) if e.get("tool") == "verify" and e["command"] == "prepare"]
+        assert logged == [[*typed[:-1], typed[-1][:160] + "…"]], logged
+
     def test_a_folder_named_like_an_action_is_not_logged_as_an_argument(self):
         assert verify.typed_after(["verify.py", "test/.swarm/r", "test", "test", "c1", "v"], "test") == ["c1", "v"]
         assert verify.typed_after(["verify.py", "r", "p", "accept", "c1"], "accept") == ["c1"]
@@ -952,13 +962,13 @@ class VerifyRegressions(Folders):
         (proj / "file.txt").write_text("v2")
         run(*post, "ready", "w", text="done")
         assert not (board / "verification.json").exists(), "the READY's planned candidate took the check's output"
-        held = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True,
+        held = subprocess.run([*gate, "prepare", "shared", "--check", "unit:true"], capture_output=True, text=True,
                               env=NO_GIT_ENV)
         assert held.returncode != 0, "a shared candidate took the check's output as the work: " + held.stdout
         assert "junk.txt (by `%s`)" % writes in held.stderr, "the refusal names the file and its check: " + held.stderr
         assert (proj / "junk.txt").exists(), "the file was removed: it is the user's to put right"
         (proj / "junk.txt").unlink()
-        made = json.loads(run(*gate, "prepare", "shared", "--check", "true", env=NO_GIT_ENV))
+        made = json.loads(run(*gate, "prepare", "shared", "--check", "unit:true", env=NO_GIT_ENV))
         assert made.get("candidate"), "a clean folder is prepared again: %s" % made
 
     def test_a_quick_check_made_a_full_one_is_measured_again(self):
@@ -2938,11 +2948,29 @@ class VerifyRegressions(Folders):
             output.seek(0)
             assert b"foreground\n" in output.read()
 
-    def test_checks_report_untracked_outputs_and_can_write_to_the_output_directory(self):
+    def test_a_verifiers_test_moves_out_what_its_checks_left_or_names_it(self):
         proj, _ = self._repo()
-        _, _, _, result = self._checked(proj, "touch coverage.xml")
+        _, cand, board, result = self._checked(proj, "echo 1 > coverage.xml")
+        into = board / "check-output" / (cand["candidate"] + "-attempt01-from-checkout")
+        assert result.returncode == 0, result.stderr
+        assert "new files in the checkout (1): coverage.xml. They are no part of the candidate" in result.stdout, result.stdout
+        assert (into / "coverage.xml").read_text() == "1\n" and not (proj / "coverage.xml").exists()
+        _, _, _, result = self._checked(proj, "echo 1 > coverage.xml; exit 3")  # a failure leaves none either
+        assert result.returncode and "verification failed: echo 1" in result.stderr, result.stderr
+        assert not (proj / "coverage.xml").exists()
+        _, _, _, result = self._checked(proj, "mkdir out; touch out/coverage.xml; chmod 555 out")  # not to be moved
+        assert result.returncode and "new untracked files: out/coverage.xml" in result.stderr, result.stderr
+        assert "SWARM_VERIFY_OUTPUT_DIR" in result.stderr and (proj / "out" / "coverage.xml").exists()
+        (proj / "out").chmod(0o755)
+        (proj / "out" / "coverage.xml").unlink()
+        # A writer whose turn has not ended may have made it: nothing is moved.
+        board, post, gate = team(proj, "Open")
+        run(*post, "ready", "w", text="done")
+        verify.event(board, "step", actor="w")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "echo 1 > coverage.xml"))["candidate"]
+        result = attempt(*gate, "test", cand, "v")
         assert result.returncode and "new untracked files: coverage.xml" in result.stderr, result.stderr
-        assert "SWARM_VERIFY_OUTPUT_DIR" in result.stderr
+        assert (proj / "coverage.xml").exists() and not list((board / "check-output").glob("*-from-checkout"))
         (proj / "coverage.xml").unlink()
         _, _, _, result = self._checked(proj, 'touch "$SWARM_VERIFY_OUTPUT_DIR/coverage.xml"')
         assert result.returncode == 0, result.stderr
@@ -3764,10 +3792,10 @@ class BaselineDiff(Folders):
         assert result.returncode == 0 and "Waived" in result.stdout, (result.stdout, result.stderr)
         # A setup that works here and not on the base leaves the two runs set up differently.
         result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("test -f new.txt", "sh check.sh"))
-        assert result.returncode and "Not waived: an earlier check ends or prints otherwise on the base" in result.stdout, result.stdout
-        # The same exit and other output is another setup too.
-        result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("cat new.txt 2>/dev/null; echo set up", "sh check.sh"))
-        assert result.returncode and "Not waived: an earlier check ends or prints otherwise on the base" in result.stdout, result.stdout
+        assert result.returncode and "Not waived: an earlier check ends or fails otherwise on the base" in result.stdout, result.stdout
+        # An earlier check that fails on both sides with other output is another setup too.
+        result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("cat new.txt 2>/dev/null; echo set up; exit 1", "sh check.sh"))
+        assert result.returncode and "Not waived: an earlier check ends or fails otherwise on the base" in result.stdout, result.stdout
         # The rows that turn on the output alone are judged in this process (`_judged`); the setups above and the
         # first dependency list below need the base's checkout, and run end to end.
         # Counts name no failure: one failed test of two may be another one.
@@ -3789,6 +3817,27 @@ class BaselineDiff(Folders):
         assert result.returncode and "Not waived: the candidate changes requirements-dev.txt" in result.stdout, result.stdout
         npmrc = self._dependency_inputs({".npmrc": "a\n"}, {".npmrc": "b\n"})  # in this process
         assert npmrc == [".npmrc"], (".npmrc", npmrc)
+
+    def test_an_earlier_check_that_passes_on_both_sides_is_alike_whatever_it_printed(self):
+        """Seen live: `dart format` counts the files it read, and the failure after it was never compared."""
+        here, there = ("Formatted 291 files (0 changed) in 1.88 seconds.\n", "Formatted 289 files (0 changed) in 1.56 seconds.\n")
+        failure = "FAILED tests/test_old.py::test_a\n"
+
+        def judged(code: int, on_base: "int | None", first: "str | None" = here) -> "tuple[bool, str]":
+            ran = [("dart format", code, Path("a.log")), ("golden", 1, Path("b.log"))]
+            printed = {"a.log": first, "a-base.log": there, "b.log": failure, "b-base.log": failure}
+            verdicts: "dict[int, tuple[bool, str]]" = {}
+            verify.replay_on_base(ran, [1], verdicts, lambda command, log: (on_base if command == "dart format" else 1, False),
+                                  lambda path: printed[path.name], "base")
+            return verdicts[1]
+        self.assertEqual(judged(0, 0)[0], True, judged(0, 0))
+        self.assertTrue(judged(0, 0, None)[0], "a log too long to compare changes nothing for a pass")
+        for code, on_base, first in ((1, 1, here), (0, 1, there), (1, 0, there), (0, None, there), (1, 1, None)):
+            with self.subTest(code=code, on_base=on_base, first=first):
+                same, why = judged(code, on_base, first)
+                self.assertFalse(same)
+                self.assertIn("not set up alike: dart format", why)
+        self.assertTrue(judged(1, 1, there)[0], "the same failure is the same setup, as before")
 
     @staticmethod
     def _dependency_inputs(files: "dict[str, str]", changes: "dict[str, str]") -> "list[str]":
@@ -4952,6 +5001,129 @@ class DetachedChecks(Folders):
         with self.assertRaisesRegex(ValueError, "check classes"):
             verify.check_checks_field(board, {**record, "classes": ["unit"]}, {})
 
+    def test_a_prepare_by_hand_whose_checks_differ_from_the_recorded_plan_is_refused(self):
+        """Seen live: a hand-made candidate of three checks was replaced by the recorded plan's four at the next READY."""
+        board, first = self._run("true", "echo a")  # no plan is recorded: any checks are taken
+        plan = ["shared", "--quick-check=echo q", "--check=unit:true"]
+        (board / verify.PLAN_FILE).write_text(json.dumps(plan))
+        table = (board / "verification.json").read_bytes()
+        for flags in (("--check", "true"), ("--check", "unit:true"), ("--no-checks",),
+                      ("--quick-check", "echo q", "--check", "unit:true", "--check", "echo a"),
+                      ("--quick-check", "echo q", "--check", "true", "--keep-standing")):
+            with self.subTest(flags):
+                refused = attempt(*self.gate, "prepare", "shared", *flags)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn("differ from the plan this run has recorded", refused.stderr)
+                self.assertIn("with --when-ready", refused.stderr)
+        self.assertEqual((board / "verification.json").read_bytes(), table, "the candidate on the table stands")
+        same = json.loads(run(*self.gate, "prepare", "shared", "--quick-check", "echo q", "--check", "unit:true"))
+        self.assertNotEqual(same["candidate"], first)
+        self.assertEqual(json.loads((board / verify.PLAN_FILE).read_text()), plan)
+
+    def _again(self, board, *checks, **fields):
+        """The next candidate of the same files with CHECKS, its checks run: (its id, its check)."""
+        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for check in checks for arg in ("--check", check))))["candidate"]
+        done = self._checks(cand, self._queue(board, **fields))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return cand, self._check(board)
+
+    def _counting(self, name, ends=0):
+        """A check that counts its runs outside the checkout and exits ENDS, and how often it ran."""
+        count = self.root / name
+        return "echo x >> %s; exit %d" % (shlex.quote(str(count)), ends), lambda: len(count.read_text().split()) if count.exists() else 0
+
+    def test_a_check_that_passed_on_the_same_files_is_not_run_for_the_next_candidate(self):
+        """Seen live: two candidates of one digest and the same checks, and the whole suite ran twice."""
+        from board.candidate import tree_note
+        (quick, quicks), (suite, suites), (extra, extras) = map(self._counting, ("quick", "suite", "extra"))
+        board, first = self._run("true")
+        first, check = self._again(board, quick, suite)
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 1, 1))
+        second, check = self._again(board, quick, suite)
+        self.assertNotEqual(second, first)
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 1, 1), check)
+        self.assertEqual([one["reused"] for one in check["results"]], [first, first])
+        self.assertTrue(all(Path(one["log"]).is_file() for one in check["results"]))
+        events = board_module.events_of(str(board))
+        self.assertEqual([one["reused"] for one in events if one["kind"] == "checks-reused"],
+                         [[{"command": command, "candidate": first} for command in (quick, suite)]])
+        self.assertEqual(sum(one["kind"] == "check-result" for one in events), 2, "a pass not run is no measured one")
+        self.assertIn("Not run again, for it passed on the same files in this run: `%s` (candidate %s), " % (quick, first),
+                      tree_note(check))
+        # a third names the run that measured it, a new check runs, and other files run everything
+        _, check = self._again(board, quick, extra, suite)
+        self.assertEqual((quicks(), suites(), extras()), (1, 1, 1))
+        self.assertEqual([one.get("reused") for one in check["results"]], [first, None, first])
+        (self.proj / "file.txt").write_text("changed\n")
+        _, check = self._again(board, quick, suite)
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 2, 2))
+        # a log that is gone is no evidence
+        Path(check["results"][0]["log"]).unlink()
+        self._again(board, quick, suite)
+        self.assertEqual((quicks(), suites()), (3, 2))
+
+    def test_only_a_pass_of_a_run_that_said_something_of_the_files_is_reused(self):
+        for name, ends, state in (("red", 1, "code-failure"), ("missing", 127, "infrastructure")):
+            with self.subTest(name):
+                board, _ = self._run("true", name=name)
+                first, check = self._again(board, "echo a", "exit %d" % ends)
+                self.assertEqual(check["state"], state, check)
+                _, check = self._again(board, "echo a", "exit %d" % ends)
+                # the pass beside a code failure stands; an infrastructure run says nothing of any check
+                self.assertEqual([one.get("reused") for one in check["results"]], [first if name == "red" else None, None])
+        (slow, slows), (quick, quicks) = self._counting("slow"), self._counting("beside")
+        board, _ = self._run("true", name="late")
+        for turn in (1, 2):
+            cand = json.loads(run(*self.gate, "prepare", "shared", "--check", quick, "--check", slow.replace("exit", "sleep 5; exit")))["candidate"]
+            self._checks(cand, self._queue(board), {"SWARM_VERIFY_TIMEOUT": "1"})
+            self.assertEqual((self._check(board)["state"], quicks(), slows()), ("timeout", 1, turn))
+        # a check that changed what it read leaves no result, whatever it exited
+        dirties, ran = self._counting("dirties")
+        board, _ = self._run("true", name="dirtied")
+        _, check = self._again(board, "echo v2 > file.txt; " + dirties)
+        self.assertEqual(check["reason"], "dirty")
+        engine.git_in(self.proj)("checkout", "--", "file.txt")
+        self._again(board, "echo v2 > file.txt; " + dirties)
+        self.assertEqual(ran(), 2)
+        # one that failed and then passed on the same files comes and goes: it is run
+        flaky, runs = self._counting("flaky")
+        board, _ = self._run("true", name="unsteady")
+        self._again(board, flaky, failed_before=[{"command": flaky, "reason": "exit"}])
+        self._again(board, flaky)
+        self.assertEqual(runs(), 2)
+
+    def test_a_pass_whose_output_a_later_check_may_read_is_reused_only_with_all_after_it(self):
+        count, counted = self._counting("made")
+        makes = 'echo made > "$SWARM_VERIFY_OUTPUT_DIR/a"; ' + count
+        reads = 'test -s "$SWARM_VERIFY_OUTPUT_DIR/a"'
+        board, _ = self._run("true")
+        self._again(board, makes, reads)
+        _, check = self._again(board, makes, reads)
+        self.assertEqual((check["state"], counted()), ("green", 1), "nothing is left to read it")
+        _, check = self._again(board, makes, reads + " && true")
+        self.assertEqual((check["state"], counted()), ("green", 2), check)
+        # what a compile check built lies in ignored files no digest holds: other sources may be built there by now
+        build, builds = self._counting("build")
+        self._again(board, "compile:" + build, "true")
+        self._again(board, "compile:" + build, "true")
+        self.assertEqual(builds(), 1)
+        self._again(board, "compile:" + build, "echo new")
+        self.assertEqual(builds(), 2)
+        # an isolated candidate has a checkout of its own: what a pass left in another is not there
+        log = board / "checks" / "a.log"
+        log.write_text("")
+        done = [{"command": name, "class": "unit", "exit": 0, "seconds": 1, "log": str(log), "reason": None} for name in "ab"]
+        same = {"mode": "isolated", "digest": "d", "exact": "e", "symlink_digest": None}
+        table = {**same, "checks": ["a", "b"], "classes": ["unit", "unit"], "check": {},
+                 "superseded": [{"candidate": "c0", "checked": {**same, "results": done, "failed": []}}]}
+        self.assertEqual([one and one["reused"] for one in verify.reused_results(table, log.parent, [])], ["c0", "c0"])
+        table["checks"][1] = "other"
+        self.assertEqual(verify.reused_results(table, log.parent, []), [None, None])
+        table["checks"][1] = "b"
+        for key in ("digest", "exact", "symlink_digest", "mode"):
+            with self.subTest(key):
+                self.assertEqual(verify.reused_results({**table, key: "x"}, log.parent, []), [None, None])
+
     def test_a_duplicate_completion_records_once(self):
         board, cand = self._run("sleep 1")
         token = self._queue(board)
@@ -5211,6 +5383,8 @@ class DetachedChecks(Folders):
 
     # What a golden test does: a folder of images nobody asked for, and a red exit.
     WRITES = "mkdir -p golden/failures && echo a > golden/failures/a.png && echo b > golden/failures/b.png"
+    # The same in a folder nothing can be moved out of: the files stay and are set aside.
+    STUCK = WRITES + " && chmod 555 golden/failures"
 
     def _ended(self, *checks, name="proj", **kwargs):
         """The checks of a new candidate run by the board's waiter: (board, candidate, its check, the post on it)."""
@@ -5243,22 +5417,86 @@ class DetachedChecks(Folders):
         run(*self.gate, "commit", cand, "-m", "land")
         return engine.git_in(self.proj)("ls-files").split(), told
 
-    def test_new_files_the_checks_wrote_keep_the_verdict_and_stay_out_of_the_commit(self):
-        board, cand, check, said = self._ended(self.WRITES + "; exit 1", name="red")
+    def test_new_files_the_checks_wrote_are_moved_out_of_the_checkout(self):
+        """Seen live: three candidates each left eight golden images in the checkout, and no member may delete one."""
+        for ends, state, ran in (("", "green", 1), ("; exit 1", "code-failure", 2)):  # the engine runs the red one again
+            with self.subTest(state):
+                board, cand = self._run("true", name="moved-" + state)
+                (self.proj / "mine.txt").write_text("the work, untracked\n")
+                command = self.WRITES + ends
+                cand = json.loads(run(*self.gate, "prepare", "shared", "--check", command))["candidate"]
+                self._queue(board)
+                run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")
+                check, into = self._check(board), board / "check-output" / ("%s-attempt%02d-from-checkout" % (cand, ran))
+                wrote = ["golden/failures/a.png", "golden/failures/b.png"]
+                self.assertEqual(check["state"], state, check)
+                self.assertEqual(check["moved"], {"paths": wrote, "count": 2, "into": str(into)})
+                self.assertNotIn("output", check)
+                self.assertEqual([(into / name).read_text() for name in wrote], ["a\n", "b\n"], "nothing is lost")
+                self.assertEqual(verify.untracked_sources(self.proj), {b"mine.txt"})
+                self.assertFalse(any((self.proj / name).exists() for name in wrote))
+                self.assertEqual(verify.read_leftovers(self.proj, board)["output"], {})
+                said = (board / "board.jsonl").read_text()
+                self.assertIn("new files in the checkout (2): %s. They are no part of the candidate, and were removed" % ", ".join(wrote), said)
+                self.assertNotIn("new files here", said)
+
+    def test_only_a_file_the_checks_made_is_moved(self):
+        """One there before, one tracked by now and one changed since it was read stay where they are."""
+        board, cand = self._run("true")
+        candidate = verify.candidate_for(board, self.proj, cand)
+        names = ["changed.txt", "made.txt", "recorded.txt", "tracked.txt"]
+        for name in names:
+            (self.proj / name).write_text(name)
+        output = {name: verify.output_entry(self.proj / name, verify.LeftBudget()) for name in names}
+        (self.proj / "changed.txt").write_text("a member's, since")
+        engine.git_in(self.proj)("add", "tracked.txt")
+        start = verify.tree_start(board, self.proj, candidate, board / "verification.json")
+        self.assertEqual(start.recorded, set())
+        into = board / "into"
+        self.assertEqual(verify.clear_output(board, self.proj, output, start._replace(recorded=None), into), [],
+                         "a record nobody can read says nothing of what was there")
+        self.assertEqual(verify.clear_output(board, self.proj, output, start._replace(recorded={"recorded.txt"}), into), ["made.txt"])
+        self.assertEqual([name for name in names if (self.proj / name).exists()], ["changed.txt", "recorded.txt", "tracked.txt"])
+
+    def test_output_set_aside_before_the_checks_is_never_moved(self):
+        board, _, check, _ = self._ended(self.STUCK)
+        self.assertEqual(check["output"]["count"], 2, check)
+        (self.proj / "golden" / "failures").chmod(0o755)  # it could be moved now, but it was there before this run
+        run(*self.gate, "prepare", "shared", "--check", self.WRITES)
+        self._queue(board)
+        run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")
+        check = self._check(board)
+        self.assertEqual((check["state"], check["output"]["count"], check.get("moved")), ("green", 2, None), check)
+        self.assertTrue((self.proj / "golden" / "failures" / "a.png").is_file())
+
+    def test_a_check_whose_files_were_moved_out_runs_again_in_a_rerun(self):
+        """The rerun of what failed may need them, and the checkout no longer holds them."""
+        board, _ = self._run("echo made > gen.txt", "test -f gen.txt && exit 1")
+        self._queue(board)
+        table = json.loads((board / "verification.json").read_text())
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.detached_checks(board, self.proj, table["candidate"], table["check"]["token"])
+        table = json.loads((board / "verification.json").read_text())
+        self.assertEqual((table["check"]["state"], table["check"]["moved"]["paths"]), ("code-failure", ["gen.txt"]))
+        from board.waiters import new_check
+        self.assertNotIn("kept", new_check(table, tries=2, reason="rerun"))
+
+    def test_new_files_the_checks_wrote_that_cannot_be_moved_keep_the_verdict_and_stay_out_of_the_commit(self):
+        board, cand, check, said = self._ended(self.STUCK + "; exit 1", name="red")
         self.assertEqual((check["state"], check["reason"]), ("code-failure", "exit"), check)
         wrote = ["golden/failures/a.png", "golden/failures/b.png"]
         self.assertEqual(check["output"], {"paths": wrote, "count": 2})
         self.assertEqual(sorted(verify.read_leftovers(self.proj, board)["output"]), wrote)
         self.assertIn("The checks wrote new files here (2): %s. They were left out of the candidate" % ", ".join(wrote), said)
 
-        board, cand = self._run(self.WRITES, name="green")
+        board, cand = self._run(self.STUCK, name="green")
         (self.proj / "work.txt").write_text("the work\n")  # after the READY, before the candidate that holds it
-        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", self.WRITES))["candidate"]
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", self.STUCK))["candidate"]
         digest = json.loads((board / "verification.json").read_text())["digest"]
         self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
         self.assertEqual(self._check(board)["state"], "green")
         # the next candidate is the same files, and its checks may write the same output anew
-        again = json.loads(run(*self.gate, "prepare", "shared", "--check", self.WRITES))
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", self.STUCK + "; true"))
         self.assertEqual((again["digest"], again["changed_files"]), (digest, []))
         self.assertEqual(self._checks(again["candidate"], self._queue(board)).returncode, 0)
         self.assertEqual((self._check(board)["state"], self._check(board)["output"]["count"]), ("green", 2))
@@ -5268,10 +5506,11 @@ class DetachedChecks(Folders):
         self.assertTrue((self.proj / wrote[0]).is_file(), "the files stay where the checks left them")
 
     def test_check_output_somebody_touches_is_source_again(self):
-        board, cand, check, _ = self._ended(self.WRITES)
+        board, cand, check, _ = self._ended(self.STUCK)
         self.assertEqual(check["state"], "green")
         output = self.proj / "golden" / "failures" / "a.png"
         held = output.read_bytes()
+        output.parent.chmod(0o755)
         output.unlink()
         output.write_bytes(held)  # the same bytes, a file of somebody's own
         os.utime(output, ns=(1, 1))
@@ -5364,17 +5603,19 @@ class DetachedChecks(Folders):
         run(*post, "checks", "--owed")
         return board, post, engine.git_in(self.proj / "app")
 
-    HELD_WRITES = ("echo a > app/shot.png", "echo b > libs/core/log.txt", "echo c > report.xml")
+    HELD_WRITES = ("mkdir -p app/out libs/core/out out", "echo a > app/out/shot.png", "echo b > libs/core/out/log.txt",
+                   "echo c > out/report.xml")
 
     def test_what_checks_write_in_a_folder_of_repositories_is_set_aside_in_each(self):
         """Such a file ended the checks `dirty`, and the candidate prepared anew took it as the work and committed it."""
-        board, _, app = self._held_run("STEP", "BOARD rearm 900 id-w", "sleep 0.1", *self.HELD_WRITES)
-        wrote = ["app/shot.png", "libs/core/log.txt", "report.xml"]
+        board, _, app = self._held_run("STEP", "BOARD rearm 900 id-w", "sleep 0.1", *self.HELD_WRITES,
+                                       "chmod 555 app/out libs/core/out out")
+        wrote = ["app/out/shot.png", "libs/core/out/log.txt", "out/report.xml"]
         check = self._check(board)
         assert check["state"] == "green", check
         assert check["output"] == {"paths": wrote, "count": 3}, check
         digest = json.loads((board / "verification.json").read_text())["digest"]
-        again = json.loads(run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "held.sh"))))
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "held.sh")) + "; true"))
         assert again["digest"] == digest, again
         self._queue(board)
         run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")  # they may write the same output anew
@@ -5388,7 +5629,16 @@ class DetachedChecks(Folders):
         assert "report.xml" not in told, told
         assert "COMMITTED" in run(*self.gate, "commit", cand, "--in=app", "-m", "land")
         assert app("ls-files").split() == ["file.txt"]
-        assert (self.proj / "app" / "shot.png").is_file()
+        assert (self.proj / "app" / "out" / "shot.png").is_file()
+
+    def test_what_checks_write_in_a_folder_of_repositories_is_moved_out_of_each(self):
+        board, _, app = self._held_run("STEP", "BOARD rearm 900 id-w", "sleep 0.1", *self.HELD_WRITES)
+        wrote = ["app/out/shot.png", "libs/core/out/log.txt", "out/report.xml"]
+        check = self._check(board)
+        assert (check["state"], check["moved"]["paths"]) == ("green", wrote), check
+        assert all((Path(check["moved"]["into"]) / name).is_file() for name in wrote)
+        assert not any((self.proj / name).exists() for name in wrote)
+        assert app("status", "--porcelain") == "M file.txt", app("status", "--porcelain")
 
     def test_a_writers_file_in_a_folder_of_repositories_is_never_check_output(self):
         for name in ("app/new.py", "libs/core/new.py", "new.py"):
@@ -5414,6 +5664,10 @@ class DetachedChecks(Folders):
     def _set_aside(self, board):
         return sorted(verify.read_leftovers(self.proj, board)["output"])
 
+    def _left_alone(self, board):
+        """Whether no file of a check's was taken for output: none set aside, and none moved."""
+        return not self._set_aside(board) and "moved" not in self._check(board)
+
     def test_a_writers_file_a_check_touches_or_rewrites_is_never_check_output(self):
         for name, later in (("touch", "touch new.py"), ("chmod", "chmod 755 new.py"),
                             ("rewritten", "cp new.py n.tmp && mv n.tmp new.py")):
@@ -5423,10 +5677,10 @@ class DetachedChecks(Folders):
                 check = self._check(board)
                 self.assertEqual((check["state"], check["reason"]), ("infrastructure", "dirty"), check)
                 self.assertIn("before a writer's last turn had ended", check["changed"]["why"])
-                self.assertEqual(self._set_aside(board), [])
+                self.assertTrue(self._left_alone(board))
 
     def test_output_of_an_earlier_candidate_written_anew_after_a_writers_turn_is_output_again(self):
-        board, post = self._scripted("anew", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", self.WRITES)
+        board, post = self._scripted("anew", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", self.STUCK)
         for again in (False, True):
             with self.subTest(again=again):
                 if again:
@@ -5440,14 +5694,14 @@ class DetachedChecks(Folders):
         board, post = self._scripted("unlisted", "STEP", "BOARD rearm 900 id-w", "rm RUNDIR/.turn-files.json", self.WRITES)
         run(*post, "checks", "--owed")
         self.assertIn("is not on record", self._check(board)["changed"]["why"])
-        self.assertEqual(self._set_aside(board), [])
+        self.assertTrue(self._left_alone(board))
 
     def test_a_writer_retired_while_the_checks_run_may_have_written_there(self):
         board, post = self._scripted("retired", "echo work > new.py", "BOARD member w killed=1")
         verify.event(board, "step", actor="w")
         run(*post, "checks", "--owed")
         self.assertIn("@w may have written there", self._check(board)["changed"]["why"])
-        self.assertEqual(self._set_aside(board), [])
+        self.assertTrue(self._left_alone(board))
 
     def test_a_writer_retired_before_the_checks_started_wrote_none_of_it(self):
         board, _ = self._run(self.WRITES, name="before")
@@ -5495,7 +5749,7 @@ class DetachedChecks(Folders):
                 run(*post, "checks", "--owed")
                 check = self._check(board)
                 self.assertEqual(check["state"], state, check)
-                self.assertEqual(bool(self._set_aside(board)), state == "green")
+                self.assertEqual(self._left_alone(board), state != "green")
                 if state != "green":
                     self.assertIn("of the run " + other.name, check["changed"]["why"])
 
