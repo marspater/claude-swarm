@@ -366,12 +366,13 @@ def read_whole(held: int, read: int, wrote: int) -> bool:
     return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
 
 
-def heavy(name, member, posts, policy):
+def heavy(name: str, member: dict, posts: "list[dict]", policy: dict, share: float = 1) -> bool:
     """Whether, under POLICY (`policy_of`), waking NAME would only pay for its context again: a member past its context stop whose report is
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost.
-    A verifier's report is the verdict that ended its pass past the stop (`reason`), never a fail: more may follow it."""
+    A verifier's report is the verdict that ended its pass past the stop (`reason`), never a fail: more may follow it.
+    SHARE of the stop counts as past it for whoever asks less than a wake (`is_spent`)."""
     stop = context_stop(kind_of(member), policy)
-    if stop is None or member.get("killed") or int(member.get("held", 0)) < stop:
+    if stop is None or member.get("killed") or int(member.get("held", 0)) < int(share * stop):
         return False
     mine = assigned(member, posts)
     if member.get("role") == "verifier":

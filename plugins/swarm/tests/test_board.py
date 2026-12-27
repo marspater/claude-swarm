@@ -39,7 +39,7 @@ from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
-from board.team import ROW_HEAD  # noqa: E402
+from board.team import ROW_HEAD, SPENT_HEAD  # noqa: E402
 from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
@@ -15634,6 +15634,37 @@ class MemberReading(unittest.TestCase):
     def _brief(self, d, name):
         run(d, "post", "coordinator", "--no-ask", "--brief=" + name, stdin="@%s BRIEF part %d" % (name, len(board_posts(d))))
         return last_post(d)["text"].partition("\n")[2]
+
+    def test_a_reader_just_under_its_stop_is_named_by_its_report_and_never_offered_for_a_question(self):
+        """Seen 2026-12-26: five investigators at 182,000 to 199,000 of 200,000 were offered for questions in every brief."""
+        project, d = self._run()
+        held = {"core": 182_000, "surface": 199_000, "light": 100_000}
+        for name in held:
+            write(os.path.join(project, name + ".py"), "one\n")
+            enroll(d, "%s id=%s-1 profile=investigator paths=%s.py" % (name, name, name))
+            run(d, "post", "coordinator", "--ask", "--brief=" + name, "@%s how does it work?" % name)
+        enroll(d, "quiet id=q-1 profile=investigator paths=light.py")
+        for name in held:
+            run(d, "ready", name, "--uncovered=[]", stdin="FINDING it runs twice")
+        state = saved(d)
+        for name, tokens in {**held, "quiet": 199_000, "w": 199_000}.items():  # @quiet has yet to report, @w writes
+            state["members"][name]["held"] = tokens
+        put_saved(d, state)
+        reports = {post["agent"]: post["seq"] for post in board_posts(d)}
+        enroll(d, "arch profile=architect id=a1")
+        brief = self._brief(d, "arch")
+        offered, _, spent = brief.partition(SPENT_HEAD)
+        assert offered.startswith(ROW_HEAD), brief
+        for name in ("light", "quiet", "w"):
+            assert "- %s (" % name in offered and "- %s (" % name not in spent, brief
+        for name in ("core", "surface"):
+            assert name not in offered, brief
+            assert re.search(r"- %s \(context spent\): .*show --post=%d\b" % (name, reports[name]), spent), brief
+        assert SPENT_HEAD in run(d, "who")
+        assert "@core has its context spent" in engine.board(d, "post", "arch", "--ask", "@core why?")[2]
+        # Waking it for work of the coordinator's is another matter: its stop itself decides that.
+        run(d, "post", "coordinator", "--ask", "--brief=core", "@core one more")
+        assert "@core" in woken(d)
 
     def test_a_brief_lists_the_files_under_its_members_paths_once(self):
         project, d = self._run()

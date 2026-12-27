@@ -156,7 +156,7 @@ from .roster import (
 )
 from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, notes_path, write_slice
 from .store import load, save
-from .team import ROW_HEAD, add_touch, circling, cold_removal, cold_takeover, record_takeover, team_lines, team_rows, who_handled
+from .team import ROW_HEADS, add_touch, circling, cold_removal, cold_takeover, record_takeover, said_rows, team_lines, team_rows, who_handled
 from .text import (
     MENTION, NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
@@ -961,8 +961,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
 
     def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
         lines = post["text"].split("\n")
-        if ROW_HEAD in lines:  # the team as it stood then, which the engine wrote below the coordinator's words
-            at = lines.index(ROW_HEAD)
+        for at in [lines.index(head) for head in reversed(ROW_HEADS) if head in lines]:  # the team as it stood then, the engine's words
             rows = next((k for k, row in enumerate(lines[at + 1:], at + 1) if not row.startswith("- ")), len(lines))
             lines[at:rows] = []
         if post.get("brief") == old:  # the commit OLD was to start from: NEW is given its own
@@ -4536,7 +4535,7 @@ def main(argv):
                     print("Its notes%s:\n%s" % (", the last %d characters of %s" % (NOTE_LIMIT, notes_path(d, name)) if len(kept) > NOTE_LIMIT
                                               else "", kept[-NOTE_LIMIT:].strip()))
             if not args:
-                print("\n".join([ROW_HEAD, *("- %s (%s): %s" % (name, *row) for name, row in team.items())]))
+                print(said_rows(team))
             probe = {"role": "worker", "writes": "0"}  # it claims nothing, so nobody's claim refuses it
             try:
                 validate_member("who", probe, {"paths": ",".join(paths)}, members)

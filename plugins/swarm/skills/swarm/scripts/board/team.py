@@ -19,6 +19,9 @@ TOUCHED_BYTES = 2_000_000  # shortcut: a full index takes no more lines, so late
 TOUCHES = ("read", "edit")  # a file read whole, changed
 ROW_PATHS = 6  # the most paths of one kind a row names
 ROW_HEAD = "The team, by what each has. Ask one about its files, by name with @, before you read them yourself (`who` has more):"
+SPENT_HEAD = "These can answer nothing more, so ask them nothing. What each left is in the record its line names:"
+ROW_HEADS = (ROW_HEAD, SPENT_HEAD)  # each followed by its rows, a line each
+SPENT = ("context spent", "retired")  # what `seen_as` says of a member that can answer nothing more
 ASKS_IN_A_ROW = 3  # the questions two members may put to each other with no READY and no edit between
 
 
@@ -92,25 +95,35 @@ def team_rows(d: str, state: dict, posts: list) -> "dict[str, tuple[str, str]]":
         # Retired with nothing written: nobody to ask, and nothing to read.
         if not said or (is_spent(state, posts, name) and "its record: none" in record_of(d, state, posts, name)):
             continue
-        if is_spent(state, posts, name):
+        seen = seen_as(state, posts, name)
+        if seen in SPENT:
             said.append(record_of(d, state, posts, name))
-        found[name] = (seen_as(state, posts, name), "; ".join(said))
+        found[name] = (seen, "; ".join(said))
     return found
+
+
+def said_rows(rows: "dict[str, tuple[str, str]]") -> str:
+    """ROWS of `team_rows` as a brief and `who` print them: whom to ask first, then who can answer nothing more. The names
+    stand without `@`: a mention would wake every one of them."""
+    lines = []
+    for head, is_gone in zip(ROW_HEADS, (False, True)):
+        those = ["- %s (%s): %s" % (name, seen, said) for name, (seen, said) in rows.items() if (seen in SPENT) == is_gone]
+        lines += [head, *those] if those else []
+    return "\n".join(lines)
 
 
 def team_lines(d: str, state: dict, posts: list, readers: "list[str]") -> "tuple[dict[str, str], str]":
     """(the mark of each row, the rows a brief for READERS says): those none of them was told as they stand, their own left
-    out for a single reader. A row is told again only when it changed, never for a member's state alone. The names stand
-    without `@`: a mention would wake every one of them."""
-    marks, lines = {}, []
+    out for a single reader. A row is told again only when it changed, never for a member's state alone."""
+    marks, rows = {}, {}
     before = [told if isinstance(told, dict) else {} for told in (state["members"][name].get("owners_told") for name in readers)]
     for name, (seen, said) in team_rows(d, state, posts).items():
         if [name] == readers:
             continue
         marks[name] = hashlib.sha256(said.encode()).hexdigest()[:8]
         if any(told.get(name) != marks[name] for told in before):
-            lines.append("- %s (%s): %s" % (name, seen, said))
-    return marks, "\n".join([ROW_HEAD, *lines]) if lines else ""
+            rows[name] = (seen, said)
+    return marks, said_rows(rows)
 
 
 def who_handled(d: str, state: dict, posts: list, path: str) -> str:
