@@ -1579,15 +1579,41 @@ class VerifyRegressions(Folders):
     def test_timeout_ends_descendants_in_their_own_group(self):
         with tempfile.TemporaryDirectory() as t:
             marker = Path(t) / "marker"
-            child = ("import os, time, pathlib; os.setpgid(0, 0); "
-                     "pathlib.Path(%r).write_text(str(os.getpid())); time.sleep(60)" % str(marker))
-            check = "%s -c %s & sleep 30" % (shlex.quote(sys.executable), shlex.quote(child))
+            child = "import os, time; os.setpgid(0, 0); time.sleep(60)"
+            # The shell writes the id: a child that got away before it could write its own would pass for an ended one.
+            check = "%s -c %s & echo $! > %s; sleep 30" % (shlex.quote(sys.executable), shlex.quote(child), shlex.quote(str(marker)))
             try:
                 verify.run_check(check, t, 0.4)
                 raise AssertionError("expected a timeout")
             except subprocess.TimeoutExpired:
                 pass
             assert not engine.outlives(marker), "a descendant in its own process group kept running"
+
+    def test_a_child_forked_just_after_a_process_scan_is_ended_too(self):
+        """The shell forked it once cleanup had looked, and it left the shell's group before the signal: with the shell
+        ended it had another parent, so no later scan by parent found it."""
+        for scan in (1, 2):
+            with self.subTest(scan=scan), tempfile.TemporaryDirectory() as t:
+                go, up = Path(t) / "go", Path(t) / "up"
+                child = "import os, time; os.setpgid(0, 0); open(%r, 'w').close(); time.sleep(60)" % str(up)
+                check = "until [ -e %s ]; do sleep 0.01; done; %s -c %s & echo $! > %s/pid; sleep 60" % (
+                    shlex.quote(str(go)), shlex.quote(sys.executable), shlex.quote(child), shlex.quote(t))
+                real, scans = verify._descendant_snapshot_with_identities, []
+
+                def then_fork(pid):
+                    found = real(pid)
+                    scans.append(pid)
+                    if len(scans) == scan:
+                        go.touch()
+                        deadline = time.monotonic() + 30
+                        while not up.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    return found
+                with mock.patch.object(verify, "_descendant_snapshot_with_identities", then_fork), \
+                        self.assertRaises(subprocess.TimeoutExpired):
+                    verify.run_check(check, t, 0.4)
+                self.assertTrue(up.exists(), "the child never left the shell's group")
+                self.assertFalse(engine.outlives(Path(t) / "pid"), "it kept running")
 
     def test_ready_head_refuses_untracked_source(self):
         with tempfile.TemporaryDirectory() as t:

@@ -2383,10 +2383,18 @@ def _ps_rows():
     return rows
 
 
+def _in_session(pid, session):
+    try:
+        return os.getsid(pid) == session
+    except OSError:  # gone since the scan, or not ours to ask about
+        return False
+
+
 def _descendant_snapshot_with_identities(pid):
-    """(pids, groups, identities) below PID from a single process-table scan."""
+    """(pids, groups, identities) below PID from a single process-table scan, with what else is in the session PID leads:
+    a process forked just after one scan has another parent by the next, once the shell that forked it was ended."""
     rows = _proc_stat_rows() if sys.platform.startswith("linux") else _ps_rows()
-    below, grew = {pid}, True
+    below, grew = {pid} | {child for child, _, _, _ in rows if _in_session(child, pid)}, True
     while grew:
         grew = False
         for child, parent, _, _ in rows:
@@ -2416,7 +2424,7 @@ def cleanup(process):
     cannot be established.
 
     OS-level limitation: processes that have already daemonized (created a new
-    session/process group) and been reparented to init/PID 1 before the snapshot
+    session) and been reparented to init/PID 1 before the snapshot
     cannot be discovered via PPID traversal and may outlive cleanup.
     """
     # A second signal must not cut the cleanup short, the snapshot below included: they are ignored until the
