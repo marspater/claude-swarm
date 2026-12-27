@@ -256,7 +256,7 @@ done
   - *Needs a real run with the policy set:* `auto_spawn=on` starting a handover's successor, a worker's and a verifier's.
   - *Needs a long real run, not worth staging:* the two limits of a verifier. At 200,000 tokens held its next candidate goes to a successor; at 300,000 it stops.
   - *No session can force it:* the 60 seconds a host has to answer a start of the hooks.
-  - *Has a claim in `tests/live_canary.py` that no paid run has judged yet:* `checks --stop` and the rerun, a final check that is red on the candidate and on the starting commit, and the `ready` handover trigger. That trigger needs 125,000 tokens held whatever `context_cap` says, so its scenario sets the cap above that.
+  - *Has a claim in `tests/live_canary.py` that no paid run has judged yet:* a long command of the coordinator's own that frees its turn and wakes it at its end; `checks --stop` and the rerun; a final check red on the candidate and on the starting commit; the `ready` handover trigger. That trigger needs 125,000 tokens held whatever `context_cap` says, so its scenario sets the cap above that.
 - **Proven live once or a few times.** All on 2026-12-27:
   - In a run on another project (`pr80-seven-issues`, 0.12.0): automatic handover on a cold wake, of a writer and of a verifier, each with its record; the coordinator's restart at about 122,000 held; one reused pass; the plan recorded before the first brief.
   - In a run on this repository (`audit-deps-fixes`, merged as 62aab77): the `heavy` handover of a writer that held 168,707 and whose work had landed, a verifier's cold handover, the coordinator's restart at 128,541, a final check that passed, and the pane's kept tree answering scroll draws.

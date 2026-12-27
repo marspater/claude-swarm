@@ -50,6 +50,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - `tests/engine.py`: in-process `board.py` and `verify.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI, save inside `engine.patched`), and `engine.patched`, which patches an engine name in every module that holds it.
   - `tests/pyright-baseline.json`: the type errors the engine and its tests already had; `check.py` fails on any other.
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
+  - `tests/live_canary.py`: paid runs in real sessions, by hand before a release; `check` starts none. `tests/test_canary.py` tries its judges on the runs kept in `tests/fixtures/canary/`.
   - `hooks/units.test.ts`, `hooks/graph.test.tsx`, `hooks/advisor.test.ts`, `hooks/phases.test.ts`, `hooks/handback.test.ts`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`); `UNITS` in `tests/check.py` is the list.
   - `hooks/register.*.test.tsx` (on `hooks/register.fixtures.tsx`), `hooks/lead.test.tsx`, `hooks/ledger.test.ts`: host integration and ledger tests run via `claude plugin test .`.
   - `plugins/swarm/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.github/workflows/swarm-checks.yml`.

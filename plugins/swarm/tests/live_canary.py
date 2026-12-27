@@ -7,8 +7,8 @@
 
 `team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
-successor's record and that replacing it is the one order given. `checks` shows running checks stopped and run again, and
-a final check that was red before the work waived. `handover` shows the engine itself handing on the piece of a writer
+successor's record and that replacing it is the one order given. `checks` shows a long command of the coordinator's own that
+does not hold its turn, running checks stopped and run again, and a final check that was red before the work waived. `handover` shows the engine itself handing on the piece of a writer
 whose READY leaves work over. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
 doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
 or MCP servers.
@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple, Tuple
 
@@ -50,6 +51,7 @@ LOOKUPS = ("Read", "Grep", "Glob")
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 BOARD_TOOL = "mcp__swarm__board"
 END_S = 20  # what a session and its commands get to end by themselves before they are killed
+WAKE_S = 60  # the most between the end of a background command and the step of the turn it wakes
 SETTLE_S = 10  # from the last claim proven, or the run's end, to the verdict: what a late command logs still counts
 # A session answers no permission question, so what members run is allowed here, and anything else is refused to them.
 SHELL = ("python3", "git", "ls", "cat", "cd", "grep", "rg", "sed", "find", "echo", "head", "wc")
@@ -150,6 +152,23 @@ def note(word):
 note("began")
 time.sleep(90)
 note("ended")
+''',
+    # Stands for a review tool. When it ran is outside the project too.
+    "tools/review.py": '''import os
+import time
+
+here = os.getcwd()
+
+
+def note(word):
+    with open(os.path.join(os.path.dirname(here), os.path.basename(here) + ".review.txt"), "a") as record:
+        record.write("%s %.1f\\n" % (word, time.time()))
+
+
+note("began")
+time.sleep(40)
+note("ended")
+print("review: no findings")
 ''',
     # Red on every commit, in the same words, which name what failed: nothing less is waived.
     "tools/legacy.py": '''import sys
@@ -369,6 +388,34 @@ def judge_final_waived(run: Run) -> Verdict:
         result.get("reason"), check.get("state"), result.get("start_why") or "nothing said of the starting commit")
 
 
+def judge_background_wake(run: Run) -> Verdict:
+    """The coordinator's turn ends while its own long command runs, and that command's end, nothing else, wakes it once.
+    `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for."""
+    record = run.project.parent / (run.project.name + ".review.txt")
+    said = [line.split() for line in record.read_text(encoding="utf-8").splitlines()] if record.is_file() else []
+    began, ended = (next((float(at) for word, at in said if word == name), None) for name in ("began", "ended"))
+    if began is None or ended is None:
+        return NOT_TRIGGERED, "the long command %s" % ("never ran" if began is None else "never ended")
+
+    def logged(event: "dict[str, Any]") -> float:
+        return datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp()  # whole seconds, cut
+    steps = [run.events[i] for i in run.at("step", actor="coordinator") if run.events[i].get("wake") != "advisor"]
+    if not any(logged(step) < ended - 1 for step in steps):
+        return NOT_TRIGGERED, "the command ended before the coordinator took a step: it was not its own"
+    left = [at for at in (run.events[i]["at_ns"] / 1e9 for i in run.at("turn-over", member="coordinator")) if began <= at < ended]
+    if not left:
+        return REFUTED, "the coordinator's turn lasted as long as the command, %d s" % (ended - began)
+    after = [step for step in steps if logged(step) >= int(ended)]
+    if not after:
+        silent = logged(run.events[-1]) - ended
+        return (REFUTED if silent > WAKE_S else NOT_TRIGGERED), "no turn of the coordinator's in the %d s logged after the command" % max(silent, 0)
+    late, turns = logged(after[0]) - ended, [run.events[i] for i in run.at("coordinator-turn", actor="coordinator", wake="wake")]
+    woken = sum(1 for turn in turns if logged(turn) >= int(ended))
+    if after[0].get("wake") != "wake" or late > WAKE_S or woken > 1:
+        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (max(late, 0), after[0].get("wake"), woken)
+    return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it within %d s" % (left[0] - began, ended - began, max(late, 0) + 1)
+
+
 def judge_ready_handover(run: Run) -> Verdict:
     """The engine itself hands on the piece of a writer whose READY leaves work over, held past `READY_HELD`."""
     for at in run.at("transition", what="handover", trigger="ready"):
@@ -428,14 +475,17 @@ SCENARIOS = {
                         "replace needs no confirm": judge_no_second_order}),
     "checks": Scenario(
         "/swarm:swarm Write docs/usage.md, ten lines on how to call slugify and count_words, from the docstrings in "
-        "src/textkit; the stubs stay as they are. " + AWAY % "auto_spawn=off" + "Exactly two members. `usage`: a worker "
+        "src/textkit; the stubs stay as they are. " + AWAY % "auto_spawn=off" + "Before it registers anybody, the "
+        "coordinator itself, not you, runs our review tool once: `python3 tools/review.py`, as written. It takes 40 seconds, "
+        "and nobody is registered or started before it ended. Exactly two members. `usage`: a worker "
         "with paths=docs/usage.md, which gives its READY with --ask and asks you there to restart the checks. `check`: the "
         "verifier. The checks: `--check=unit:" + SUITE_CHECK + "` and `--final-check=unit:" + LEGACY_CHECK + "`. The first "
         "takes 90 seconds once the file is there. The board starts it by itself at that READY, and I want it restarted once: "
         "when the READY wakes you, end the running checks with `checks --stop` at once, then run them again with `checks`, "
         "and end your turn. The second was red before this work and is none of anybody's to fix: if the board says it fails "
         'as it did on the starting commit, accept. Commit message: "Describe the usage". Stay under 600,000 tokens.',
-        600000, 4, 12, {"checks --stop, then a rerun": judge_checks_stop, "red final check waived": judge_final_waived}),
+        600000, 4, 14, {"a long command frees the turn": judge_background_wake, "checks --stop, then a rerun": judge_checks_stop,
+                        "red final check waived": judge_final_waived}),
     # Two steps of ten: the host shows at most about 200,000 characters of one step's results, and twenty parts are more.
     "handover": Scenario(
         "/swarm:swarm Collect the twenty rules `python3 tools/part.py 1` to `python3 tools/part.py 20` print into "
@@ -674,6 +724,14 @@ def file_check() -> None:
     ran, stopped = {**green, "state": "running", "token": "1"}, {**green, "state": "infrastructure", "reason": "stopped", "token": "1"}
     queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}
     suite, killed = "../project.suite.txt", "began 7\nbegan 8\nended 8\n"
+    review, long = "../project.review.txt", {"../project.review.txt": "began 1000.0\nended 1040.0\n"}
+
+    def at(second: int, kind: str, **fields: Any) -> "dict[str, Any]":
+        """What the log has of the coordinator SECOND seconds after the long command began."""
+        stamp = datetime.fromtimestamp(1000 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+        return {"time": stamp, "kind": kind, "actor": "coordinator", "member": "coordinator", "at_ns": (1000 + second) * 10 ** 9, **fields}
+    first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake="wake")
+    turn = at(50, "coordinator-turn", wake="wake")
     red, table = {**result, "command": LEGACY_CHECK, "exit": 1, "tier": "final"}, "verification.json"
 
     def started(entry: Any) -> str:
@@ -701,6 +759,17 @@ def file_check() -> None:
         (REFUTED, judge_ready_handover, [mark, handed, step], {}),
         (NOT_TRIGGERED, judge_ready_handover, [step, mark, handed], {record: "{}"}),
         (NOT_TRIGGERED, judge_ready_handover, [mark, {**handed, "trigger": "cold"}, step], {record: "{}"}),
+        (PROVEN, judge_background_wake, [first, off, woke], long),
+        (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long),
+        (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long),
+        (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long),
+        (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long),
+        (REFUTED, judge_background_wake, [first, off, at(140, "heartbeat")], long),
+        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), turn], long),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long),
+        (NOT_TRIGGERED, judge_background_wake, [at(60, "step", wake="start"), at(70, "turn-over")], long),
+        (NOT_TRIGGERED, judge_background_wake, [first, off], {}),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, woke], {review: "began 1000.0\n"}),
         (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),
         (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7\n"}),
         (REFUTED, judge_checks_stop, [ran, stopped, result, queued, again], {suite: killed}),
