@@ -9313,7 +9313,7 @@ class DetachedChecks(unittest.TestCase):
         d, project, _git = self._git_project()
         enroll(d, "w", "v role=verifier")
         run(d, "ready", "w", stdin="done")
-        self._prepare(d, project, "shared", "--check", "cat %s/a.py" % os.path.realpath(project), "--check", "echo FAILED a.py:1; exit 1")
+        self._prepare(d, project, "shared", "--check", "cat %s/a.py" % shlex.quote(os.path.realpath(project)), "--check", "echo FAILED a.py:1; exit 1")
         self._check(d, "queued")
         self._waiter(d)
         failed = table(d)["check"]["results"][1]
@@ -9518,7 +9518,7 @@ class DetachedChecks(unittest.TestCase):
                 with open(log, encoding="utf-8") as f:
                     return len(f.readlines())
             return 0
-        return "echo ran >> %s; exit %d" % (log, ends), times
+        return "echo ran >> %s; exit %d" % (shlex.quote(log), ends), times
 
     def _passed_once(self, d, tier=None):
         """The board once the checks of TIER ended and their waiter is done: the candidate on the table."""
@@ -9702,7 +9702,7 @@ class DetachedChecks(unittest.TestCase):
     def test_a_final_check_runs_once_on_the_candidate_that_passed(self):
         counted, times = self._counted("final")
         release = os.path.join(engine.folder(self), "release")
-        final = "until test -e %s; do sleep 0.05; done; %s" % (release, counted)
+        final = "until test -e %s; do sleep 0.05; done; %s" % (shlex.quote(release), counted)
         narrow, narrow_times = self._counted("narrow")
         d, project = self._final_run(final=final, narrow=narrow)
         self.addCleanup(write, release, "")  # after the run's own cleanup, so before it: that one waits for the check
@@ -9889,7 +9889,7 @@ class DetachedChecks(unittest.TestCase):
         """The place of a result is one among the final checks, never among those every candidate runs."""
         first, firsts = self._counted("first")
         fails_once = os.path.join(engine.folder(self), "failed")
-        second = "test -e %s || { touch %s; exit 1; }" % (fails_once, fails_once)
+        second = "test -e %s || { touch %s; exit 1; }" % (shlex.quote(fails_once), shlex.quote(fails_once))
         d, _ = self._final_run(final=[first, second], narrow=["echo a", "echo b", "echo c"])
         assert table(d)["final_checks"] == [first, second], table(d)
         verdict(d, "v", "pass", candidate=table(d)["candidate"])
