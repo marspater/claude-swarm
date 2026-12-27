@@ -13653,6 +13653,17 @@ class M4BoardTests(unittest.TestCase):
             else:
                 assert "(lines " not in ev, ev
 
+    def _asked(self, d, verifier, *ready):
+        """The post that asks VERIFIER to judge the candidate the READYs make, once its checks ran."""
+        before = len(board_posts(d))
+        for name, *words in ready:
+            run(d, "ready", name, *words, stdin="done")
+        run(d, "checks", "--owed")
+        found = [post for post in board_posts(d)[before:] if post.get("requests") and verifier in post["to"]]
+        assert len(found) == 1, board_posts(d)[before:]
+        assert found[0]["check"]["state"] == "green", found
+        return found[0]
+
     def test_a_verifier_that_failed_one_owner_and_never_closed_is_succeeded_once_the_checks_ran(self):
         # The default path: the engine runs the checks, and only their result asks the verifier.
         d, _ = self._git_init()
@@ -13660,29 +13671,41 @@ class M4BoardTests(unittest.TestCase):
         enroll(d, "a id=a-1", "b id=b-1", "v role=verifier id=v-1")
         run(d, "post", "coordinator", "--no-ask", "--brief=a,b,v", "@a @b @v BRIEF")
         self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
-
-        def asked(*ready):
-            """The post that asks v to judge the candidate the READYs make, once its checks ran."""
-            before = len(board_posts(d))
-            for name, *words in ready:
-                run(d, "ready", name, *words, stdin="done")
-            run(d, "checks", "--owed")
-            found = [post for post in board_posts(d)[before:] if post.get("requests") and "v" in post["to"]]
-            assert len(found) == 1, board_posts(d)[before:]
-            assert found[0]["check"]["state"] == "green", found
-            return found[0]
-        first = asked(["a"], ["b"])
+        first = self._asked(d, "v", ["a"], ["b"])
         run(d, "read", "v")
         self._step(d, "v", 234_000)
         fail(d, "v", ["a"], "a.py:1 drops the row", candidate=first["requests"])
         assert "replaced_by" not in saved(d)["members"]["v"]  # its closing verdict may still come
-        second = asked(["a", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "a test"}})])
+        second = self._asked(d, "v", ["a", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "a test"}})])
         assert second["requests"] != first["requests"]
         said = engine.board(d, "claim", "v", "v-1", str(second["seq"]))
         assert saved(d)["members"]["v"].get("replaced_by") == "v-2", said
         given = run(d, "read", "v-2")
         assert second["requests"] in given, given
         assert "F1" in given, given
+
+    def test_a_verifier_past_its_stop_is_woken_for_the_next_candidate_once_its_piece_changed_hands_twice(self):
+        for replaced, successor in ((1, "v-3"), (2, None)):
+            with self.subTest(replaced=replaced):
+                d, _ = self._git_init()
+                enroll(d, "a id=a-1", "b id=b-1", "v role=verifier id=v-1")
+                run(d, "post", "coordinator", "--no-ask", "--brief=a,b,v", "@a @b @v BRIEF")
+                verifier = "v"
+                for generation in range(2, replaced + 2):
+                    run(d, "replace", verifier, "v-%d" % generation)
+                    verifier = "v-%d" % generation
+                    run(d, "member", verifier, "id=%s-1" % verifier)
+                self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
+                first = self._asked(d, verifier, ["a"], ["b"])
+                run(d, "read", verifier)
+                self._step(d, verifier, 234_000)
+                assert saved(d)["members"][verifier]["held"] == 234_000
+                fail(d, verifier, ["a"], "a.py:1 drops the row", candidate=first["requests"])
+                fixed = json.dumps({"F1": {"status": "fixed", "evidence": "a test"}})
+                second = self._asked(d, verifier, ["a", "--answers=" + fixed])
+                code, _, said = engine.board(d, "claim", verifier, verifier + "-1", str(second["seq"]))
+                assert saved(d)["members"][verifier].get("replaced_by") == successor, said
+                assert code == (1 if successor else 0), said
 
 
 class TaskGoals(unittest.TestCase):
