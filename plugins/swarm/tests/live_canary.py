@@ -218,13 +218,17 @@ def judge_quiet_ready(run: Run) -> Verdict:
         prepared = [i for i in run.at("check", state="queued") if at and i < at[0]]
         if not prepared:
             continue
+        # On the table until its `accept`. A refused one reads the same here, so it proves nothing either.
+        on_table = run.events[prepared[-1]]["candidate"]
+        if any(prepared[-1] < i < at[0] and on_table in run.events[i]["args"] for i in run.at("command", tool="verify", command="accept")):
+            continue
         for event in run.events[at[0] + 1:]:
             if event["kind"] == "command" and event.get("tool") == "verify" and event.get("command") == "prepare":
                 return REFUTED, "READY #%d of @%s was followed by a prepare" % (post["seq"], post["agent"])
             if event["kind"] == "command" and event.get("command") in ("ready", "dispatch", "replace", "verdict", "member"):
                 break
         quiet.append("READY #%d of @%s came after candidate %s and prepared none" % (
-            post["seq"], post["agent"], run.events[prepared[-1]]["candidate"]))
+            post["seq"], post["agent"], on_table))
     return (PROVEN, "; ".join(quiet)) if quiet else (NOT_TRIGGERED, "no READY of a read-only member with a candidate on the table")
 
 
@@ -483,6 +487,7 @@ def self_check() -> None:
     step, spawn = {"kind": "step", "actor": "w", "held": CAP}, {"kind": "auto-spawn", "member": "w"}
     prepare = {"kind": "command", "tool": "verify", "command": "prepare"}
     queued, ready = {"kind": "check", "state": "queued", "candidate": "c"}, {"kind": "post", "seq": 4}
+    accept = {"kind": "command", "tool": "verify", "command": "accept", "args": ["c"]}
     posts = [{"agent": "r", "kind": "ready", "seq": 4}]
     mark = {"kind": "handover", "member": "w", "reason": "cap", "written": True, "n": 1}
     result = {"kind": "check-result", "command": REPORT_CHECK, "exit": 0, "candidate": "c"}
@@ -502,6 +507,9 @@ def self_check() -> None:
             (PROVEN, said(judge_quiet_ready, [prepare, queued, ready], posts, r=reader)),
             (REFUTED, said(judge_quiet_ready, [prepare, queued, ready, prepare], posts, r=reader)),
             (NOT_TRIGGERED, said(judge_quiet_ready, [ready, prepare, queued], posts, r=reader)),
+            (NOT_TRIGGERED, said(judge_quiet_ready, [queued, accept, ready], posts, r=reader)),
+            (PROVEN, said(judge_quiet_ready, [queued, accept, {**queued, "candidate": "d"}, ready], posts, r=reader)),
+            (PROVEN, said(judge_quiet_ready, [queued, ready, accept], posts, r=reader)),
             (PROVEN, said(judge_cap_stop, [step, mark, refusal], w=writer)),
             (REFUTED, said(judge_cap_stop, [step], w=writer)),
             (REFUTED, said(judge_cap_stop, [mark, step, {**step, "tools": {"Edit": {"calls": 1}}}], w=writer)),
