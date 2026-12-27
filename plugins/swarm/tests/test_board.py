@@ -12468,7 +12468,8 @@ class M4BoardTests(unittest.TestCase):
         # Seen in a run: the log kept eight arguments of a command, and the plan's fourth check was not among them.
         d, _ = self._git_init()
         enroll(d, "w")
-        checks = ["echo %d" % n for n in range(6)]
+        # The last is longer than the 160 characters a command's argument is cut at: the plan's is not.
+        checks = ["echo %d" % n for n in range(6)] + ["echo " + "x" * 200]
         self._verify(d, "prepare", "shared", *[part for one in checks for part in ("--check", one)], "--when-ready")
         log = board.events_of(d)
         plans = [line["args"] for line in log if line["kind"] == "plan"]
