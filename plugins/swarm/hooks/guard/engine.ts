@@ -271,7 +271,7 @@ function approveUnnamed(text: string, words: readonly string[], script: string, 
 }
 
 // Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.
-export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action, and checks --stop ends the ones that run. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
+export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action, and checks --stop ends the ones that run. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A script path in a variable hides what runs: use the board tool, or type the script\'s path plainly. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
 const VERIFY_SCRIPT = 'verify.py'
 // verify.py as a word of its own or a path's last part, never `test_verify.py`.
 // verify.py as a word of its own or a path's last part. Matches "verify.py", "/p/scripts/verify.py"; rejects "test_verify.py", "verify.pyc".
@@ -303,7 +303,8 @@ const SPELLED = /[$`*?[{]/
  * The action is verify.py's third positional word (run, project, action). It counts when it may be `checks`: one xargs
  * may append, a `--` (argparse reads past it), or a word up to it that a variable, a substitution or a glob may spell
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
- * A run or project folder the same line holds in a name (`R=/run; verify.py "$R" …`) is read as `heldStatements` spells it.
+ * A run or project folder the line, or an earlier line of assignments alone, holds in a name (`R=/run; verify.py "$R" …`)
+ * is read as `heldStatements` spells it.
  */
 export function runsVerifyChecks(command: string): boolean {
   if (isOverlong(command)) return true
@@ -312,7 +313,7 @@ export function runsVerifyChecks(command: string): boolean {
   if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
-  const held = heldStatements(command)
+  const held = heldStatements(command, true)
   return statements.some(({ text, words: given, script }, index) => {
     // An rtk form no reader here can place may run the verifier among its words: refused as one.
     const rtk = withoutRtk(given)
@@ -565,7 +566,7 @@ export function actsAsAnother(
   // The run folder, and any other spelling of it the caller resolved (its real path, where a symlink leads to it).
   const authorized = new Set([authorizedDir ?? []].flat().map(normalizePath))
   const canonicalAuth = [...authorized][0]
-  const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them`
+  const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them. ${script === 'board' ? 'Use the board tool, or type' : 'Type'} the script's path plainly`
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return unread('board')
   const held = heldStatements(command)

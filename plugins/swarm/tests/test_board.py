@@ -5326,8 +5326,8 @@ class BoardRegressions(unittest.TestCase):
             _, _, err = engine.board(run_folder, case["action"], *case["args"], stdin="")
             assert ("unknown member @ghost;" in err) == (case["expect"] == "ghost"), (case, err)
         for case in [one for one in vectors["board_folders"] if one["expect"]]:  # the run folder the hooks read off a line is the one a shell hands the board
-            said = subprocess.run(["bash", "-c", 'python3() { printf %s "$2"; }\n' + case["line"]], stdout=subprocess.PIPE, check=True, timeout=10).stdout
-            assert said.decode() == case["expect"], (case, said)
+            said = subprocess.run(["bash", "-c", 'python3() { printf "%s\\n" "$2"; }\n' + case["line"]], stdout=subprocess.PIPE, check=True, timeout=10).stdout
+            assert os.path.join("/p", said.decode().splitlines()[0]) == case["expect"], (case, said)
         for case in vectors["plans"]:  # whether the run has a check plan, which the first writer's start waits for
             with open(os.path.join(run_folder, "verification-plan.json"), "w", encoding="utf-8") as f:
                 f.write(case["text"])
