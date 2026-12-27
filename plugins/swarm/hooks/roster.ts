@@ -84,7 +84,8 @@ export const finishOf = (value: unknown): Finish | undefined => isRecord(value) 
 /** `attention --json`'s `landed`, or null while no accepted work is in the project. */
 export function landingOf(value: unknown): Landing | null {
   if (!isRecord(value) || typeof value.candidate !== 'string') return null
-  return { candidate: clean(value.candidate), commit: cleanOrNull(value.commit), at: seconds(value.at), final: value.final === true }
+  const waived = Array.isArray(value.waived) ? value.waived.map(command => clean(String(command))) : []
+  return { candidate: clean(value.candidate), commit: cleanOrNull(value.commit), at: seconds(value.at), final: value.final === true, ...(waived.length && { waived }) }
 }
 
 export const DEFAULT_POLICY: Policy = {
@@ -257,7 +258,7 @@ export function isPlan(text: string): boolean {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'final_due' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
     /** A member registered in this post's author's place that can take a turn, and that the post reached: who carries
@@ -294,6 +295,8 @@ type OwnWorkCause = (typeof OWN_WORK)[number]
 const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(OWN_WORK)
 const isOwnWorkCause = (value: unknown): value is OwnWorkCause => typeof value === 'string' && OWN_WORK_CAUSES.has(value)
 
+const CHECKS_GREEN = 'green'
+
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
 // A check the start commit fails belongs to no worker and wakes nobody. One the board routed to its owner is that
 // owner's wake only while the owner can take it (board.py post_wake reads `rejects_ready`, the rule fail_owned states
@@ -304,7 +307,9 @@ function flaggedWake(post: PostOccasion['post'], rejectsReady: boolean | undefin
   if (post.approval) return 'approval'
   if (post.milestone) return 'milestone'
   if (post.check) {
-    if (post.route === 'failing-before' || (post.route === 'one-owner' && rejectsReady === true)) return null
+    // Final checks that end green although one fails as the start commit does wait on this turn: only it lands them.
+    const isLandable = post.check.state === CHECKS_GREEN
+    if ((post.route === 'failing-before' && !isLandable) || (post.route === 'one-owner' && rejectsReady === true)) return null
     return post.route ? 'route' : 'check'
   }
   if (post.ask === true) return post.granted === true ? null : 'unread'
@@ -324,8 +329,10 @@ function readyWake({ post, consult, ceiling, policy, successor }: PostOccasion):
 }
 
 // A full PASS of an isolated candidate under a preapproved accept lands without a turn, so it wakes nobody; a shared
-// one leaves its commit owed, and the coordinator's turn is what commits it (board.py outcome_wake).
+// one leaves its commit owed, and the coordinator's turn is what commits it (board.py outcome_wake). One whose final
+// checks start with it can be accepted only once they end, and the post of that end is the wake.
 function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string | null {
+  if (post.outcome === 'pass' && post.final_due === true) return null
   if (post.outcome === 'pass' && occasion.policy.accept === 'preapproved' && post.partial !== true
     && post.mode === 'isolated') return null
   if (post.outcome === 'fail' && failOwned(post, occasion.plan, occasion.rejects_ready)) return null
@@ -938,7 +945,7 @@ export type Roster = Record<
     /** The UTC epoch second of its last charged step: a wake over the cache's TTL after it reads its context cold. */
     last_step_at?: number
     replaced_by?: string
-    /** Set when the engine itself handed its piece to `replaced_by`: `ready` or `cold` (board.py `handover_due`). */
+    /** Set when the engine itself handed its piece to `replaced_by`: `ready`, `heavy` or `cold` (board.py `handover_due`). */
     handed_over?: string
     last_read_seq: number
     last_nudged_seq?: number
@@ -1148,7 +1155,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone' | 'requests'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'final_due' | 'milestone' | 'requests'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -1162,7 +1169,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone, requests } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, final_due, milestone, requests } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -1230,6 +1237,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   }
   if (typeof notice === 'string' && notice) kept.notice = clean(notice)
   if (owes_prepare === true) kept.owes_prepare = true
+  if (final_due === true) kept.final_due = true
   if (typeof requests === 'string' && requests) kept.requests = clean(requests)
   if (milestone && typeof milestone === 'object' && typeof (milestone as { name?: unknown }).name === 'string' && ((milestone as { stage?: unknown }).stage === 'accepted' || (milestone as { stage?: unknown }).stage === 'started')) {
     kept.milestone = milestone as Post['milestone']

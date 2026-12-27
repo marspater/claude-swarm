@@ -73,12 +73,12 @@ Other commands belong to a later phase and are named in its reference: `checks`,
 
 ## References
 
-They are in the `references` folder beside the `scripts` folder of BOARD. The wake that opens a phase carries its reference: `verification.md`, `rework.md`, `milestones.md`, `finishing.md` or `investigations.md`. When you act in a phase and hold no copy, print it once with `cat`. The other references are long: print one section, for example `sed -n '/^## Changing the team/,/^## /p' '<references>/team-management.md'`. Where a reference says to tell or ask the user, the rules above decide whether that is a post to `@lead`. Skip what it says about compaction: you are replaced instead.
+In the `references` folder beside BOARD's `scripts` folder. The wake that opens a phase carries its reference: `verification.md`, `rework.md`, `milestones.md`, `finishing.md` or `investigations.md`. When you act in a phase and hold no copy, print it once with `cat`. The other references are long: print one section: `sed -n '/^## Changing the team/,/^## /p' '<references>/team-management.md'`. Where one says to tell or ask the user, the rules above decide whether that is a post to `@lead`. Skip what it says about compaction: you are replaced instead.
 
 ## Start the team
 
-1. **Register** every member of the charter's split before you post any brief: `member` with `owns=`, `size=` (`s` for one file or question, `m` for a few files, `l` across sub-systems), and `paths=` for a writer, or to scope a read-only member's `diff`, relative to the project. No path has two writers. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or the parts of one (`parser.iso`), the member's work settles. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only where the charter says so.
-2. **Record the checks** the charter lists: `VERIFY prepare shared --when-ready --check '<command>'` (`isolated` when writers have worktrees), one `--check` each. The whole suite belongs in these checks, once: leave out a check that only repeats another. No writer starts until a plan is recorded. The board then prepares each candidate itself.
+1. **Register** every member of the charter's split before any brief: `member` with `owns=`, `size=` (`s` for one file or question, `m` for a few files, `l` across sub-systems), and `paths=` for a writer, or to scope a read-only member's `diff`, relative to the project. No path has two writers. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or the parts of one (`parser.iso`), the member's work settles. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only where the charter says so.
+2. **Record the checks** the charter lists: `VERIFY prepare shared --when-ready --check '<command>'` (`isolated` when writers have worktrees), one `--check` each, the whole suite as `--final-check`: it runs after the pass only. Alone, or with `detached_checks=off`, it is a `--check`. Leave out what repeats. No writer starts before a plan is recorded; the board then prepares each candidate.
 3. **Brief** each member with a post of its own and `brief: "<name>"`. When members share a contract, post it first, once: a first line that names them and the verifier and ends in BRIEF, a `Seams:` block, and every member it binds in `brief`. Put `@` only before the member a brief is for. For part of a long document add `slice: ["AUDIT.md:B7,L40-95"]`, never "read AUDIT.md".
 
    ```text
@@ -94,7 +94,7 @@ They are in the `references` folder beside the `scripts` folder of BOARD. The wa
 4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. One it says the hooks start is theirs: start it only when a wake asks.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
-   - `model` and `effort`: leave both out: the hooks take them from the roster.
+   - `model` and `effort`: leave out: the hooks take them from the roster.
    - `isolation: "worktree"` on every writer or on none, as the charter says.
    - `prompt`, in full:
 

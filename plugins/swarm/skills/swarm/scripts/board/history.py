@@ -1,5 +1,6 @@
 """The ledger across a project's runs: one line for each run that closed (`<project>/.swarm/ledger.jsonl`), and what
 `ledger` prints of them."""
+import itertools
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from collections import Counter
 from .journal import COORDINATOR, STAMP, SWARM_DIR, events_of
 from .metrics import printed, run_stats
 from .posts import rejected
-from .roster import successor
+from .roster import claims, successor
 from .store import load
 
 LEDGER_FILE = "ledger.jsonl"
@@ -49,6 +50,18 @@ def refusal_rule(why: str) -> str:
     return PARTICULARS.sub(lambda held: "@…" if held[0].startswith("@") else "…", why)[:160]
 
 
+def rejected_pairs(members: "dict[str, dict]", posts: "list[dict]") -> "list[dict]":
+    """[{paths: [one owner's paths=, the other's], count}] of the owners a failed verdict of POSTS rejected together, each
+    by its piece's last holder: pieces that keep failing as one may belong to one member. An owner without paths= is in none."""
+    pairs = Counter()
+    for post in posts:
+        if post.get("outcome") == "fail" and "check" not in post and "gate" not in post:
+            owners = {successor(name, members) for name in rejected(post)}
+            held = sorted(",".join(sorted(claims(members.get(name, {})))) for name in owners)
+            pairs.update(itertools.combinations([paths for paths in held if paths], 2))
+    return [{"paths": list(pair), "count": count} for pair, count in pairs.most_common()]
+
+
 def run_record(d: str) -> dict:
     """The ledger's line for the run in D, from its files as they stand."""
     state, posts = load(d, repair=False)
@@ -56,13 +69,19 @@ def run_record(d: str) -> dict:
     for post in posts:
         if post.get("outcome") == "fail":  # by the piece's last holder, so that a replacement continues its count
             sent_back.update({successor(name, members) for name in rejected(post)} - {COORDINATOR})
+    log = events_of(d)
     refused = Counter((str(entry.get("tool", "")), refusal_rule(str(entry.get("why", ""))))
-                      for entry in events_of(d) if entry["kind"] == "refused")
+                      for entry in log if entry["kind"] == "refused")
     return {
         "run": os.path.basename(os.path.abspath(d)), "closed_at": time.strftime(STAMP), "version": plugin_version(),
         **{key: figures[key] for key in (
             "status", "elapsed_seconds", "tokens", "roles", "members", "candidates", "failed_verdicts", "ceiling_stops",
-            "causes", "gate_failures", "check_failures", "checks")},
+            "causes", "gate_failures", "check_failures", "checks", "reconstruction",
+            "bare_reads")},
+        "reread_tax": {one["member"]: one["reread_tax"] for one in figures["context_ledger"]},
+        "changed_hands": [{key: entry.get(key) for key in ("member", "successor", "trigger", "held")}
+                          for entry in log if entry["kind"] == "transition" and entry.get("what") == "handover"],
+        "rejected_together": rejected_pairs(members, posts),
         "sent_back": dict(sent_back),
         "refused": [{"tool": tool, "rule": rule, "count": count}
                     for (tool, rule), count in refused.most_common(RULES_KEPT)],
@@ -116,6 +135,23 @@ def rules_in(record: dict) -> "dict[tuple[str, str], int]":
             for one in (held if isinstance(held, list) else []) if isinstance(one, dict) and type(one.get("count")) is int}
 
 
+def rows_in(record: dict, key: str) -> "list[dict]":
+    """RECORD's rows under KEY, without what is no row."""
+    held = record.get(key)
+    return [one for one in held if isinstance(one, dict)] if isinstance(held, list) else []
+
+
+def pairs_in(record: dict) -> "dict[tuple[str, str], int]":
+    """RECORD's paths rejected together as {(paths, paths): count}."""
+    return {(str(one["paths"][0]), str(one["paths"][1])): one["count"] for one in rows_in(record, "rejected_together")
+            if isinstance(one.get("paths"), list) and len(one["paths"]) == 2 and type(one.get("count")) is int}
+
+
+def figure(value: object) -> str:
+    """VALUE as a table shows a count, "-" for one the run did not measure."""
+    return f"{value:,}" if type(value) is int else "-"
+
+
 def across(found: "list[dict]") -> "list[tuple]":
     """(what, count over all of FOUND, how many of them hold it), the most widespread first."""
     total, runs = Counter(), Counter()
@@ -156,3 +192,28 @@ def print_ledger(d: str, args: "list[str]") -> None:
     print("\ntokens by role (%s in all):" % f"{total:,}")
     printed(("role", "tokens", "share"), [[str(name), f"{count:,}", "%d%%" % round(100 * count / total) if total else "-"]
                                           for name, count, _ in sorted(shares, key=lambda row: -row[1])])
+
+    def recorded(key: str) -> str:
+        """How many of the runs hold KEY: a line an older plugin wrote has none, which is no zero."""
+        return "recorded by %d of %d run(s)" % (sum(one.get(key) is not None for one in kept), len(kept))
+
+    print("\nwhat a successor spent catching up, and the context its predecessor held (%s):" % recorded("reconstruction"))
+    printed(("run", "successor", "of", "tokens", "steps", "shed"),
+            [[one["run"], "@%s" % row.get("member"), "@%s" % row.get("predecessor"),
+              *(figure(row.get(key)) for key in ("tokens", "steps", "shed"))]
+             for one in kept for row in rows_in(one, "reconstruction")])
+    print("\nautomatic handovers (%s):" % recorded("changed_hands"))
+    printed(("run", "from", "to", "trigger", "held"),
+            [[one["run"], "@%s" % row.get("member"), "@%s" % row.get("successor"), str(row.get("trigger") or "-"),
+              figure(row.get("held"))] for one in kept for row in rows_in(one, "changed_hands")])
+    print("\nreread tax of the members that paid one (%s):" % recorded("reread_tax"))
+    printed(("run", "member", "tokens"), [[one["run"], "@" + name, figure(count)] for one in kept
+                                          for name, count in sorted(counts_in(one, "reread_tax").items()) if count])
+    print("\nmember turns that read the board once and did nothing else (%s):" % recorded("bare_reads"))
+    printed(("run", "wake", "turns", "tokens"),
+            [[one["run"], cause, figure(row.get("turns")), figure(row.get("tokens"))] for one in kept
+             if isinstance(one.get("bare_reads"), dict)
+             for cause, row in sorted(one["bare_reads"].items()) if isinstance(row, dict)])
+    print("\npaths= whose owners a verdict rejected together (%s):" % recorded("rejected_together"))
+    printed(("verdicts", "runs", "paths", "and"), [[str(count), str(runs), *(paths[:60] for paths in pair)]
+                                                   for pair, count, runs in across([pairs_in(one) for one in kept])])

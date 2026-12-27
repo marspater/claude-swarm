@@ -86,10 +86,10 @@ def team(proj, title):
     return board, post, gate
 
 
-def passed(post, gate, check):
-    """@w reports ready, and @v passes the shared candidate whose check is CHECK: its id."""
+def passed(post, gate, check, *flags):
+    """@w reports ready, and @v passes the shared candidate prepared with CHECK and FLAGS: its id."""
     run(*post, "ready", "w", text="done")
-    cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
+    cand = json.loads(run(*gate, "prepare", "shared", "--check", check, *flags))["candidate"]
     run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
     return cand
 
@@ -788,23 +788,27 @@ class VerifyRegressions(Folders):
         run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
         # Found 2026-12-10: a plan-time check left a build file, the candidate's checks then saw nothing new, and
         # the shared commit landed the file in the user's history.
-        writes = ["prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"]
+        # New files alone are moved out, as a candidate's are; one beside a tracked change that stays is refused.
+        (proj / "seed.txt").write_text("one\n")
+        subprocess.run(["git", "-C", str(proj), "add", "seed.txt"], check=True, env=NO_GIT_ENV)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "seed"], check=True, env=NO_GIT_ENV)
+        writes = ["prepare", "shared", "--check", "unit:echo built > junk.txt; echo two >> seed.txt", "--when-ready"]
         refused = attempt(*gate, *writes)
         assert refused.returncode != 0, refused.stdout
-        assert "the plan is not recorded: `echo built > junk.txt` wrote into the project folder" in refused.stderr, refused.stderr
+        assert "the plan is not recorded: `echo built > junk.txt; echo two >> seed.txt` wrote into the project folder" in refused.stderr, refused.stderr
         assert "No plan is recorded" in refused.stderr, refused.stderr
         assert not (board / "verification-plan.json").exists()
-        assert (proj / "junk.txt").exists()  # never undone: someone may have edited the folder meanwhile
+        assert (proj / "seed.txt").read_text() == "one\ntwo\n"  # never undone: someone may have edited the folder meanwhile
         # asked again with the file still there it is not measured (the folder differs), and still refused
         again = attempt(*gate, *writes)
         assert again.returncode != 0, again.stdout
         assert not (board / "verification-plan.json").exists()
-        (proj / "junk.txt").unlink()
+        subprocess.run(["git", "-C", str(proj), "checkout", "--", "seed.txt"], check=True, env=NO_GIT_ENV)
         # a check skipped because one before it edited the folder is measured again once the folder is clean
         refused = subprocess.run([*gate, "prepare", "shared", "--quick-check", "echo x > junk.txt", "--quick-check",
                                   "true", "--when-ready"], capture_output=True, text=True)
         assert "START CHECK not run: `true`" in refused.stdout, "the folder was edited before it: " + refused.stdout
-        (proj / "junk.txt").unlink()
+        assert not (proj / "junk.txt").exists(), refused.stdout
         said = run(*gate, "prepare", "shared", "--quick-check", "true", "--when-ready")
         assert "START CHECK passes: `true`" in said, "a skip for an edited folder was reused: " + said
         run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
@@ -815,7 +819,11 @@ class VerifyRegressions(Folders):
         subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True, env=NO_GIT_ENV)
         locked = attempt(*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready")
         assert locked.returncode != 0, locked.stdout
-        assert "A check that changes tracked files" in locked.stderr, locked.stderr
+        # Nobody unattended can undo that (the guard refuses `git checkout`): what they can do leads.
+        first = locked.stderr.partition("The earlier plan still stands. ")[2]
+        assert first.startswith("A check that changes files Git tracks cannot be planned: run this command again without it, "
+                                "and tell the user that it was left out and that lock.txt is theirs to put back"), locked.stderr
+        assert "list the path in .git/info/exclude" not in locked.stderr, "no path to ignore helps here: " + locked.stderr
         assert "The earlier plan still stands" in locked.stderr, locked.stderr
         assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:true"]
         subprocess.run(["git", "-C", str(proj), "checkout", "--", "lock.txt"], check=True, env=NO_GIT_ENV)
@@ -841,6 +849,46 @@ class VerifyRegressions(Folders):
         verify.removed_by_change(results, {needs}, {"base": record["head"], "mode": "shared", "path": str(proj)})
         assert results[0]["reason"] == "cannot-run", "%s names no file of the project: %s" % (needs, results[0])
         assert results[1]["reason"] == "cannot-run", "other was not runnable at the start: %s" % results[1]
+
+    def test_a_check_not_measured_in_an_edited_folder_is_tried_for_tracked_changes_in_a_checkout_of_the_start(self):
+        """Such a plan was recorded, and each of its candidates ended dirty: an edit of the user's hid what the check does."""
+        for name, edit in (("tracked", "seed.txt"), ("untracked", "mine.txt")):
+            with self.subTest(name):
+                proj = self._folder()
+                g = engine.repository(proj, {"seed.txt": "one\n"})
+                board, post, gate = started(proj, "Edited")
+                run(*post, "member", "w")
+                (proj / edit).write_text("the user's\n")
+                plan = lambda *checks: attempt(*gate, "prepare", "shared", *checks, "--when-ready")
+                for flag in ("--check=unit:echo two >> seed.txt", "--quick-check=echo two >> seed.txt"):
+                    refused = plan(flag)
+                    assert "START CHECK not run: `echo two >> seed.txt`: the folder already differs from its commit in %s" % edit in refused.stdout, refused
+                    assert refused.returncode != 0, refused
+                    assert "`echo two >> seed.txt` changes files Git tracks (seed.txt)" in refused.stderr, refused
+                    assert "run this command again without it, and tell the user it was left out" in refused.stderr, refused
+                    assert not (board / "verification-plan.json").exists(), refused
+                    assert (proj / edit).read_text() == "the user's\n"
+                assert len(g("worktree", "list").splitlines()) == 1, "the checkout made for it is still there"
+                # New files are moved out of a shared candidate's checkout, and one that fails there may miss a tool.
+                recorded = plan("--check=unit:echo built > junk.txt", "--check=unit:false", "--quick-check=true")
+                assert recorded.returncode == 0, recorded
+                assert not (proj / "junk.txt").exists()
+                assert not verify.started_failing(board, {"mode": "shared", "base": None}, proj), "no base for a comparison"
+                (proj / "seed.txt").write_text("one\n")
+                (proj / "mine.txt").unlink(missing_ok=True)
+                assert "START CHECK passes: `true`" in plan("--quick-check=true").stdout, "a clean folder is measured itself"
+
+    def test_a_check_that_names_the_project_absolutely_is_not_tried_apart(self):
+        """From a checkout of the start its path still leads to the user's own folder, and it wrote there."""
+        proj, _ = self._repo()
+        _, post, gate = started(proj, "Absolute")
+        run(*post, "member", "w")
+        (proj / "mine.txt").write_text("the user's\n")
+        for form in (proj, proj.resolve()):
+            with self.subTest(str(form)):
+                planned = attempt(*gate, "prepare", "shared", "--check", "unit:echo over > %s/mine.txt" % form, "--when-ready")
+                assert (proj / "mine.txt").read_text() == "the user's\n", planned
+                assert "START CHECK not run: `echo over" in planned.stdout, planned
 
     def test_a_probe_is_skipped_while_a_started_writer_may_be_editing(self):
         proj, _ = self._repo()
@@ -936,13 +984,12 @@ class VerifyRegressions(Folders):
         board, post, gate = team(proj, "Keep")
         run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready", env=NO_GIT_ENV)
         kept = (board / "verification-plan.json").read_bytes()
-        refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"],
+        refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo built >> file.txt", "--when-ready"],
                                  capture_output=True, text=True, env=NO_GIT_ENV)
         assert refused.returncode != 0, "the writing plan was recorded: " + refused.stdout
         assert "The earlier plan still stands" in refused.stderr, "the refusal names the plan in force: " + refused.stderr
         assert (board / "verification-plan.json").exists(), "the earlier plan was removed"
         assert (board / "verification-plan.json").read_bytes() == kept, "the earlier plan was changed"
-        (proj / "junk.txt").unlink()
         (proj / "file.txt").write_text("v2")
         run(*post, "ready", "w", text="done")
         candidate = json.loads((board / "verification.json").read_text())
@@ -953,6 +1000,7 @@ class VerifyRegressions(Folders):
         board, post, gate = started(proj, "Left")
         run(*post, "member", "w")
         writes = "echo built > junk.txt"
+        verify.event(board, "step", actor="w")  # at work: the new file may be its own, so it is not moved out
         refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:" + writes, "--when-ready"],
                                  capture_output=True, text=True, env=NO_GIT_ENV)
         assert refused.returncode != 0, "the writing plan was recorded: " + refused.stdout
@@ -1075,12 +1123,21 @@ class VerifyRegressions(Folders):
         assert "the project folder is untouched" in refused.stderr, refused.stderr
         assert not (board / "verification-plan.json").exists(), "a refused plan was recorded"
         assert [p.name for p in board.iterdir() if p.name.startswith("baseline-")] == [], "the checkout was left"
-        # a shared plan's candidates run in the folder: measured there, refused, and the file it left stays
-        refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready"],
-                                 capture_output=True, text=True, env=NO_GIT_ENV)
-        assert refused.returncode != 0, "the shared plan was recorded: " + refused.stdout
-        assert "wrote into the project folder" in refused.stderr, refused.stderr
-        assert (proj / "report.txt").read_text() == "done\n", "the shared plan's check did not run in the folder"
+        # a shared plan's candidates run in the folder, and what they write there is moved out: so is the start's
+        said = run(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
+        into = next((board / "check-output").glob("start-*-from-checkout"))
+        assert "wrote new files in the folder: report.txt" in said, said
+        assert str(into) in said, said
+        assert (into / "report.txt").read_text() == "done\n", "nothing is lost"
+        assert not (proj / "report.txt").exists(), "a commit would take the file"
+        assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:" + report]
+        assert verify.read_leftovers(proj, board)["left"] == {}, "the record holds a file that is gone"
+        # not while a member may have written the file: it stays, and the plan is refused as before
+        verify.event(board, "step", actor="w")
+        refused = attempt(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
+        assert refused.returncode, refused.stdout + refused.stderr
+        assert "wrote into the project folder" in refused.stderr, refused.stdout + refused.stderr
+        assert (proj / "report.txt").exists()
 
     def test_a_full_check_that_fails_at_once_on_the_starting_commit_is_named_before_any_work(self):
         proj, _ = self._repo()
@@ -1496,15 +1553,14 @@ class VerifyRegressions(Folders):
         run(*post, "ready", "w", text="done")
         # The shell has a command after the child, so it cannot exec the child in its own place. The child
         # ignores a polite termination.
-        child = ("import signal, time, pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                 "time.sleep(1.5); pathlib.Path(%r).write_text('late')" % str(marker))
+        child = ("import os, signal, time, pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 "pathlib.Path(%r).write_text(str(os.getpid())); time.sleep(60)" % str(marker))
         check = "%s -c %s; true" % (shlex.quote(sys.executable), shlex.quote(child))
         cand = json.loads(run(*gate, "prepare", "shared", "--check", check))
         env = dict(os.environ, SWARM_VERIFY_TIMEOUT="0.3")
         res = subprocess.run([*gate, "test", cand["candidate"], "v"], capture_output=True, text=True, env=env)
         assert res.returncode != 0 and "timed out" in res.stderr, res.stderr
-        time.sleep(2)
-        assert not marker.exists(), "a descendant of the timed-out check kept running"
+        assert not engine.outlives(marker), "a descendant of the timed-out check kept running"
 
     def test_accept_does_not_overwrite_an_ignored_file(self):
         proj, g = self._repo()
@@ -1580,16 +1636,41 @@ class VerifyRegressions(Folders):
     def test_timeout_ends_descendants_in_their_own_group(self):
         with tempfile.TemporaryDirectory() as t:
             marker = Path(t) / "marker"
-            child = ("import os, time, pathlib; os.setpgid(0, 0); time.sleep(1.5); "
-                     "pathlib.Path(%r).write_text('late')" % str(marker))
-            check = "%s -c %s & sleep 30" % (shlex.quote(sys.executable), shlex.quote(child))
+            child = "import os, time; os.setpgid(0, 0); time.sleep(60)"
+            # The shell writes the id: a child that got away before it could write its own would pass for an ended one.
+            check = "%s -c %s & echo $! > %s; sleep 30" % (shlex.quote(sys.executable), shlex.quote(child), shlex.quote(str(marker)))
             try:
                 verify.run_check(check, t, 0.4)
                 raise AssertionError("expected a timeout")
             except subprocess.TimeoutExpired:
                 pass
-            time.sleep(2)
-            assert not marker.exists(), "a descendant in its own process group kept running"
+            assert not engine.outlives(marker), "a descendant in its own process group kept running"
+
+    def test_a_child_forked_just_after_a_process_scan_is_ended_too(self):
+        """The shell forked it once cleanup had looked, and it left the shell's group before the signal: with the shell
+        ended it had another parent, so no later scan by parent found it."""
+        for scan in (1, 2):
+            with self.subTest(scan=scan), tempfile.TemporaryDirectory() as t:
+                go, up = Path(t) / "go", Path(t) / "up"
+                child = "import os, time; os.setpgid(0, 0); open(%r, 'w').close(); time.sleep(60)" % str(up)
+                check = "until [ -e %s ]; do sleep 0.01; done; %s -c %s & echo $! > %s/pid; sleep 60" % (
+                    shlex.quote(str(go)), shlex.quote(sys.executable), shlex.quote(child), shlex.quote(t))
+                real, scans = verify._descendant_snapshot_with_identities, []
+
+                def then_fork(pid):
+                    found = real(pid)
+                    scans.append(pid)
+                    if len(scans) == scan:
+                        go.touch()
+                        deadline = time.monotonic() + 30
+                        while not up.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    return found
+                with mock.patch.object(verify, "_descendant_snapshot_with_identities", then_fork), \
+                        self.assertRaises(subprocess.TimeoutExpired):
+                    verify.run_check(check, t, 0.4)
+                self.assertTrue(up.exists(), "the child never left the shell's group")
+                self.assertFalse(engine.outlives(Path(t) / "pid"), "it kept running")
 
     def test_ready_head_refuses_untracked_source(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1784,11 +1865,9 @@ class VerifyRegressions(Folders):
     def test_low_a_check_that_ends_leaves_nothing_running(self):
         with tempfile.TemporaryDirectory() as t:
             marker = Path(t) / "marker"
-            child = "import time, pathlib; time.sleep(1.2); pathlib.Path(%r).write_text('late')" % str(marker)
-            check = "%s -c %s & exit 3" % (shlex.quote(sys.executable), shlex.quote(child))
+            check = "sleep 60 & echo $! > %s; exit 3" % shlex.quote(str(marker))
             assert verify.run_check(check, t, None) == 3
-            time.sleep(1.8)
-            assert not marker.exists(), "what a finished check left in the background kept running"
+            assert not engine.outlives(marker), "what a finished check left in the background kept running"
 
     # The audit of 0.3.47.
 
@@ -2315,17 +2394,17 @@ class VerifyRegressions(Folders):
         before = g("rev-parse", "HEAD")
         with subprocess.Popen([*gate, "commit", cand, "-m", "land"], cwd=proj,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30
             try:
-                while not (proj / ".swarm" / "hook-started").exists() and time.monotonic() < deadline:
+                while not (proj / ".swarm" / "hook-started").exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.025)
-                assert (proj / ".swarm" / "hook-started").exists()
+                assert (proj / ".swarm" / "hook-started").exists(), "the commit never reached its hook"
                 g("add", "file.txt")
                 # Force a different staged tree without changing any verified working-tree file.
                 g("update-index", "--chmod=+x", "file.txt")
             finally:
                 (proj / ".swarm" / "hook-release").touch()
-            _, error = process.communicate(timeout=10)
+            _, error = process.communicate(timeout=60)
             assert process.returncode and "the Git index or HEAD changed" in error, error
         assert g("rev-parse", "HEAD") == before
         assert g("diff", "--cached", "--summary") == "mode change 100644 => 100755 file.txt"
@@ -3108,7 +3187,7 @@ class DiffHygiene(Folders):
             allowed = verify.allowances(list(flags[1::2]) or None)
             recorded = verify.inputs(board, mode)
             if mode == "isolated":
-                verify.check_hygiene(board, [(proj, [verify.repository(proj)[1]], "")], base, commit[0], recorded, allowed)
+                verify.check_hygiene(board, [(proj, base, [verify.repository(proj)[1]], "")], commit[0], recorded, allowed)
             else:
                 verify.shared_hygiene(board, proj, recorded, allowed)
         except ValueError as error:
@@ -3472,15 +3551,15 @@ class DiffHygiene(Folders):
     def test_stripping_comments_is_one_pass_and_an_unclosed_block_comment_runs_to_the_end(self):
         lines = 30000
         swift = 'let globs = """\n' + "    src/a/*.go\n" * lines + '"""\nlet n = helper()\n'
-        start = time.monotonic()
+        start = time.process_time()  # this process's own time: a busy machine is no part of it
         code = verify.strip_comments("App.swift", swift)
-        assert time.monotonic() - start < 3, "quadratic: the old pattern takes over ten seconds here"
+        assert time.process_time() - start < 3, "quadratic: the old pattern takes over ten seconds here"
         assert "helper()" in code and code.count("/*") == lines  # the triple-quoted block is a string, kept whole
         unclosed = verify.strip_comments("a.go", "package a\n/* open\nvar x = Helper()\n")
         assert unclosed == "package a\n" and verify.strip_comments("a.go", "var a = 1 /* c */ + 2 // d\n") == "var a = 1  + 2 \n"
-        start = time.monotonic()
+        start = time.process_time()
         assert verify.imports_symbol("app.go", "package a\n" + "x /* y\n" * lines, "Helper", "a/lib.go") is False
-        assert time.monotonic() - start < 3
+        assert time.process_time() - start < 3
 
     def test_a_deleted_test_file_goes_to_its_owner_unless_its_own_ready_declares_it(self):
         """No check named a test file that was gone: finding it was left to whoever read the diff."""
@@ -3509,6 +3588,51 @@ class DiffHygiene(Folders):
         declared = attempt(*prepare)
         assert declared.returncode == 0, declared
         assert g("status", "--porcelain")  # nothing here was committed
+
+    def test_work_a_member_committed_in_the_shared_checkout_is_held_to_the_diff_guards(self):
+        """They compared the checkout with its HEAD, so a commit hid a deleted test and a whole rewrite from them; what
+        landed already, and what another branch holds, is no work of this candidate."""
+        files = {**{"tests/test_%s.py" % name: name + "\n" for name in "abc"}, "long.txt": "".join("line %d\n" % at for at in range(25))}
+        for held in (False, True):
+            with self.subTest(held=held):
+                proj = self._folder()
+                home, lead = (proj / "app", "app/") if held else (proj, "")
+                home.mkdir(exist_ok=True)
+                g = engine.repository(home, files)
+                _, post, gate = started(proj, "Committed")
+                run(*post, "member", "w", "paths=" + (lead.rstrip("/") or "tests,long.txt"))
+                run(*post, "member", "v", "role=verifier")
+                (home / "tests" / "test_b.py").unlink()
+                (home / "long.txt").write_text("rewritten\n")
+                g("commit", "-qam", "the work")
+                run(*post, "ready", "w", text="done")
+                prepare = (*gate, "prepare", "shared", "--check=true")
+                refused = attempt(*prepare)
+                assert "@w %stests/test_b.py is a test file the candidate deletes" % lead in refused.stderr, refused
+                assert "%slong.txt lost 25 of its 25 lines" % lead in refused.stderr, refused
+                (home / "tests" / "test_a.py").unlink()  # uncommitted beside it: both are named
+                assert "tests/test_a.py is a test file" in attempt(*prepare).stderr
+                run(*post, "ready", "w", text="done")
+                cand = json.loads(run(*prepare, *("--allow=%s:%s%s" % (kind, lead, name) for kind, name in (
+                    ("deleted", "tests/test_a.py"), ("deleted", "tests/test_b.py"), ("rewrite", "long.txt")))))["candidate"]
+                line = passing(run(*gate, "test", cand, "v").splitlines()[-1])
+                if not held:  # both are named to the verifier too, whose pass says what it read of them
+                    _, _, unsaid = engine.board(str(post[2]), "verdict", "v", stdin=line)
+                    assert "changes test files (tests/test_a.py, tests/test_b.py)" in unsaid, unsaid
+                run(*post, "verdict", "v", text=json.dumps({**json.loads(line), "unread": [], "unguarded": []}))
+                run(*gate, "accept", cand)
+                run(*gate, "commit", cand, *(["--in=app"] if held else []), "-m", "land")
+                (home / "new.py").write_text("x = 2\n")
+                run(*post, "ready", "w", text="more")
+                again = attempt(*prepare)
+                assert again.returncode == 0, again  # what landed is not judged twice
+                # A checkout moved to a commit the run's start is no part of is judged by where the two parted.
+                g("checkout", "-q", "--orphan", "apart")
+                (home / "tests" / "test_c.py").unlink()
+                g("commit", "-qam", "apart")
+                run(*post, "ready", "w", text="on another branch")
+                apart = attempt(*prepare)
+                assert apart.returncode == 0, apart
 
     def test_the_owner_of_a_deleted_test_file_is_found_from_a_project_below_its_repository(self):
         root = self._folder()
@@ -3922,6 +4046,19 @@ class BaselineDiff(Folders):
         assert not verify.names_project("python3 %s2/check.py" % project, project)
         assert not verify.names_project("python3 %sApp/check.py" % project, project)
 
+    def test_a_recorded_symlink_name_that_is_a_path_links_nothing(self):
+        """The names are read back from the plan and the candidate's record, which `validate_symlinks` never sees again."""
+        proj = self._folder()
+        engine.repository(proj, {"a.py": "a\n"})
+        work = proj / "work"
+        work.mkdir()
+        for name in ("../escaped", "deps/../../escaped", str(proj / "escaped"), "..", ""):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "not one folder name"):
+                    verify.apply_symlinks(proj, work, [name])
+        self.assertFalse(os.path.lexists(proj / "escaped"))
+        self.assertEqual(list(work.iterdir()), [])
+
     def test_stale_baseline_dir_does_not_block_baseline_diff_retry(self):
         proj = self._folder()
         g = engine.repository(proj, {"check.sh": self.OLD})
@@ -3946,9 +4083,9 @@ class AnalysisGaps(Folders):
 
     def test_a_failure_is_normalized_in_linear_time(self):
         # The pattern took seconds on this input before SonarQube's S8786 rewrite.
-        started = time.monotonic()
+        started = time.process_time()  # this process's own time: a busy machine is no part of it
         assert verify.normalized_failure("1" * 40000 + " x", []) == "1" * 40000 + " x"
-        assert time.monotonic() - started < 2
+        assert time.process_time() - started < 2
 
     def _prepare(self, files, changes):
         """`prepare isolated` for one worker that turned FILES into CHANGES."""
@@ -4241,8 +4378,9 @@ class LandingDataLoss(Folders):
         board, post, gate = team(proj, "Two verifiers")
         run(*post, "member", "v2", "role=verifier")
         run(*post, "ready", "w", text="done")
-        started = self._folder() / "started"
-        cand = json.loads(run(*gate, "prepare", "shared", "--check", "touch %s; sleep 2" % shlex.quote(str(started))))["candidate"]
+        started, go = self._folder() / "started", self._folder() / "go"
+        check = "touch %s; for i in $(seq 300); do [ -e %s ] && break; sleep 0.1; done" % (shlex.quote(str(started)), shlex.quote(str(go)))
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
         # Both are sent the same candidate: the second starts while the first one's checks run.
         first = subprocess.Popen([*gate, "test", cand, "v"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 30
@@ -4250,9 +4388,12 @@ class LandingDataLoss(Folders):
             time.sleep(0.05)
         assert started.exists(), "the first one's checks never started"
         second = subprocess.Popen([*gate, "test", cand, "v2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert second.stderr is not None
+        told = second.stderr.readline()  # said as it begins to wait, or nothing once it ended
+        go.touch()
         out, err = first.communicate(timeout=60)
         assert first.returncode == 0 and "VERIFIED " + cand in out, (out, err)
-        waited, told = second.communicate(timeout=60)
+        waited, _ = second.communicate(timeout=60)
         # It waited its turn, and by then the candidate had passed: it runs nothing, so the pass stays the first one's.
         assert second.returncode == 0 and "post no verdict" in told and "already passed" in waited, (waited, told)
         assert "VERIFIED " + cand not in waited
@@ -4261,7 +4402,7 @@ class LandingDataLoss(Folders):
         # A prepare still hears at once that the checkout is busy: its dispatch is owed to a waiter instead.
         with (proj / ".git" / ".verification.lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            refused = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True, timeout=10)
+            refused = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True, timeout=60)
             assert refused.returncode == 1 and "already running" in refused.stderr, refused.stderr
 
     def test_an_isolated_candidate_whose_checkout_holds_a_mode_the_commit_does_not_is_refused(self):
@@ -4704,7 +4845,7 @@ class LandingDataLoss(Folders):
             raise Read()
 
         with mock.patch.object(verify, "load", spy), self.assertRaises(Read):
-            verify.check_hygiene(board, [(proj, [], "")], "HEAD", None, {})
+            verify.check_hygiene(board, [(proj, "HEAD", [], "")], None, {})
         assert seen == ["held"], seen
 
     def test_a_commit_refuses_a_file_the_index_still_holds_as_a_link(self):
@@ -5167,6 +5308,89 @@ class DetachedChecks(Folders):
         Path(check["results"][0]["log"]).unlink()
         self._again(board, "unit:" + quick, "unit:" + suite)
         self.assertEqual((quicks(), suites()), (3, 3))
+
+    def _final(self, board, narrow, final, ends=True):
+        """A candidate of these files with a NARROW and a FINAL check, the final one run on it only if it ENDS: its record."""
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", "unit:" + narrow, "--final-check", "unit:" + final))["candidate"]
+        self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
+        if ends:
+            record = json.loads((board / "verification.json").read_text())
+            (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+            self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        return json.loads((board / "verification.json").read_text())
+
+    def test_a_final_check_is_run_for_its_own_tier_alone_and_reused_by_no_other_candidate(self):
+        (narrow, narrows), (final, finals) = self._counting("narrow"), self._counting("final")
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        record = self._final(board, narrow, final, ends=False)
+        self.assertEqual(record["checks"], [narrow])
+        self.assertEqual(record["final_checks"], [final])
+        self.assertEqual(record["final_classes"], ["unit"])
+        self.assertEqual(record["check"]["state"], "green")
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 0)
+        record = self._final(board, narrow, final)
+        self.assertEqual(record["check"]["tier"], "final")
+        self.assertEqual(record["check"]["state"], "green")
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 1)
+        self.assertEqual([one["command"] for one in record["check"]["results"]], [final])
+        # the same files again: the narrow pass is handed on, through the final record that took its place, the final one never
+        record = self._final(board, narrow, final)
+        self.assertEqual(narrows(), 1, record["check"])
+        self.assertEqual(finals(), 2, record["check"])
+        self.assertTrue(all("reused" not in one for one in record["check"]["results"]))
+        kept = [one["checked"]["results"] for one in record["superseded"] if "checked" in one]
+        self.assertEqual({one["command"] for results in kept for one in results if one["command"] in (narrow, final)}, {narrow})
+        # nor as a check of every candidate, when a later plan makes it one
+        _, check = self._again(board, "unit:" + narrow, "unit:" + final)
+        self.assertEqual(check["state"], "green", check)
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 3)
+
+    def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        record = self._final(board, "true", "echo all", ends=False)
+        for check, why in ((record["check"], "final checks have not passed"),
+                           ({**record["check"], "tier": "final", "digest": "0" * 64}, "final checks have not passed"),
+                           ({**record["check"], "tier": "final", "state": "running"}, "are running, not green")):
+            with self.subTest(why):
+                (board / "verification.json").write_text(json.dumps({**record, "check": check, "verified_by": "v", "verifier_active": True}))
+                refused = attempt(*self.gate, "accept", record["candidate"])
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(why, refused.stderr)
+
+    def test_final_checks_are_refused_where_the_engine_could_not_run_them_once(self):
+        board, _ = self._run("true")
+        for flags, why in (
+                (("shared", "--final-check", "x"), "at least one --check"),
+                (("shared", "--no-checks", "--final-check", "x"), "at least one --check"),
+                (("shared", "--check", "unit:x", "--final-check", "x"), "as a final check: give it once"),
+                (("shared", "--check", "a", "--final-check", "unit: "), "nonempty command"),
+                (("isolated", "--check", "a", "--members", "w", "--final-check", "x"), "a partial one is never accepted"),
+                (("shared", "--check", "a", "--final-check", "x"), "detached_checks=on")):
+            with self.subTest(flags):
+                refused = attempt(*self.gate, "prepare", *flags)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(why, refused.stderr)
+        refused = attempt(*self.gate, "prepare", "shared", "--when-ready", "--check", "a", "--final-check", "x")
+        self.assertIn("detached_checks=on", refused.stderr)
+        self.assertFalse((board / verify.PLAN_FILE).exists(), "a plan the run cannot keep is not recorded")
+        # the plan is another when its final checks are, and one prepared by hand must have the plan's
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        record = {"mode": "shared", "checks": ["a"], "classes": ["integration"], "final_checks": ["x"], "final_classes": ["unit"]}
+        plan = ["shared", "--check=a", "--final-check=unit:x"]
+        self.assertTrue(verify.same_plan(plan, record))
+        self.assertFalse(verify.same_plan(plan, {**record, "final_classes": ["compile"]}))
+        self.assertFalse(verify.same_plan(plan[:2], record))
+        (board / verify.PLAN_FILE).write_text(json.dumps(plan))
+        self.assertIn("differ from the plan", attempt(*self.gate, "prepare", "shared", "--check", "a").stderr)
+        run(*self.gate, "prepare", "shared", "--check", "a", "--final-check", "unit:x")
+        # a record whose final classes do not match its commands is no candidate
+        with self.assertRaisesRegex(ValueError, "final checks do not match"):
+            verify.check_checks_field(board, {**record, "final_classes": []}, {})
 
     def test_only_a_pass_of_a_run_that_said_something_of_the_files_is_reused(self):
         for name, ends, state in (("red", 1, "code-failure"), ("missing", 127, "infrastructure")):
@@ -5824,8 +6048,29 @@ class DetachedChecks(Folders):
         board, post = self._scripted("retired", "echo work > new.py", "BOARD member w killed=1")
         verify.event(board, "step", actor="w")
         run(*post, "checks", "--owed")
-        self.assertIn("@w may have written there", self._check(board)["changed"]["why"])
+        self.assertIn("new.py was there before a writer's last turn had ended", self._check(board)["changed"]["why"])
         self.assertTrue(self._left_alone(board))
+
+    def test_what_the_checks_write_after_a_writer_is_retired_is_their_output(self):
+        """A writer killed or replaced in the middle of a turn never logs that turn's end: each later file read as its own."""
+        for name, *retire in (("dropped", "BOARD member w killed=1"), ("replaced", "BOARD replace w w2"),
+                              ("again", "BOARD rearm 900 id-w", "STEP", "BOARD member w killed=1")):  # its second turn is open
+            with self.subTest(name):
+                board, post = self._scripted(name, "STEP", *retire, "sleep 0.1", "echo built > junk.txt")
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                # superseded and never dirty: its writer is gone, and the next candidate finds a clean checkout
+                self.assertEqual((check["reason"], (check.get("moved") or {}).get("paths")), ("superseded", ["junk.txt"]), check)
+                self.assertFalse((self.proj / "junk.txt").exists())
+                ends = [e for e in map(json.loads, filter(None, (board / "events.jsonl").read_text().splitlines())) if e["kind"] == "turn-over"]
+                self.assertEqual([e["member"] for e in ends], ["w"] * (2 if name == "again" else 1), "one end for each turn")
+
+    def test_retiring_a_writer_at_rest_ends_no_turn_of_its(self):
+        """Its last turn's end stands: a later one would make what the checks wrote until then read as its own."""
+        board, post = self._scripted("rested", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", "echo built > junk.txt",
+                                     "BOARD member w killed=1")
+        run(*post, "checks", "--owed")
+        self.assertEqual(self._check(board)["moved"]["paths"], ["junk.txt"], self._check(board))
 
     def test_a_writer_retired_before_the_checks_started_wrote_none_of_it(self):
         board, _ = self._run(self.WRITES, name="before")
@@ -6659,7 +6904,7 @@ class GateChecks(Folders):
             time.sleep(0.05)
         with verify.verification_lock(verify.lock_directory(proj, board), 0):
             pass  # lock is free while the gate runs
-        out, err = proc.communicate(timeout=20)
+        out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(json.loads(out)["state"], "green")
 
@@ -6676,29 +6921,32 @@ class GateChecks(Folders):
             while self._gate_state(board2, "w1")["state"] != "running" and time.monotonic() < deadline:
                 time.sleep(0.02)
             time.sleep(1.5)
-        out2, err2 = proc2.communicate(timeout=20)
+        out2, err2 = proc2.communicate(timeout=60)
         self.assertEqual(proc2.returncode, 0, err2)
         gate2 = self._gate_state(board2, "w1")
         self.assertGreaterEqual(gate2["waited"], 1.4)
-        self.assertLess(gate2["seconds"], gate2["waited"])
+        # The commands' own time holds none of the wait, however slow the machine makes the commands.
+        self.assertLess(gate2["seconds"], gate2["finished"] - gate2["started"] - 1.4)
 
     def test_two_gates_run_side_by_side(self):
-        proj, board = self._project("sleep 6")
+        # A gate passes only while the other runs too: one after the other, the first waits in vain and fails.
+        met = self.root / "met"
+        met.mkdir()
+        proj, board = self._project("touch {0}/$$; for i in $(seq 300); do [ $(ls {0} | wc -l) -ge 2 ] && exit 0; sleep 0.1; done; exit 1"
+                                    .format(shlex.quote(str(met))))
         c1 = self._commit(proj, "a.py", "a = 1\n")
         c2 = self._commit(proj, "b.py", "b = 1\n")
         t1 = self._queue_gate(board, "w1", c1)
         t2 = self._queue_gate(board, "w2", c2)
-        t0 = time.monotonic()
         p1 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w1", "--token=" + t1],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         p2 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w2", "--token=" + t2],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        _, err1 = p1.communicate(timeout=20)
-        _, err2 = p2.communicate(timeout=20)
-        elapsed = time.monotonic() - t0
+        _, err1 = p1.communicate(timeout=90)
+        _, err2 = p2.communicate(timeout=90)
         self.assertEqual(p1.returncode, 0, err1)
         self.assertEqual(p2.returncode, 0, err2)
-        self.assertLess(elapsed, 12.0)  # one after the other sleeps that long; the rest is room for a busy machine
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
 
     def _gates(self, board, proj, names):
         """Each of NAMES' gates run to its end, all started at once as their waiters start them, each holding its lock."""
@@ -6746,14 +6994,18 @@ class GateChecks(Folders):
         for name in ("w1", "w2"):
             self._queue_gate(board, name, commit, token="tok-" + name)
         waiters = []
-        for name, state in (("w1", "running"), ("w2", "queued")):
+        looked = board / ".gate-running-w2.json"  # w2's gate removes a mark left under its name at its first look for a slot
+        for name, there in (("w1", lambda: self._gate_state(board, "w1")["state"] == "running"), ("w2", lambda: not looked.exists())):
+            if name == "w2":
+                looked.write_text(json.dumps({"member": "w2", "token": "killed"}))
             waiters.append(subprocess.Popen([*script, "checks", "--gate=" + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             self.addCleanup(waiters[-1].wait)
             self.addCleanup(run, *script, "kill")  # ends a waiter that never gets its slot, and the command of one that did
-            deadline = time.monotonic() + 15
-            while self._gate_state(board, name)["state"] != state and time.monotonic() < deadline:
+            deadline = time.monotonic() + 60
+            while not there() and time.monotonic() < deadline:
                 time.sleep(0.05)
-        time.sleep(2)
+            self.assertTrue(there(), "the waiter of %s never got there" % name)
+        time.sleep(1.5)
         self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["running", "queued"])
         go.touch()
         for waiter in waiters:

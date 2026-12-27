@@ -3,7 +3,7 @@
 import type { Finish, GoalState, Goals, Landing, Policy, Post, ReturnReason, Swarm } from '../types'
 import { COORDINATOR, LEAD, isTeamWorking, openAsks } from './lease'
 import { acceptPolicy, ageOf, isChecking, isGating, tokensUsed } from './roster'
-import { CHECK_LINES, TOASTS, clip, compact, counted, fitParts } from './text'
+import { CHECK_LINES, TOASTS, clean, clip, compact, counted, fenced, fitParts } from './text'
 
 export type RunTone = 'calm' | 'good' | 'waiting' | 'bad'
 /** What only the person can move on. `question` goes to the leader first, so it is shown and never notified of. */
@@ -132,6 +132,26 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
     ...(shown.lead ? openAsks(shown.posts).map(post => ({ kind: 'question' as const, key: `question:${post.seq}`, seq: post.seq,
       what: `@${post.agent} asks a question (#${post.seq})`, detail: '', step: 'answer in the chat' })) : []),
   ]
+}
+
+/**
+ * What the leader relays of CANDIDATE's landing in one step: the COMMIT, the goals left over and what waits on the
+ * person, off SHOWN's fields, with the members HELD for a decision of theirs. Labels and reasons are agents' words, so
+ * they stand in a fence.
+ */
+export function landingText(shown: Swarm, { candidate, commit, waived = [] }: Pick<Landing, 'candidate'> & Partial<Landing>, held: readonly string[] = []): string {
+  const { goals } = shown
+  const left = goals?.registered ? goals.items.filter(goal => !SETTLED.has(goal.state)) : []
+  const waits = [...userWaits(shown).filter(wait => wait.kind !== 'close').map(wait => `${wait.what} (${wait.step})`), ...held.map(name => `@${name} is held for a decision`)]
+  return [
+    `Candidate ${candidate} landed${commit ? ` as commit ${commit}` : ''}. Report it to the user now, from this notice alone: it holds what the board records, so read nothing first. A push shows only as a goal.`,
+    goalText(goals) && `${goalText(goals)}.`,
+    left.length ? `Not done yet, in the agents' words. The coordinator has the same list, so post it nothing about these:\n${
+      fenced(clean(left.map(goal => `${goal.id} [${goal.state}]: ${goal.label}${goal.why && ` - ${clip(goal.why, COVERAGE_SHOWN)}`}`).join('\n')))}` : '',
+    waived.length ? `Tell the user which checks were waived, as they fail without this work too:\n${fenced(waived.map(command => clip(command, COVERAGE_SHOWN)).join('; '))}` : '',
+    waits.length ? `Waits on the user: ${waits.join('; ')}.` : 'Nothing else waits on the user.',
+    'The run stays open for what they still want, and they end it with /swarm-approve close.',
+  ].filter(Boolean).join(' ')
 }
 
 /** The checks' own words: how long they have run, which one runs and its place. AGE writes the seconds. */

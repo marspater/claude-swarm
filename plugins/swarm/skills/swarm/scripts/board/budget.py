@@ -270,7 +270,7 @@ def progress(state, member):
 
 
 # The name the hooks add to a step's tool counts when one of its calls changed a file: `account` takes it out again, so no
-# figure of `stats` counts it. Mirrors hooks/text.ts EDIT_MARK (tests/parity.json `edit_mark`).
+# figure of `stats` counts it as a tool, and logs it as the step's `edited`. Mirrors hooks/text.ts EDIT_MARK (tests/parity.json `edit_mark`).
 EDIT_MARK = "edited"
 # What the coordinator chooses from when `stalled` holds a member.
 STALL_OPTIONS = ("continue", "narrow the brief", "replace")

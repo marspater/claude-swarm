@@ -901,6 +901,7 @@ export const splitShellSegments = (command: string): string[] => scanShell(comma
 export type ParsedBoardCall = {
   dir: string
   action: string
+  /** The member the call names, as board.py reads it (`namedIn`). */
   subarg?: string
   /** The run folder as the member typed it, quotes and all: what tells a quoted name from one the shell expands. */
   typedDir: string
@@ -908,6 +909,32 @@ export type ParsedBoardCall = {
   rest: string
   /** True when this segment's stdout goes to a pipe or is redirected (not `2>` or `2>&1`). */
   piped: boolean
+}
+
+// Per board action that takes flags before its name: the words board.py takes out before it reads who is named, one that
+// ends in `=` or `--` by its start (commands.py `main`, posts.py `question_flags`). Any other action names its first word.
+const QUESTION_FLAGS: readonly string[] = ['--ask', '--no-ask', '--re=']
+const FLAGS_BEFORE_NAME: ReadonlyMap<string, readonly string[]> = new Map([
+  ['ready', ['--']], ['read', ['--']], ['show', ['--json']], ['verdict', ['--re=']], ['revise', QUESTION_FLAGS],
+  ['post', [...QUESTION_FLAGS, '--handback', '--brief=', '--needs=', '--slice=']],
+])
+const isPrefix = (flag: string): boolean => flag === '--' || flag.endsWith('=')
+// A member's name as a word of its own, its @s taken off. Matches "parser" and "@Release-2" → "Release-2"; rejects "--ask", "$M", "a b".
+// https://regex101.com/?flavor=javascript&regex=%5E%40*%28%5Cw%5B%5Cw-%5D*%29%24&flags=gm&testString=parser%0A%40Release-2%0A--ask%0A%24M%0Aa%20b
+const NAME_WORD = /^@*(\w[\w-]*)$/
+// What the shell may still split into several words. Matches "--re=$N", "--re=`x`"; rejects "--uncovered=[]".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60%5D&flags=g&testString=--re%3D%24N%0A--re%3D%60x%60%0A--uncovered%3D%5B%5D
+const MAY_SPLIT = /[$`]/
+/**
+ * The member board.py takes a call of ACTION with ARGS to name (tests/parity.json `board_names`), or undefined when none
+ * can be read. A flag before the name that holds an expansion hides it: `--re=$X` may bring a name of its own. Quoting is
+ * gone from ARGS, so a quoted `$` counts too.
+ */
+export function namedIn(action: string, args: readonly string[]): string | undefined {
+  const flags = FLAGS_BEFORE_NAME.get(action) ?? []
+  const at = args.findIndex(word => !flags.some(flag => isPrefix(flag) ? word.startsWith(flag) : word === flag))
+  if (at < 0 || args.slice(0, at).some(word => MAY_SPLIT.test(word) || word.includes(UNREAD))) return undefined
+  return NAME_WORD.exec(args[at]!)?.[1]?.toLowerCase()
 }
 
 /** Parses every board.py invocation in a possibly multi-command shell line. */
@@ -930,8 +957,7 @@ export function boardCalls(command: string): ParsedBoardCall[] {
     const action = (match[4] ?? match[5] ?? match[6])!
     // From the action's name on, without a quote that closed it.
     const rest = action + segment.slice(match[0].length)
-    const argument = /^[a-z]+[ \t]+(?:"@?([\w-]+)"|'@?([\w-]+)'|@?([\w-]+))(?=\s|$)/.exec(rest)
-    const subarg = (argument?.[1] ?? argument?.[2] ?? argument?.[3])?.toLowerCase()
+    const subarg = namedIn(action, withoutRedirects(shellWords(rest)).words.slice(1))
     results.push({ dir, typedDir, action, subarg, rest, piped })
   }
   return results

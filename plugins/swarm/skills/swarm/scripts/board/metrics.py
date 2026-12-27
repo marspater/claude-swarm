@@ -936,6 +936,7 @@ def run_stats(path):
         "policy": policy_of(state),
         "handovers": sum(1 for e in log if e["kind"] == "handover" and e.get("written") is True),
         "reconstruction": reconstruction_stats(members, log),
+        "bare_reads": bare_reads(members, log),
         "workers": sum(1 for name, m in members.items()
                        if name != COORDINATOR and m.get("role") == "worker" and (m.get("id") or m.get("spent_as"))),
         "milestones": milestone_stats(state, log),
@@ -1019,17 +1020,30 @@ def milestone_stats(state, log):
     return rows
 
 
-def reconstruction_cost(log, succ):
-    """(tokens, steps, found) SUCC spent in LOG before its first substantive command; found is False when it made none."""
+BOARD_TOOL = "mcp__swarm__board"
+HANDBACK_TOOL = "SubagentHandback"  # how a member ends its turn
+EDITS = frozenset(("Edit", "Write", "NotebookEdit"))  # hooks/touched.ts EDITS (tests/parity.json `step_tools`, all three)
+
+
+def reconstruction_cost(log: "list[dict]", succ: str, verifies: bool) -> "tuple[int, int, bool]":
+    """(tokens, steps, found) SUCC spent in LOG catching up, before its own work began; found is False when it did not.
+
+    A writer's begins at its first edit of a file or its first post, a verifier's (VERIFIES) at its first `test` or its
+    verdict. A step's `tools` are the calls whose results it read, so the step that names an edit, or that the hooks
+    marked `edited` for a file a Bash command named, came after it and is not counted. A log older than the mark, and a
+    program that writes files its command does not name, show no such edit: that writer is counted up to its first post."""
     tokens = 0
     steps = 0
     for ev in log:
         kind = ev.get("kind")
         if kind == "step" and ev.get("actor") == succ:
+            tools = ev.get("tools")
+            if not verifies and (ev.get("edited") is True or isinstance(tools, dict) and not EDITS.isdisjoint(tools)):
+                return tokens, steps, True
             if type(ev.get("charged")) is int:
                 tokens += ev["charged"]
             steps += 1
-        elif kind == "command" and substantive_by(ev, succ):
+        elif kind == "command" and (judged_by if verifies else substantive_by)(ev, succ):
             return tokens, steps, True
     return tokens, steps, False
 
@@ -1039,12 +1053,82 @@ def substantive_by(ev, succ):
     if ev.get("command") not in {"post", "ready", "revise", "verdict"}:
         return False
     cargs = ev.get("args") or []
-    first_pos = next((a for a in cargs if isinstance(a, str) and not a.startswith("--")), None)
-    return first_pos == succ and "--handback" not in cargs
+    return named_first(cargs) == succ and "--handback" not in cargs
+
+
+def named(word: object) -> "str | None":
+    """The member WORD names as the board reads one (`@W` is `w`), or None for a flag or what is no word."""
+    return word.lstrip("@").lower() if isinstance(word, str) and not word.startswith("--") else None
+
+
+def named_first(args: object) -> "str | None":
+    """The first member a logged command's ARGS name, flags first or not; None where they name none or are no list."""
+    return next((name for name in map(named, args if isinstance(args, list) else []) if name is not None), None)
+
+
+def judged_by(ev: dict, succ: str) -> bool:
+    """Whether command event EV is verifier SUCC's `verify.py test`, or its verdict."""
+    if ev.get("tool") == "verify":
+        args = ev.get("args")
+        return ev.get("command") == "test" and succ in map(named, args if isinstance(args, list) else [])
+    return ev.get("command") == "verdict" and substantive_by(ev, succ)
+
+
+def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict[str, int]] | None":
+    """{wake cause: {turns, tokens}} of the members' turns that made one call, a board `read`, and ended: what the wakes
+    that bought nothing cost. None for a log that marks no turn's end (`turn-over`), so nothing was measured.
+
+    A cause is the trigger of the last `wake` event before the turn's first step, else the word the step carries. The
+    calls a first step names were the turn before's, or, when no later step names one, a read quick enough to end before
+    that step was logged. A turn that asked its advisor did more than read, and a read typed in Bash is left out, as what
+    else that command did is in no field."""
+    def turn_of(name: "str | None") -> dict:
+        return turns.setdefault(name, {"tokens": 0, "first": None, "calls": Counter(), "reads": 0, "refused": False, "cause": None})
+
+    if not any(ev.get("kind") == "turn-over" for ev in log):
+        return None
+    found, turns, triggers = {}, {}, {}
+    for ev in log:
+        kind = ev.get("kind")
+        # A line of the log may hold anything: one field that is no word skips its event, never the run's figures.
+        if kind == "wake":
+            if isinstance(ev.get("member"), str):
+                triggers[ev["member"]] = ev.get("trigger")
+        elif kind == "command" and ev.get("command") == "read":
+            name = named_first(ev.get("args"))
+            if name is not None:
+                turn_of(name)["reads"] += 1
+        elif kind == "refused":
+            # The steps count only the calls that ran: a turn that tried something and was refused did more than read.
+            if isinstance(ev.get("member"), str):
+                turn_of(ev["member"])["refused"] = True
+        elif kind == "step" and isinstance(ev.get("actor"), str) and ev["actor"] in members and ev["actor"] != COORDINATOR:
+            name = ev["actor"]
+            turn = turn_of(name)
+            tools = ev.get("tools")
+            calls = {tool: counts["calls"] if type(counts.get("calls")) is int else 1
+                     for tool, counts in (tools if isinstance(tools, dict) else {}).items()
+                     if isinstance(counts, dict) and tool != HANDBACK_TOOL}
+            turn["tokens"] += ev["charged"] if type(ev.get("charged")) is int else 0
+            if ev.get("wake") == "advisor":
+                turn["calls"]["advisor"] += 1
+            elif turn["cause"] is None:
+                turn["first"] = calls
+                turn["cause"] = str((triggers.pop(name, None) if ev.get("wake") == "wake" else None) or ev.get("wake") or "unknown")
+            else:
+                turn["calls"].update(calls)
+        elif kind == "turn-over":
+            turn = turns.pop(ev["member"], None) if isinstance(ev.get("member"), str) else None
+            # Two reads one step names once are no bare read: the second ended the turn before its step was logged.
+            if turn and turn["reads"] == 1 and not turn["refused"] and (turn["calls"] or turn["first"]) == {BOARD_TOOL: 1}:
+                row = found.setdefault(turn["cause"], {"turns": 0, "tokens": 0})
+                row["turns"] += 1
+                row["tokens"] += turn["tokens"]
+    return found
 
 
 def reconstruction_stats(members, log):
-    """Per-replacement reconstruction tokens/steps before first substantive command, plus predecessor shed."""
+    """Per replacement, what the successor spent catching up (`reconstruction_cost`), and the context its predecessor shed."""
     rows = []
     for pred, member in members.items():
         succ = member.get("replaced_by")
@@ -1054,12 +1138,12 @@ def reconstruction_stats(members, log):
         for ev in log:
             if ev.get("kind") == "step" and ev.get("actor") == pred and type(ev.get("held")) is int:
                 shed = ev["held"]
-        tokens, steps, found_cmd = reconstruction_cost(log, succ)
+        tokens, steps, found = reconstruction_cost(log, succ, kind_of(members.get(succ, {})) == "verifier")
         rows.append({
             "member": succ,
             "predecessor": pred,
-            "tokens": tokens if found_cmd else None,
-            "steps": steps if found_cmd else None,
+            "tokens": tokens if found else None,
+            "steps": steps if found else None,
             "shed": shed,
         })
     return rows
@@ -1219,6 +1303,10 @@ def stats(root, args):
     print("\ntokens by wake cause (steps, tokens, wake events logged):")
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
+    print("member turns that read the board once and did nothing else (tokens a wake spent for nothing):")
+    printed(("run", "wake", "turns", "tokens"),
+            ([[row["name"], cause, str(one["turns"]), f"{one['tokens']:,}"]
+              for row in rows for cause, one in sorted((row.get("bare_reads") or {}).items())]))
     print("coordinator steps: %d" % result["coordinator_steps"])
     own = [row["auto_spawn"] for row in rows if "auto_spawn" in row]
     print("members the hooks started (auto_spawn): %d, handed back to the coordinator: %d"

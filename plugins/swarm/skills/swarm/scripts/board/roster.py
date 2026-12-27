@@ -171,7 +171,7 @@ POLICY = {
     "fresh_verifier": (("on", "off"), "off"),
     # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
     "require_guarded": (("on", "off"), "off"),
-    # The hooks start a plain worker that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
+    # The hooks start a plain worker or a handover's successor that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
     # 124,840 tokens in the run of 2026-12-24. Off until a live run has shown it.
     "auto_spawn": (("on", "off"), "off"),
     # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
@@ -811,16 +811,29 @@ def effort_of(member):
     return sized_effort(kind_of(member), member.get("size")) if effort in (None, "") else effort
 
 
-def hooks_start(state, name):
-    """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model and effort,
-    since a start of theirs can name no effort, in a run whose workers share the checkout. One already started there
-    says so: until then only the charter, which is prose, knows whether the run's writers are isolated."""
+def hooks_start(state, name, testable=True):
+    """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model, or the
+    successor the engine registered by a handover (`handed_over`), worker or verifier, on the model the roster gives it.
+    Either on its type's own effort, since a start of theirs can name none, and in a run whose workers share the
+    checkout. One already started there says so: until then only the charter, which is prose, knows whether the run's
+    writers are isolated. A writer with no paths= is the coordinator's to start, and so is any member of a roster over
+    the run's limits. A verifier only while a candidate is TESTABLE. Mirrors hooks/lease.ts hooksStart, which reads
+    the roster and leaves the policy, the limits and the candidate to this answer."""
     members = state["members"]
     member = members[name]
-    if policy_of(state)["auto_spawn"] != "on" or kind_of(member) != "worker" or member.get("consult") == "1" or member.get("paused"):
+    kind, model = kind_of(member), model_of(member)
+    if policy_of(state)["auto_spawn"] != "on" or kind not in ("worker", "verifier") or member.get("consult") == "1" or member.get("paused"):
         return False
-    # Against the defaults, not for a field's absence: a successor inherits the model its predecessor was started on.
-    if (model_of(member), effort_of(member)) != DEFAULTS["worker"]:
+    if (is_writer(member) and not claims(member)) or limit_errors(state):
+        return False
+    # Against the defaults, not for a field's absence: a successor inherits what its predecessor was started on.
+    if effort_of(member) != DEFAULTS[kind][1]:
+        return False
+    # A start of theirs names a family, which the host runs on its newest model: an exact id or `inherit` it cannot give.
+    if any(one.get("handed_over") and one.get("replaced_by") == name for one in members.values()):
+        if model not in FAMILIES or (kind == "verifier" and not testable):
+            return False
+    elif (kind, model) != ("worker", DEFAULTS["worker"][0]):
         return False
     return (any(one.get("isolated") == "0" for one in members.values() if kind_of(one) == "worker")
             and not any(one.get("isolated") == "1" for one in members.values()))

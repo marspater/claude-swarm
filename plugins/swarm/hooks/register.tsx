@@ -2,8 +2,8 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
-import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
+import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
+import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -11,9 +11,9 @@ import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type P
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
 import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
-import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
+import { HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, hooksStart, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from './touched'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
@@ -22,7 +22,7 @@ import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
-import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
+import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, landingText, noticeOf, runLine, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -321,12 +321,14 @@ let windowMoves = 0
 const WINDOW_REST_MS = 150
 // The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
 // columns, widest first: the multiple, and the columns the hive and its gap then take. At the widest the run's line is
-// beside the hive too, so the hive fills the room beside the title and that line.
+// beside the hive too, so the hive fills the room beside the title and that line. There the art is the fine drawing
+// (`hiveArt`'s `isFine`), whose cell is one CSS pixel at that multiple alone: at 3x a pixel of the art is a block.
 const HIVE_ART = { width: 44, height: 22 } as const
+let hiveShown = HIVE_UNSEEN
 const HIVE_SIZES = [
-  { from: 56, scale: 3, columns: 17, isLineBeside: true },
-  { from: 36, scale: 2, columns: 11, isLineBeside: false },
-  { from: 0, scale: 1, columns: 6, isLineBeside: false },
+  { from: 56, scale: 3, columns: 17, isLineBeside: true, isFine: true },
+  { from: 36, scale: 2, columns: 11, isLineBeside: false, isFine: false },
+  { from: 0, scale: 1, columns: 6, isLineBeside: false, isFine: false },
 ] as const
 // Whether the pane is up at all, minimised included: only then is a run this conversation does not drive read.
 let isWatched = false
@@ -355,6 +357,8 @@ let ownedRoster: { dir: string; closed: boolean; policy?: Partial<Policy>; membe
 // Agents of the owned run that its roster file, as stamped, names nowhere: its next change, or a start this
 // conversation records, has them looked for again.
 let rosterMiss: { dir: string; stamp: string; ids: Set<string> } | undefined
+// The roster file as the member guard last read it, by its text: `freshRoster`.
+let rosterSeen: { dir: string; text: string } | undefined
 // The run this conversation drove until it closed: its members are still refused by name.
 let closedRun = ''
 // What /swarm-kill ended: its run, and the agents of the members it retired, whose hand-backs are dropped. While
@@ -462,6 +466,7 @@ function forgetSpend(): void {
   heldBy.clear()
   readsBy.clear()
   wroteBy.clear()
+  stepsOpen.clear()
   coordinatorHeld = 0
   floor = undefined
   awaitingFloor = false
@@ -604,6 +609,15 @@ async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly
   // read whole is refused or cut there, so counting its full size would block the step's other reads for nothing.
   return { adds: Math.min(e.allow_large ? Infinity : READ_MOST, tokens), isSized: true }
 }
+/** What each member's open model step settles once `heldBy` counts it: the host starts a step's calls while it still streams. */
+const stepsOpen = new Map<string, Promise<void>>()
+// shortcut: a call whose step streams on for longer is judged on the step before it, as when no step is open; raise this if one slips.
+const STEP_WAIT_MS = 5000
+/** Waits until the step a member's call belongs to is measured. Seen live: a Write ran at 50k held under a cap of 30k. */
+async function stepMeasured($: EngineInterface, agentId: string): Promise<void> {
+  const open = stepsOpen.get(agentId)
+  if (open) await Promise.race([open, $.clock.sleep(STEP_WAIT_MS)])
+}
 const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
 
 async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, command?: string): Promise<string | undefined> {
@@ -616,6 +630,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   const stop = contextStop(kind, policy)
   if (stop === undefined) return undefined
   const { adds, isSized } = await readEstimate($, e)
+  await stepMeasured($, agentId)
   // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max((heldBy.get(agentId) ?? 0) + (wroteBy.get(agentId) ?? 0), Number(found[1].held) || 0)
@@ -852,7 +867,7 @@ async function takeRole($: EngineInterface, dir: string, agentId: string, teamma
   if (teammateId) learnTeammate($, agentId, teammateId)
   strangers.delete(agentId)
   agentRuns.set(agentId, dir)
-  rosterMiss = undefined
+  rosterMiss = rosterSeen = undefined
   forgetRoleWakes()
   newHolder = address
   await syncOwnedState($, dir)
@@ -1063,8 +1078,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   if (named && unseen) {
     const agents = await $.agent.list().catch(() => undefined)
     if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
-    const { ids } = startedWorker({ model: '' }, agents, unseen, { name: named, type: WORKER_TYPE, plugin: $.plugin.name, model: '' })
-    await Promise.all(ids.map(id => retireLateSpawn($, id)))
+    const { ids } = startedWorker({ model: '' }, agents, { mark: unseen, plugin: $.plugin.name, model: '' })
+    await Promise.all(ids.filter(id => agents.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))).map(id => retireLateSpawn($, id)))
     unseenStarts.delete(named)
   }
   const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
@@ -1198,7 +1213,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       }
       if (iso === '1') isolatedAgents.add(again.agentId)
       else if (iso === '0') sharedAgents.add(again.agentId)
-      rosterMiss = undefined
+      rosterMiss = rosterSeen = undefined
     }
     if (again.agentId) {
       agentRuns.set(again.agentId, owned)
@@ -1387,7 +1402,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       agentRuns.set(started.agentId, owned)
       startsSeen.add(started.agentId)
       if (started.model) agentModels.set(started.agentId, started.model)
-      rosterMiss = undefined
+      rosterMiss = rosterSeen = undefined
       if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
       if (hasIsolation) {
         if (isIsolated) isolatedAgents.add(started.agentId)
@@ -1405,24 +1420,87 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // The starts the hooks made themselves under `auto_spawn`, by run, member and the post it is owed: one attempt each, and
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
-const WORKER_TYPE = 'swarm:worker'
-// The hooks' own starts whose agent no list showed, by member name, with the agents listed before each: one may be at
-// work outside the roster, so the next start of that name stops it first.
-const unseenStarts = new Map<string, ReadonlySet<string>>()
+// The mark of the hooks' own start whose agent no list showed, by member name: one may be at work outside the roster, so
+// the next start of that name stops it first.
+const unseenStarts = new Map<string, string>()
 // The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
 const PIECE_CHARS = 60
 // How long a start of the hooks' own waits before it asks again for a list of agents that failed.
 const RELIST_MS = 1000
+// How long the host has to answer a start of the hooks' own: a background start answers once its agent exists.
+const START_ANSWER_MS = 60_000
+// How often a start given up is looked for, `RELIST_MS` apart, before its end counts as unknown and the looks slow down.
+const LAUNCH_LOOKS = 60
+const ENDED_AGENT: ReadonlySet<AgentInfo['status']> = new Set(['completed', 'failed', 'killed'])
+/** One start of the hooks' own: the DESCRIPTION its agent is listed by ends in MARK, which no other start's does. */
+interface Launch { readonly name: string; readonly mark: string; readonly description: string }
+let launchCount = 0
+/** The identity of a start of @NAME, listed as WORDS: the host answers with an id or not, but lists the description as given. */
+async function launchOf($: EngineInterface, name: string, words: string): Promise<Launch> {
+  // The time keeps it apart from the marks given before the hooks were loaded again.
+  const mark = `[start ${(await $.clock.now()).toString(36)}-${++launchCount}]`
+  return { name, mark, description: `${words} ${mark}` }
+}
 /**
- * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
+ * Stops what LAUNCH, which was given up, made or still makes, and looks again until the host shows it ended or refuses it.
+ * By the id it answers with or by its mark, never by name and type: another start's agent, on a roster or not, is not its.
+ * Once the host answered and a minute shows neither, whoever coordinates hears that one may be at work.
+ */
+async function endLaunch($: EngineInterface, launch: Launch, launching: Promise<AgentSpawnResult>): Promise<void> {
+  // A start that failed says nothing of whether it made an agent.
+  const settling = launching.catch((): AgentSpawnResult => ({ model: '' }))
+  const asked = new Set<string>()
+  let answer: AgentSpawnResult | undefined
+  for (let looks = 0; ; looks++) {
+    const pause = $.clock.sleep(looks < LAUNCH_LOOKS ? RELIST_MS : START_ANSWER_MS)
+    if (answer) await pause
+    else {
+      answer = await Promise.race([settling, pause]) || undefined
+      // The minute it has to show its agent begins here, however late the answer.
+      if (answer) looks = 0
+    }
+    if (answer?.deny !== undefined) return
+    const listed = await $.agent.list().catch(() => undefined)
+    const { ids } = startedWorker(answer ?? { model: '' }, listed ?? [], { mark: launch.mark, plugin: $.plugin.name, model: '' })
+    const isAtWork = (id: string): boolean => !listed || listed.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))
+    if (asked.size && ![...asked, ...ids].some(isAtWork)) return
+    const running = [...new Set([...asked, ...ids])].filter(id => !asked.has(id) || (listed && isAtWork(id)))
+    running.forEach(id => asked.add(id))
+    await Promise.all(running.map(id => retireLateSpawn($, id)))
+    if (looks !== LAUNCH_LOOKS || !answer) continue
+    const text = `The host answered Swarm's own start of @${launch.name}, which was given up, but does not show whether its agent ended. One may be at work outside the roster, listed as "${clean(launch.description)}". Swarm stops it once it is shown; nothing else was stopped for it.`
+    if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
+    else roleNotes.push(text)
+    $.clock.after(0, () => void refresh($))
+  }
+}
+/** Gives LAUNCH up, unwaited for. */
+const giveUp = ($: EngineInterface, launch: Launch, launching: Promise<AgentSpawnResult>): void => {
+  // A clock the host took back ends the watch with the hooks.
+  void endLaunch($, launch, launching).catch(() => undefined)
+}
+/** What the host answers to LAUNCHING, the start LAUNCH names; undefined past the limit, when it is given up. */
+async function answerInTime($: EngineInterface, launch: Launch, launching: Promise<AgentSpawnResult>): Promise<AgentSpawnResult | undefined> {
+  const launched = await Promise.race([launching, $.clock.sleep(START_ANSWER_MS)])
+  if (!launched) giveUp($, launch, launching)
+  return launched || undefined
+}
+const unansweredStart = (name: string): string => `The host did not answer the start of @${name} within ${START_ANSWER_MS / 1000} seconds. It may still make an agent, on no roster, which Swarm then stops.`
+/**
+ * Asks the host for the member START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
  * another model than the roster's is stopped here, before the board records it.
  */
 async function launchWorker($: EngineInterface, name: string, start: AgentSpawnInput): Promise<AgentSpawnResult> {
-  const before = new Set((await $.agent.list()).map(agent => agent.id))
   const expected = start.model ?? ''
-  const { prompt, description, subagentType, parentAgentId } = start
-  const launched = await $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
+  const { prompt, subagentType, parentAgentId } = start
+  const launch = await launchOf($, name, start.description)
+  const launching = $.agent.spawn({ prompt, description: launch.description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
+  const launched = await answerInTime($, launch, launching)
+  if (!launched) {
+    unseenStarts.set(name, launch.mark)
+    return { deny: unansweredStart(name) }
+  }
   if (launched.deny !== undefined) return launched
   // The agent is at work by now. A list that fails is asked once more, since an answer with no id leaves nothing else to
   // know the agent by; one that fails again must not lose the id the host did answer with.
@@ -1430,15 +1508,19 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
     await $.clock.sleep(RELIST_MS)
     return $.agent.list().catch(() => undefined)
   })
-  const { ids, model, isRight } = startedWorker(launched, listed ?? [], before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
+  const { ids, model, isRight } = startedWorker(launched, listed ?? [], { mark: launch.mark, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
-  if (!ids.length) unseenStarts.set(name, before)
+  if (!ids.length) {
+    unseenStarts.set(name, launch.mark)
+    giveUp($, launch, launching)
+  }
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
-/** Starts the worker an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
-async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, member: Roster[string], key: string): Promise<void> {
+/** Starts the member an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
+async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, members: Roster, key: string): Promise<void> {
   ownStarts.set(key, 'starting')
+  const member = memberNamed(members, name)
   const epoch = generation
   const id = `auto:${key}`
   // As the coordinator's own call with no `isolation`: the board records the shared checkout.
@@ -1450,9 +1532,9 @@ async function startWorker($: EngineInterface, dir: string, title: string, { mem
     const parentAgentId = holderOf(ownedRoster)
     answer = await memberSpawn($, {
       tool_use_id: id, prompt: workerPrompt(name, title, `${$.plugin.root}/skills/swarm/scripts`, dir),
-      description: `@${name}: ${head(clean(member.paths || 'its piece'), PIECE_CHARS)}`, subagentType: WORKER_TYPE,
+      description: `@${name}: ${head(clean(member?.paths || 'its piece'), PIECE_CHARS)}`, subagentType: `swarm:${member?.profile || member?.role || 'worker'}`,
       provider: { plugin: $.plugin.name, tier: 'user' }, parentModel: '', background: true, fork: false, ...(parentAgentId && { parentAgentId }),
-    }, start => launchWorker($, name, start))
+    }, start => hooksStart(members, name) ? launchWorker($, name, start) : Promise.resolve({ deny: `The roster does not leave @${name}'s start to the hooks.` }))
   } catch (error) {
     answer = { deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }
   } finally {
@@ -1782,6 +1864,14 @@ let roleNotes: string[] = []
 let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<string, string>> } | undefined
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
+/** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran. */
+interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly waived?: Landing['waived']; readonly turn?: string }
+// Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
+// the unread ones the notice is made from.
+const landingsSeen = new Map<string, LandingSeen>()
+// The board's last post when a run's landings were first looked at: a later landing is told whether the coordinator has
+// read its post or not, and one it had read by then is not told again after a reload.
+let landingsFrom: { readonly dir: string; readonly seq: number } | undefined
 let leadPause = ''
 let leadHold = 0
 /** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
@@ -1930,8 +2020,11 @@ async function succeed($: EngineInterface, dir: string, state: CoordinatorState,
     const launch = async (): Promise<AgentSpawnResult> => {
       // The family, as a call takes it: the host refuses a full model id here. Its alias then decides the model, since
       // no `agent.spawn` hook of this plugin sees its own call: the newest of the family, which COORDINATOR_MODEL is.
-      launched = await $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
-      return launched
+      const mine = await launchOf($, COORDINATOR, '@coordinator: runs the board')
+      const launching = $.agent.spawn({ prompt, description: mine.description, subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
+      launched = await answerInTime($, mine, launching)
+      if (launched && launched.deny === undefined && !launched.agentId) giveUp($, mine, launching)
+      return launched ?? { deny: unansweredStart(COORDINATOR) }
     }
     const started = await startRole($, dir, launch)
       .catch((error: unknown): AgentSpawnResult => ({ deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }))
@@ -2169,7 +2262,7 @@ function resetMonitoring(): void {
   memberPaused = new Set()
   headNoted = ''
   ownedRoster = undefined
-  rosterMiss = undefined
+  rosterMiss = rosterSeen = undefined
   moods.clear()
   generation++
   rosterRev = 0
@@ -2219,6 +2312,8 @@ function resetMonitoring(): void {
   stallAsks.clear()
   idleRun = 0
   leadTold.clear()
+  landingsSeen.clear()
+  landingsFrom = undefined
   leadPause = ''
   leadHold = 0
   windingDown = ''
@@ -2280,6 +2375,20 @@ async function restore($: EngineInterface, cwd: string): Promise<void> {
   }
 }
 
+
+/**
+ * Publishes DIR's roster again if its file changed since a member's call was last checked: the poll is up to 2 s behind,
+ * and a member retired by another process meanwhile would finish one more write. By its text, since a file replaced within
+ * one tick of the clock keeps its size, its time and the host's `version`. False when it could not be published; a read
+ * that throws is the caller's. A change between the two reads is seen next time.
+ */
+async function freshRoster($: EngineInterface, dir: string, owner: number): Promise<boolean> {
+  const text = await $.fs.read(`${dir}/members.json`)
+  if (rosterSeen?.dir === dir && rosterSeen.text === text) return true
+  if (!await syncOwnedState($, dir, undefined, undefined, owner)) return false
+  rosterSeen = { dir, text }
+  return true
+}
 
 /**
  * Publishes `dir`'s roster as the owned run's guard state: the roster, the pause, the retired and paused members.
@@ -2935,6 +3044,63 @@ async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType
   return {}
 }
 
+// Git's own folder anywhere in a path, in any letter case. Matches ".git", ".git/hooks/pre-commit", "lib/x/.git/config"; rejects ".gitignore" and "a.git/x".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%5C.git%28%3F%3A%5C%2F%7C%24%29&flags=gmi&testString=.git%0A.git%2Fhooks%2Fpre-commit%0Alib%2Fx%2F.git%2Fconfig%0A.gitignore%0Aa.git%2Fx
+const GIT_SEGMENT = /(?:^|\/)\.git(?:\/|$)/i
+// Where a linked worktree's or a submodule's `.git` file leads, the worktree's own part taken off: "gitdir: /app/.git/worktrees/w1"
+// → "/app/.git", "gitdir: ../.git/modules/m" → "../.git/modules/m"; rejects "ref: refs/heads/main".
+// https://regex101.com/?flavor=javascript&regex=%5Egitdir%3A%5Cs*%28%5CS.*%3F%29%28%3F%3A%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%29%3F%24&flags=gm&testString=gitdir%3A%20%2Fapp%2F.git%2Fworktrees%2Fw1%0Agitdir%3A%20..%2F.git%2Fmodules%2Fm%0Aref%3A%20refs%2Fheads%2Fmain
+const GIT_LINK = /^gitdir:\s*(\S.*?)(?:\/worktrees\/[^/]+)?$/
+
+/** Whether a write to TARGET reaches FOLDER: into it, or over it with a command that takes a whole tree. */
+const reaches = (target: string, folder: string, isTree: boolean): boolean => pathCovers(folder, target) || (isTree && (target === '/' || pathCovers(target, folder)))
+
+/** Whether REAL_TARGET, outside the checkout at REAL_ROOT, lies in the Git folder that checkout uses: a linked worktree's is its main checkout's. */
+async function inLinkedGit($: EngineInterface, realRoot: string, realTarget: string, isTree: boolean): Promise<boolean> {
+  const root = await resolveGitRoot($, realRoot) ?? realRoot
+  const link = GIT_LINK.exec((await $.fs.read(`${root}/${GIT_FOLDER}`).catch(() => '')).trim())?.[1]
+  const linked = link?.startsWith('/') === false ? `${root}/${link}` : link
+  const folders = await Promise.all([`${root}/${GIT_FOLDER}`, ...(linked ? [linked] : [])].map(folder => resolveRealPath($, normalizePath(folder))))
+  return folders.some(folder => reaches(realTarget, folder, isTree))
+}
+
+/**
+ * What no member writes under the home folder: the person's own Claude, SSH, Git, shell, package manager and cloud settings,
+ * and their credentials. A denylist: the rest of what lies outside the repository passes. The README's Limits names each.
+ */
+const HOME_SETTINGS: readonly string[] = [
+  '.claude', '.claude.json', '.ssh', '.config', '.gitconfig', '.git-credentials', '.netrc', '.gnupg', '.aws', '.kube', '.docker',
+  '.zshrc', '.zprofile', '.zshenv', '.zlogin', '.zlogout', '.bashrc', '.bash_profile', '.bash_login', '.bash_logout', '.profile', '.inputrc',
+  '.npmrc', '.yarnrc', '.yarnrc.yml', '.pypirc', '.vimrc',
+]
+/**
+ * Whether REAL_TARGET is one of HOME_SETTINGS, by the name in the home folder or by where a link of that name leads. In a
+ * repository, at REPOSITORY, they are the person's only where it holds the home folder: a project under `~/.config` is a project.
+ */
+async function inHomeSettings($: EngineInterface, realTarget: string, isTree: boolean, repository?: string): Promise<boolean> {
+  const home = await $.env.get('HOME').catch(() => undefined)
+  // With no home folder to compare with, a path that holds one of the names anywhere is taken for it, but for a
+  // project's worktrees: a member's own may lie where `locateTarget` does not find it.
+  if (!home?.startsWith('/')) return repository === undefined && realTarget.toLowerCase().replace(`/${WORKTREES_DIR}/`, '/').split('/').some(part => HOME_SETTINGS.includes(part))
+  const realHome = await resolveRealPath($, normalizePath(home))
+  if (repository !== undefined && !pathCovers(repository, realHome)) return false
+  const named = HOME_SETTINGS.map(name => `${realHome === '/' ? '' : realHome}/${name}`)
+  if (named.some(path => reaches(realTarget, path, isTree))) return true
+  // The home folder is resolved, so one look at each name says where a link of that name leads.
+  const led = await Promise.all(named.map(async path => (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath))
+  return led.some(path => path !== undefined && reaches(realTarget, normalizePath(path), isTree))
+}
+
+/** What is refused of a write to REAL_TARGET, outside the repository at REAL_ROOT, or nothing. */
+async function outsideRefusal($: EngineInterface, who: Writer, realRoot: string, realTarget: string, isTree: boolean): Promise<{ deny?: string }> {
+  if (await inLinkedGit($, realRoot, realTarget, isTree)) return { deny: gitFolderDenial(who, realTarget) }
+  return await inHomeSettings($, realTarget, isTree) ? { deny: settingsDenial(who, `"${realTarget}"`) } : {}
+}
+const settingsDenial = (who: Writer, path: string): string =>
+  `@${who.name} cannot write ${path}: the person's own settings (~/.claude, ~/.ssh, ~/.config, the Git, shell and package manager files, credentials) are not a member's to change. Say in your report what should change there.`
+const gitFolderDenial = (who: Writer, path: string): string =>
+  `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) is not a member's to change by a file it names or by git config. Say in your report what should change there.`
+
 /**
  * What the roster says of one file a member writes: a refusal, or nothing. TARGET is an Edit, Write or NotebookEdit
  * path, or with `viaBash` one target `bashWriteTargets` read off a Bash command: that one may lie in a cache or
@@ -2949,12 +3115,17 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   // The project's folder, which a shell `cd` does not move: the claims are named from it.
   const normRoot = who.root ? normalizePath(who.root) : normCwd
   const realRoot = normRoot === normCwd ? realCwd : await resolveRealPath($, normRoot)
-  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName))
+  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName), true)
+  if (!realTarget) return { deny: `@${who.name} cannot write "${target.raw}": it is, or lies under, a link that leads nowhere the guard can see, so where the write would land is unknown. Write to the file itself.` }
   // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
   if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
   const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
   const found = await locateTarget($, place, who.isIsolated)
-  if (!found) return {}
+  if (!found) return outsideRefusal($, who, realRoot, realTarget, isTree)
+  if (GIT_SEGMENT.test(found.rel)) return { deny: gitFolderDenial(who, found.rel) }
+  // The project's own worktrees stay the claims' to judge, a home folder that is the project included.
+  const repository = realTarget.slice(0, realTarget.length - found.rel.length).replace(TRAILING_SLASHES, '')
+  if (!IN_WORKTREE.test(found.rel) && await inHomeSettings($, realTarget, isTree, repository)) return { deny: settingsDenial(who, `"${realTarget}"`) }
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
@@ -2975,6 +3146,13 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
   const main = UNDER_WORKTREE.exec(root)?.[1] ?? root
   const worktree = `${main}/${WORKTREES_DIR}/agent-${agent}`
   return inRepository ? `${worktree}/${inRepository}` : worktree
+}
+
+/** Whether a call is a Bash of the member's own safe board commands, by the roster of DIR as last read. */
+function reportsAsItself(tool: string, command: string, agentId: string, dir: string): boolean {
+  if (tool !== 'Bash' || ownedRoster?.dir !== dir) return false
+  const [name, member] = Object.entries(ownedRoster.members).find(([, one]) => one.id === agentId) ?? []
+  return name !== undefined && member !== undefined && isSafeMemberBoardBash(command, name, member)
 }
 
 const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.'
@@ -3027,7 +3205,9 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   ]
   if (reasons.length) {
     const rule = [...when(writes.unreadable && !isBoardInit, 'unnamed-file'), ...when(runsCommit(command), 'commit'), ...when(runsInlineProgram(command), 'inline-program')].join('+')
-    return { deny: `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`, rule }
+    // After what `leaderEditDenial` cuts off: the leader may not run `checks`.
+    const hint = runsInlineProgram(command) ? ` To see what the checks are doing read \`attention\`; to end them run \`board.py <run> checks ${CHECKS_STOP}\`.` : ''
+    return { deny: `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}${hint}`, rule }
   }
   if (writes.byGit) {
     let variable: string | undefined
@@ -3127,7 +3307,9 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
           return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.`, rule: 'git-variable' }
         }
       }
-      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, writes)
+      const who = { call, name: memberName, member, members, isIsolated, isShared, cwd, root }
+      if (writes.settings) return { deny: settingsDenial(who, 'the file this command changes'), rule: 'path' }
+      const refused = await refusedTarget($, who, writes)
       if (refused.deny) return { ...refused, rule: 'path' }
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
@@ -3315,6 +3497,8 @@ async function settleResume($: EngineInterface, dir: string): Promise<void> {
   if (await resumedDir($, asked.run) === dir) resumeAsked = undefined
 }
 
+// Each agent's type as a list last gave it: one that fails later names none.
+const agentTypes = new Map<string, string>()
 async function agentRun(
   $: EngineInterface,
   id: string,
@@ -3324,6 +3508,7 @@ async function agentRun(
   expectedGen?: number,
 ): Promise<string> {
   if (expectedEpoch !== sessionEpoch || isEnding) return ''
+  if (agent) agentTypes.set(id, agent.type)
   const saved = agentRuns.get(id)
   if (saved) return saved
   if (strangers.has(id)) return ''
@@ -3648,40 +3833,56 @@ function nameTurn(holder: string | undefined, trigger: string, source: string): 
   wakeNext = trigger
   wakeSource = source
 }
-/** The board's posts that wait on the user, among those the coordinator has not read. */
+/** The posts among POSTS that wait on the user. */
 const closesOf = (posts: readonly Post[], policy: Policy): readonly Post[] => posts.filter(post => wakesLead({ on: 'post', post, policy }) === 'approval')
 // The attention kinds the Attention tab draws as an error, and as a warning.
 const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'])
 const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'tier', 'dispatch', 'uncovered', 'goal'])
 /** The states of a member, or of the coordinator, that is in a turn. */
 const MID_TURN: ReadonlySet<string> = new Set(['working', 'coordinating'])
-/** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. CLOSES are the posts whose close is the user's. */
-function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, closes: readonly Post[]): readonly LeadWake[] {
+/**
+ * The landings of FULL the leader may hear of now: CLOSES, the posts whose close is the user's, and a shared checkout's,
+ * whose commit posts nothing. One first seen in the coordinator's turn RUNNING waits for its end: that turn may still
+ * commit, push or post (seen 2026-12-27: the leader was woken seven minutes before it ended, and told it to do so).
+ */
+function landingsDue(full: Swarm, policy: Policy, closes: readonly Post[], running: string | undefined): readonly LandingSeen[] {
+  if (full.isClosed) return []
+  const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
+  const candidate = ready?.left_open?.landed
+  // The leader hears of a landing no post says only for what it left open, by the rule a post would be.
+  const isUnsaid = Boolean(leftOpen(ready) && candidate && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === candidate) &&
+    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate } }, policy }))
+  const seen = [
+    ...closes.map(post => ({ key: `close:${post.seq}`, source: `#${post.seq}`, candidate: post.approval?.candidate ?? '' })),
+    ...(isUnsaid && candidate ? [{ key: `open:${candidate}`, source: candidate, candidate }] : []),
+  ]
+  seen.map(one => ({ id: `${full.dir}\n${one.key}`, one })).filter(({ id }) => !landingsSeen.has(id)).forEach(({ id, one }) => landingsSeen.set(id, { ...one, turn: running }))
+  // The report may name the commit a poll after the post is seen, and another candidate once one follows.
+  const { landed } = full
+  landingsSeen.forEach((one, id) => { if (landed?.candidate === one.candidate) landingsSeen.set(id, { ...one, commit: landed.commit ?? one.commit, waived: landed.waived }) })
+  return [...landingsSeen].filter(([id, one]) => id.startsWith(`${full.dir}\n`) && (running === undefined || one.turn !== running)).map(([, one]) => one)
+}
+/** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. LANDINGS are those it may hear of now. */
+function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, landings: readonly LandingSeen[]): readonly LeadWake[] {
   const entry = state.members.coordinator
   const why = entry?.id ? '' : entry?.revoked ?? ''
   const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
   const unsettled = leftOpen(ready)
   const stillOpen = unsettled && ` ${unsettled}`
+  const held = Object.entries(state.members).filter(([, one]) => isHeldMember(one) && one.held_for !== COORDINATOR && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null }))
   const refused = entry?.refusal ? ` What refused the start, in words that are not the user's: "${clean(entry.refusal)}".` : ''
-  // A shared checkout's commit posts no landing. The leader hears of one only for what it left open, by the rule a post would be.
-  const landed = ready?.left_open?.landed
-  const isUnsaid = Boolean(unsettled && landed && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === landed) &&
-    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate: landed } }, policy }))
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
       text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${refused} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) + offered(decisionOf(state)) }] : []),
-      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && one.held_for !== COORDINATOR && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
+      ...held.map(([name, one]) => ({
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
-      ...closes.map(post => ({ key: `close:${post.seq}`, trigger: 'approval' as const, source: `#${post.seq}`,
-        text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` })),
-      ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,
-        text: `Candidate ${landed} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close. ${unsettled}` }] : []),
+      ...landings.map(({ key, source, ...landing }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, landing, held.map(([name]) => name)) + stillOpen })),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.has(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
         text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` }] : []),
       ...lateChecks(full.posts, isChecking(full) ? full.check?.candidate : undefined).map(post => ({ key: `late:${post.seq}`, trigger: 'late' as const, source: `#${post.seq}`,
@@ -4270,7 +4471,11 @@ async function refresh($: EngineInterface): Promise<void> {
       }
     }
     if (owned && isFresh() && isAgentLed(ownedRoster)) {
-      await tellLead($, dir, full.title, leadWakes(full, state, policy, closesOf(allUnread, policy)))
+      const running = holder !== undefined && isRoleBusy(agents, holder) ? coordinatorTurn?.turn ?? '' : undefined
+      if (landingsFrom?.dir !== dir) landingsFrom = { dir, seq: full.posts.at(-1)?.seq ?? 0 }
+      const { seq } = landingsFrom
+      const closes = closesOf(full.posts.filter(post => post.seq > seq || allUnread.includes(post)), policy)
+      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closes, running)))
       if (epoch !== generation || isEnding) return
     }
     // A roster older than a pause set since queues no wake or relay: the next poll reads the one that stands.
@@ -4323,8 +4528,7 @@ async function refresh($: EngineInterface): Promise<void> {
       return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : item.start }
     }
     for (const item of canStart) {
-      const member = memberNamed(state.members, item.member)
-      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, member, ownKey(item))
+      if (memberNamed(state.members, item.member) && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, state.members, ownKey(item))
     }
     const unstartedItems = canStart.filter(item => wakesCoordinator({ on: 'unstarted', ...startOf(item), policy }) === 'spawn')
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
@@ -6040,10 +6244,21 @@ function chargedRun(text: string): { closed: boolean; policy?: Partial<Policy>; 
     return undefined
   }
 }
-/** The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the coordinator, a member by its address. */
-async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined): Promise<string> {
+/**
+ * The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the
+ * coordinator, a member by its address. By its TYPE too: an agent answers its first step before the board has its role,
+ * and under its address the run's log held a writer nobody knew, at work for good (seen live: a check's output was then
+ * left in the checkout and committed). With ISUNLISTED, a list of agents that failed or came empty, and no TYPE known from
+ * an earlier one, an address the roster does not know is taken for it too, unless DIR's run has a coordinator or a member
+ * of it is being started: that one's address is on its way to the roster.
+ */
+async function chargedActor(charged: ReturnType<typeof chargedRun>, dir: string, address: string | undefined, type: string | undefined, isUnlisted: boolean): Promise<string> {
   if (!address) return isAgentLed(charged) ? LEAD : COORDINATOR
-  return address === holderOf(charged) || lostRole(charged, [address]) ? COORDINATOR : digest(`swarm-agent:${address}`)
+  const members = charged?.members ?? {}
+  const isStarting = Object.keys(members).some(name => name !== COORDINATOR && pendingStarts.has(`${dir}/${name}`))
+  const isUnknown = isUnlisted && type === undefined && !isStarting && holderOf(charged) === undefined && !Object.values(members).some(one => one.id === address)
+  const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && (type === COORDINATOR_TYPE || isUnknown))
+  return isCoordinators ? COORDINATOR : digest(`swarm-agent:${address}`)
 }
 // A usage detail's figures before the context held, which an agent that lost the role leaves out: it is not its successor's.
 const SPENT_FIELDS = 4
@@ -6077,8 +6292,9 @@ async function account(
   if (!isCurrent()) return undefined
   if (!Number.isSafeInteger(amount) || amount <= 0 || (agentId && strangers.has(agentId) && !agentRuns.has(agentId))) return undefined
 
-  let listFailed = false
-  const agent = agentId ? await $.agent.list().then(agents => agents.find(one => one.id === agentId)).catch(() => { listFailed = true; return undefined }) : undefined
+  const agents = agentId ? await $.agent.list().catch(() => undefined) : []
+  const listFailed = agents === undefined
+  const agent = agents?.find(one => one.id === agentId)
   if (!isCurrent()) return undefined
   const address = agentId && (teammateOf($, agentId, agent) ?? agentId)
   // AT is the run the actor drove when it spent this: a charge that waits is not another run's by the time it lands.
@@ -6112,8 +6328,11 @@ async function account(
   }
   const [turn, actor] = await Promise.all([
     digest(`swarm-turn:${report}`),
-    chargedActor(charged, address),
+    chargedActor(charged, dir, address, agent?.type ?? (agentId && agentTypes.get(agentId)), !agents?.length),
   ])
+  // What another agent than the role's holder holds is not the coordinator's context.
+  const holder = holderOf(charged)
+  const isHeldApart = lostRole(charged, [address]) || (actor === COORDINATOR && Boolean(address && holder && holder !== address))
   if (expectedEpoch !== sessionEpoch || isEnding) return undefined
   // Before the charge: the board raises a spent budget to the envelope while it counts one.
   await retryHold($)
@@ -6123,7 +6342,7 @@ async function account(
   if (label.length && advisorHistory.length > 1) label.push(advisorHistory.join(','))
   // A turn's end is marked as that, so the board can say what the turn's steps did not report; what the turn spent before
   // the run was bound carries a mark of its own, and the board keeps it out of the budget.
-  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${lostRole(charged, [address]) ? detail.split(',').slice(0, SPENT_FIELDS).join(',') : detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(mark ? [mark] : [])])
+  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${isHeldApart ? detail.split(',').slice(0, SPENT_FIELDS).join(',') : detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(mark ? [mark] : [])])
   if (result.exitCode !== 0 || result.stdout.trim() === '') return false
   if (expectedEpoch !== sessionEpoch || isEnding) return amount
   // The board took the charge (exit 0): an answer it printed malformed is charged in full, never retried as a failure.
@@ -6253,6 +6472,10 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
 }
 
 const COORDINATOR_EDIT_UNCHECKED = `Swarm could not check this edit against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
+// The option that ends the checks that run: the only one the board's `checks` takes.
+const CHECKS_STOP = '--stop'
+// What a coordinator that waits on a process is told besides, as it may be waiting for its own run's checks.
+const CHECKS_WAKE = ` The run's own checks need no wait and no PID: the board wakes you when they end, and \`board.py <run> checks ${CHECKS_STOP}\` ends them now.`
 const COORDINATOR_BASH_UNCHECKED = `Swarm could not check this command against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
 
 const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
@@ -6421,8 +6644,7 @@ async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, ca
         !RUN.test(c.dir) || await resolveRunDir($, c.dir) !== dir) continue
       // One post, the whole board, or one member's posts: only what was printed counts as seen.
       const one = /--post=(\d+)/.exec(c.rest)
-      // The member named, if any: a flag or a redirection (`show 2>&1`) names none.
-      const who = c.subarg?.startsWith('-') ? undefined : c.subarg
+      const who = c.subarg
       if (one) shownPosts.posts.add(Number(one[1]))
       else if (who === undefined) shownPosts.through = Math.max(shownPosts.through, snapshot?.posts.at(-1)?.seq ?? 0)
       else for (const post of snapshot?.posts ?? []) if (post.agent === who || post.to.includes(who)) shownPosts.posts.add(post.seq)
@@ -7119,7 +7341,10 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // The same for `goals`, whose key may name a part: matches "parser=Dates" and "parser.iso=ISO dates"; rejects "parser." and ".iso=x".
   // https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%28%3F%3A%5C.%5BA-Za-z_%5D%5Cw%2A%29%3F%3D%5B%5E%5Cn%5D%2A%24&flags=gm&testString=parser%3DDates%0Aparser.iso%3DISO%20dates%0Aparser.%0A.iso%3Dx
   const optionForm = action === 'goals' ? /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?=[^\n]*$/ : /^[A-Za-z_]\w*=[^\n]*$/
-  if (!isReadView && (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((allowRaise && option === '--raise') || optionForm.test(option))))) {
+  if (action === 'checks' && (!Array.isArray(options) || options.length > 1 || options.some(option => option !== CHECKS_STOP))) {
+    return { deny: `checks takes no option, or options ["${CHECKS_STOP}"] alone, which ends the checks that run.` }
+  }
+  if (!isReadView && action !== 'checks' && (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((allowRaise && option === '--raise') || optionForm.test(option))))) {
     return { deny: allowRaise
       ? 'options are key=value strings (or "--raise"), such as "budget=3000000" or "max_workers=4".'
       : 'options are key=value strings, such as "role=verifier" or "paths=src/a,src/b".' }
@@ -7202,13 +7427,14 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'resume': return [action, ...when(name, name)]
       case 'handover': return [action, name]
       case 'export': return [action, ...when(e.out, `--out=${e.out?.trim()}`)]
+      case 'checks':
       case 'goals': return [action, ...options]
       default: return [action]
     }
   })()
   // The same record a board command typed in Bash makes, so everything that follows one follows this too.
   // Its run folder is an argument, never shell text: quoted whole, so a name holding a glob keeps its own characters.
-  const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
+  const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: namedIn(action, args.slice(1)), rest: args.join(' '), piped: false }
   const increments = action === 'limit' ? incrementsAsked(options) : []
   if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS, rule: 'limit' }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
@@ -7384,6 +7610,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     poller?.cancel()
     clocks.clear()
+    hiveShown = HIVE_UNSEEN
     userFigures.clear()
     userIncrements.clear()
     userLiftedBudget = false
@@ -7614,7 +7841,7 @@ export const register: Register = on => {
       // The board command(s) this call runs, if any: each run folder and subcommand.
       const command = e.tool === 'Bash' ? String(e.command) : ''
       if (command && waitsOnLooseMatch(command) && await read($, run)) {
-        return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.', rule: 'loose-wait' }
+        return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.' + (memberId === undefined && !isLeading(e) ? CHECKS_WAKE : ''), rule: 'loose-wait' }
       }
       if (command && memberId !== undefined && killsByName(command)) {
         return { deny: 'Nothing ran: this ends every process of that name, a teammate\'s and the user\'s own among them. End a process you started by its PID (`kill PID`; take it from `$!` when you start it), or your own children with `pkill -P $$ NAME`.', rule: 'kill-by-name' }
@@ -7702,6 +7929,13 @@ export const register: Register = on => {
           }
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
             await syncOwnedState($, activeDir, undefined, undefined, owner).catch(() => undefined)
+          }
+          // Before a member's edit or Bash call, the roster as it is on disk now: any command may write, whatever its text
+          // shows (`bash -c '…'`, a script, curl). A read that fails refuses the member all but a board command of its own,
+          // so it can report; any other agent is no concern of the roster's.
+          if (isMemberGuard && memberId !== undefined && activeDir &&
+              !await freshRoster($, activeDir, owner).catch(() => false) && !reportsAsItself(e.tool, command, memberId, activeDir) && (memberOfAgent(memberId) || await looksLikeMember($, memberId))) {
+            return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
           }
           // A member whose run cannot be resolved, or whose roster cannot be read, cannot have its name, paths, claims
           // and own board commands checked, so nothing passes: a module load that placed no member (a reload, a restart,
@@ -8216,6 +8450,8 @@ export const register: Register = on => {
     if (e.agentId !== undefined) await noteBetween($, e.agentId)
     // This step's usage counts the reads made before it, not one it makes while it still streams.
     const readsBefore = readsBy.get(e.agentId ?? '') ?? 0
+    let measured = (): void => undefined
+    if (e.agentId !== undefined) stepsOpen.set(e.agentId, new Promise<void>(resolve => { measured = resolve }))
     let isAnswered = false
     let response: TurnStepResult
     try {
@@ -8224,6 +8460,7 @@ export const register: Register = on => {
     } finally {
       // A step cut off is in the host's total and in no usage these hooks see.
       if (!isAnswered && e.agentId !== undefined) stepsMissed.add(e.agentId)
+      if (!isAnswered) measured()
     }
     try {
       if (sEpoch !== sessionEpoch || isEnding) return response
@@ -8305,6 +8542,8 @@ export const register: Register = on => {
       }
     } catch {
       // A usage failure must not change the response.
+    } finally {
+      measured()
     }
     return response
   })
@@ -8502,6 +8741,7 @@ export const register: Register = on => {
     // the old session's id, and after an exit nothing is left to poll for.
     isEnding = true
     clocks.clear()
+    hiveShown = HIVE_UNSEEN
     isRefreshOwed = false
     isPaneOpen = false
     sessionEpoch++
@@ -9153,10 +9393,12 @@ export const register: Register = on => {
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
+    // The state the hive of this run showed before the one it shows now, for the new one to come in from.
+    hiveShown = hiveSeen(hiveShown, shown.dir, mood)
     const hiveSize = HIVE_SIZES.find(size => columns >= size.from) ?? HIVE_SIZES[2]
     const hiveWidth = HIVE_ART.width * hiveSize.scale
     const hiveHeight = HIVE_ART.height * hiveSize.scale
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${hiveSize.scale}`, now)
+    const hiveOffset = phase(slot('hive'), hiveScene(shown.dir, mood), `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${hiveSize.scale}`, now)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
@@ -9217,7 +9459,7 @@ export const register: Register = on => {
           paddingX="md"
           paddingY="md"
         >
-          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt('sleep', hiveOffset), alt: 'Sleeping bees', width: hiveWidth, height: hiveHeight })}
+          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt('sleep', hiveOffset, hiveSize.isFine), alt: 'Sleeping bees', width: hiveWidth, height: hiveHeight })}
           <Text size="heading" weight="semibold" color={error ? 'warning' : undefined}>{error || 'No swarm in this project'}</Text>
           {!error && <Text dimColor>Start one with /swarm:swarm and a task.</Text>}
         </Box>
@@ -10498,7 +10740,7 @@ export const register: Register = on => {
               })}
             </Box>
           ),
-          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
+          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset, hiveSize.isFine, hiveShown.before), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
           budgetBar: shown.budget > 0 && wideBar($, e, {
             source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth),
             alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,

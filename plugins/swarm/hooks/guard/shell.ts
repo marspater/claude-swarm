@@ -620,6 +620,10 @@ const PARENT = '..'
 // `O=/a/../b`, `O=/a/$X` and `O="/a b"`.
 // https://regex101.com/?flavor=javascript&regex=%5E%28%5BA-Za-z_%5D%5Cw%2A%29%3D%28%5B%22%27%5D%3F%29%28%28%3F%3A%5C%2F%28%3F%21%5C.%2B%28%3F%3A%5B%5C%2F%22%27%5D%7C%24%29%29%5B%5Cw.-%5D%2B%29%2B%29%5C2%24&flags=gm&testString=O%3D%2Ftmp%2Frv%0Aold%3D%22%2Ftmp%2Fa.b%2Fc%22%0AO%3Dtmp%2Frv%0AO%3D%2Fa%2F..%2Fb%0AO%3D%2Fa%2F%24X%0AO%3D%22%2Fa%20b%22
 const LITERAL_ASSIGNMENT = /^([A-Za-z_]\w*)=(["']?)((?:\/(?!\.+(?:[\/"']|$))[\w.-]+)+)\2$/
+// The same for a relative path, which only the board and verify readers take: `R=.swarm/r` → R, ".swarm/r". Matches
+// `R="app/x"`; rejects `R=/abs`, `R=../r`, `R=a/../b`, `R=-x`, `R=$X` and `R=a*`.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%5BA-Za-z_%5D%5Cw%2A%29%3D%28%5B%22%27%5D%3F%29%28%28%3F%21%5C.%2B%28%3F%3A%5B%5C%2F%22%27%5D%7C%24%29%29%5B%5Cw.%5D%5B%5Cw.-%5D%2A%28%3F%3A%5C%2F%28%3F%21%5C.%2B%28%3F%3A%5B%5C%2F%22%27%5D%7C%24%29%29%5B%5Cw.-%5D%2B%29%2A%29%5C2%24&flags=gm&testString=R%3D.swarm%2Fr%0AR%3D%22app%2Fx%22%0AR%3D%2Fabs%0AR%3D..%2Fr%0AR%3Da%2F..%2Fb%0AR%3D-x%0AR%3D%24X%0AR%3Da%2A
+const RELATIVE_ASSIGNMENT = /^([A-Za-z_]\w*)=(["']?)((?!\.+(?:[\/"']|$))[\w.][\w.-]*(?:\/(?!\.+(?:[\/"']|$))[\w.-]+)*)\2$/
 // What may give a name a value from inside a here-document's body, which no statement's text holds: arithmetic (a
 // subscript's and an offset's included) and an assigning expansion run in this shell (`: <<E` over "$((f=5))"). Any `=`
 // after a brace counts, since the brace may hold another. Matches "$((f=5))", "$[f=5]", "${f:=x}" and "${a[f=5]}";
@@ -720,9 +724,10 @@ export function withHeldTmpPaths(top: readonly Statement[], nested: readonly Sta
   const spelled = rest.map((stmt, at) => last < 0 || at <= last ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
   return spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS ? top : spelled
 }
-/** The name a statement gives a literal absolute path, and that path; undefined for one this cannot follow. */
-export function literalAssignment(stmt: Statement): { name: string; path: string } | undefined {
-  const [, name = '', , path = ''] = LITERAL_ASSIGNMENT.exec(stmt.text.trim()) ?? []
+/** The name a statement gives a literal absolute path (with MAY_BE_RELATIVE, a relative one too), and that path; undefined for one this cannot follow. */
+export function literalAssignment(stmt: Statement, mayBeRelative = false): { name: string; path: string } | undefined {
+  const text = stmt.text.trim()
+  const [, name = '', , path = ''] = LITERAL_ASSIGNMENT.exec(text) ?? (mayBeRelative ? RELATIVE_ASSIGNMENT.exec(text) : null) ?? []
   return PLAIN_NAME.test(name) && !ZSH_NAMES.has(name) && !stmt.unread && FOLLOWS_ON.has(stmt.next) ? { name, path } : undefined
 }
 
@@ -742,8 +747,10 @@ const opensCompound = (stmt: Statement): boolean =>
  * A statement HIDES_COMMAND says runs a command it names in a variable (`T=/usr/bin/git; $T commit`) stays as typed: the
  * other guards read the line without the value, so only its being unnamed refuses it.
  * On a line that may set IFS only a quoted `"$O"` is spelled (`mayResplit`).
+ * MAY_BE_RELATIVE widens it to relative paths, for a caller that writes nothing.
  */
-export function withHeldLiterals(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean, hidesCommand: (stmt: Statement) => boolean): readonly Statement[] {
+export function withHeldLiterals(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean, hidesCommand: (stmt: Statement) => boolean,
+  mayBeRelative = false): readonly Statement[] {
   if (isUnread) return top
   const compound = top.findIndex(opensCompound)
   const reached = compound < 0 ? top.length : compound
@@ -751,18 +758,36 @@ export function withHeldLiterals(top: readonly Statement[], nested: readonly Sta
   const heldAt = new Set<number>()
   let spelled: readonly Statement[] = top
   for (let at = 0; at < reached; at++) {
-    const found = literalAssignment(top[at]!)
+    const found = literalAssignment(top[at]!, mayBeRelative)
     const before = top[at - 1]
     if (!found || (before && before.next !== ';' && !heldAt.has(at - 1))) continue
     if (heldAt.size >= HELD_NAMES) return top
     if ([...top.filter((_, other) => other !== at), ...nested].some(stmt => mayRebind(stmt, found.name))) continue
     heldAt.add(at)
-    const end = top.findIndex((stmt, other) => other >= at && stmt.endsLine)
+    const lineEnd = top.findIndex((stmt, other) => other >= at && stmt.endsLine)
     const held = new Map([[found.name, found.path]])
-    spelled = spelled.map((stmt, other) => other > at && (end < 0 || other <= end) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
+    spelled = spelled.map((stmt, other) => other > at && (lineEnd < 0 || other <= lineEnd) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
     if (spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS) return top
   }
   return spelled
+}
+/**
+ * COMMAND's own statements, in the order `possibleCommands` lists them first, each as `withHeldLiterals` spells it. For
+ * the run and project folders alone: a script, an action or a member's name is read off the statement as typed.
+ */
+export function heldStatements(command: string): readonly Statement[] {
+  const scripts = scriptsRun(command)
+  const isCut = scripts.includes(UNREAD) || setsInHeredoc(command)
+  const top = scanShell(command)
+  const nested = isCut ? [] : scripts.slice(1).flatMap(scanShell)
+  const isUnread = isCut || [...top, ...nested].some(runsUnseen)
+  return withHeldLiterals(top, nested, isUnread, () => false, true)
+}
+// What runs, in this shell, text no reader of the statement sees: it may give any name another value.
+const RUN_UNSEEN: ReadonlySet<string> = new Set(['source', '.', 'eval'])
+const runsUnseen = (stmt: Statement): boolean => {
+  const words = shellWords(unwrap(stmt.text).text)
+  return RUN_UNSEEN.has(words[executableIndex(words)] ?? '')
 }
 // The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.
 const HELD_NAMES = 8

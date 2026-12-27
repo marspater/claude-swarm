@@ -793,7 +793,7 @@ export function runsCommit(command: string): boolean {
 
 // A command that writes a file by name, read off the text alone: the fallback's test when no reader of its own ran.
 // A path before the name is the same command (`/bin/rm`), so the name is read past it.
-const MAY_WRITE_WORD = /(?:^|[\s;&|(])(?:[^\s;&|()]*\/)?(?:tee|sed|perl|rm|rmdir|unlink|mkfifo|mv|cp|install|ln|touch|mkdir|truncate|chmod|chown|dd|find|git|patch|sort|split|tar|rsync)(?=[\s;&|)]|$)/
+const MAY_WRITE_WORD = /(?:^|[\s;&|(])(?:[^\s;&|()]*\/)?(?:tee|sed|perl|rm|rmdir|unlink|mkfifo|mv|cp|install|ln|touch|mkdir|truncate|chmod|chown|dd|find|git|patch|sort|split|tar|rsync|curl|wget|ssh-keygen|crontab)(?=[\s;&|)]|$)/
 
 /** Whether COMMAND may write a file, read loosely from its text: what a guard that could not run refuses as it does. */
 export function mayWriteBash(command: string): boolean {
@@ -865,7 +865,7 @@ const GIT_WHOLE_TREE: Readonly<Record<string, (args: readonly string[]) => boole
 const CHECKOUT_MAKES_BRANCH = new Set(['-b', '-B', '--orphan', '--detach', '-d'])
 // Leads a word its command writes as a whole tree (`rm -r dir`, `mv dir x`), where another member's claim inside it is written too.
 const TREE = '\u0004'
-const tree = (words: readonly string[]): string[] => words.map(w => TREE + w)
+const tree = (words: readonly string[]): string[] => words.map(w => w === OWN_SETTINGS ? w : TREE + w)
 // Marks a destination that is only the folder a copy lands in when it is one: the file landing there is named beside it.
 const FOLDER = '\u0005'
 // Marks a target whose own name is removed, never its content: `rm link` takes the link away, not what it points to.
@@ -873,7 +873,9 @@ const NAME = '\u0006'
 // Marks a target that is both: a whole folder, or the link that stands for one, taken away under its own name (`mv link x`, `rm -r link`).
 const MOVED = '\u0007'
 const moved = (words: readonly string[]): string[] => words.map(w => MOVED + w)
-const MARKS: ReadonlySet<string> = new Set([TREE, FOLDER, NAME, MOVED])
+// Stands for a file of the person's own settings that its command names by no path: `git config --global`, `npm config set`.
+const OWN_SETTINGS = '\u0008'
+const MARKS: ReadonlySet<string> = new Set([TREE, FOLDER, NAME, MOVED, OWN_SETTINGS])
 /** The mark that leads WORD ('' for none), and the word without it. */
 const marked = (word: string): { mark: string; word: string } => (MARKS.has(word[0] ?? '') ? { mark: word[0]!, word: word.slice(1) } : { mark: '', word })
 const optional = <T>(words: T[] | undefined, f: (w: T[]) => string[]): string[] | undefined => words && f(words)
@@ -1175,7 +1177,7 @@ const LATER_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/
 
 /**
  * The files a command's words write, or `unreadable` when a write command takes them from its input (`xargs rm`).
- * Only the commands listed here are read: an interpreter or a tool that writes on its own (`python3 -c`, `git checkout`)
+ * Only the commands listed here are read: an interpreter or a tool that writes on its own (`python3 -c`, `git apply`)
  * names no file this can see.
  */
 function commandWriteOperands(words: readonly string[]): { operands: string[]; unreadable: boolean } {
@@ -1193,11 +1195,12 @@ function commandWriteOperands(words: readonly string[]): { operands: string[]; u
  * REST without its options: the words that are none, and the value of each option named in VALUED, given as the next
  * word (`-t dir`), attached to a short one, alone or last in a cluster (`-tdir`, `-ne s/a/b/`), or after `=` (`--size=0`).
  * A letter in OWN_VALUE takes the rest of its cluster as its own (sed's `-i.bak`), so no letter after it is read.
- * Everything after `--` is an operand.
+ * Everything after `--` is an operand. GIVEN holds each option as often as it is given, VALUES the last of each.
  */
-function splitOptions(rest: readonly string[], valued: readonly string[] = [], ownValue = ''): { operands: string[]; values: Map<string, string> } {
+function splitOptions(rest: readonly string[], valued: readonly string[] = [], ownValue = ''): { operands: string[]; values: Map<string, string>; given: [name: string, value: string][]; flags: string[] } {
   const operands: string[] = []
-  const values = new Map<string, string>()
+  const flags: string[] = []
+  const given: [string, string][] = []
   for (let j = 0; j < rest.length; j++) {
     const word = rest[j]!
     if (word === END_OF_OPTIONS) {
@@ -1205,10 +1208,11 @@ function splitOptions(rest: readonly string[], valued: readonly string[] = [], o
       break
     }
     const option = word.startsWith('-') ? valuedOption(word, valued, ownValue) : undefined
-    if (option) values.set(option.name, option.value ?? rest[++j] ?? '')
+    if (word.startsWith('-')) flags.push(word)
+    if (option) given.push([option.name, option.value ?? rest[++j] ?? ''])
     else if (!word.startsWith('-')) operands.push(word)
   }
-  return { operands, values }
+  return { operands, values: new Map(given), given, flags }
 }
 
 /** The option of VALUED that WORD gives, with the value WORD itself carries (`--size=0`, `-tdir`); none means the next word is it. */
@@ -1448,7 +1452,7 @@ function findRoots(rest: readonly string[]): string[] | undefined {
   const first = rest.findIndex(w => FIND_EXPRESSION.test(w))
   const roots = rest.slice(0, first < 0 ? rest.length : first)
   // A found file (`{}`) lies under a root; any other operand is a place of its own: `-exec cp {} src/peer/ ;`.
-  const named = runs.flat().map(w => marked(w).word).filter(w => !w.includes(FOUND))
+  const named = runs.flat().map(w => w === OWN_SETTINGS ? w : marked(w).word).filter(w => !w.includes(FOUND))
   return [...(roots.length ? roots : ['.']), ...named]
 }
 
@@ -1467,13 +1471,308 @@ const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
   ['dd', (_cmd, rest) => rest.filter(w => w.startsWith(DD_OUTPUT)).map(w => w.slice(DD_OUTPUT.length))],
   ['sed', (_cmd, rest) => editedInPlace(rest, true)],
   ['perl', (_cmd, rest) => editedInPlace(rest)],
-  ['git', (_cmd, rest) => optional(gitFiles(rest), tree)],
+  ['git', (_cmd, rest) => gitSetup(rest) ?? optional(gitFiles(rest), tree)],
   ['find', (_cmd, rest) => optional(findRoots(rest), tree)],
+  ['curl', (_cmd, rest) => curlWrites(rest)],
+  ['wget', (_cmd, rest) => wgetWrites(rest)],
+  ['ssh-keygen', (_cmd, rest) => keygenWrites(rest)],
+  ['tar', (_cmd, rest) => tarWrites(rest)],
+  ['bsdtar', (_cmd, rest) => tarWrites(rest)],
+  ['rsync', (_cmd, rest) => rsyncWrites(rest)],
+  ['patch', (_cmd, rest) => patchWrites(rest)],
+  ['sort', (_cmd, rest) => someOf(readOptions(rest, 'ktSTo', ['--output', ...SORT_VALUED]).valuesOf('-o', '--output'))],
+  ['split', (_cmd, rest) => splitWrites(rest)],
+  ['crontab', (_cmd, rest) => rest.includes('-l') ? undefined : [OWN_SETTINGS]],
+  ['pip', (_cmd, rest) => pipWrites(rest)],
+  ...['npm', 'pnpm'].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => configWrites(rest, true)]),
+  ...['yarn', 'gh'].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => configWrites(rest)]),
 ])
+
+// Python's options that take a value, last in a cluster, with the value when it is attached: "-m" → ("m", ""), "-Bmpip" →
+// ("m", "pip"), "-Wignore" → ("W", "ignore"); rejects "-B" and "--m".
+// https://regex101.com/?flavor=javascript&regex=%5E-%5BbBdEhiIOPqRsSuvVx%5D%2A%28%5BcmWX%5D%29%28.%2A%29%24&flags=gm&testString=-m%0A-Bmpip%0A-Wignore%0A-B%0A--m
+const PYTHON_VALUED = /^-[bBdEhiIOPqRsSuvVx]*([cmWX])(.*)$/
+const PYTHON_VALUED_WORD = '--check-hash-based-pycs'
+/** The module Python runs with ARGS and that module's own words; nothing when it runs a script, inline code or its input. */
+function moduleRun(args: readonly string[]): readonly string[] {
+  for (let k = 0; k < args.length; k++) {
+    const word = args[k]!
+    if (!word.startsWith('-') || word === END_OF_OPTIONS) return []
+    const [, option, value] = PYTHON_VALUED.exec(word) ?? []
+    if (option === 'c') return []
+    if (option === 'm') return value ? [value, ...args.slice(k + 1)] : args.slice(k + 1)
+    if (option ? !value : word === PYTHON_VALUED_WORD) k++
+  }
+  return []
+}
 
 /** The operands CMD writes among REST, or undefined when CMD is no command read here. */
 function writeOperands(cmd: string, rest: readonly string[]): string[] | undefined {
+  if (PIP_COMMAND.test(cmd)) return pipWrites(rest)
+  // `python3 -m pip …` is pip.
+  const [module, ...args] = PYTHON_NAMES.some(name => cmd.startsWith(name)) ? moduleRun(rest) : []
+  if (module === 'pip') return pipWrites(args)
   return WRITERS.get(cmd)?.(cmd, rest)
+}
+
+// pip by any version's name: "pip", "pip3", "pip3.12"; rejects "pipx" and "pipenv".
+// https://regex101.com/?flavor=javascript&regex=%5Epip%5B%5Cd.%5D%2A%24&flags=gm&testString=pip%0Apip3%0Apip3.12%0Apipx%0Apipenv
+const PIP_COMMAND = /^pip[\d.]*$/
+// A path of another machine, as rsync names one: "host:/x", "me@host:x"; rejects "/a:b" and "./a:b".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%5E%2F%5D%2A%3A&flags=gm&testString=host%3A%2Fx%0Ame%40host%3Ax%0A%2Fa%3Ab%0A.%2Fa%3Ab
+const REMOTE_PATH = /^[^/]*:/
+// What parts a URL's path from the rest: its query, its fragment, and the mark of a quoted sign. "http://x/a.tgz?b" → "http://x/a.tgz".
+const URL_TAIL: readonly string[] = ['?', '#', QUOTED_CHAR]
+// A tool's word for its output, or its input.
+const STDOUT = '-'
+const HERE = '.'
+
+/** WORDS, or undefined when there are none: a command that writes nothing is no writer, behind `xargs` too. */
+const someOf = (words: string[]): string[] | undefined => words.length ? words : undefined
+/** PATH as the command reads it from FOLDER, where it was sent (`git -C`, `patch -d`, `curl --output-dir`). */
+const under = (folder: string | undefined, path: string): string =>
+  !folder || path.startsWith('/') || path.startsWith('$') ? path : `${folder.replace(TRAILING_SLASHES, '')}/${path}`
+
+/** What a tool's words say: its operands, the values of the options named, and whether a flag is given, alone or in a cluster. */
+interface ToolOptions {
+  readonly operands: readonly string[]
+  readonly valuesOf: (...names: string[]) => string[]
+  readonly has: (...flags: string[]) => boolean
+}
+/**
+ * REST by a tool's own options: SHORT, the letters that take a value, and LONG, the long ones that do. A long option cut
+ * short is read as the one of LONG it begins, as GNU's tools and curl take it (`--outp x`).
+ */
+function readOptions(rest: readonly string[], short: string, long: readonly string[]): ToolOptions {
+  const words = rest.map(word => {
+    const name = word.split('=', 1)[0]!
+    const whole = name.length > 3 && name.startsWith('--') && !long.includes(name) ? long.find(one => one.startsWith(name)) : undefined
+    return whole === undefined ? word : whole + word.slice(name.length)
+  })
+  const { operands, given, flags: typed } = splitOptions(words, [...[...short].map(letter => `-${letter}`), ...long])
+  const isIn = (word: string, flag: string): boolean => {
+    if (flag.startsWith('--') || !word.startsWith('-') || word.startsWith('--')) return word === flag
+    const letters = word.slice(1)
+    const at = letters.indexOf(flag[1]!)
+    // A letter after one that takes a value is part of that value: `-ofile` holds no `-l`.
+    return at >= 0 && ![...letters.slice(0, at)].some(letter => short.includes(letter))
+  }
+  return {
+    operands,
+    valuesOf: (...names) => given.filter(([name]) => names.includes(name)).map(([, value]) => value),
+    has: (...flags) => typed.some(word => flags.some(flag => isIn(word, flag))),
+  }
+}
+
+/** The name a download of URL gets: its last part, without its query; OTHERWISE where the URL ends in none. */
+function downloadName(url: string, otherwise: string): string {
+  const cut = Math.min(...URL_TAIL.map(sign => url.indexOf(sign)).filter(at => at >= 0), url.length)
+  const [, path = url] = url.slice(0, cut).split('://')
+  return path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) || otherwise : otherwise
+}
+
+const CURL_OUTPUTS: readonly string[] = ['-o', '--output']
+const CURL_SIDE_FILES: readonly string[] = ['--dump-header', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--libcurl', '--hsts', '--alt-svc', '--etag-save']
+// `--write-out` with this in it writes a file of its own.
+const WRITE_OUT_FILE = '%output'
+/** What `curl` writes: `-o`, `-O` under the URL's name, and the files beside them (headers, cookies, a trace). */
+function curlWrites(rest: readonly string[]): string[] | undefined {
+  const { operands, valuesOf, has } = readOptions(rest, 'AbcCdDeEFHKmoPQrtTuUwxXyYz', [...CURL_OUTPUTS, ...CURL_SIDE_FILES, '--output-dir', '--config', '--cookie', '--url', '--write-out',
+    '--data', '--data-raw', '--data-binary', '--data-ascii', '--data-urlencode', '--json', '--form', '--form-string', '--user', '--user-agent', '--referer', '--request'])
+  // Options read from a file, which may name any output.
+  if (valuesOf('-K', '--config').length || valuesOf('-w', '--write-out').some(format => format.includes(WRITE_OUT_FILE))) return [UNREAD_WORD]
+  const folder = valuesOf('--output-dir').at(-1)
+  const urls = [...operands, ...valuesOf('--url')]
+  const isNamedByUrl = has('-O', '--remote-name', '--remote-name-all')
+  const named = isNamedByUrl ? urls.map(url => under(folder, downloadName(url, UNREAD_WORD))) : []
+  const files = valuesOf(...CURL_OUTPUTS).filter(file => file !== STDOUT).map(file => under(folder, file))
+  const beside = valuesOf('-D', '-c', ...CURL_SIDE_FILES).filter(file => file !== STDOUT)
+  return someOf([...files, ...(isNamedByUrl && !urls.length ? [UNREAD_WORD] : named), ...beside])
+}
+
+const WGET_LOGS: readonly string[] = ['-o', '--output-file', '-a', '--append-output', '--save-cookies', '--warc-file', '--hsts-file']
+/** What `wget` writes: `-O`, else each URL's name in `-P`'s folder or this one, a whole tree with `-r`, and its logs. */
+function wgetWrites(rest: readonly string[]): string[] | undefined {
+  const { operands, valuesOf, has } = readOptions(rest, 'OoaPietTwQDARIXlUB', ['--output-document', '--directory-prefix', '--input-file', '--execute', ...WGET_LOGS.filter(one => one.startsWith('--'))])
+  // A setting of its start-up file, or a list of URLs, may name any output.
+  if (valuesOf('-e', '--execute', '-i', '--input-file').length) return [UNREAD_WORD]
+  const logs = valuesOf(...WGET_LOGS)
+  if (has('--spider', '--version', '--help')) return someOf(logs)
+  const outputs = valuesOf('-O', '--output-document')
+  if (outputs.length) return someOf([...outputs.filter(file => file !== STDOUT), ...logs])
+  const folder = valuesOf('-P', '--directory-prefix').at(-1) ?? HERE
+  const isTree = has('-r', '-m', '-p', '-x', '--recursive', '--mirror', '--page-requisites', '--force-directories')
+  return [...(isTree ? tree([folder]) : operands.map(url => under(folder, downloadName(url, 'index.html')))), ...logs]
+}
+
+const PUBLIC_KEY = '.pub'
+/** What `ssh-keygen` writes: the key `-f` names and its `.pub`, or with no `-f` one of the person's own. */
+function keygenWrites(rest: readonly string[]): string[] | undefined {
+  const { operands, valuesOf, has } = readOptions(rest, 'abCDEfFImMnNOPrRstVwYz', [])
+  const [signs] = valuesOf('-Y')
+  if (signs !== undefined) return signs === 'sign' ? operands.map(file => `${file}.sig`) : undefined
+  // They print a key, a fingerprint or a host's line, and write none.
+  if (has('-l', '-y', '-B', '-e', '-i', '-L', '-Q', '-F', '-r')) return undefined
+  // A certificate goes beside the key it signs: `client.pub` and `client` both get `client-cert.pub`.
+  if (valuesOf('-s').length) return operands.map(file => `${file.endsWith(PUBLIC_KEY) ? file.slice(0, -PUBLIC_KEY.length) : file}-cert${PUBLIC_KEY}`)
+  const files = valuesOf('-f')
+  return files.length ? files.flatMap(file => [file, `${file}${PUBLIC_KEY}`]) : [OWN_SETTINGS]
+}
+
+const TAR_VALUED = 'fCTXbgIKNVFLH'
+/** `tar xfC a.tar dir`, its first word an old-style cluster whose letters take the next words in turn, as options of their own. */
+function tarWords(rest: readonly string[]): readonly string[] {
+  const [first = '', ...after] = rest
+  if (!first || first.startsWith('-')) return rest
+  const values = [...after]
+  return [...[...first].flatMap(letter => TAR_VALUED.includes(letter) ? [`-${letter}`, values.shift() ?? UNREAD_WORD] : [`-${letter}`]), ...values]
+}
+/** What `tar` writes: the folder it extracts into, whole, or the archive it makes or changes. */
+function tarWrites(rest: readonly string[]): string[] | undefined {
+  const { valuesOf, has } = readOptions(tarWords(rest), TAR_VALUED, ['--file', '--directory'])
+  if (has('-x', '--extract', '--get')) {
+    if (has('-O', '--to-stdout')) return undefined
+    // Names taken from the root as the archive gives them land anywhere.
+    if (has('-P', '--absolute-names')) return [UNREAD_WORD]
+    return tree([valuesOf('-C', '--directory').reduce((from, to) => under(from, to), HERE)])
+  }
+  const isWriting = has('-c', '-r', '-u', '-A', '--create', '--append', '--update', '--catenate', '--concatenate', '--delete')
+  return isWriting ? someOf(valuesOf('-f', '--file').filter(file => file !== STDOUT)) : undefined
+}
+
+const RSYNC_FILES: readonly string[] = ['--log-file', '--write-batch', '--only-write-batch', '--backup-dir', '--partial-dir', '--temp-dir']
+const RSYNC_VALUED: readonly string[] = [...RSYNC_FILES, '--rsh', '--exclude', '--include', '--filter', '--files-from', '--exclude-from', '--include-from',
+  '--link-dest', '--compare-dest', '--copy-dest', '--chmod', '--chown', '--usermap', '--groupmap', '--timeout', '--contimeout', '--port', '--password-file', '--bwlimit',
+  '--max-size', '--min-size', '--max-delete', '--suffix', '--info', '--debug', '--out-format', '--rsync-path', '--modify-window', '--block-size', '--sockopts', '--address',
+  '--remote-option', '--read-batch', '--skip-compress', '--compress-level', '--compress-choice', '--checksum-choice', '--checksum-seed', '--iconv', '--log-file-format',
+  '--outbuf', '--protocol', '--stop-after', '--stop-at', '--max-alloc', '--early-input']
+/** What `rsync` writes: its last operand, as `cp` would, unless it is on another machine; its sources too when it removes them. */
+function rsyncWrites(rest: readonly string[]): string[] | undefined {
+  const { operands, valuesOf, has } = readOptions(rest, 'efTBM@', RSYNC_VALUED)
+  if (has('-n', '--dry-run', '--list-only')) return undefined
+  const sources = has('--remove-source-files') ? moved(operands.slice(0, -1).filter(path => !REMOTE_PATH.test(path))) : []
+  const isLocal = operands.length > 1 && !REMOTE_PATH.test(operands.at(-1)!)
+  const isWhole = rest.some(word => RECURSIVE.test(word)) || has('--files-from', '--delete')
+  const landed = isLocal ? destinations('cp', [...(isWhole ? ['-r'] : []), END_OF_OPTIONS, ...operands]) : []
+  return someOf([...sources, ...landed, ...valuesOf('-T', ...RSYNC_FILES)])
+}
+
+/** What `patch` writes: `-o`'s file, or the file it names with its backup and rejects. With neither, the patch names them, which no word shows. */
+function patchWrites(rest: readonly string[]): string[] | undefined {
+  const { operands, valuesOf, has } = readOptions(rest, 'BDFgioprVYzd', ['--output', '--reject-file', '--directory', '--input', '--strip', '--prefix', '--suffix', '--fuzz', '--get', '--ifdef', '--basename-prefix', '--version-control'])
+  if (has('--dry-run', '--check', '-C', '--version', '-v', '--help')) return undefined
+  const folder = valuesOf('-d', '--directory').at(-1)
+  const rejects = valuesOf('-r', '--reject-file').filter(file => file !== STDOUT)
+  const outputs = valuesOf('-o', '--output')
+  const files = outputs.length ? outputs.filter(file => file !== STDOUT) : operands.slice(0, 1).flatMap(file => [file, `${file}.orig`, `${file}.rej`])
+  if (!outputs.length && !files.length) return [UNREAD_WORD]
+  return someOf([...files, ...rejects].map(file => under(folder, file)))
+}
+
+const SORT_VALUED: readonly string[] = ['--key', '--field-separator', '--buffer-size', '--temporary-directory', '--parallel', '--batch-size', '--files0-from', '--random-source', '--compress-program']
+/** What `split` writes: files under a prefix, `x` when it names none; `--filter` hands each to a command of its own. */
+function splitWrites(rest: readonly string[]): string[] {
+  const { operands, valuesOf } = readOptions(rest, 'bClnapt', ['--filter', '--bytes', '--lines', '--line-bytes', '--number', '--suffix-length', '--additional-suffix', '--separator'])
+  const prefix = operands[1] ?? 'x'
+  return valuesOf('--filter').length ? [UNREAD_WORD] : [prefix, `${prefix}aa`]
+}
+
+// The word before a tool's own settings, and what changes them after it: `npm config set`, `pip config unset`.
+const CONFIG_WORDS: readonly string[] = ['config', 'c']
+const CONFIG_CHANGES: readonly string[] = ['set', 'unset', 'delete', 'rm', 'del', 'edit', 'fix']
+// The options before a package manager's subcommand that take no value.
+const MANAGER_FLAGS: readonly string[] = ['-s', '--silent', '-g', '--global', '-q', '--quiet', '-d', '--verbose', END_OF_OPTIONS]
+/**
+ * Where among WORDS a package manager's subcommand may stand: the first word that is no option, and each one before it
+ * that may be the value of an option not known here (`npm --prefix a config`). The words after it are its own, a script's
+ * name and arguments with them (`npm run config -- set`); yarn's `workspace <name>` and `workspaces foreach` hand theirs on.
+ */
+function commandPlaces(words: readonly string[]): readonly number[] {
+  const places: number[] = []
+  for (let k = 0; k < words.length; k++) {
+    const word = words[k]!
+    const before = words[k - 1] ?? ''
+    if (word.startsWith('-')) continue
+    if (word === 'workspace' || (word === 'workspaces' && words[k + 1] === 'foreach')) {
+      k++
+      continue
+    }
+    places.push(k)
+    if (!before.startsWith('-') || before.includes('=') || MANAGER_FLAGS.includes(before)) break
+  }
+  return places
+}
+/**
+ * What a package manager's or gh's `config set` and its like change: the person's own settings, or the project's `.npmrc`
+ * with npm's `--location=project`. With SETALONE the tool takes a bare `set` for `config set`; yarn's (`yarn set version`)
+ * changes the project.
+ */
+function configWrites(rest: readonly string[], setAlone = false): string[] | undefined {
+  const { valuesOf } = readOptions(rest, 'L', ['--location'])
+  const isChange = commandPlaces(rest).some(place => {
+    const [command = '', change = ''] = readOptions(rest.slice(place), 'L', ['--location']).operands
+    return (setAlone && command === 'set') || (CONFIG_WORDS.includes(command) && CONFIG_CHANGES.includes(change))
+  })
+  if (!isChange) return undefined
+  return valuesOf('-L', '--location').at(-1) === 'project' ? ['.npmrc'] : [OWN_SETTINGS]
+}
+
+/** What `pip` writes where its words show it: its settings, and the folder `--target`, `--prefix` or `--root` names. */
+function pipWrites(rest: readonly string[]): string[] | undefined {
+  const { valuesOf } = readOptions(rest, 'tcreif', ['--target', '--prefix', '--root'])
+  return configWrites(rest) ?? someOf(tree(valuesOf('-t', '--target', '--prefix', '--root')))
+}
+
+const GIT_FOLDER_NAME = '.git'
+const GIT_CONFIG_READS: readonly string[] = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '-l', '--list']
+const GIT_CONFIG_WRITES: readonly string[] = ['--add', '--replace-all', '--unset', '--unset-all', '--rename-section', '--remove-section', '-e', '--edit']
+const GIT_CONFIG_READ_WORDS: readonly string[] = ['get', 'list']
+const GIT_CONFIG_WRITE_WORDS: readonly string[] = ['set', 'unset', 'rename-section', 'remove-section', 'edit']
+/** The settings file a `git config` with ARGS changes, run in FOLDER on the repository at GITDIR; undefined when it only reads. */
+function gitConfigWrites(args: readonly string[], folder: string | undefined, gitDir: string): string[] | undefined {
+  const { operands, valuesOf, has } = readOptions(args, 'f', ['--file', '--blob', '--type', '--default', '--comment', '--value', '--url'])
+  const [first = ''] = operands
+  const isRead = has(...GIT_CONFIG_READS) || GIT_CONFIG_READ_WORDS.includes(first)
+  // One key alone is read; a key with a value is set.
+  const isWrite = has(...GIT_CONFIG_WRITES) || GIT_CONFIG_WRITE_WORDS.includes(first) || (!isRead && operands.length > 1)
+  if (!isWrite) return undefined
+  const files = valuesOf('-f', '--file')
+  if (files.length) return files.map(file => under(folder, file))
+  if (has('--global')) return [OWN_SETTINGS]
+  if (has('--system')) return ['/etc/gitconfig']
+  return [`${gitDir}/${has('--worktree') ? 'config.worktree' : 'config'}`]
+}
+
+const GIT_INIT_VALUED: readonly string[] = ['--initial-branch', '--template', '--separate-git-dir', '--object-format', '--ref-format']
+const GIT_CLONE_VALUED: readonly string[] = [...GIT_INIT_VALUED, '--branch', '--origin', '--upload-pack', '--reference', '--reference-if-able', '--depth', '--shallow-since',
+  '--shallow-exclude', '--jobs', '--config', '--filter', '--server-option', '--bundle-uri', '--revision']
+/** The folder `git clone URL` makes when it names none: the URL's last part, less `.git`. */
+function cloneFolder(url: string, isBare: boolean): string {
+  const last = url.split(':').at(-1)!.split('/').filter(part => part !== '' && part !== GIT_FOLDER_NAME).at(-1) ?? UNREAD_WORD
+  const name = last.endsWith(GIT_FOLDER_NAME) ? last.slice(0, -GIT_FOLDER_NAME.length) : last
+  return isBare ? `${name}${GIT_FOLDER_NAME}` : name
+}
+/** What the git commands that set up a repository write: `config`, `init`, `clone` and `worktree add`; undefined for any other. */
+function gitSetup(rest: readonly string[]): string[] | undefined {
+  const at = gitSubcommandIndex(rest)
+  const { given } = splitOptions(rest.slice(0, at), [...GIT_GLOBAL_VALUED])
+  const folder = given.filter(([name]) => name === '-C').reduce<string | undefined>((from, [, to]) => under(from, to), undefined)
+  const args = rest.slice(at + 1)
+  const setups: Readonly<Record<string, () => string[] | undefined>> = {
+    config: () => gitConfigWrites(args, folder, under(folder, given.findLast(([name]) => name === '--git-dir')?.[1] ?? GIT_FOLDER_NAME)),
+    init: () => {
+      const { operands: [made = HERE], valuesOf, has } = readOptions(args, 'b', GIT_INIT_VALUED)
+      return tree([has('--bare') ? made : `${made}/${GIT_FOLDER_NAME}`, ...valuesOf('--separate-git-dir')].map(path => under(folder, path)))
+    },
+    clone: () => {
+      const { operands: [url, made], valuesOf, has } = readOptions(args, 'boujc', GIT_CLONE_VALUED)
+      if (url === undefined) return []
+      return tree([made ?? cloneFolder(url, has('--bare', '--mirror')), ...valuesOf('--separate-git-dir')].map(path => under(folder, path)))
+    },
+    worktree: () => args[0] === 'add' ? tree(readOptions(args.slice(1), 'bB', ['--reason']).operands.slice(0, 1).map(path => under(folder, path))) : undefined,
+  }
+  const sub = rest[at] ?? ''
+  return Object.hasOwn(setups, sub) ? setups[sub]!() : undefined
 }
 
 /**
@@ -1510,6 +1809,7 @@ function cdFolder(from: string | undefined, to: string): string | undefined {
  * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
  * Neither holds a target the command also writes in any other way.
  * `byGit`: a git command writes some of the targets, so a Git variable the shell inherits would move them.
+ * `settings`: a command changes the person's own settings by no path (`git config --global`, `npm config set`, `crontab`).
  * `unnamed`: a statement runs a command named only when the line runs (`expanded`: `$X a`, `env "$X=1" git rm a`,
  * `bash -c "$CMD"`) or gives a later command a body this reads nowhere (`defined`: a function, an alias, a trap), so the
  * line is `unreadable` before any target is read; the first such statement's kind, which the caller's refusal names.
@@ -1521,7 +1821,7 @@ function cdFolder(from: string | undefined, to: string): string | undefined {
  * statement of the line named and readable. The exception excuses that invocation alone, never a neighbour.
  */
 export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
-  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; strays?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true; heldInit?: true } {
+  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; strays?: string[]; settings?: true; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true; heldInit?: true } {
   const scripts = scriptsRun(command)
   const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
   const isUnread = scripts.includes(UNREAD) || setsInHeredoc(command)
@@ -1585,7 +1885,7 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
     !pieces.some(piece => !piece.init && !piece.holds && (piece.written.unreadable || piece.written.unnamed))
   return {
     targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}),
-    ...(strays.size ? { strays: [...strays] } : {}), ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}), ...(hidesWrites ? { hiddenWrite: true as const } : {}),
+    ...(strays.size ? { strays: [...strays] } : {}), ...(found.some(f => f.settings) ? { settings: true as const } : {}), ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}), ...(hidesWrites ? { hiddenWrite: true as const } : {}),
     ...(heldInit ? { heldInit: true as const } : {}),
   }
 }
@@ -1604,6 +1904,8 @@ interface Written {
   readonly firm: readonly string[]
   readonly unreadable: boolean
   readonly byGit: boolean
+  // Whether it changes the person's own settings, in a file it names by no path.
+  readonly settings?: boolean
   // A command this cannot name before the line runs, or a body it reads nowhere: unreadable, whatever it writes.
   readonly unnamed?: UnnamedCommand
 }
@@ -1624,6 +1926,7 @@ function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, dec
     names: pathsOf(mark => mark === NAME || mark === MOVED),
     firm: pathsOf(mark => mark === '' || mark === TREE),
     unreadable: read.some(r => r.unreadable),
+    settings: read.some(r => r.mark === OWN_SETTINGS),
     byGit: false,
   }
 }
@@ -1670,6 +1973,7 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
     names: [...redirected.names, ...operands.names],
     firm: [...redirected.firm, ...operands.firm],
     unreadable: redirected.unreadable || operands.unreadable || found.unreadable,
+    settings: operands.settings,
     // git's operands are read off these same decoded words, so no git that writes one escapes a word named git (`g\it`, `find -exec git`).
     byGit: Boolean(operands.targets.length) && words.some(word => baseName(word) === GIT_COMMAND),
   }
@@ -1697,6 +2001,7 @@ function withStatementRedirects(body: Written, stmt: Statement, dirs: Folders, t
     firm: [...body.firm, ...redirected.firm],
     unreadable: body.unreadable || redir.unreadable || redirected.unreadable,
     byGit: body.byGit || redirected.byGit,
+    settings: body.settings,
     ...(body.unnamed ? { unnamed: body.unnamed } : {}),
   }
 }
@@ -1711,7 +2016,7 @@ function trapWrites(script: string, tmpDir: string): Written {
   return {
     targets: read.targets, trees: read.trees ?? [], folders: read.folders ?? [], names: read.names ?? [],
     firm: read.targets.filter(target => !loose.has(target)),
-    unreadable: read.unreadable, byGit: Boolean(read.byGit), ...(read.unnamed ? { unnamed: read.unnamed } : {}),
+    unreadable: read.unreadable, byGit: Boolean(read.byGit), settings: read.settings, ...(read.unnamed ? { unnamed: read.unnamed } : {}),
   }
 }
 

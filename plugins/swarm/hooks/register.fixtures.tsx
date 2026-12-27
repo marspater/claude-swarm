@@ -77,7 +77,7 @@ export const CHECK_PLAN = '["shared", "--check=true"]'
 export const isPlanFile = (path: string): boolean => path.endsWith('/verification-plan.json')
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
-export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean) }) {
+export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean); stat?: (path: string) => object | undefined }) {
   const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -96,6 +96,11 @@ export function owning(on: On, files: { board: () => string; roster: () => strin
     // A read the test holds answers once it lets go, with the file as it is then.
     await files.hold?.(e.path)
     return { value: files.read?.(e.path) ?? runFile(e.path) }
+  })
+  // A file `stat` says nothing of cannot be read, but for the roster's, which is there and unchanged.
+  on('fs.stat', (_, e) => {
+    const found = files.stat?.(e.path) ?? (e.path.endsWith('/members.json') ? { size: 1, mtimeMs: 1 } : undefined)
+    return found ? { value: found as never } : { deny: 'unavailable' }
   })
   on('session.end', async (_, e) => {
     await files.end?.()
@@ -756,7 +761,7 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
     { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
   ]
-  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : undefined })
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : reach.fileOf?.(path) })
   const ran: string[] = []
   const stopped: string[] = []
   const isRefusing = { started: false }
@@ -764,9 +769,10 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
   // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles.
+  // `fileOf`: what a file of another run holds. `isStopLost`: a stopped agent runs on.
   // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -836,7 +842,11 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     return { value: agents as never }
   })
   on('tool.call', (_, e) => {
-    if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
+    if (e.tool === 'TaskStop') {
+      const id = String((e as { task_id?: unknown }).task_id)
+      stopped.push(id)
+      if (!reach.isStopLost) agents.filter(one => one.id === id).forEach(one => { one.status = 'killed' })
+    }
     else ran.push(e.tool)
     return { result: printed(), ...(e.tool === 'Read' && reach.isReadFailing && { isError: true }) }
   })

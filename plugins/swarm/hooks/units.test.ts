@@ -1,16 +1,16 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { heldName, LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, startedWorker, workerPrompt } from './lease'
+import { heldName, hooksStart, LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf, startedWorker, workerPrompt } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, namedIn, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
-import { holdsWhole, projectPath } from './touched'
+import { EDITS, holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
-import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch, VERIFY_CHECKS_DENIAL } from './guard'
+import { BOARD_ACTIONS, HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { STATUS_LOOP_MS, elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -471,6 +471,25 @@ test('F16: board calls are recognised quoted, wrapped, flagged and run directly,
   expect(COORDINATOR_READ.test('read --all coordinators')).toBe(false)
 })
 
+test('a board call typed flags first names the member the board reads, and one a flag may bring its own name into names nobody', () => {
+  const run = '/project/.swarm/demo-20261116-101010'
+  const worker = { role: 'worker', last_read_seq: 0 }
+  const typed = (call: string) => `python3 /p/board.py ${run} ${call}`
+  const named = (call: string) => boardCalls(typed(call))[0]?.subarg
+  for (const call of ['ready --no-ask parser', "ready --uncovered='[]' parser", `ready --uncovered='["the retry path"]' "@Parser" HEAD`, 'post --no-ask parser hello',
+    'post --re=3 --no-ask >out parser "to @lexer"', 'read --headers parser', 'show --json parser', 'ready --no-ask < report.txt parser']) {
+    expect([call, named(call), actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, 'parser', undefined])
+  }
+  for (const call of ["ready --uncovered='[]' lexer", 'post --no-ask lexer @parser']) expect([call, actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, expect.stringContaining('names @lexer')])
+  // `$N` may hold "3 lexer": the name typed after it would be the text of @lexer's post.
+  for (const call of ['post --re=$N --no-ask parser hi', 'post --re=`n` --no-ask parser hi', 'post --no-ask $M hi', 'post --why parser hi', 'ready --no-ask']) {
+    expect([call, named(call), actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, undefined, expect.stringMatching(/names nobody|checked only when/)])
+  }
+  // the leader, whose name was read off the first word alone
+  expect(leaderMayRun(boardCalls(typed('post --no-ask lead hello'))[0]!)).toBe(true)
+  expect(leaderMayRun(boardCalls(typed('post --no-ask coordinator hello'))[0]!)).toBe(false)
+})
+
 test('a grouped command in process substitution stays inside its parameter word', () => {
   const word = '${source:-<( { printf ok; } )}'
   expect(shellWords(`echo ${word} tail`)).toEqual(['echo', word, 'tail'])
@@ -593,6 +612,8 @@ test('the hive reads a lookup by its command, and draws whatever mood and time i
   for (const elapsed of [-5, NaN, Infinity, 12.7]) {
     const art = hiveArt('forage', elapsed)
     expect(art).not.toMatch(/NaN|Infinity|--\d|\d\.\d+ms/)
+    // A state that comes in takes the same time into its own stylesheet.
+    expect(hiveArt('forage', elapsed, true, 'sleep')).not.toMatch(/NaN|Infinity|--\d|\d\.\d+ms/)
   }
   expect(hiveArt('unknown' as never)).toBe(hiveArt('sleep'))
   expect(drawGraph({ title: 'T', dir: 'd', isClosed: false, posts: [post('@coordinator hi', ['coordinator'])], members: [], attention: [], budget: 0, tokens: {} }, 1, new Set(), true, true, true, NaN, false, Infinity).svg!).not.toContain('NaN')
@@ -680,12 +701,16 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     check_policy: [keyof Policy, unknown, string][]
     holds?: { name: string; entry: { paused?: string; paused_by?: string; decision?: unknown }; held: boolean; decision: Decision }[]
     plans?: { name: string; text: string; recorded: boolean }[]
+    board_folders: { name: string; line: string; expect: string }[]
+    hooks_start: { name: string; members: Roster; expect: boolean }[]
+    board_names?: { name: string; action: string; args: string[]; expect: string }[]
     held_names?: { name: string; args: string[]; expect: string }[]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
     edit_mark: string
+    step_tools: { readonly edits: readonly string[]; readonly board: string; readonly handback: string }
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; policy: Partial<Policy>; stop: number | null }[]
@@ -713,20 +738,28 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
       expect: boolean
     }[]
   }
-  const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
+  const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown>; text: () => Promise<string> } } }).Bun
   if (bun === undefined) return
   const file = bun.file(`${decodeURIComponent((import.meta as unknown as { url: string }).url.replace(/^file:\/\//, '').replace(/\/[^/]*$/, ''))}/../tests/parity.json`)
   expect(await file.exists()).toBe(true)
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'plans', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'board_folders', 'board_names', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'hooks_start', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'plans', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'step_tools', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
   // which member a `pause` holds: what keeps the leader to the run's own pause
   const team = { coordinator: { last_read_seq: 0 }, parser: { last_read_seq: 0 } }
   for (const one of parity.held_names ?? []) expect([one.name, heldName(one.args, team)]).toEqual([one.name, one.expect])
+  // whom a call names, its flags read past as the board reads past them
+  for (const one of parity.board_names ?? []) expect([one.name, namedIn(one.action, one.args) ?? '']).toEqual([one.name, one.expect])
+  // a run folder its own line holds in a name is read as the literal it was given, and as nothing where this cannot be sure
+  for (const one of parity.board_folders) {
+    const denied = actsAsAnother(one.line, 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')
+    expect([one.name, denied === undefined]).toEqual([one.name, one.expect !== ''])
+  }
+  for (const one of parity.hooks_start) expect([one.name, hooksStart(one.members, 'n')]).toEqual([one.name, one.expect])
   for (const one of parity.plans ?? []) expect([one.name, isPlan(one.text)]).toEqual([one.name, one.recorded])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -797,6 +830,10 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
   expect(EDIT_MARK).toBe(parity.edit_mark)
+  // The tool names the board counts a step's calls by. The hooks compare the last two inside register.tsx, so its text is read.
+  expect([...EDITS].sort()).toEqual(parity.step_tools.edits)
+  const register = await bun.file(decodeURIComponent(new URL('register.tsx', (import.meta as unknown as { url: string }).url).pathname)).text()
+  for (const name of [parity.step_tools.board, parity.step_tools.handback]) expect([name, register.includes(`'${name}'`)]).toEqual([name, true])
   for (const one of parity.tools ?? []) {
     if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)
   }
@@ -2796,6 +2833,221 @@ test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill 
   expect(relaySvg).toContain('<g transform="translate(9 1)"><g class="prop">')
 })
 
+const HIVE_MOODS = ['sleep', 'paused', 'attention', 'inspect', 'build', 'verify', 'relay', 'forage'] as const
+const HIVE_RESTING: readonly string[] = ['sleep', 'paused']
+const HIVE_ELAPSED = 350
+// The fine drawing's cells are a third of a pixel of the art.
+const FINE_CELL = `scale(${1 / 3})`
+// The contents of every group of one class, which holds paths alone: '<g class="bee-eye"><path d="M1 3h1v1H1z"/></g>'
+// gives '<path d="M1 3h1v1H1z"/>'; '<g class="bee left">' is no such group and gives nothing.
+// https://regex101.com/?flavor=javascript&regex=%3Cg%20class%3D%22bee-eye%22%3E%28.*%3F%29%3C%5C%2Fg%3E&flags=g&testString=%3Cg%20class%3D%22bee-eye%22%3E%3Cpath%20d%3D%22M1%203h1v1H1z%22%2F%3E%3C%2Fg%3E%0A%3Cg%20class%3D%22bee%20left%22%3E
+const groupsOf = (svg: string, name: string): string[] => [...svg.matchAll(new RegExp(`<g class="${name}">(.*?)</g>`, 'g'))].map(match => match[1] ?? '')
+
+test('the fine hive is every scene of the art in whole cells, under the same stylesheet', () => {
+  // "<style>…</style>" gives the stylesheet between the tags; a string with no style element gives undefined.
+  // https://regex101.com/?flavor=javascript&regex=%3Cstyle%3E%28.*%3F%29%3C%5C%2Fstyle%3E&flags=&testString=%3Csvg%3E%3Cstyle%3E.a%7Bb%3Ac%7D%3C%2Fstyle%3E%3C%2Fsvg%3E%0A%3Csvg%3E%3C%2Fsvg%3E
+  const styleOf = (svg: string) => /<style>(.*?)<\/style>/.exec(svg)?.[1]
+  // Every class attribute: 'class="bee left"' matches whole, 'fill="none"' does not.
+  // https://regex101.com/?flavor=javascript&regex=class%3D%22%5B%5E%22%5D%2B%22&flags=g&testString=%3Cg%20class%3D%22bee%20left%22%3E%0A%3Cg%20fill%3D%22none%22%3E
+  const classesOf = (svg: string) => [...new Set(svg.match(/class="[^"]+"/g))].sort()
+  // The data of every path: ' d="M3 4h2v1h-2z"' gives 'M3 4h2v1h-2z'; 'id="hg"' gives nothing.
+  // https://regex101.com/?flavor=javascript&regex=%5Csd%3D%22%28%5B%5E%22%5D*%29%22&flags=g&testString=%3Cpath%20d%3D%22M3%204h2v1h-2z%22%2F%3E%0A%3CradialGradient%20id%3D%22hg%22%3E
+  const pathsOf = (svg: string) => [...svg.matchAll(/\sd="([^"]*)"/g)].map(match => match[1] ?? '')
+  HIVE_MOODS.forEach(mood => {
+    const pixel = hiveArt(mood, HIVE_ELAPSED)
+    const fine = hiveArt(mood, HIVE_ELAPSED, true)
+    // The motion is the stylesheet's alone, and it finds its shapes by class: both must be the art's own.
+    expect(styleOf(fine)).toBe(styleOf(pixel))
+    expect(classesOf(fine)).toEqual(classesOf(pixel))
+    expect(fine).toContain('viewBox="0 0 44 22" shape-rendering="crispEdges"')
+    expect(fine).toContain(FINE_CELL)
+    expect(pixel).not.toContain(FINE_CELL)
+    expect(fine).not.toContain('M19 7h6v1h2v2h2v3h1v7H14v-7h1v-3h2V8h2z')
+    // Pixel art: nothing round and no line with a width, the glow behind the skep apart, which the art has at every
+    // size. '<ellipse class="aura" cx="22"/>' and '<defs><radialGradient id="hg"/></defs>' go; '<path d="M1 2z"/>' stays.
+    // https://regex101.com/?flavor=javascript&regex=%3Cdefs%3E.*%3F%3C%5C%2Fdefs%3E%7C%3Cellipse%20class%3D%22aura%22%5B%5E%3E%5D*%3E&flags=g&testString=%3Cdefs%3E%3CradialGradient%20id%3D%22hg%22%2F%3E%3C%2Fdefs%3E%3Cellipse%20class%3D%22aura%22%20cx%3D%2222%22%2F%3E%3Cpath%20d%3D%22M1%202z%22%2F%3E
+    const drawn = fine.slice(fine.indexOf('</style>')).replace(/<defs>.*?<\/defs>|<ellipse class="aura"[^>]*>/g, '')
+    // A round or stroked shape: '<circle cx="1"', '<rect rx="1"' and 'stroke-width="1"' match; '<path fill="var(--ink)"' does not.
+    // https://regex101.com/?flavor=javascript&regex=%3C%28%3F%3Acircle%7Cellipse%7Crect%7Cline%7Cpolygon%29%5Cb%7C%5Cbrx%3D%7Cstroke&flags=&testString=%3Ccircle%20cx%3D%221%22%0A%3Crect%20rx%3D%221%22%0Astroke-width%3D%221%22%0A%3Cpath%20fill%3D%22var%28--ink%29%22
+    expect(drawn).not.toMatch(/<(?:circle|ellipse|rect|line|polygon)\b|\brx=|stroke/)
+    const paths = pathsOf(drawn)
+    expect(paths.length).toBeGreaterThan(0)
+    // Whole cells and straight edges: 'M15 -1h4v1h-4z' is such a path; 'M14 20.5h16' and 'M1 2a1 1 0 0 1 2 0' are not.
+    // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5BMhvz%20%5D%7C-%3F%5Cd%29%2B%24&flags=gm&testString=M15%20-1h4v1h-4z%0AM14%2020.5h16%0AM1%202a1%201%200%200%201%202%200
+    // One digit a turn: a run of digits inside the repeated group (`\d+` under `+`) can be split in exponentially many ways.
+    paths.forEach(path => expect(path).toMatch(/^(?:[Mhvz ]|-?\d)+$/))
+  })
+})
+
+test('the hive has one bee, in every scene, on both sides and both grids: a pose is its wings and its eye', () => {
+  const variants = [false, true]
+  variants.forEach(isFine => {
+    const scenes = HIVE_MOODS.map(mood => ({ mood, svg: hiveArt(mood, HIVE_ELAPSED, isFine) }))
+    // One body, stripes and face: two bees a scene, and the same figure in all of them.
+    const figures = scenes.flatMap(({ svg }) => groupsOf(svg, 'bee-figure'))
+    expect(figures.length).toBe(scenes.length * variants.length)
+    expect(new Set(figures).size).toBe(1)
+    // The eye is shut at rest and open in flight, and nothing else: at the art's own grain both are the one pixel.
+    const eyesAt = (isResting: boolean) => new Set(scenes.filter(({ mood }) => HIVE_RESTING.includes(mood) === isResting).flatMap(({ svg }) => groupsOf(svg, 'bee-eye')))
+    const [shut] = [...eyesAt(true)]
+    const [open] = [...eyesAt(false)]
+    expect(eyesAt(true).size).toBe(1)
+    expect(eyesAt(false).size).toBe(1)
+    expect(open === shut).toBe(false)
+    // Open, the eye has its glint; shut, it is the eye alone.
+    expect(open?.startsWith(shut ?? 'none') || isFine).toBe(true)
+    expect(open).toContain('fill="#fff"')
+    // The wings beat between two frames, and a bee at rest wears the folded one: there is no third wing.
+    const folded = new Set(scenes.flatMap(({ svg }) => groupsOf(svg, 'hw-b')))
+    const up = new Set(scenes.flatMap(({ svg }) => groupsOf(svg, 'hw-a')))
+    expect(folded.size).toBe(up.size)
+    scenes.forEach(({ mood, svg }) => {
+      const isResting = HIVE_RESTING.includes(mood)
+      expect(groupsOf(svg, 'hw-a').length > 0).toBe(!isResting)
+      ;[...folded].forEach(wing => expect(svg).toContain(wing))
+      // It faces left as drawn, so the bee left of the hive is the mirrored one: both look at the hive.
+      expect(svg).toContain(isFine ? `<g class="bee left"><g transform="translate(8 0) scale(${-1 / 3} ${1 / 3})">` : '<g class="bee left"><g transform="translate(8 0) scale(-1 1)">')
+      expect(svg).toContain(isFine ? `<g class="bee right"><g transform="${FINE_CELL}">` : '<g class="bee right"><g class="bee-figure">')
+    })
+  })
+})
+
+test('a tool call is the state of the work it does, whatever the command is wrapped in', () => {
+  const cases = [
+    // Looking, also behind a `cd` and through the host's own lookup tools.
+    ['Bash', 'cd plugins/swarm && git status', 'inspect'],
+    ['Bash', 'head -20 tests/check.py', 'inspect'],
+    ['TaskOutput', '', 'inspect'],
+    ['ToolSearch', '', 'inspect'],
+    ['Skill', '', 'inspect'],
+    // Linting and type-checking verify as tests do; a word that only holds "check" does not.
+    ['Bash', 'bunx -p typescript@7.1.2 tsc --noEmit', 'verify'],
+    ['Bash', 'ruff check .', 'verify'],
+    ['Bash', 'cd app && npm run lint', 'verify'],
+    ['Bash', 'git checkout main', 'build'],
+    ['Bash', 'cd app && make', 'build'],
+    // Asking the person or sending them something is talk; planning tools say only that work goes on.
+    ['AskUserQuestion', '', 'relay'],
+    ['SendUserFile', '', 'relay'],
+    ['TodoWrite', '', 'forage'],
+    ['mcp__other__tool', '', 'forage'],
+    // Any `cd` and any variable set in front of a lookup leave it a lookup, as does git's own `-C`.
+    ['Bash', 'cd app && cd sub && git status', 'inspect'],
+    ['Bash', 'FOO=1 git status', 'inspect'],
+    ['Bash', 'git -C app status', 'inspect'],
+    // A word that names a check is no check where the command only carries words.
+    ['Bash', 'echo check', 'build'],
+    ['Bash', 'echo test', 'build'],
+    ['Bash', 'mkdir test', 'build'],
+    ['Bash', 'git commit -m "fix the test"', 'build'],
+    ['Bash', 'echo start && npm test', 'verify'],
+    ['Bash', 'CI=1 npm test', 'verify'],
+    // Each command of a line is classed by itself: a lookup in front never hides a later test, and a line of
+    // lookups only stays a lookup, a bar inside a quoted pattern included.
+    ['Bash', 'cd app && git status && npm test', 'verify'],
+    ['Bash', 'git status; bunx tsc --noEmit', 'verify'],
+    ['Bash', 'ls tests | head -3 && ruff check .', 'verify'],
+    ['Bash', 'git log --oneline | grep test', 'inspect'],
+    ['Bash', 'cd app && cat test.py && ls tests', 'inspect'],
+    ['Bash', 'rg "lint|test" src', 'inspect'],
+    ['Bash', 'git commit -m "mend; npm test"', 'build'],
+    // A new line ends a command as `&&` does; one inside quotes is part of its argument.
+    ['Bash', 'cd app\nnpm test', 'verify'],
+    ['Bash', 'git status\nbunx tsc --noEmit', 'verify'],
+    ['Bash', 'cd app\ngit status', 'inspect'],
+    ['Bash', 'echo "done\nnpm test"', 'build'],
+    // A name every object has is no tool: a plain object for the table answered `constructor` with a function.
+    ['constructor', '', 'forage'],
+  ] as const
+  cases.forEach(([tool, command, mood]) => expect([tool, command, toolMood(tool, command)]).toEqual([tool, command, mood]))
+})
+
+test('a new hive state comes in from the one before it, once, and a state shown with none before it is as it was', () => {
+  const enterMs = 480
+  HIVE_MOODS.forEach(mood => {
+    const plain = hiveArt(mood, 0, true)
+    // No state before, or the same one: nothing comes in.
+    expect(hiveArt(mood, 0, true, mood)).toBe(plain)
+    expect(plain.includes('.enter{') || plain.includes('class="enter')).toBe(false)
+    const before = HIVE_RESTING.includes(mood) ? 'build' : 'sleep'
+    const fresh = hiveArt(mood, 0, true, before)
+    // The prop or marks come up from nothing, and the bees move in from the seats the last state had them in, in
+    // whole pixels of the art: between the ground and the air that is 1 and 3 for the left bee, 1 and 6 for the right.
+    expect(fresh).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -0ms both}`)
+    expect(fresh).toContain('<g class="enter">')
+    const sign = HIVE_RESTING.includes(mood) ? -1 : 1
+    expect(fresh).toContain(`@keyframes enter-left{from{transform:translate(${sign}px,${sign * 3}px)}to{transform:none}}`)
+    expect(fresh).toContain(`@keyframes enter-right{from{transform:translate(${-sign}px,${sign * 6}px)}to{transform:none}}`)
+    expect(fresh).toContain(`.enter-right{animation:enter-right ${enterMs}ms steps(6,end) -0ms both}`)
+    expect(fresh).toContain('<g class="enter-left"><g transform="translate(')
+    expect(fresh).toContain('.enter,.enter-left,.enter-right{animation:none!important}')
+    // Drawn again later, the entry is where it would be by then, and over for good after its time.
+    expect(hiveArt(mood, 200, true, before)).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -200ms both}`)
+    expect(hiveArt(mood, 60_000, true, before)).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -${enterMs}ms both}`)
+    // The art's own grid comes in the same way.
+    expect(hiveArt(mood, 0, false, before)).toContain('<g class="enter-right"><g transform="translate(')
+  })
+  // Two states in flight share their seats: the bees stay, and only the prop comes in.
+  const flying = hiveArt('verify', 0, true, 'build')
+  expect(flying).toContain('<g class="enter">')
+  expect(flying).not.toContain('@keyframes enter-left')
+  // A state before that is no state of the hive is none.
+  expect(hiveArt('build', 0, true, 'unknown' as never)).toBe(hiveArt('build', 0, true))
+})
+
+test('the build scene is a hammer swung onto the skep: upright, then down on its top with sparks', () => {
+  const coarse = hiveArt('build', 100)
+  // Upright: the head across the top of the handle. Down: the handle flat from the same end, which is the hand that
+  // swings it, and the head on the row above the skep's top (row 7).
+  expect(coarse).toContain('<path class="prop prop-a" fill="var(--wing)" d="M23 0h3v2h-3zM24 2h1v3h-1z"/>')
+  expect(coarse).toContain('<g class="prop-b"><path fill="var(--wing)" d="M20 4h2v3h-2zM22 5h3v1h-3z"/>')
+  expect(coarse).not.toContain('M19 0h6v2h-6zM21 2h2v3h-2z')
+  // The two frames change places at the strike, and the sparks rise with it.
+  expect(coarse).toContain('@keyframes signal{0%,55%,100%{opacity:1}35%{opacity:0}}')
+  expect(coarse).toContain('@keyframes strike{0%,55%,100%{opacity:0}35%{opacity:1}}')
+  // The fine drawing is the same hammer, three cells to the pixel: its head ends on the cell above the skep's top.
+  const fine = hiveArt('build', 100, true)
+  expect(fine).toContain('M61 12h4v1h-4zM60 13h6v7h-6zM61 20h4v1h-4zM66 15h9v3h-9z')
+  expect(fine).toContain('M70 0h7v1h-7zM69 1h9v4h-9zM70 5h7v1h-7zM72 6h3v9h-3z')
+})
+
+test('the small bee is the fine bee, part for part, where a pixel can hold one', () => {
+  const [small] = groupsOf(hiveArt('forage', HIVE_ELAPSED), 'bee-figure')
+  const [fine] = groupsOf(hiveArt('forage', HIVE_ELAPSED, true), 'bee-figure')
+  // The same parts in the same colours: stinger, body, light top, dark underside, stripes, blush, antennae. The fine
+  // bee alone has the outline, which the 8x6 grid cannot hold.
+  // The paint of every path: 'fill="var(--ink)" fill-opacity=".22"' from '<path fill="var(--ink)" fill-opacity=".22" d="M1 5z"/>'.
+  // https://regex101.com/?flavor=javascript&regex=%3Cpath%20%28.*%3F%29%20d%3D&flags=g&testString=%3Cpath%20fill%3D%22var%28--ink%29%22%20fill-opacity%3D%22.22%22%20d%3D%22M1%205z%22%2F%3E%0A%3Cg%20class%3D%22bee%22%3E
+  const paints = (figure = ''): string[] => [...figure.matchAll(/<path (.*?) d=/g)].map(match => match[1] ?? '')
+  const outline = 'fill="var(--ink)"'
+  const withoutOutline = paints(fine).filter((paint, index, all) => !(paint === outline && all[index - 1] === outline))
+  expect(paints(small)).toEqual(withoutOutline)
+  // A stinger at the tail's tip, two antennae a pixel apart, and the blush under the eye.
+  expect(small).toContain('<path fill="var(--ink)" d="M7 3h1v1H7z"/>')
+  expect(small).toContain('<path fill="var(--antennae)" d="M0 1h1v1H0zM2 1h1v1H2z"/>')
+  expect(small).toContain('<path fill="var(--blush)" fill-opacity=".78" d="M0 4h1v1H0z"/>')
+  // The eye is open in flight and shut at rest, on the same pixel.
+  expect(groupsOf(hiveArt('forage', HIVE_ELAPSED), 'bee-eye')[0]).toBe('<path fill="var(--ink)" d="M1 3h1v1H1z"/><path fill="#fff" d="M1 2h1v1H1z"/>')
+  expect(groupsOf(hiveArt('sleep', HIVE_ELAPSED), 'bee-eye')[0]).toBe('<path fill="var(--ink)" d="M1 3h1v1H1z"/>')
+})
+
+test('a state comes in from the time it changed, and a new session has seen no state', () => {
+  // The hive's clock is of the run and its state: with the run alone, its time ran from the run's first drawing, so
+  // a state changed two seconds later came in already over.
+  expect(hiveScene('/p/.swarm/run', 'sleep')).not.toBe(hiveScene('/p/.swarm/run', 'forage'))
+  expect(hiveScene('/p/.swarm/run', 'forage')).toBe(hiveScene('/p/.swarm/run', 'forage'))
+  expect(hiveScene('/p/.swarm/run', 'forage')).not.toBe(hiveScene('/p/.swarm/other', 'forage'))
+  // What was shown before: nothing for a run's first state, the last state after a change, the same after a redraw.
+  const first = hiveSeen(HIVE_UNSEEN, '/p/.swarm/run', 'forage')
+  expect(first).toEqual({ dir: '/p/.swarm/run', mood: 'forage', before: undefined })
+  const second = hiveSeen(first, '/p/.swarm/run', 'build')
+  expect(second.before).toBe('forage')
+  expect(hiveSeen(second, '/p/.swarm/run', 'build')).toBe(second)
+  expect(hiveSeen(second, '/p/.swarm/other', 'build').before).toBeUndefined()
+  // A session that starts over starts from nothing seen: the same run in the same state comes in from no state.
+  expect(hiveSeen(HIVE_UNSEEN, second.dir, second.mood).before).toBeUndefined()
+})
+
 test('a waiting bee ends its bob on the frame it starts on', () => {
   const bobbing = ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map(seed => memberBee('#9a5b7a', 'waiting', 0, seed)).filter(svg => svg.includes('w-bob'))
   expect(bobbing.length).toBeGreaterThan(0)
@@ -3288,8 +3540,8 @@ const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
 }
 
 test('a start of the hooks\' own is right only as one agent on the model asked for', () => {
-  const want = { name: 'ui', type: 'swarm:worker', plugin: 'swarm', model: 'claude-sonnet-5-6' }
-  const made = { id: 'u1', description: '@ui: src', type: 'swarm:worker', spawnedBy: 'swarm', model: 'claude-sonnet-5-6' }
+  const want = { mark: '[start a-2]', plugin: 'swarm', model: 'claude-sonnet-5-6' }
+  const made = { id: 'u1', description: '@ui: src [start a-2]', spawnedBy: 'swarm', model: 'claude-sonnet-5-6' }
   const cases: readonly [string, Parameters<typeof startedWorker>[0], Parameters<typeof startedWorker>[1], readonly string[], boolean][] = [
     ['an answered id, listed', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [made], ['u1'], true],
     ['an answered id, the list unread', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [], ['u1'], true],
@@ -3298,13 +3550,13 @@ test('a start of the hooks\' own is right only as one agent on the model asked f
     ['an alias alone proves no model', { model: 'sonnet', agentId: 'u1' }, [], ['u1'], false],
     ['a host\'s own form of the id', { model: 'us.anthropic.claude-sonnet-5-6-v1', agentId: 'u1' }, [], ['u1'], true],
     ['no id, known by the list', { model: 'sonnet' }, [made], ['u1'], true],
-    ['no id, listed before the start', { model: 'sonnet' }, [{ ...made, id: 'old' }], [], false],
+    ['no id, another start of the same member', { model: 'sonnet' }, [{ ...made, description: '@ui: src [start a-1]' }], [], false],
     ['no id, another\'s agent', { model: 'sonnet' }, [{ ...made, spawnedBy: 'other' }], [], false],
-    ['no id, another member', { model: 'sonnet' }, [{ ...made, description: '@ui-2: src' }], [], false],
+    ['no id, a start with no mark', { model: 'sonnet' }, [{ ...made, description: '@ui: src' }], [], false],
     ['no id, two agents', { model: 'sonnet' }, [made, { ...made, id: 'u2' }], ['u1', 'u2'], false],
   ]
   for (const [name, answer, listed, ids, isRight] of cases) {
-    const got = startedWorker(answer, listed, new Set(['old']), want)
+    const got = startedWorker(answer, listed, want)
     expect([name, got.ids]).toEqual([name, ids])
     expect([name, got.isRight]).toEqual([name, isRight])
   }
@@ -3574,6 +3826,50 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
   expect(writesOf('echo x > allowed/link/../file.ts', '/project')).toEqual({ targets: ['/project/allowed/link/../file.ts'], unreadable: false })
   expect(isCachePath('.pytest_cache/v/cache')).toBe(true)
   expect(isCachePath('src/a.ts')).toBe(false)
+})
+
+// Each command run in /p, and the paths it writes; SETTINGS for the person's own, which no path names; UNREAD for one that cannot be named.
+const SETTINGS = 'settings'
+const UNREAD_TARGET = 'unread'
+const TOOL_WRITES: readonly (readonly [command: string, ...writes: string[]])[] = [
+  ['git config --global user.name x', SETTINGS], ['git config --global core.hooksPath /tmp/hooks', SETTINGS], ['git config --global --unset user.name', SETTINGS],
+  ['git config set --global user.name x', SETTINGS], ['git config --file /home/me/.gitconfig user.name x', '/home/me/.gitconfig'], ['git config -f a.cfg user.name x', '/p/a.cfg'],
+  ['git config core.hooksPath /tmp/hooks', '/p/.git/config'], ['git config --local core.hooksPath /tmp/hooks', '/p/.git/config'], ['git config --unset core.hooksPath', '/p/.git/config'],
+  ['git config -e', '/p/.git/config'], ['git config --worktree a.b c', '/p/.git/config.worktree'], ['git -C /tmp/r config user.name x', '/tmp/r/.git/config'],
+  ['git -C sub -C deep config a.b c', '/p/sub/deep/.git/config'], ['git --git-dir=/r/.git config a.b c', '/r/.git/config'], ['git config --system a.b c', '/etc/gitconfig'],
+  ["bash -c 'git config --global a.b c'", SETTINGS], ['find . -exec git config --global a.b c \\;', SETTINGS, '/p/.'],
+  ['git config --get user.name'], ['git config user.name'], ['git config --global --list'], ['git config -l'], ['git config get user.name'], ['git config --global --get-regexp a b'], ['git status'],
+  ['git clone /tmp/repo /home/me/.ssh', '/home/me/.ssh'], ['git clone --depth 1 https://h/o/lib.git', '/p/lib'], ['git clone git@h:o/lib.git/', '/p/lib'], ['git clone --bare https://h/o/lib', '/p/lib.git'],
+  ['git init /home/me/.ssh', '/home/me/.ssh/.git'], ['git init -b main', '/p/./.git'], ['git init --bare /tmp/r', '/tmp/r'], ['git worktree add -b x /home/me/.ssh HEAD', '/home/me/.ssh'], ['git worktree list'],
+  ['npm config set registry http://x', SETTINGS], ['npm set registry http://x', SETTINGS], ['npm --prefix a c delete x', SETTINGS], ['yarn config set a b', SETTINGS], ['pnpm config set a b', SETTINGS],
+  ['pip config set a.b c', SETTINGS], ['python3 -m pip config unset a.b', SETTINGS], ['gh config set editor vi', SETTINGS], ['npm config set a b --location=project', '/p/.npmrc'],
+  ['npm config get registry'], ['npm config list'], ['npm test'], ['npm run config'], ['gh pr view 1'], ['pip install x'], ['pip3.12 install --target /home/me/.ssh x', '/home/me/.ssh'], ['python3 -m pip install -t lib x', '/p/lib'], ['python3 -m pytest -q'],
+  ['curl -o /home/me/.zshrc http://x', '/home/me/.zshrc'], ['curl -fsSLo a http://x', '/p/a'], ['curl -oa http://x', '/p/a'], ['curl --output=a http://x', '/p/a'], ['curl --outp a http://x', '/p/a'],
+  ['curl http://x -o a -o b', '/p/a', '/p/b'], ['curl -sSLO "http://h/d/a.tgz?t=1"', '/p/a.tgz'], ['curl --output-dir /tmp/d -O http://h/a', '/tmp/d/a'], ['curl -D h -c jar http://x', '/p/h', '/p/jar'],
+  ['curl -K cfg', UNREAD_TARGET], ['curl -o "$F" http://x', UNREAD_TARGET], ['curl -O http://h/', UNREAD_TARGET], ['curl -s http://x'], ['curl -o - http://x'], ['curl -b jar -d @-O http://x'], ['curl -so /dev/null http://x'], ['curl http://x | jq .'], ['ls | xargs curl -s'],
+  ['wget -O /home/me/.zshrc http://x', '/home/me/.zshrc'], ['wget -qO- http://x'], ['wget http://h/d/a.tgz', '/p/./a.tgz'], ['wget -P /tmp/d http://h/', '/tmp/d/index.html'], ['wget -r http://h/', '/p/.'], ['wget -i urls', UNREAD_TARGET], ['wget --spider http://h/a'],
+  ["ssh-keygen -t ed25519 -f /home/me/.ssh/id -N ''", '/home/me/.ssh/id', '/home/me/.ssh/id.pub'], ['ssh-keygen -t rsa', SETTINGS], ['ssh-keygen -R host', SETTINGS], ['ssh-keygen -lf key.pub'], ['ssh-keygen -Y sign -f k -n git a', '/p/a.sig'],
+  ['tar -xf /tmp/x.tar -C /home/me/.ssh', '/home/me/.ssh'], ['tar xzf x.tgz', '/p/.'], ['tar xfC x.tar /tmp/d', '/tmp/d'], ['tar -C a -C b -xf x', '/p/./a/b'], ['tar -xPf x', UNREAD_TARGET], ['tar -czf out.tgz src', '/p/out.tgz'], ['tar cf - src'], ['tar -tzf x.tgz'], ['tar -xOf x a'],
+  ['rsync /tmp/x /home/me/.zshrc', '/home/me/.zshrc', '/home/me/.zshrc/x'], ['rsync -av --exclude y a/ /tmp/d', '/tmp/d', '/tmp/d/a'], ['rsync -a a /tmp/d --exclude y', '/tmp/d', '/tmp/d/a'], ['rsync -a a h:/d'], ['rsync -an a b'],
+  ['rsync --remove-source-files a h:/d', '/p/a'], ['rsync --log-file=l a h:/d', '/p/l'],
+  ['patch -o /home/me/.zshrc /tmp/x.patch', '/home/me/.zshrc'], ['patch a.ts x.patch', '/p/a.ts', '/p/a.ts.orig', '/p/a.ts.rej'], ['patch -p1 < x.patch', UNREAD_TARGET], ['patch --dry-run -p1 -i x.patch'],
+  ['sort -o /home/me/.zshrc /tmp/x', '/home/me/.zshrc'], ['sort -uo a b', '/p/a'], ['sort --output=a b', '/p/a'], ['sort -k 2 b'], ['sort -to b'],
+  ['split -l 1 /tmp/x /home/me/.zshrc', '/home/me/.zshrc', '/home/me/.zshrcaa'], ['split x', '/p/x', '/p/xaa'], ["split --filter='cat > a' x", UNREAD_TARGET],
+  // A value another option took is no flag, nor is a word after `--`.
+  ["curl -d '-O' -o /tmp/r http://h/peer.txt", '/tmp/r'], ["curl --data '-O' -o /tmp/r http://h/peer.txt", '/tmp/r'], ['curl -d x -O http://h/peer.txt', '/p/peer.txt'], ['curl --head -O http://h/peer.txt', '/p/peer.txt'],
+  ['ssh-keygen -s ca -I id keys/client.pub', '/p/keys/client-cert.pub'], ['ssh-keygen -s ca -I id keys/plain', '/p/keys/plain-cert.pub'],
+  ['ssh-keygen -r host -f key.pub'], ['ssh-keygen -r host'],
+  ['python3 inspect.py -m pip install -t src x'], ['python3 -c pass -m pip install -t src x'], ['python3 -- inspect.py -m pip install -t src x'], ['python3 -W ignore -Bm pip install -t src x', '/p/src'], ['python3 -Ximporttime -mpip install -t src x', '/p/src'],
+  ['npm run config -- set'], ['npm --silent run config set'], ['npm --prefix=a run config set'], ['npm -C a run config set'], ['pip install config set'], ['yarn workspace a config set b c', SETTINGS], ['npm --prefix a set b c', SETTINGS], ['npm -g config set a b', SETTINGS],
+  ['yarn set version 4.5.3'], ['pnpm set a b', SETTINGS],
+  ['crontab /tmp/c', SETTINGS], ['crontab -', SETTINGS], ['crontab -r', SETTINGS], ['crontab -l'],
+]
+test('bashWriteTargets reads the tools that write a file their words name, and passes what they only read', () => {
+  const read = (command: string): string[] => {
+    const { settings, unreadable, targets } = bashWriteTargets(command, '/p')
+    return [...(settings ? [SETTINGS] : []), ...(unreadable ? [UNREAD_TARGET] : []), ...targets]
+  }
+  expect(TOOL_WRITES.map(([command]) => [command, ...read(command)])).toEqual(TOOL_WRITES.map(row => [...row]))
 })
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
@@ -3879,6 +4175,50 @@ test('bashWriteTargets: a literal name that may not hold, or not here, stays unr
     'O=/tmp/T\necho x > $O/a', 'O=/tmp/T; bash -c \'echo x > $O/a\'', 'HOME=/tmp/T; echo x > $HOME/a', 'path=/tmp/T; echo x > $path/a',
     'O=/tmp/T/../../project; echo x > $O/a', 'O=/tmp/$X; echo x > $O/a', 'O="/tmp/T a"; echo x > $O/a', 'O=tmp; echo x > $O/a', 'O=/tmp/T; echo x > $O:h',
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+test('a run folder held on the same line is read for the folder alone, never for the script, the action or the name', () => {
+  const verdict = (command: string, role = 'worker') => actsAsAnother(command, 'a', { last_read_seq: 0, role }, '/p/.swarm/r', '/p')
+  const R = 'R=/p/.swarm/r; '
+  expect(verdict(`${R}python3 /p/board.py "$R" ready a --uncovered='[]'`)).toBeUndefined()
+  expect(verdict(`${R}python3 /p/verify.py "$R" /p test c1 a`, 'verifier')).toBeUndefined()
+  for (const [command, why] of [
+    ['R=/p/.swarm/other; python3 /p/board.py "$R" show', 'targets "/p/.swarm/other"'],
+    [`${R}python3 /p/board.py "$R/../other" show`, 'may only access its own run'],
+    [`${R}IFS=/; python3 /p/board.py $R show`, 'cannot be read'],
+    [`${R}python3 /p/board.py "$R" post b hi`, 'names @b'],
+    [`${R}python3 /p/board.py "$R" close`, "is the coordinator's"],
+    ['B=/p/board.py; python3 $B /p/.swarm/r show', 'typed plainly'],
+    ['R=/p/.swarm/other; python3 /p/verify.py "$R" /p test c1 a', 'targets "/p/.swarm/other"'],
+  ] as const) expect([command, verdict(command)]).toEqual([command, expect.stringContaining(why)])
+})
+
+test('runsVerifyChecks: a run or project folder held on the same line hides no action, and nothing else held is read', () => {
+  const R = 'R=/p/.swarm/r; '
+  for (const [command, expected] of [
+    [`${R}python3 /p/verify.py "$R" /p prepare shared`, false], ['R=/r; P=/p; python3 /p/verify.py "$R" "$P" accept c1', false],
+    [`${R}rtk python3 /p/verify.py $R /p prepare shared`, false],
+    [`${R}python3 /p/verify.py "$R" /p checks`, true], ['R=/r; A=/p; python3 /p/verify.py "$R" /p $A', true],
+    ['R=$(cat f); python3 /p/verify.py "$R" /p prepare', true], ['S=/r; R=$S; python3 /p/verify.py "$R" /p prepare', true],
+    ['R=/r*; python3 /p/verify.py $R /p prepare', true], ['R=.swarm/r; python3 /p/verify.py "$R" /p prepare', false],
+    ['V=/p/verify.py; R=/r; python3 $V "$R" /p gate', true],
+  ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
+  // On an earlier line it is not read: with R read-only and holding "/run /p checks", bash fails the assignment, runs the
+  // next line all the same, and `verify.py $R` is a hand-run check. On one line the failure ends the line.
+  const call = 'python3 /p/verify.py "$R" /p prepare shared'
+  expect(runsVerifyChecks(call.replace('"$R"', '/r'))).toBe(false)
+  for (const command of [
+    'R=run\npython3 /engine/verify.py $R', `R=/r\n${call}`, `B='/p/board.py'; R='/r'\nls\n${call}`, `R=.swarm/r\n${call}`,
+    `R=/r\n${call.replace('prepare shared', 'checks')}`, `R=/r; ls\n${call}`, `readonly R=/r\n${call}`, `declare R=/r\n${call}`, `local R=/r\n${call}`, `export -n R=/r\n${call}`,
+    `R=/r\nR=/q\n${call}`, `R=/r\n${call}\nR=/q`, `R=/r\nunset R\n${call}`, `R=/r\nreadonly R\n${call}`, `R=/r\nread R < f\n${call}`, `R=/r\nprintf -v R x\n${call}`,
+    `R=/r\nfor R in a b; do ${call}; done`, `R=/r\nsource ./x\n${call}`, `R=/r\neval "$X"\n${call}`, `R=$(cat f)\n${call}`, `if true; then\nR=/r\nfi\n${call}`,
+  ]) expect([command, runsVerifyChecks(command)]).toEqual([command, true])
+})
+
+test('a script held in a variable is refused with what works instead', () => {
+  const works = "type the script's path plainly"
+  expect(actsAsAnother('B=/p/board.py; python3 "$B" /p/.swarm/r show', 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')).toContain(`Use the board tool, or ${works}`)
+  expect(VERIFY_CHECKS_DENIAL).toContain(`use the board tool, or ${works}`)
 })
 
 test('actsAsAnother: only a glob the shell reads as one may name the board', () => {
@@ -5183,6 +5523,7 @@ test('goals, a landing and a running check are kept only in their own shape', ()
   expect([finishOf(null), finishOf(7), finishOf({ at: 'x' }), finishOf({ at: 9 })]).toEqual([undefined, undefined, { at: null }, { at: 9 }])
   expect([goalsOf(undefined), goalsOf({ items: 3 }), landingOf(null), landingOf({ commit: 'x' })]).toEqual([undefined, undefined, null, null])
   expect(landingOf({ candidate: 'c1', commit: null, at: 'x', final: 1 })).toEqual({ candidate: 'c1', commit: null, at: null, final: false })
+  expect(landingOf({ candidate: 'c1', waived: ['make lint', 7] })?.waived).toEqual(['make lint', '7'])
   const running = { candidate: 'c1', token: 't1', state: 'running', queued: 1, started: 2, finished: null }
   expect(checkOf({ ...running, step: { index: 1, count: 2, command: 'make', started: 3 } })?.step).toEqual({ index: 1, count: 2, command: 'make', started: 3 })
   expect(checkOf({ ...running, step: { index: 1 } })).not.toHaveProperty('step')

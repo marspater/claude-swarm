@@ -8,7 +8,7 @@ from .budget import (
     used_by,
 )
 from .candidate import (
-    LIVE_CHECK, QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
+    LIVE_CHECK, QUEUED_STALE_S, actionable_candidate, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import commit_follows
@@ -21,7 +21,7 @@ from .posts import (
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, model_of,
+    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, limit_errors, model_of,
     open_leftovers, policy_of, successor, team_of, writer_above,
 )
 from .wakes import (
@@ -179,24 +179,32 @@ def attention(state, posts, d=None):
     # A writer's own READY, which no `confirm` has taken yet: nobody holds what it left, and no candidate is prepared.
     for name, seq, undecided in unsettled(members, posts, ready):
         if undecided and not open_leftovers(name, members, posts):
+            # One stopped at its context finishes nothing: told to `replace` it and to `confirm` too, the coordinator did both.
+            is_stopped = heavy(name, members[name], posts, policy)
+            first = ("`replace` gives all of it to the successor, and then no `confirm` is needed. Without a successor: "
+                     if is_stopped else "")
+            last = "" if is_stopped else "; or @%s finishes it and reports again with --uncovered='[]'" % name
             items.append({"kind": "uncovered", "member": name, "seq": seq,
                           "text": "@%s's READY #%d left %d part(s) uncovered that no member holds, and no candidate is prepared "
-                                  "meanwhile: %s. %s (the candidate then goes ahead without it, and its goal stays open); or "
-                                  "@%s finishes it and reports again with --uncovered='[]'" % (
-                                      name, seq, len(undecided), leftover_list(undecided), LEFTOVER_HOW % ((name, seq) * 2), name)})
+                                  "meanwhile: %s. %s%s (the candidate then goes ahead without it, and its goal stays open)%s" % (
+                                      name, seq, len(undecided), leftover_list(undecided), first,
+                                      LEFTOVER_HOW % ((name, seq) * 2), last)})
     # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
     # the wake rules read the same answer (see `can_receive_turn`).
     startable = set()
+    over = limit_errors(state) if policy_of(state)["auto_spawn"] == "on" else []
     for name, member in team.items():  # briefed, but no agent: a spawn that never happened or was cut off
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
             startable.add(name)
-            by_hooks = hooks_start(state, name)
+            by_hooks = hooks_start(state, name, actionable_candidate(table_of(d) if d is not None else None) is not None)
             # The hooks try once for a brief. A try that failed leaves the start to the coordinator until a new one comes.
             failed = by_hooks and member.get("start_failed") == owed[0]
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
                           "text": "@%s has a brief and no agent. The hooks start it (auto_spawn=on): start it with Agent "
                                   "only when a wake asks you to" % name if by_hooks and not failed else
+                                  "@%s has a brief and no agent, and the roster is over the run's limits: %s. Retire a member or raise the limit first, "
+                                  "then the start is made" % (name, "; ".join(over)) if over else
                                   "@%s has a brief and no agent%s. Start it once with Agent; the hooks record its id "
                                   "(run member %s id=<agent id> only if status still shows none)" % (
                                       name, ", and the hooks could not start it" if failed else "", name),

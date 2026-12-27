@@ -58,9 +58,13 @@ test('#5: isolated writer cannot edit main checkout, empty cwd falls back to act
 
 test('#6: member Bash fails closed on guard error except for safe own-member board.py commands', async ($, on) => {
   const state = swarmOf({ alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } })
+  let isUnread = false
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
-    roster: () => JSON.stringify(state),
+    roster: () => {
+      if (isUnread) throw new Error('EIO')
+      return JSON.stringify(state)
+    },
   })
   let failState = false
   let B = ''
@@ -73,6 +77,13 @@ test('#6: member Bash fails closed on guard error except for safe own-member boa
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
+
+  // With the roster unreadable, its own board command is how it reports, and stays open; one beside another command does not.
+  isUnread = true
+  const report = `python3 "${B}" "${OWNED}" read alice`
+  expect((await toolCall($, { tool: 'Bash', command: report, agentId: 'alice-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `${report}; ls src`, agentId: 'alice-1' })).deny).toContain("could not read the run's roster")
+  isUnread = false
 
   // Force tool.call hook to throw into its outer .catch fallback while alice-1 is a known member in ownedRoster
   failState = true
@@ -156,11 +167,11 @@ test('spend guards: a read-only member past the context ceiling may only report,
     '/project/.swarm/tasks/linked.ts': '/project/src/linked.ts',
     '/data/runs/tasks/linked.ts': '/project/src/linked.ts',
   }
-  on('fs.stat', (_, e) => {
-    if (e.path === '/project/src/a.ts') return { value: { size: 1, mtimeMs: 1 } as never }
-    return symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' }
-  })
   const { seen, answer, board } = owning(on, {
+    stat: path => {
+      if (path === '/project/src/a.ts') return { size: 1, mtimeMs: 1 }
+      return symlinks[path] ? { realPath: symlinks[path] } : undefined
+    },
     board: () => posts({ agent: 'coordinator', to: ['scout', 'builder'], text: '@scout @builder BRIEF' },
       ...(ready ? [{ agent: 'scout', to: ['coordinator'], text: ready, kind: 'ready' }] : []),
       ...(urgent ? [{ agent: 'builder', to: ['coordinator'], text: urgent }] : [])),
@@ -1059,11 +1070,11 @@ test('spend guards: a read that would take a member past its stop is refused bef
     '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
   }
   const { answer, board } = owning(on, {
+    stat: path => path in sizes ? { size: sizes[path], realPath: path, mtimeMs: 1 } : undefined,
     board: () => posts({ agent: 'coordinator', to: ['scout'], text: '@scout BRIEF' }),
     roster: () => JSON.stringify(state),
     read: path => path === '/project/long.log' ? `${'x'.repeat(39)}\n`.repeat(4 * 1024 * 1024 / 40) : path === '/project/a.ts' ? `${'x'.repeat(124)}\n`.repeat(1000) : undefined,
   })
-  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], realPath: e.path, mtimeMs: 1 } as never } : { deny: 'unavailable' })
   on('process.run', (_, e) => answer(board(e)))
   const agents = [agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder')]
   on('agent.list', () => ({ value: agents as never }))
@@ -1135,10 +1146,12 @@ test('spend guards: a read that would take a member past its stop is refused bef
   await step('scout-1', 170_000)
   expect(await grep()).toBeUndefined()
   expect(await reads('scout-1', ['a.ts', { offset: 601 }])).toEqual([refused])
-  // a read the step makes while it still streams is no part of the usage it reports
-  during = () => reads('racer-1', ['a.ts'])
+  // a read the step makes while it still streams, which the host does not wait for, is no part of the usage it reports
+  let early: ReturnType<typeof reads> | undefined
+  during = async () => { early = reads('racer-1', ['a.ts']) }
   await step('racer-1', 120_000)
   during = undefined
+  expect(await early).toEqual([undefined])
   expect(await reads('racer-1', ['b.ts'])).toEqual([refused])
 })
 
@@ -1155,10 +1168,10 @@ test('CR3-7: tailed board does not filter out unaddressed specialist with depend
   let attentionFailed = true
   let statSize = 5_000_000
   const { seen, answer, board } = owning(on, {
+    stat: () => ({ size: statSize, mtimeMs: 1 }),
     board: () => tailedBoard,
     roster: () => JSON.stringify(state),
   })
-  on('fs.stat', () => ({ value: { size: statSize, mtimeMs: 1 } as never }))
   on('process.run', (_, e) => {
     if (e.argv[3] === 'tail') return answer(tailedBoard)
     if (e.argv[3] === 'attention') {
@@ -1863,6 +1876,7 @@ test('F01: symlink traversal via relative .. and nested symlinks cannot escape p
     bob: { role: 'worker', id: 'bob-1', paths: 'protected/', last_read_seq: 1 },
   })
   served(on, {
+    stat: path => realMap[path] ? { realPath: realMap[path] } : undefined,
     board: () => posts({ agent: 'coordinator', to: ['alice', 'bob'], text: '@alice @bob BRIEF' }),
     roster: () => JSON.stringify(state),
   })
@@ -1877,7 +1891,6 @@ test('F01: symlink traversal via relative .. and nested symlinks cannot escape p
     '/project/protected': '/project/protected',
     '/project/protected/sub': '/project/protected/sub',
   }
-  on('fs.stat', (_, e) => realMap[e.path] ? { value: { realPath: realMap[e.path] } as never } : { deny: 'unavailable' })
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
@@ -2500,10 +2513,12 @@ test('a paused run keeps an unstarted member "not started" on its card, as its b
 test('pane visual polish: centered empty state with exact integer hive scaling', async ($, on) => {
   mock.clock(on)
   // Empty state is centered with generous vertical padding and exact integer hive scaling (1x compact, 2x regular, 3x wide).
-  for (const [columns, width, height] of [[30, 44, 22], [50, 88, 44], [80, 132, 66]] as const) {
+  // At 3x alone the hive is the fine drawing, whose cell is one CSS pixel there: a third of a pixel of the art.
+  for (const [columns, width, height, isFine] of [[30, 44, 22, false], [50, 88, 44, false], [80, 132, 66, true]] as const) {
     const empty = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     const hive = (await empty.findAll({ type: 'Svg' })).find(svg => svg.props.alt === 'Sleeping bees')
     expect([hive?.props.width, hive?.props.height]).toEqual([width, height])
+    expect(String(hive?.props.source).includes(`scale(${1 / 3})`)).toBe(isFine)
     const boxes = await empty.findAll({ type: 'Box' })
     expect(boxes.some(box => box.props.alignItems === 'center' && box.props.paddingY === 'md')).toBe(true)
     await empty.unmount()

@@ -251,6 +251,10 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // the rerun the guard's refusal of a hand-run `verify.py checks` names is an action of the tool. Seen 2026-12-07: it was none
   expect((await tool({ action: 'checks' })).deny).toBeUndefined()
   expect(last('checks')?.args).toBe('checks')
+  // and so is the end of those that run, its one option: any other is refused before the board runs
+  expect((await tool({ action: 'checks', options: ['--stop'] })).deny).toBeUndefined()
+  expect(last('checks')?.args).toBe('checks --stop')
+  for (const options of [['--owed'], ['stop=1'], ['--stop', '--stop']]) expect((await tool({ action: 'checks', options })).deny).toContain('checks takes no option')
   await tool({ action: 'member', name: '@Lexer', options: ['role=worker', 'owns=the lexer, its tests'] })
   expect(last('member')).toEqual({ dir: OWNED, args: 'member lexer role=worker owns=the lexer, its tests', stdin: undefined })
   expect((await tool({ action: 'post', text: '@parser go on' })).result).toContain('posted #2')
@@ -1970,10 +1974,9 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   } }
   let rosterReads = 0
   let stamp = 1
-  const { answer, board } = owning(on, { board: () => '', roster: () => { rosterReads++; return JSON.stringify(state) } })
+  const { answer, board } = owning(on, { stat: path => path.endsWith('/members.json') ? { size: JSON.stringify(state).length, mtimeMs: stamp } : undefined, board: () => '', roster: () => { rosterReads++; return JSON.stringify(state) } })
   // the board places the agent in the owned run, though the roster has no member for it
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? OWNED : board(e)))
-  on('fs.stat', (_, e) => e.path.endsWith('/members.json') ? { value: { size: JSON.stringify(state).length, mtimeMs: stamp } as never } : { deny: 'none' })
   on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -1983,12 +1986,13 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   expect(await bash('git status')).toBeUndefined()
   const after = rosterReads
   for (let i = 0; i < 5; i++) expect(await bash('git status')).toBeUndefined()
-  expect(rosterReads).toBe(after)
+  // One look at the file a call, and no second one for the agent it does not name.
+  expect(rosterReads).toBe(after + 5)
   // the roster changes: the agent is now @alice's successor, and is guarded from that call on
   state.members.alice.id = 'ghost-1'
   stamp = 2
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
-  expect(rosterReads).toBe(after + 1)
+  expect(rosterReads).toBe(after + 7)
   // a known member is never let past by the cache
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
 })
@@ -2205,9 +2209,8 @@ test('review: a roster that could not be read is read again on the next call, so
   } }
   let isBroken = false
   let rosterReads = 0
-  const { answer, board } = owning(on, { board: () => '', roster: () => { rosterReads++; if (isBroken) throw new Error('EIO'); return JSON.stringify(state) } })
+  const { answer, board } = owning(on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined, board: () => '', roster: () => { rosterReads++; if (isBroken) throw new Error('EIO'); return JSON.stringify(state) } })
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? OWNED : board(e)))
-  on('fs.stat', (_, e) => e.path.endsWith('/members.json') ? { value: { size: 10, mtimeMs: 1 } as never } : { deny: 'none' })
   on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -2217,7 +2220,7 @@ test('review: a roster that could not be read is read again on the next call, so
   state.members.alice.id = 'ghost-1'
   isBroken = true
   let before = rosterReads
-  expect((await toolCall($, { tool: 'Bash', command: 'git status', agentId: 'ghost-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'ls src', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
   expect(rosterReads).toBeGreaterThan(before)  // it was tried, and failed
   // readable again under the same stamp: it is read once more, the agent is now @alice, and its commit is refused
   isBroken = false
@@ -2308,10 +2311,9 @@ test('the run row knows its ends as the pane opens: a step that leads nowhere is
 })
 
 test('the run row places the live run through a symlinked project folder, and steps nowhere from a run it cannot place', async ($, on) => {
-  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER, cwd: () => '/link' })
+  const { seen } = served(on, { stat: path => path === '/link' ? { realPath: '/project' } : undefined, board: () => BOARD, roster: () => ROSTER, cwd: () => '/link' })
   idleHost(on)
   // /link is a link to the project: the run the board names by its real path is the project's own
-  on('fs.stat', (_, e) => e.path === '/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   let listed = [{ name: 'older-20261101-090000', kind: 'dir' }, { name: OWNED.split('/').at(-1)!, kind: 'dir' }]
   on('fs.list', () => ({ value: listed as never }))
   const clock = mock.clock(on)
@@ -2607,10 +2609,9 @@ test('a run of the same name under another .swarm is not the project run, and on
   const FOREIGN = `/tmp/y/.swarm/${NAME}`
   const ALIAS = `/alias/.swarm/${NAME}`
   // the project holds a run of that name: its roster reads under /project/.swarm as any other
-  const { seen } = served(on, { board: () => '', roster: () => '{}' })
+  const { seen } = served(on, { stat: path => path === '/alias' ? { realPath: '/project' } : undefined, board: () => '', roster: () => '{}' })
   on('agent.list', () => ({ value: [] }))
   // /alias is a link to the project; nothing else is one
-  on('fs.stat', (_, e) => e.path === '/alias' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   on('tool.call', (_, e) => {
     const command = e.tool === 'Bash' ? String(e.command) : ''
     const made = [FOREIGN, ALIAS].find(dir => command.includes(dir.slice(0, dir.indexOf('/.swarm/'))))
@@ -3714,6 +3715,9 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
     expect([command, await bash(command)]).toEqual([command, expect.stringContaining('Register a worker')])
   }
   expect(['inline', await bash(`python3 -c 'open("/project/src/a.ts", "w")'`)]).toEqual(['inline', expect.stringContaining('inline program')])
+  expect(await bash('python3 -c "print(1)"')).toContain('checks --stop')
+  expect(await bash('while pgrep -f xcodebuild; do sleep 5; done')).toContain('the board wakes you when they end')
+  expect(await bash('python3 /p/verify.py /r /p checks')).toContain('checks --stop ends the ones that run')
   expect(['commit', await bash('git commit -am "done"')]).toEqual(['commit', expect.stringContaining('does not commit')])
   expect(['hidden', await bash('X="echo x > /project/src/a.ts"; eval "$X"')]).toEqual(['hidden', expect.stringContaining('cannot be read')])
   // A folder named like a cache is no permission: a tracked `src/dist/index.ts` and anything under a run are project files.
@@ -3781,6 +3785,7 @@ test('the board-init exception excuses the one init invocation, never a neighbou
 
 test('a removal is checked against the name it removes, never the file a link points to', async ($, on) => {
   const { answer, board } = owning(on, {
+    stat: path => path === '/project/link' ? { realPath: '/tmp/external.txt', kind: 'file' } : undefined,
     board: () => '',
     roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
   })
@@ -3789,7 +3794,6 @@ test('a removal is checked against the name it removes, never the file a link po
   mock.env(on, { TMPDIR: '/tmp/T' })
   on('tool.call', () => ({ result: {} }))
   // `/project/link` is a link to a file outside the checkout, as the host reads it.
-  on('fs.stat', (_, e) => e.path === '/project/link' ? { value: { realPath: '/tmp/external.txt', kind: 'file' } as never } : { deny: 'none' })
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command })).deny ?? ''
@@ -4254,7 +4258,7 @@ test('a budget figure in a message between agents is no word of the user\'s', as
 })
 
 test('the agent\'s steps are charged to the coordinator, this conversation\'s to the leader', async ($, on) => {
-  const { seen, state } = await ledRun($, on)
+  const { seen, state, agents, reach } = await ledRun($, on)
   const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
   const charge = async (turnId: string, agentId?: string) => {
     seen.commands.length = 0
@@ -4265,12 +4269,70 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   expect(await charge('t1', 'c1')).toEqual(['coordinator'])
   expect(await charge('t2')).toEqual(['lead'])
   expect((await charge('t3', 'a1'))[0]).toHaveLength(64)
+  // Its first step is reported before the board has its role: no writer the run does not know, at work for good.
+  const { id } = state.members.coordinator!
+  delete state.members.coordinator!.id
+  expect(await charge('t0', 'c1')).toEqual(['coordinator'])
+  // Nor when the list of agents names nobody. A member is known by the roster, and an agent a list with others in it leaves out is not the coordinator.
+  const listed = agents.splice(0)
+  expect([await charge('t0-empty', 'c1'), (await charge('t0-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
+  agents.push(...listed.filter(one => one.id !== 'c1'))
+  expect((await charge('t0-other', 'x1'))[0]).toHaveLength(64)
+  // Its type was listed before.
+  expect(await charge('t0-typed', 'c1')).toEqual(['coordinator'])
+  agents.splice(0, agents.length, ...listed)
+  reach.isListLost = true
+  expect([await charge('t0-lost', 'c1'), (await charge('t0-lost-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
+  reach.isListLost = false
+  state.members.coordinator!.id = id!
   // One that lost the role spent as the coordinator too, never as somebody the roster does not know.
   Object.assign(state.members.coordinator!, { id: 'c2', former: ['c1'] })
   expect(await charge('t4', 'c1')).toEqual(['coordinator'])
   delete (state as Record<string, unknown>).policy
   delete state.members.coordinator!.id
   expect(await charge('t5')).toEqual(['coordinator'])
+})
+
+test('with the list of agents lost, a member whose start is not recorded yet is charged as itself, never as the coordinator', async ($, on) => {
+  const held = gate()
+  on('agent.spawn', async (_, e) => {
+    await held.wait()
+    return { model: e.model ?? '' }
+  })
+  const { seen, state, agents, reach, clock } = await ledRun($, on)
+  const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const charge = async (turnId: string, agentId: string): Promise<string | undefined> => {
+    seen.commands.length = 0
+    await $.turn.start({ text: '', turnId, agentId } as never)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer', usage, agentId } as never)
+    return seen.commands.find(command => command.startsWith('account'))?.split(' ')[2]
+  }
+  const itself = expect.stringMatching(/^[0-9a-f]{64}$/)
+  // The role is held, so an address nobody knows is no coordinator on its way to it.
+  reach.isListLost = true
+  expect(await charge('held', 'x1')).toEqual(itself)
+  // With the role empty: by the type an earlier list gave.
+  reach.isListLost = false
+  const { id } = state.members.coordinator!
+  delete state.members.coordinator!.id
+  agents.push({ id: 'x2', description: '@ui: src/ui.ts', type: 'swarm:worker', status: 'running' })
+  expect(await charge('listed', 'x2')).toEqual(itself)
+  reach.isListLost = true
+  expect(await charge('typed', 'x2')).toEqual(itself)
+  expect(await charge('nobody', 'x3')).toBe('coordinator')
+  // By a start of a member still under way.
+  reach.isListLost = false
+  state.members.coordinator!.id = id!
+  state.members.ui = { role: 'worker', paths: 'src/ui.ts', last_read_seq: 0 }
+  await clock.advance(2000)
+  const starting = $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@ui: the pane', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false } as never)
+  for (let i = 0; i < 20; i++) await clock.advance(1)
+  delete state.members.coordinator!.id
+  reach.isListLost = true
+  expect(await charge('starting', 'x4')).toEqual(itself)
+  held.open()
+  await starting
 })
 
 /** One turn of an agent's, or of this conversation's, from its start to its end. */
@@ -4433,6 +4495,20 @@ for (const [how, isLost] of [['no message reaches', true], ['no message starts a
 
 const LANDED = { agent: 'coordinator', to: ['coordinator'], text: '@coordinator Candidate c-1 landed. Report it.', ask: false, approval: { what: 'close', candidate: 'c-1' } }
 type Led = Awaited<ReturnType<typeof ledRun>>
+for (const [how, reads] of [
+  ['read', async (led: Led) => { led.state.members.coordinator!.last_read_seq = 99 }],
+  ['had shown', async (_: Led, $: Parameters<typeof toolCall>[0]) => { for (const post of [1, 2, 3, 4]) await toolCall($, { tool: 'Bash', command: `python3 /p/board.py ${OWNED} show --post=${post}`, agentId: 'c1' }) }],
+] as const) {
+  test(`the leader is told of a landing whose post the coordinator at rest ${how} first`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', accept: 'coordinator', close: 'user', wake_on_ready: 'off', wake_on_note: 'off', wake_on_turn_end: 'off' } })
+    await restRole($, led)
+    await led.clock.advance(2000)
+    led.list.push(LANDED)
+    await reads(led, $)
+    for (let i = 0; i < 4; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts.filter(text => text.includes('Candidate c-1 landed'))).toHaveLength(1)
+  })
+}
 const LONG_CHECK = { candidate: 'c-1', token: 't', state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
 const LATE = { agent: 'coordinator', to: ['lead'], text: '@lead Check 2 of 4 runs', ask: false, notice: 'checks-late', candidate: 'c-1' }
 const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happens: (led: Led) => void; lead?: string; agent?: string }[] = [
@@ -4473,6 +4549,86 @@ for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
     expect(told).toEqual([[lead ? 1 : 0, true], [agent ? 1 : 0, true]])
   })
 }
+
+const USER_CLOSES = { policy: { coordinator: 'agent', accept: 'coordinator', close: 'user', wake_on_ready: 'off', wake_on_note: 'off', wake_on_turn_end: 'off' } }
+const UNREAD_TESTS = { uncovered: [], unread: ['tests'], landed: 'c-1' }
+const LANDINGS: readonly (readonly [name: string, land: (led: Led) => void])[] = [
+  ['a landing the board posts', led => { led.list.push(LANDED) }],
+  ['a shared landing no post says', led => { led.state.accepted_seq = 1; led.report.left_open = UNREAD_TESTS }],
+]
+for (const [name, land] of LANDINGS) {
+  test(`${name} is told once the coordinator's turn that made it ends, read by the coordinator or not`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+    await restRole($, led)
+    await startsTurn($, 'c1-lands')()
+    led.agents[0]!.status = 'running'
+    await led.clock.advance(2000)
+    land(led)
+    for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+    // The report names the commit only now, then moves on to a later candidate.
+    led.report.landed = { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: false }
+    led.state.accepted_seq = 2
+    await led.clock.advance(4000)
+    led.report.landed = null
+    led.state.accepted_seq = 3
+    // The turn reads its own landing post, which leaves the unread ones.
+    led.state.members.coordinator!.last_read_seq = led.list.length
+    for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+    expect(led.seen.prompts).toEqual([])
+    await endsTurn($, 'c1-lands')
+    // The next turn starts before a poll: the landing was not made in that one, so it waits no longer.
+    await startsTurn($, 'c1-next')()
+    for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+  })
+}
+
+test('a landing notice carries the commit, the open goals and what waits on the user, so the leader reads nothing', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  const goal = { seq: 0, owners: [], parts: [], why: '' }
+  Object.assign(led.report, {
+    landed: { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: true },
+    goals: { registered: true, left: {}, items: [
+      { ...goal, id: 'fix', label: 'All seven fixes', state: 'landed' }, { ...goal, id: 'push1', label: 'Pushed to the PR', state: 'todo' },
+      { ...goal, id: 'ci', label: 'CI is green', state: 'open', why: 'the runner is down' }] },
+  })
+  led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Raise the budget?', ask: true }, LANDED)
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toHaveLength(1)
+  const [notice] = led.seen.prompts
+  for (const fact of ['Candidate c-1 landed as commit 0ed1f1a.', 'read nothing first', '1 of 3 goals done.',
+    '~~~\npush1 [todo]: Pushed to the PR\nci [open]: CI is green - the runner is down\n~~~', 'Waits on the user: @coordinator asks a question (#2)', '/swarm-approve close']) {
+    expect(notice).toContain(fact)
+  }
+  expect(notice).not.toContain('All seven fixes')
+})
+
+test('a landing notice names a member held for the user, and says nothing waits only when none is', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  Object.assign(led.state.members.parser!, { paused: 'Which dialect?', paused_by: 'pause' })
+  Object.assign(led.report, { landed: { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: true } })
+  led.list.push(LANDED)
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  const said = led.seen.prompts.join('\n')
+  expect(said).toContain('Candidate c-1 landed')
+  expect(said).toContain('Waits on the user: @parser is held for a decision.')
+  expect(said).not.toContain('Nothing else waits')
+  expect(said).not.toContain('waived')
+})
+
+test('a landing notice names the checks that were waived', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  Object.assign(led.report, { landed: { candidate: 'c-1', commit: null, at: 1, final: true, waived: ['make lint', 'make docs'] } })
+  led.list.push(LANDED)
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts.join('\n')).toContain('Tell the user which checks were waived, as they fail without this work too:\n~~~\nmake lint; make docs\n~~~')
+})
 
 test('a compaction takes the leader\'s guide out of its conversation, and the next prompt that enters brings it back once', async ($, on) => {
   const summary = [{ role: 'user', text: 'The summary.', toolUses: [] }]
@@ -4693,9 +4849,8 @@ test('a member whose brief holds its part of a document reads that part, never t
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1, sliced: ['/project/AUDIT.md'] },
     bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
   } }
-  served(on, { board: () => '', roster: () => JSON.stringify(roster) })
+  served(on, { stat: path => ({ realPath: path === '/link.md' ? '/project/AUDIT.md' : path, kind: 'file', size: 10 }), board: () => '', roster: () => JSON.stringify(roster) })
   idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
-  on('fs.stat', (_, e) => ({ value: { realPath: e.path === '/link.md' ? '/project/AUDIT.md' : e.path, kind: 'file', size: 10 } as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   const read = async (agentId: string, input: object) => (await toolCall($, { tool: 'Read', agentId, ...input } as never)).deny ?? ''
@@ -4792,7 +4947,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
   expect(started[0]!.subagent_type).toBe('swarm:coordinator')
-  expect(started[0]!.description).toBe('@coordinator: runs the board')
+  expect(started[0]!.description).toMatch(/^@coordinator: runs the board \[start \w+-\d+\]$/)
   expect(started[0]!.model).toBe('sonnet')  // the family: the host refuses a full id on a plugin's own spawn
   for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
@@ -4836,6 +4991,33 @@ test('while a successor is starting no second one is, and nobody else is woken f
   led.list.push({ agent: 'parser', to: ['coordinator'], text: '@coordinator Which dialect?', ask: true })
   for (let i = 0; i < 10; i++) await led.clock.advance(2000)
   expect([asked, led.sends.length, led.seen.prompts, rolesOf(led).filter(command => command.includes('start-failed'))]).toEqual([1, 0, [], []])
+})
+
+test('a successor\'s start the host never answers is this conversation\'s after a minute, told once, and an agent it makes later is stopped', async ($, on) => {
+  let asked = 0
+  const held = gate()
+  let led!: Led
+  on('agent.spawn', async (_, e) => {
+    asked++
+    await held.wait()
+    led.agents.push({ id: 'late', description: e.description, type: 'swarm:coordinator', status: 'running', spawnedBy: 'swarm' })
+    return { model: e.model ?? '' }
+  })
+  led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
+  for (let i = 0; i < 25; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  for (let i = 0; i < 25; i++) await led.clock.advance(2000)
+  expect(asked).toBe(1)
+  expect(rolesOf(led).at(-1)).toStartWith('revoke c1 start-failed The host did not answer the start of @coordinator within 60 seconds.')
+  expect(led.seen.prompts).toHaveLength(1)
+  expect(led.seen.prompts[0]).toContain('its successor could not be started')
+  expect(led.seen.prompts[0]).toContain('did not answer the start of @coordinator')
+  expect(led.seen.prompts[0]).toContain('Start another with Agent')
+  expect(led.stopped).toEqual([])
+  held.open()
+  await led.clock.advance(2000)
+  expect(led.stopped).toEqual(['late'])
+  expect(rolesOf(led).filter(command => command.startsWith('started'))).toEqual([])
 })
 
 test('a successor that cannot be started gives the run back to this conversation, which is told', async ($, on) => {
@@ -5067,3 +5249,148 @@ test('three coordinating turns in a row that do nothing pause the run for the us
   await turnOf($, 'c1-d', 'c1')
   expect(paused()).toHaveLength(1)
 })
+
+/** A run of one shared member, @alice, and what a write or a command of its own is refused with, '' for nothing. */
+async function aliceAlone($: Parameters<typeof toolCall>[0], on: On, files: Partial<Parameters<typeof owning>[1]> = {}) {
+  const alice: Record<string, unknown> = { role: 'worker', id: 'alice-1', isolated: '0', last_read_seq: 1 }
+  let reads = 0
+  served(on, { board: () => '', roster: () => { reads++; return JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice } }) }, ...files })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'x1', description: 'a plain helper', type: 'general-purpose', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const write = async (path: string, tool = 'Write', agentId = 'alice-1') =>
+    (await toolCall($, { tool, agentId, file_path: path, notebook_path: path, old_string: 'a', new_string: 'b', content: '', new_source: '' } as never)).deny ?? ''
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command })).deny ?? ''
+  return { alice, clock, write, bash, reads: () => reads }
+}
+// ~/.zshrc is a link into a folder of dotfiles, as many keep it; /tmp/ssh leads into the settings.
+const HOME_LINKS: Record<string, string> = { '/home/me/.zshrc': '/home/me/dotfiles/zshrc', '/tmp/ssh': '/home/me/.ssh' }
+
+test("a member's board command may name its run folder in a variable of its own line", async ($, on) => {
+  const { bash } = await aliceAlone($, on)
+  const show = 'python3 /p/board.py "$R" show'
+  expect(await bash(`R=${OWNED}; ${show}`)).toBe('')
+  expect(await bash(`R=/project/.swarm/another; ${show}`)).toContain('may only access its own run')
+  expect(await bash(`R=$(cat /tmp/r); ${show}`)).toContain('cannot be read')
+  // A file the shell reads may give the name another value.
+  expect(await bash(`R=${OWNED}; . ./x.sh; ${show}`)).not.toBe('')
+})
+
+test('a member retired on disk since the last poll is refused its next write', async ($, on) => {
+  const file = '/project/src/a.ts'
+  let stamp = 1
+  const { alice, clock, write, bash, reads } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: stamp } : undefined })
+  expect(await write(file)).toBe('')
+  const known = reads()
+  // One look at the file a call, and no second to publish what did not change.
+  expect(await write(file)).toBe('')
+  expect(await bash(`echo x > ${file}`)).toBe('')
+  expect(reads()).toBe(known + 2)
+  for (const attempt of [() => write(file, 'Edit'), () => write(file), () => write(file, 'NotebookEdit'), () => bash(`echo x > ${file}`), () => bash('git commit -m x')]) {
+    // Back on the roster and seen to write again, then retired with no poll in between: no clock moves.
+    delete alice.killed
+    stamp++
+    await clock.advance(2000)
+    expect(await write(file)).toBe('')
+    alice.killed = '1'
+    stamp++
+    expect(await attempt()).toContain('has been retired')
+  }
+})
+
+for (const command of ["bash -c 'echo x > /project/src/a.ts'", "sh -c 'rm /project/src/a.ts'", "eval 'echo x > /project/src/a.ts'", 'python3 /tmp/script.py', 'curl -o /project/src/a.ts http://x', 'npm install', 'ls src']) {
+  test(`a member retired on disk is refused ${command}, in a roster file of the same size and time`, async ($, on) => {
+    const { alice, bash } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined })
+    expect(await bash('ls src')).toBe('')
+    alice.killed = '1'
+    expect(await bash(command)).toContain('has been retired')
+  })
+}
+
+test('a link that leads nowhere yet is no place a member may write, and one it removes is', async ($, on) => {
+  // As the host answers such a link: there, and with no place it lands.
+  const { write, bash } = await aliceAlone($, on, { stat: path => path === '/project/link' ? { kind: 'other', size: 0, mtimeMs: 1, isLink: true, realPath: undefined } : undefined })
+  const refused = expect.stringContaining('leads nowhere')
+  expect(await write('/project/link')).toEqual(refused)
+  expect(await bash('echo x > /project/link')).toEqual(refused)
+  expect(await write('/project/link/a.ts')).toEqual(refused)
+  expect(await bash('rm /project/link')).toBe('')
+  expect(await write('/project/new.ts')).toBe('')
+})
+
+test("a member changes no repository's hooks path through git config, and reads the settings", async ($, on) => {
+  on('env.get', () => ({ value: undefined }))
+  const { bash } = await aliceAlone($, on)
+  const refused = expect.stringContaining("Git's own folder")
+  for (const command of ['git config core.hooksPath /tmp/hooks', 'git -C /project/src config --local core.hooksPath /tmp/hooks']) expect(await bash(command), command).toEqual(refused)
+  for (const command of ['git config --get core.hooksPath', 'git config --global --list', 'git -C /tmp/other config user.name x']) expect(await bash(command), command).toBe('')
+})
+
+test('a member writes nothing while its roster file cannot be looked at, and an agent of no run is not held to it', async ($, on) => {
+  let isGone = false
+  const { write, bash } = await aliceAlone($, on, { read: path => {
+    if (isGone && path.endsWith('/members.json')) throw new Error('EIO')
+    return undefined
+  } })
+  expect(await write('/project/a.ts')).toBe('')
+  isGone = true
+  expect(await write('/project/a.ts')).toContain("could not read the run's roster")
+  expect(await bash('echo x > /project/a.ts')).toContain("could not read the run's roster")
+  // Any command may write, so none is let through unchecked.
+  expect(await bash('ls src')).toContain("could not read the run's roster")
+  expect(await write('/project/a.ts', 'Edit', 'x1')).toBe('')
+})
+
+test("a member does not write the person's own settings, and writes anything else outside the repository", async ($, on) => {
+  let home: string | undefined = '/home/me'
+  let root = '/project'
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? home : undefined }))
+  const { write, bash } = await aliceAlone($, on, { root: () => root, stat: path => HOME_LINKS[path] ? { realPath: HOME_LINKS[path], kind: 'file' } : undefined })
+  const refused = expect.stringContaining("the person's own settings")
+  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile',
+    '.claude.json', '.zlogin', '.zlogout', '.bash_login', '.bash_logout', '.inputrc', '.npmrc', '.yarnrc', '.yarnrc.yml', '.pypirc', '.vimrc', '.netrc', '.git-credentials', '.gnupg/gpg.conf', '.aws/credentials', '.kube/config', '.docker/config.json']
+  for (const path of [...settings.map(name => `/home/me/${name}`), '/home/me/dotfiles/zshrc', '/tmp/ssh/authorized_keys']) {
+    expect(await write(path), path).toEqual(refused)
+    expect(await bash(`echo x >> ${path}`), path).toEqual(refused)
+  }
+  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me', 'git config --global user.name x', 'git config --file /home/me/.gitconfig a.b c', 'npm config set a b', 'crontab /tmp/c',
+    'curl -o /home/me/.zshrc http://x', 'tar -xf /tmp/x.tar -C /home/me/.ssh', 'git clone /tmp/r /home/me/.ssh', 'rsync /tmp/x /home/me/.zshrc']) expect(await bash(command), command).toEqual(refused)
+  for (const path of ['/tmp/out.txt', '/home/me/notes.md', '/home/me/.zshrc.bak', '/home/me/other/.git/config', '/home/me/other/.config/x']) {
+    expect(await write(path), path).toBe('')
+    expect(await bash(`echo x > ${path}`), path).toBe('')
+  }
+  // With no home folder to compare with, the names alone are read.
+  home = undefined
+  expect(await write('/home/me/.ssh/config')).toEqual(refused)
+  expect(await write('/tmp/out.txt')).toBe('')
+  expect(await write('/elsewhere/.claude/worktrees/agent-a/x')).toBe('')
+  // A project that is the home folder has the settings in it, beside its own files; one under a settings folder is a project.
+  home = root = '/home/me'
+  expect(await write('/home/me/.ssh/config')).toEqual(refused)
+  expect(await write('/home/me/notes.md')).toBe('')
+  expect(await write('/home/me/.claude/worktrees/x/a')).not.toContain('own settings')
+  root = '/home/me/.config/nvim'
+  expect(await write('/home/me/.config/nvim/init.lua')).toBe('')
+  expect(await write('/home/me/.config/gh/hosts.yml')).toEqual(refused)
+})
+
+for (const [where, root, path] of [
+  ['the repository', '/project', '/project/.git/hooks/pre-commit'],
+  ['the repository, in another case', '/project', '/project/.GIT/config'],
+  ['a repository inside it', '/project', '/project/lib/sub/.git/config'],
+  ['the main checkout, from a worktree elsewhere', '/work/tree', '/main/app/.git/hooks/pre-commit'],
+  ['the main checkout, from a worktree under it', '/main/app/.claude/worktrees/tree', '/main/app/.git/hooks/pre-commit'],
+] as const) {
+  test(`a member does not write Git's own folder of ${where}`, async ($, on) => {
+    // The run is bound under /project; from then on the session's folder is ROOT.
+    let folder = '/project'
+    const { write, bash } = await aliceAlone($, on, { root: () => folder, read: file => file === `${root}/.git` && root !== '/project' ? 'gitdir: /main/app/.git/worktrees/tree\n' : undefined })
+    folder = root
+    const refused = expect.stringContaining("Git's own folder")
+    expect(await write(path)).toEqual(refused)
+    expect(await bash(`echo x > ${path}`)).toEqual(refused)
+    expect(await write(`${root}/.gitignore`)).toBe('')
+    expect(await write('/main/other/.git/config')).toBe('')
+  })
+}

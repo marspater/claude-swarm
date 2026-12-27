@@ -76,7 +76,9 @@ Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. 
 
 ## The end
 
-The hooks wake you when the work has landed, or when a read-only run's members have all reported. Now read what the report needs, and only that: `status` gives each member's last post number, and `show` with that `seq` opens the verifier's verdict and the reports you must quote.
+**When work has landed** the notice comes at the end of the coordinator's turn and holds what the board records: the candidate, its commit, any check that was waived, the goals still open and what waits on the user. Relay that in one reply and read nothing first. Post nothing to the coordinator about the open goals: it has the same list. The board does not record what was pushed, except as a goal, so do not claim a push it does not show.
+
+**When the run is finished** (a read-only run's members have all reported, or the coordinator closed it), or when the user asks what was checked, read what the report needs, and only that: `status` gives each member's last post number, and `show` with that `seq` opens the verifier's verdict and the reports you must quote.
 
 Write the report from those posts: what each member did in a line or two, the commands the verifier ran with their results and the commit it verified, and anything unfinished, unverified or in dispute. If a check did not run, say so. Add where the board is, `<run>/board.jsonl`.
 
