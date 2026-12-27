@@ -1802,6 +1802,9 @@ interface LandingSeen { readonly key: string; readonly source: string; readonly 
 // Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
 // the unread ones the notice is made from.
 const landingsSeen = new Map<string, LandingSeen>()
+// The board's last post when a run's landings were first looked at: a later landing is told whether the coordinator has
+// read its post or not, and one it had read by then is not told again after a reload.
+let landingsFrom: { readonly dir: string; readonly seq: number } | undefined
 let leadPause = ''
 let leadHold = 0
 /** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
@@ -2240,6 +2243,7 @@ function resetMonitoring(): void {
   idleRun = 0
   leadTold.clear()
   landingsSeen.clear()
+  landingsFrom = undefined
   leadPause = ''
   leadHold = 0
   windingDown = ''
@@ -3745,7 +3749,7 @@ function nameTurn(holder: string | undefined, trigger: string, source: string): 
   wakeNext = trigger
   wakeSource = source
 }
-/** The board's posts that wait on the user, among those the coordinator has not read. */
+/** The posts among POSTS that wait on the user. */
 const closesOf = (posts: readonly Post[], policy: Policy): readonly Post[] => posts.filter(post => wakesLead({ on: 'post', post, policy }) === 'approval')
 // The attention kinds the Attention tab draws as an error, and as a warning.
 const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'stale', 'rework', 'dispute', 'retired-running', 'conflict'])
@@ -4382,7 +4386,10 @@ async function refresh($: EngineInterface): Promise<void> {
     }
     if (owned && isFresh() && isAgentLed(ownedRoster)) {
       const running = holder !== undefined && isRoleBusy(agents, holder) ? coordinatorTurn?.turn ?? '' : undefined
-      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closesOf(allUnread, policy), running)))
+      if (landingsFrom?.dir !== dir) landingsFrom = { dir, seq: full.posts.at(-1)?.seq ?? 0 }
+      const { seq } = landingsFrom
+      const closes = closesOf(full.posts.filter(post => post.seq > seq || allUnread.includes(post)), policy)
+      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closes, running)))
       if (epoch !== generation || isEnding) return
     }
     // A roster older than a pause set since queues no wake or relay: the next poll reads the one that stands.
@@ -6155,11 +6162,13 @@ function chargedRun(text: string): { closed: boolean; policy?: Partial<Policy>; 
  * The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the
  * coordinator, a member by its address. By its TYPE too: an agent answers its first step before the board has its role,
  * and under its address the run's log held a writer nobody knew, at work for good (seen live: a check's output was then
- * left in the checkout and committed).
+ * left in the checkout and committed). With ISUNLISTED, a list of agents that failed or came empty and so names no type,
+ * an address the roster does not know is taken for it too.
  */
-async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined, type: string | undefined): Promise<string> {
+async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined, type: string | undefined, isUnlisted: boolean): Promise<string> {
   if (!address) return isAgentLed(charged) ? LEAD : COORDINATOR
-  const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && type === COORDINATOR_TYPE)
+  const isUnknown = isUnlisted && !Object.values(charged?.members ?? {}).some(one => one.id === address)
+  const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && (type === COORDINATOR_TYPE || isUnknown))
   return isCoordinators ? COORDINATOR : digest(`swarm-agent:${address}`)
 }
 // A usage detail's figures before the context held, which an agent that lost the role leaves out: it is not its successor's.
@@ -6194,8 +6203,9 @@ async function account(
   if (!isCurrent()) return undefined
   if (!Number.isSafeInteger(amount) || amount <= 0 || (agentId && strangers.has(agentId) && !agentRuns.has(agentId))) return undefined
 
-  let listFailed = false
-  const agent = agentId ? await $.agent.list().then(agents => agents.find(one => one.id === agentId)).catch(() => { listFailed = true; return undefined }) : undefined
+  const agents = agentId ? await $.agent.list().catch(() => undefined) : []
+  const listFailed = agents === undefined
+  const agent = agents?.find(one => one.id === agentId)
   if (!isCurrent()) return undefined
   const address = agentId && (teammateOf($, agentId, agent) ?? agentId)
   // AT is the run the actor drove when it spent this: a charge that waits is not another run's by the time it lands.
@@ -6229,7 +6239,7 @@ async function account(
   }
   const [turn, actor] = await Promise.all([
     digest(`swarm-turn:${report}`),
-    chargedActor(charged, address, agent?.type),
+    chargedActor(charged, address, agent?.type, !agents?.length),
   ])
   // What another agent than the role's holder holds is not the coordinator's context.
   const holder = holderOf(charged)

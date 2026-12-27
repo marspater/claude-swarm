@@ -4258,7 +4258,7 @@ test('a budget figure in a message between agents is no word of the user\'s', as
 })
 
 test('the agent\'s steps are charged to the coordinator, this conversation\'s to the leader', async ($, on) => {
-  const { seen, state } = await ledRun($, on)
+  const { seen, state, agents, reach } = await ledRun($, on)
   const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
   const charge = async (turnId: string, agentId?: string) => {
     seen.commands.length = 0
@@ -4273,6 +4273,15 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   const { id } = state.members.coordinator!
   delete state.members.coordinator!.id
   expect(await charge('t0', 'c1')).toEqual(['coordinator'])
+  // Nor when the list of agents names nobody. A member is known by the roster, and an agent a list with others in it leaves out is not the coordinator.
+  const listed = agents.splice(0)
+  expect([await charge('t0-empty', 'c1'), (await charge('t0-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
+  agents.push(...listed.filter(one => one.id !== 'c1'))
+  expect((await charge('t0-other', 'c1'))[0]).toHaveLength(64)
+  agents.splice(0, agents.length, ...listed)
+  reach.isListLost = true
+  expect([await charge('t0-lost', 'c1'), (await charge('t0-lost-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
+  reach.isListLost = false
   state.members.coordinator!.id = id!
   // One that lost the role spent as the coordinator too, never as somebody the roster does not know.
   Object.assign(state.members.coordinator!, { id: 'c2', former: ['c1'] })
@@ -4442,6 +4451,20 @@ for (const [how, isLost] of [['no message reaches', true], ['no message starts a
 
 const LANDED = { agent: 'coordinator', to: ['coordinator'], text: '@coordinator Candidate c-1 landed. Report it.', ask: false, approval: { what: 'close', candidate: 'c-1' } }
 type Led = Awaited<ReturnType<typeof ledRun>>
+for (const [how, reads] of [
+  ['read', async (led: Led) => { led.state.members.coordinator!.last_read_seq = 99 }],
+  ['had shown', async (_: Led, $: Parameters<typeof toolCall>[0]) => { for (const post of [1, 2, 3, 4]) await toolCall($, { tool: 'Bash', command: `python3 /p/board.py ${OWNED} show --post=${post}`, agentId: 'c1' }) }],
+] as const) {
+  test(`the leader is told of a landing whose post the coordinator at rest ${how} first`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', accept: 'coordinator', close: 'user', wake_on_ready: 'off', wake_on_note: 'off', wake_on_turn_end: 'off' } })
+    await restRole($, led)
+    await led.clock.advance(2000)
+    led.list.push(LANDED)
+    await reads(led, $)
+    for (let i = 0; i < 4; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts.filter(text => text.includes('Candidate c-1 landed'))).toHaveLength(1)
+  })
+}
 const LONG_CHECK = { candidate: 'c-1', token: 't', state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
 const LATE = { agent: 'coordinator', to: ['lead'], text: '@lead Check 2 of 4 runs', ask: false, notice: 'checks-late', candidate: 'c-1' }
 const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happens: (led: Led) => void; lead?: string; agent?: string }[] = [
