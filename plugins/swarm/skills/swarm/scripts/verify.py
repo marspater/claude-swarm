@@ -4636,26 +4636,30 @@ def kept_results(check, logs):
 def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | None]") -> "list[dict | None]":
     """The results CANDIDATE's checks need not be run for, by place: those KEPT from its own run before, and each pass a
     candidate it replaced holds of the same command on the same files (`checked_of`), `reused` naming that candidate. A
-    command that ever failed on these files is run. So is one that may have left something for a check still to run,
+    command that ever failed on these files is run, and so is one that other checks ran ahead of then. So is one that may have left something for a check still to run,
     where this run may not have it: in an output folder, in files moved out, in another isolated checkout, or as what a
     `compile` check built, which other sources may have been built over since."""
     passed: "dict[str, dict[str, Any]]" = {}
+    before: "dict[str, list[str]]" = {}  # the checks that ran ahead of each pass, in order
     failed = {one.get("command") for one in candidate["check"].get("failed_before") or []}
     for earlier in candidate.get("superseded") or []:
         checked = earlier.get("checked") if isinstance(earlier, dict) else None
         if not isinstance(checked, dict) or any(checked.get(key) != candidate.get(key) for key in SAME_FILES):
             continue
         failed.update(checked["failed"])
-        for one in checked["results"]:
+        for place, one in enumerate(checked["results"]):
             if one["reason"] is None and one["exit"] == 0:
                 passed[one["command"]] = {"reused": earlier["candidate"], **one}
+                before[one["command"]] = [ran["command"] for ran in checked["results"][:place]]
             elif one["reason"] not in NOT_RUN:
                 failed.add(one["command"])
     found, run_after = [], False
     for index in reversed(range(len(candidate["checks"]))):
         command = candidate["checks"][index]
         one = kept[index] if index < len(kept) else None
-        if one is None and command in passed and command not in failed:
+        # Only after the same checks in the same order: one put in, taken out or changed ahead of it may have left it
+        # another setup, in the checkout or in an output folder, and its old pass says nothing of that.
+        if one is None and command in passed and command not in failed and before[command] == candidate["checks"][:index]:
             result = passed[command]
             log = logs / os.path.basename(str(result.get("log")))  # as `kept_results` reads one
             leaves = (result.get("output") or candidate["mode"] == "isolated"

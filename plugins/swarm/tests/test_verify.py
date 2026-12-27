@@ -4638,6 +4638,35 @@ class LandingDataLoss(Folders):
         second = json.loads((board / "verification.json").read_text())
         assert second["candidate"] != first and {"w", "probe"} <= set(second["inputs"]), second
 
+    def test_a_reader_given_what_a_writer_left_uncovered_is_what_the_plan_waits_for(self):
+        # The plan holds no candidate while a part a writer left is with a member that has not reported: that member's
+        # READY is the step that completes the team, also when it writes nothing.
+        proj, _ = self._repo()
+        board, post, gate = team(proj, "Leftover")
+        run(*post, "member", "reader", "writes=0")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+        (proj / "file.txt").write_text("v2\n")
+        said = run(*post, "ready", "w", '--uncovered=["the index"]', text="done but for the index")
+        seq = int(re.findall(r"#(\d+)", said)[0])
+        assert not (board / "verification.json").exists(), "a part is left to decide on"
+        run(*post, "confirm", "w", str(seq), "assign=1:reader")
+        run(*post, "post", "coordinator", "--no-ask", "--brief=reader", "--re=%d" % seq, "@reader BRIEF: check the index")
+        assert not (board / "verification.json").exists(), "the reader has not reported"
+        run(*post, "ready", "reader", text="the index is right")
+        assert json.loads((board / "verification.json").read_text())["inputs"].keys() >= {"w"}
+
+    def test_a_ready_that_leaves_a_part_uncovered_is_not_settled_with_the_files_that_landed(self):
+        proj = self._folder()
+        g, board, post, gate, first = self._accepted_shared(proj)
+        run(*post, "member", "w", "id=w-1")
+        assert "COMMITTED" in run(*gate, "commit", first["candidate"], "-m", "land")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+        run(*post, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF: add the offline mode")
+        said = run(*post, "ready", "w", '--uncovered=["offline mode"]', text="did not get to it")
+        assert "nothing has changed since" not in said, said
+        entry = json.loads((board / "members.json").read_text())["members"]["w"]
+        assert entry.get("on_call") != "1", entry
+
     def test_a_commit_refuses_a_link_whose_target_the_index_hides(self):
         proj, g = self._repo()
         (proj / "new.txt").write_text("new")
@@ -5126,17 +5155,18 @@ class DetachedChecks(Folders):
         self.assertEqual(sum(one["kind"] == "check-result" for one in events), 2, "a pass not run is no measured one")
         self.assertIn("Not run again, for it passed on the same files in this run: `%s` (candidate %s), " % (quick, first),
                       tree_note(check))
-        # a third names the run that measured it, a new check runs, and other files run everything
+        # a third names the run that measured it; a new check runs, and so does the one after it, whose pass was
+        # measured with nothing put in ahead of it: the new check may have left it another setup
         _, check = self._again(board, quick, extra, suite)
-        self.assertEqual((quicks(), suites(), extras()), (1, 1, 1))
-        self.assertEqual([one.get("reused") for one in check["results"]], [first, None, first])
+        self.assertEqual((quicks(), suites(), extras()), (1, 2, 1))
+        self.assertEqual([one.get("reused") for one in check["results"]], [first, None, None])
         (self.proj / "file.txt").write_text("changed\n")
         _, check = self._again(board, quick, suite)
-        self.assertEqual((check["state"], quicks(), suites()), ("green", 2, 2))
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 2, 3))
         # a log that is gone is no evidence
         Path(check["results"][0]["log"]).unlink()
         self._again(board, quick, suite)
-        self.assertEqual((quicks(), suites()), (3, 2))
+        self.assertEqual((quicks(), suites()), (3, 3))
 
     def test_only_a_pass_of_a_run_that_said_something_of_the_files_is_reused(self):
         for name, ends, state in (("red", 1, "code-failure"), ("missing", 127, "infrastructure")):

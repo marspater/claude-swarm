@@ -5252,5 +5252,8 @@ test('programsOf names the programs of a command and nothing it was given', () =
     ['cat <<EOF\nhunter2 rm', []],
     ['TOKEN=hunter2', []],
     ['"two words" a', ['?']],
+    // a wrapper's long option that may take the next word as its value: that word may be a file's name
+    ['/usr/bin/time --output /private/customer.txt true', ['?']],
+    ['time -f FORMAT true; timeout --verbose 5 ls; env --chdir=/private ls', ['true', 'ls']],
   ] as const) expect([command, programsOf(command)]).toEqual([command, [...programs]])
 })

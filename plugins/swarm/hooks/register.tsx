@@ -9100,9 +9100,10 @@ export const register: Register = on => {
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
     const now = await $.clock.now().catch(() => 0)
-    // What the tree is built for besides the run: the surface and the seat's props, the window's row left out.
+    // What the tree is built for: the run, the surface and the seat's props, the window's row left out. The run is named
+    // because its change forgets the draw's cause just above, so the first draw of another run would pass for a move.
     const offset = e.props.scroll?.offset ?? 0
-    const face = JSON.stringify([e.surface, e.viewport, { ...e.props, scroll: e.props.scroll?.bodyRows }])
+    const face = JSON.stringify([shown.dir, e.surface, e.viewport, { ...e.props, scroll: e.props.scroll?.bodyRows }])
     const isWindowMove = isUnasked() && paneKept?.face === face && paneKept.offset !== offset
     if (isWindowMove) noteRenderCause('scroll')
     // Any other draw builds the tree anew, and until it has, none is kept: a draw that returns early keeps none.

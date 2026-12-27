@@ -270,6 +270,18 @@ const UNSPELLED = '?'
 // A program's name as a log may hold it: matches "flutter", "g++", "python3.12" and "["; rejects "a b", "$X" and "TOKEN=x".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%5B%7B1%2C2%7D%7C%5B%5Cw.%2B-%5D%7B1%2C40%7D%29%24&flags=gm&testString=flutter%0Ag%2B%2B%0Apython3.12%0A%5B%0Aa%20b%0A%24X%0ATOKEN%3Dx
 const PROGRAM_NAME = /^(?:\[{1,2}|[\w.+-]{1,40})$/
+const LONG_OPTION = '--'
+/**
+ * Whether BEFORE, the word before the one read as the program, is a wrapper's long option that may take that word as
+ * its value (`time --output FILE cmd`): one given without `=` that no wrapper lists as taking none. The word after it
+ * may then be a file's name, which no log holds.
+ */
+function mayTakeValue(before: string | undefined): boolean {
+  if (!before?.startsWith(LONG_OPTION) || before === END_OF_OPTIONS || before.includes('=')) return false
+  const option = before.slice(LONG_OPTION.length)
+  return ![...PREFIXES.values()].some(wrapper => wrapper.long?.[option] === false)
+}
+
 /**
  * The names of the programs COMMAND's own statements run, each once and in order: never a folder, an argument or the
  * value of an assignment before one. A name the line does not spell reads `?`, and what stands in a statement cut short
@@ -279,10 +291,11 @@ export function programsOf(command: string): string[] {
   const names = scanShell(command).filter(stmt => !stmt.unread).flatMap(stmt => {
     const read = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
     if (read.unknown) return ['rtk']
-    const word = read.words[executableIndex(read.words)]
+    const at = executableIndex(read.words)
+    const word = read.words[at]
     if (word === undefined || assignment.test(word)) return []
     const name = baseName(word)
-    return [PROGRAM_NAME.test(name) ? name : UNSPELLED]
+    return [PROGRAM_NAME.test(name) && !mayTakeValue(read.words[at - 1]) ? name : UNSPELLED]
   })
   return [...new Set(names)].slice(0, PROGRAMS_LOGGED)
 }

@@ -774,6 +774,8 @@ def still_accepted(d: str, state: dict, posts: list, plan: list, table: dict) ->
     if any(found["open"] for found in ledger(state, posts).values()) or not verify.same_plan(plan, table):
         return None
     now = verify.inputs_in(state, posts, table["mode"])
+    # A report that leaves a part uncovered is no landed piece, whatever the files: prepare's own refusal, as its team's.
+    verify.refuse_unsettled(state, posts)
     # A replacement carries on the piece its predecessor landed: no worker the candidate never held.
     if set(now) != {successor(name, members) for name in held}:
         return None
@@ -1501,6 +1503,9 @@ def main(argv):
                     if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1"]
             watching = verify.observers(members, team, {
                 owner for found in ledger(state, before).values() if found["open"] for owner in found["owners"]})
+            # A part a writer left uncovered may be with this member, whatever it writes: the plan waited for its report.
+            if verify.unsettled(members, before, verify.readiness(members, before)):
+                return False
             return name in watching and len(watching) < len(team)
 
         def owe_dispatch(author, waiter):
