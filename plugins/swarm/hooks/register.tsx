@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DE
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, AGENT_AT_REST, isHeldByOwnWork } from './roster'
 import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -22,7 +22,7 @@ import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
-import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, landingText, noticeOf, runLine, userWaits } from './status'
+import { MEMBER_GROUPS, PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, groupOf, landingText, noticeOf, runLine, standingOf, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -9545,6 +9545,13 @@ export const register: Register = on => {
 
     const inactive = inactiveOf(shown.members)
     const retired = retiredOf(shown.members)
+    // Where the board has each member standing by: a run only looked at has its goals to tell it from.
+    const hints = !browsed && lastReport?.dir === shown.dir ? lastReport.report.members : undefined
+    const entries = !browsed && ownedRoster?.dir === shown.dir ? ownedRoster.members : undefined
+    const standings = new Map(shown.members.map(member => {
+      const entry = entries && memberNamed(entries, member.name)
+      return [member.name, standingOf(shown, member, hints?.[member.name], entry?.on_call === '1' || entry?.writes === '0' || SPECIALISTS.includes(member.type))] as const
+    }))
     const memberOrder = new Map(shown.members.map((member, idx) => [member.name, idx]))
     const hueOf = (name: string) => HUES[(memberOrder.get(name) ?? -1) % HUES.length] ?? 'subtle'
     // Both are controls wherever they are drawn, even at 0: a count is no reason to take a control away.
@@ -10306,17 +10313,8 @@ export const register: Register = on => {
         a.name.localeCompare(b.name)
       // The coordinator's agent has a card of its own beside the leader's: the groups below are the team's.
       const team = led ? shown.members.filter(member => member.role !== 'coordinator') : shown.members
-      const needsAttn = team.filter(needsMemberAttention)
-      const needsAttnNames = new Set(needsAttn.map(m => m.name))
-      const knownStatuses = new Set(['failed', 'unreachable', 'stopped', 'working', 'coordinating', IDLE, 'waiting', NOT_IN_SESSION, 'not started', 'closed', 'killed'])
-      const groups: [string, Member[]][] = [
-        ['Needs attention', needsAttn],
-        ['Active', team.filter(m => !needsAttnNames.has(m.name) && ['working', 'coordinating'].includes(m.status))],
-        ['Standing by', team.filter(m => !needsAttnNames.has(m.name) && [IDLE, 'waiting', NOT_IN_SESSION, 'not started'].includes(m.status) && !(hiding && inactive.has(m.name)))],
-        ['At close', hiding ? [] : team.filter(m => !needsAttnNames.has(m.name) && m.status === 'closed')],
-        ['Retired', hidingRetired ? [] : team.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
-        ['Other', team.filter(m => !needsAttnNames.has(m.name) && !knownStatuses.has(m.status))],
-      ]
+      const isHidden = (member: Member): boolean => (hiding && inactive.has(member.name)) || (hidingRetired && retired.has(member.name))
+      const groups = MEMBER_GROUPS.map(group => [group, team.filter(member => groupOf(member) === group && !isHidden(member))] as const)
       const visibleGroups = groups.filter(([, list]) => list.length > 0)
       // Stack identity uniformly across all visible cards so every member card keeps the exact same border height on resize.
       const stackIdentity = HeaderArt !== undefined && (isCompact || visibleGroups.some(([, list]) =>
@@ -10340,7 +10338,9 @@ export const register: Register = on => {
         const isCoordinator = member.role === 'coordinator'
         const planLine = isCoordinator ? `owns the run · ${counted(shown.members.filter(other => other.role !== 'coordinator').length, 'member')}` : plan
         const own = isCoordinator && !member.detail && !shown.isClosed ? coordinatorStatus(shown, isDriven) : undefined
-        const detail = own?.detail ?? member.detail
+        const standing = standings.get(member.name)
+        // Its report alone reads as an end: what it waits for is said beside it.
+        const detail = own?.detail ?? [member.detail, standing?.isReported && `waits for ${standing.on}`].filter(Boolean).join(' · ')
         // The state's own words where the roster has none (never written back into `member.detail`): the row under
         // "owns …" is never blank. The mood is the one the member's last tool call set, read at this redraw.
         const fallbackDetail = detail === '' ? statusLine(effectiveStatus, {
@@ -10813,7 +10813,7 @@ export const register: Register = on => {
       <Box flexDirection="column" minWidth={0}>
         {WaitBanner($, e, { shown, isDriven, pause: pauseReason, pauseStep: pausedAction !== 'none' && runResumes[pausedAction]('needs-you-resume'), approvals, onOpenPost: openPost })}
         {RunHeader($, e, {
-          shown, now, columns, isDriven, checks, budgetTone, isLineBeside: Boolean(HeaderArt) && hiveSize.isLineBeside,
+          shown, now, columns, isDriven, standings, checks, budgetTone, isLineBeside: Boolean(HeaderArt) && hiveSize.isLineBeside,
           // The host clamps no lines, so a title longer than two lines of its column is cut at a word.
           title: isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title,
           titleStep: isTitleCut && (

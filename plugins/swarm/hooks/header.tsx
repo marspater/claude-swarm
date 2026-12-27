@@ -3,12 +3,10 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Swarm } from '../types'
-import { COORDINATOR } from './lease'
 import { coordinatorRow, holderOf, meterText, meterWidth, phaseOf, type ContextRoom, type CoordinatorState, type RunStage } from './lead'
 import { progressBar, semanticIcon, type BarTone } from './palette'
-import { AGENT_AT_REST } from './roster'
-import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, readyCount, runPhase, uncoveredText, userWaits, type RunTone, type WaitKind } from './status'
-import { compact, counted } from './text'
+import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, runPhase, runWaitsFor, teamText, uncoveredText, userWaits, type Standing, type RunTone, type WaitKind } from './status'
+import { compact } from './text'
 import { STEP_ROW, disclosure, imageSlot, pillButton, type AnyRenderEvent } from './view'
 
 type Drawing = ReturnType<typeof imageSlot>
@@ -73,6 +71,9 @@ interface FactsProps {
   readonly shown: Swarm
   readonly now: number
   readonly columns: number
+  readonly isDriven: boolean
+  /** Where each member standing by is with its work. */
+  readonly standings?: ReadonlyMap<string, Standing>
   readonly lead?: HeaderLead
   readonly checks: string
   readonly milestone: Drawing
@@ -80,7 +81,7 @@ interface FactsProps {
 }
 
 /** The run's figures, a name and a value each, on two edges: what the header's own line has no room for. */
-function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, lead, checks, milestone, budgetTone }: FactsProps): Drawing {
+function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, isDriven, lead, checks, milestone, budgetTone, standings }: FactsProps): Drawing {
   const { Box, Text } = $.ui.resolve(e)
   const isTerminal = e.surface === 'terminal'
   const width = meterWidth(Math.min(columns, COORDINATOR_WORDS_COLUMNS - 1))
@@ -90,14 +91,9 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
   const uncovered = uncoveredText(shown.goals)
   const shares = budgetShares(shown)
   const phase = runPhase(shown, now)
-  const inStatus = (holds: (status: string) => boolean): number => shown.members.filter(one => one.role !== COORDINATOR && holds(one.status)).length
   const row = lead && lead.stage !== 'closed' ? coordinatorRow(phaseOf(lead.state, lead.room), lead.stage) : undefined
-  const team = [
-    readyCount(shown),
-    phase.on !== 'members' && `${inStatus(status => status === 'working')} working`,
-    `${inStatus(status => AGENT_AT_REST.has(status))} waiting`,
-    counted(shown.total ?? shown.posts.length, 'post'),
-  ].filter(Boolean).join(' · ')
+  // A coordinator at rest waits for more than news, where the board says what comes next.
+  const waitsFor = lead && phaseOf(lead.state, lead.room) === 'waiting' && lead.stage !== 'paused' ? runWaitsFor(shown, isDriven) : ''
   const envelope = shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''
   const share = isTerminal ? ` · ${percent}% spent` : ''
   const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${share}` : compact(total)
@@ -121,7 +117,7 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
     ['Coordinator', row && lead && (
       <Box key="run-holder" minWidth={0}>
         <Text size="caption" color={lead.state.kind === 'returned' ? 'warning' : undefined} wrap="wrap">
-          {row.detail}
+          {waitsFor ? `waiting for ${waitsFor}` : row.detail}
           {/* The size of its context against the size a fresh one takes over at, beside whoever holds the role. */}
           {holderOf(lead.state, lead.room) === 'coordinator' && lead.room.held !== undefined && <Text dimColor>{` · ${meterText(lead.room, COORDINATOR_WORDS_COLUMNS)}`}</Text>}
         </Text>
@@ -130,7 +126,7 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
     // While a step runs its command stands here, whole: the line above names the step and never the command.
     ['Checks', (checkDetail(shown) !== '' || (checks !== '' && phase.on !== 'checks')) && <Text size="caption" tabular wrap="wrap">{checkDetail(shown) || checks}</Text>],
     ['Milestone', milestone],
-    ['Team', <Text key="run-team" size="caption" tabular wrap="wrap">{team}</Text>],
+    ['Team', <Text key="run-team" size="caption" tabular wrap="wrap">{teamText(shown, standings ?? new Map())}</Text>],
   ]
   return (
     <Box key="run-facts" flexDirection="column" gap="xs" minWidth={0}>
@@ -145,7 +141,6 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
 }
 
 export interface RunHeaderProps extends FactsProps {
-  readonly isDriven: boolean
   /** The title, two lines of it at most beside the hive; TITLESTEP opens the rest. */
   readonly title: string
   readonly titleStep: Drawing | false

@@ -1,8 +1,9 @@
 // Where a run stands, in the person's words: one source for the status line under the prompt, the band's badge, the
 // pane's header and the notices. Pure, and read off the snapshot's fields alone: nothing here costs a model step.
-import type { Finish, GoalState, Goals, Landing, Policy, Post, ReturnReason, Swarm } from '../types'
+import type { Finish, GoalState, Goals, Landing, Member, Policy, Post, ReturnReason, Swarm } from '../types'
 import { COORDINATOR, LEAD, isTeamWorking, openAsks } from './lease'
-import { acceptPolicy, ageOf, isChecking, isGating, tokensUsed } from './roster'
+import { IDLE, NOT_IN_SESSION, acceptPolicy, ageOf, isChecking, isGating, needsMemberAttention, tokensUsed, type Report } from './roster'
+import { SPECIALISTS } from './models'
 import { CHECK_LINES, TOASTS, clean, clip, compact, counted, fenced, fitParts } from './text'
 
 export type RunTone = 'calm' | 'good' | 'waiting' | 'bad'
@@ -212,6 +213,95 @@ export function runPhase(shown: Swarm, now: number, isDriven = true, age: typeof
   ]
   const row = rows.find(([holds]) => holds)
   return row ? { text: row[1](), tone: row[2], on: row[3] } : { text: `waiting${readyText(shown)}`, tone: 'calm' }
+}
+
+/** The Members tab's groups, in its order. The header's Team line counts by the same. */
+export const MEMBER_GROUPS = ['Needs attention', 'Active', 'Standing by', 'At close', 'Retired', 'Other'] as const
+export type MemberGroup = (typeof MEMBER_GROUPS)[number]
+const GROUP_OF_STATUS: ReadonlyMap<string, MemberGroup> = new Map([
+  ['working', 'Active'], ['coordinating', 'Active'], [IDLE, 'Standing by'], ['waiting', 'Standing by'], [NOT_IN_SESSION, 'Standing by'],
+  ['not started', 'Standing by'], ['closed', 'At close'], ['killed', 'Retired'],
+])
+export const groupOf = (member: Member): MemberGroup => needsMemberAttention(member) ? 'Needs attention' : GROUP_OF_STATUS.get(member.status) ?? 'Other'
+
+/**
+ * Where a member standing by is with its work: DONE when its report was taken and nothing is asked of it, else what it
+ * waits ON, '' where the board does not say. ISREPORTED when its report waits, which its card does not say by itself.
+ */
+export interface Standing { readonly isDone: boolean; readonly on: string; readonly isReported: boolean }
+const UNREPORTED: ReadonlySet<GoalState> = new Set(['todo', 'work', 'open'])
+const UNSAID: Standing = { isDone: false, on: '', isReported: false }
+type Hint = Report['members'][string]
+/** Whom the question of post SEQ waits for. */
+function askedOf(shown: Swarm, seq: number): string {
+  const to = shown.posts.find(post => post.seq === seq)?.to ?? []
+  if (to.includes(LEAD)) return 'the user'
+  if (to.includes(COORDINATOR)) return 'the coordinator'
+  return to.length ? to.map(name => `@${name}`).join(' and ') : 'an answer'
+}
+/** How far the board has each piece of work MEMBER holds: its own under each goal, else the parts it shares. */
+function piecesOf(shown: Swarm, { name }: Member): readonly GoalState[] {
+  const leaves = (shown.goals?.items ?? []).flatMap(goal => goal.parts.length ? goal.parts : [goal])
+  const own = leaves.filter(leaf => leaf.id === name && leaf.owners.includes(name))
+  return (own.length ? own : leaves.filter(leaf => leaf.owners.includes(name))).map(leaf => leaf.state)
+}
+/** The standing of MEMBER, by the board's own words on it: HINT, and its work under the goals. ISSETTLED tells of one tied to no goal whether its report leaves nothing to land. */
+export function standingOf(shown: Swarm, member: Member, hint?: Hint, isSettled = false): Standing {
+  if (shown.isClosed || groupOf(member) !== 'Standing by') return UNSAID
+  if (hint?.asked) return { ...UNSAID, on: askedOf(shown, hint.asked) }
+  if (hint?.blocked_on?.length) return { ...UNSAID, on: hint.blocked_on.map(name => `@${name}`).join(' and ') }
+  // Something was asked of it since: its last report is not its last word.
+  if (member.unread || shown.attention.some(item => item.kind === 'question' && item.member === member.name)) return UNSAID
+  const untied: GoalState = isSettled ? 'done' : 'reported'
+  const found = piecesOf(shown, member)
+  const pieces = found.length || !hint?.ready ? found : [untied]
+  // A piece left open is the coordinator's to settle or let go, and the board does not say which.
+  if (!pieces.length || pieces.some(state => UNREPORTED.has(state))) return UNSAID
+  if (pieces.every(state => SETTLED.has(state))) return { ...UNSAID, isDone: true }
+  const isCoordinators = pieces.includes('reported') && (hint ? !hint.ready : SPECIALISTS.includes(member.type))
+  const isJudgedNext = shown.members.some(one => one.role === 'verifier' && one.status !== 'killed')
+  const rows: readonly (readonly [holds: boolean, on: string])[] = [
+    [isCoordinators, 'the coordinator'],
+    [!pieces.includes('reported'), 'the landing'],
+    [isChecking(shown), 'the checks'],
+    [isJudgedNext, 'the verdict'],
+  ]
+  return { isDone: false, on: rows.find(([holds]) => holds)?.[1] ?? 'the coordinator', isReported: true }
+}
+
+/** The team in one line, `1 working · 2 waiting for the verdict · 5 done · 41 posts`: the Members tab's groups, those standing by told by what STANDINGS has of them. */
+export function teamText(shown: Swarm, standings: ReadonlyMap<string, Standing>): string {
+  const team = shown.members.filter(one => one.role !== COORDINATOR)
+  const words = team.map(member => {
+    const group = groupOf(member)
+    const { isDone, on } = standings.get(member.name) ?? UNSAID
+    if (group !== 'Standing by') return TEAM_WORDS[group]
+    if (isDone) return 'done'
+    if (on) return `waiting for ${on}`
+    return member.status === 'not started' ? 'not started' : 'waiting'
+  })
+  const rank = (word: string): number => { const at = TEAM_ORDER.indexOf(word); return at < 0 ? TEAM_ORDER.indexOf('waiting') - 0.5 : at }
+  const said = [...new Set(words)].sort((a, b) => rank(a) - rank(b)).map(word => `${words.filter(one => one === word).length} ${word}`)
+  return [...said, counted(shown.total ?? shown.posts.length, 'post')].join(' · ')
+}
+const TEAM_WORDS = { 'Needs attention': 'to look at', Active: 'working', 'At close': 'at the close', Retired: 'retired', Other: 'other' } as const satisfies Record<Exclude<MemberGroup, 'Standing by'>, string>
+// A wait that names what it is for stands before a bare one.
+const TEAM_ORDER: readonly string[] = ['working', 'to look at', 'waiting', 'not started', 'done', 'at the close', 'retired', 'other']
+
+/** How many members a wait names before it counts them. */
+const WAITED_NAMED = 2
+/** What SHOWN waits for when its coordinator rests, as the board has it; '' when it does not say. */
+export function runWaitsFor(shown: Swarm, isDriven: boolean): string {
+  const working = shown.members.filter(isTeamAtWork)
+  const names = working.length > WAITED_NAMED ? counted(working.length, 'member') : working.map(one => `@${one.name}`).join(' and ')
+  const rows: readonly (readonly [holds: unknown, on: string])[] = [
+    [userWaits(shown).length, isDriven ? 'you' : 'the user'],
+    [isChecking(shown), 'the checks'],
+    [working.length && working.every(one => one.role === 'verifier'), `the verdict of ${names}`],
+    [working.length, names],
+    [isGating(shown), 'a member\'s gate'],
+  ]
+  return rows.find(([holds]) => holds)?.[1] ?? ''
 }
 
 export function budgetText(shown: Pick<Swarm, 'tokens' | 'budget' | 'budgetEnvelope'>): string {

@@ -157,7 +157,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     expect((await ui.find({ type: 'Text', text: /Demo swarm/ }))?.text).toBe('Demo swarm')
     expect((await ui.find({ key: 'run-line' }))?.text).toBe('1 working · <1m')
     await ui.press({ key: 'run-details' })
-    expect(await ui.find({ type: 'Text', text: /^1 waiting · 3 posts$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^1 working · 1 waiting · 1 not started · 1 retired · 3 posts$/ })).toBeDefined()
     await ui.press({ key: 'run-details' })
     // the half-written fourth line is left for the next poll
     expect(await ui.find({ type: 'Markdown', text: /line 4 fails/ })).toBeDefined()

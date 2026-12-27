@@ -254,7 +254,7 @@ test('the header tells an ended run and its next step, and its Details the figur
   // The figures open on a press, and close on another.
   expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
   await pane.press({ key: 'run-details' })
-  for (const [name, value] of [['Goals', '1 of 22 parts not covered'], ['Tokens', '2.9M of 5.0Mleader 800k · coordinator 400k · team 1.7M'], ['Coordinator', `context 58k · restarts at ${compact(RESTART_AT)}`], ['Team', '0 working · 1 waiting · 2 posts']] as const) {
+  for (const [name, value] of [['Goals', '1 of 22 parts not covered'], ['Tokens', '2.9M of 5.0Mleader 800k · coordinator 400k · team 1.7M'], ['Coordinator', `context 58k · restarts at ${compact(RESTART_AT)}`], ['Team', '1 waiting · 2 posts']] as const) {
     expect([name, await textAt(pane, `fact-${name}`)]).toEqual([name, expect.stringContaining(value)])
   }
   expect((await pane.find({ key: 'run-details' }))?.props.label).toBe('Details: open')
@@ -268,6 +268,45 @@ test('the header tells an ended run and its next step, and its Details the figur
   // More asked for: the run is at work again, and nothing is to close.
   await run.next(() => { run.agents[1]!.status = 'running' })
   expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 1 of 2 goals/), undefined, undefined])
+  await pane.unmount()
+})
+
+// A run at its post 41 (2026-12-27): the header said "7 waiting" of five whose work was over and two whose work the
+// verifier had, and that its coordinator waited "for news on the board".
+test('the Team line tells who works, who waits for the verdict and who is done, and the coordinator\'s what the run waits for', async ($, on) => {
+  const run = ledRun(on)
+  const auditors = ['core', 'surface', 'core-2', 'surface-2', 'core-3']
+  const hint = { type: 'worker', model: 'sonnet', effort: 'high', depends: [], owns: '', ready: true, blocked_on: [], asked: 0, unreachable: false }
+  const piece = (id: string, state: string, owners: readonly string[], parts: readonly object[] = []) => ({ id, label: id, state, owners, seq: 0, why: '', parts })
+  const own = (name: string, state: string) => piece(name, state, [name])
+  const { coordinator } = run.state.members
+  run.state.members = {
+    coordinator: coordinator!, verifier: { role: 'verifier', id: 'v-1', last_read_seq: 41 },
+    ...Object.fromEntries(['deps', 'codeql'].map(name => [name, { role: 'worker', id: `${name}-1`, last_read_seq: 41 }])),
+    ...Object.fromEntries(auditors.map(name => [name, { role: 'worker', profile: 'investigator', writes: '0', id: `${name}-1`, last_read_seq: 41 }])),
+  }
+  run.agents.splice(0, run.agents.length, agent('co-1', 'coordinator', 'completed', 'coordinator'), agent('v-1', 'verifier', 'running', 'verifier'),
+    ...['deps', 'codeql', ...auditors].map(name => agent(`${name}-1`, name, 'completed')))
+  run.list.push(...Array.from({ length: 39 }, (_, at): Draft => ({ agent: 'verifier', to: [], text: `note ${at}` })))
+  run.report.members = { verifier: { ...hint, type: 'verifier', ready: false }, ...Object.fromEntries(['deps', 'codeql', ...auditors].map(name => [name, hint])) }
+  // @codeql is tied to no goal: its report alone says where it stands.
+  run.report.goals = { registered: true, left: {}, items: [
+    piece('deps', 'reported', ['deps'], [own('deps', 'reported')]), piece('audit', 'done', auditors, auditors.map(name => own(name, 'done'))),
+    piece('suite', 'work', ['verifier'], [own('verifier', 'work')]), piece('codeql', 'todo', [])] }
+  await opened($, run)
+  await $.turn.start({ text: '', turnId: 'co-first', agentId: 'co-1' } as never)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'co-first', reason: 'answer', agentId: 'co-1' } as never)
+  await run.next(() => undefined)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'run-details' })
+  const facts = async (): Promise<(string | undefined)[]> => [await textAt(pane, 'fact-Team'), await textAt(pane, 'run-holder')]
+  expect(await facts()).toEqual(['Team1 working · 2 waiting for the verdict · 5 done · 41 posts', expect.stringContaining('waiting for the verdict of @verifier')])
+  // Asked again, one that was done waits; the verdict given, the two wait for the landing.
+  const asks = { kind: 'question', member: 'core', seq: 41, text: '@core has not answered @coordinator' }
+  await run.next(() => { run.report.items = [asks]; run.agents[1]!.status = 'completed'; Object.assign(run.report, { goals: { registered: true, left: {}, items: ['deps', 'codeql'].map(name => own(name, 'verified')) } }) })
+  expect((await facts())[0]).toContain('2 waiting for the landing')
+  await pane.press({ key: 'tab-members' })
+  expect(await pane.find({ text: /reported ready · waits for the landing/ })).toBeDefined()
   await pane.unmount()
 })
 
