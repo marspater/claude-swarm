@@ -4583,6 +4583,56 @@ for (const [name, land] of LANDINGS) {
   })
 }
 
+/** A run whose coordinator lands c-1 in a turn that goes on, the landing seen by a poll. */
+const landsMidTurn = async ($: Parameters<typeof toolCall>[0], on: On): Promise<Led> => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await startsTurn($, 'c1-lands')()
+  led.agents[0]!.status = 'running'
+  await led.clock.advance(2000)
+  led.report.landed = { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: false }
+  led.list.push(LANDED)
+  await led.clock.advance(4000)
+  return led
+}
+
+test('a landing waits two minutes for the coordinator\'s turn and no longer, and its notice says the turn still runs', async ($, on) => {
+  const led = await landsMidTurn($, on)
+  for (let i = 0; i < 55; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+  expect(led.seen.prompts[0]).toContain('The coordinator\'s turn is still running')
+  expect(led.seen.prompts[0]).toContain('Send the coordinator nothing.')
+  // The turn's end brings no second notice.
+  await turnOf($, 'lead-1')
+  await endsTurn($, 'c1-lands')
+  led.agents[0]!.status = 'completed'
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toHaveLength(1)
+})
+
+for (const [how, closes] of [
+  ['the next poll finds', async () => {}],
+  // A charge to the closed run lets it go before a poll reads it.
+  ['a turn\'s charge finds', async ($: Parameters<typeof toolCall>[0]) => { await turnOf($, 'user-1') }],
+] as const) {
+  test(`a landing still held when ${how} the run closed is told once all the same`, async ($, on) => {
+    const led = await landsMidTurn($, on)
+    expect(led.seen.prompts).toEqual([])
+    led.state.closed = true
+    led.report.closed_by = 'user'
+    await closes($)
+    for (let i = 0; i < 4; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+    expect(led.seen.prompts[0]).toContain('The run is closed since')
+    expect(led.seen.prompts[0]).not.toContain('/swarm-approve close')
+    await turnOf($, 'lead-1')
+    for (let i = 0; i < 6; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+  })
+}
+
 test('a landing notice carries the commit, the open goals and what waits on the user, so the leader reads nothing', async ($, on) => {
   const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
   await restRole($, led)

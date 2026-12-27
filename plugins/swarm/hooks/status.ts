@@ -137,9 +137,9 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
 /**
  * What the leader relays of CANDIDATE's landing in one step: the COMMIT, the goals left over and what waits on the
  * person, off SHOWN's fields, with the members HELD for a decision of theirs. Labels and reasons are agents' words, so
- * they stand in a fence.
+ * they stand in a fence. ISRUNNING: the coordinator's turn that made it still goes on.
  */
-export function landingText(shown: Swarm, { candidate, commit, waived = [] }: Pick<Landing, 'candidate'> & Partial<Landing>, held: readonly string[] = []): string {
+export function landingText(shown: Swarm, { candidate, commit, waived = [] }: Pick<Landing, 'candidate'> & Partial<Landing>, held: readonly string[] = [], isRunning = false): string {
   const { goals } = shown
   const left = goals?.registered ? goals.items.filter(goal => !SETTLED.has(goal.state)) : []
   const waits = [...userWaits(shown).filter(wait => wait.kind !== 'close').map(wait => `${wait.what} (${wait.step})`), ...held.map(name => `@${name} is held for a decision`)]
@@ -150,7 +150,8 @@ export function landingText(shown: Swarm, { candidate, commit, waived = [] }: Pi
       fenced(clean(left.map(goal => `${goal.id} [${goal.state}]: ${goal.label}${goal.why && ` - ${clip(goal.why, COVERAGE_SHOWN)}`}`).join('\n')))}` : '',
     waived.length ? `Tell the user which checks were waived, as they fail without this work too:\n${fenced(waived.map(command => clip(command, COVERAGE_SHOWN)).join('; '))}` : '',
     waits.length ? `Waits on the user: ${waits.join('; ')}.` : 'Nothing else waits on the user.',
-    'The run stays open for what they still want, and they end it with /swarm-approve close.',
+    isRunning && !shown.isClosed && 'The coordinator\'s turn is still running, so say that a push or a comment may still follow. Send the coordinator nothing.',
+    shown.isClosed ? 'The run is closed since: send the coordinator nothing.' : 'The run stays open for what they still want, and they end it with /swarm-approve close.',
   ].filter(Boolean).join(' ')
 }
 
