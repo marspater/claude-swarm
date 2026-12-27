@@ -459,7 +459,9 @@ sys.exit(not result.wasSuccessful())
 CHUNK_SECONDS = 10.0  # a chunk's recorded time, about
 ALONE_SECONDS = 5.0  # a test over this runs in a process of its own
 UNKNOWN_SECONDS = 1.0  # what a test with no recorded time counts for
-GIT_CONFIG = "[user]\n\tname = Swarm Test\n\temail = swarm@example.invalid\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n"
+# No background maintenance: its lock files come and go in `.git` while a test copies the repository.
+GIT_CONFIG = ("[user]\n\tname = Swarm Test\n\temail = swarm@example.invalid\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n"
+              "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
 
 
 def private_dir(path: str) -> bool:
