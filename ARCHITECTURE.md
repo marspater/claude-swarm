@@ -94,7 +94,7 @@ flowchart TB
   due -->|"cold: 100,000+ held,<br/>cache expired"| rep
   cmd["replace: the coordinator decides"] --> rep
   rep["replace_member<br/>retire old, register successor, brief it"] --> un["attention: unstarted"]
-  un --> start["coordinator starts the successor,<br/>or the hooks with auto_spawn=on"]
+  un --> start["the hooks start the successor,<br/>or the coordinator where the start is not theirs"]
 ```
 
 `handover_due` returns nothing unless `auto_handover=on` (the default, off with `handover=off`). It also leaves alone:
@@ -185,7 +185,7 @@ The hooks append one line to `touched.jsonl` for each file a member reads whole 
 | `each_verifier` | off | a candidate passes only when each verifier at work gave a pass of its own |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
-| `auto_spawn` | off | the hooks start a plain worker, or the worker or verifier a handover registered, once it can act, instead of waking the coordinator to |
+| `auto_spawn` | on | the hooks start a plain worker, or the worker or verifier a handover registered, once it can act, instead of waking the coordinator to |
 | `stall_steps` | 40 | the model steps a member may take with no post and no edit before it is asked; as many again hold it for the coordinator |
 | `verifier_tier` | warn | a verifier on a lower model family than a writer it reviews is named in attention; `match` also registers its next slot on that family |
 | `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`). `init` writes `agent` (`NEW_RUN_COORDINATOR`); a roster without the key reads `session` |
@@ -225,7 +225,7 @@ Check these first when assessing a change.
 |---|---|
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
 | Only `replace_member` changes who holds a piece, and every refusal comes before its first write | `replace_member`, `hand_over`; `test_replace_member_refuses_before_it_writes`, `test_replace_member_saves_nothing_before_the_brief` |
-| The coordinator starts the members. The hooks start a coordinator's successor, and under `auto_spawn=on` a member the board leaves to them: a plain worker, or the successor, worker or verifier, the engine registered by a handover. Never a specialist, a writer with no `paths=`, or anyone while the roster is over the run's limits | the two `$.agent.spawn(` calls in `hooks/register.tsx`, in `succeed` and `launchWorker`; `hooks_start` in `board/roster.py` and `hooksStart` in `hooks/lease.ts` (parity `hooks_start`) |
+| The coordinator starts the team. The hooks start a coordinator's successor, and under `auto_spawn=on`, the default, a member the board leaves to them: a plain worker, or the successor, worker or verifier, the engine registered by a handover. Never a specialist, a writer with no `paths=`, or anyone while the roster is over the run's limits | the two `$.agent.spawn(` calls in `hooks/register.tsx`, in `succeed` and `launchWorker`; `hooks_start` in `board/roster.py` and `hooksStart` in `hooks/lease.ts` (parity `hooks_start`) |
 | A member or a coordinator that goes round in a circle is stopped on counts and digests, never on words | `hooks/repeats.ts`, `stalled` in `board/budget.py`, `pauseIdle` |
 | Guards refuse when they cannot read a command | `hooks/guard/`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |
@@ -253,14 +253,14 @@ done
 ## Known weak spots
 
 - **Not proven live.** What has run only in tests, and why:
-  - *Needs a real run with the policy set:* `auto_spawn=on` starting a handover's successor, a worker's and a verifier's.
+  - *Needs a real run in which it happens:* the hooks starting a verifier's successor after a handover (`auto_spawn`).
   - *Needs a long real run, not worth staging:* the two limits of a verifier. At 200,000 tokens held its next candidate goes to a successor; at 300,000 it stops.
   - *No session can force it:* the 60 seconds a host has to answer a start of the hooks.
-  - *Has a claim in `tests/live_canary.py` that no paid run has judged yet:* a long command of the coordinator's own that frees its turn and wakes it at its end; `checks --stop` and the rerun; a final check red on the candidate and on the starting commit; the `ready` handover trigger. That trigger needs 125,000 tokens held whatever `context_cap` says, so its scenario sets the cap above that.
+  - *Has a claim in `tests/live_canary.py` that no paid run has judged yet:* a long command of the coordinator's own that frees its turn and wakes it at its end; `checks --stop` and the rerun; a final check red on the candidate and on the starting commit.
 - **Proven live once or a few times.** All on 2026-12-27:
   - In a run on another project (`pr80-seven-issues`, 0.12.0): automatic handover on a cold wake, of a writer and of a verifier, each with its record; the coordinator's restart at about 122,000 held; one reused pass; the plan recorded before the first brief.
   - In a run on this repository (`audit-deps-fixes`, merged as 62aab77): the `heavy` handover of a writer that held 168,707 and whose work had landed, a verifier's cold handover, the coordinator's restart at 128,541, a final check that passed, and the pane's kept tree answering scroll draws.
-  - In unattended sessions (`tests/live_canary.py`: run it by hand before a release, since it spends tokens): `auto_spawn=on` starting a plain worker (6 of 6 runs), the READY that prepares no candidate (5 of the 5 that got there), and a writer's stop at `context_cap` with its successor's record (6 of 6). That successor came from the coordinator's own `replace`, not from an automatic handover.
+  - In unattended sessions (`tests/live_canary.py`: run it by hand before a release, since it spends tokens): `auto_spawn=on` starting a plain worker (6 of 6 runs), the READY that prepares no candidate (5 of the 5 that got there), and a writer's stop at `context_cap` with its successor's record (6 of 6). That successor came from the coordinator's own `replace`, not from an automatic handover. In scenario `handover` (once; 254,266 tokens, $0.81) a worker that held 140,590 was handed over by its READY, the `ready` trigger, and the hooks started its successor two seconds after the board registered it. That trigger needs 125,000 tokens held whatever `context_cap` says, so the scenario sets the cap above that.
   - The moved check output was refuted once, by a race fixed in 468540d. The unattended runs since then moved it, but the race did not come up in them, so that fix rests on its regression test.
 - **A class is a claim.** A reused pass rests on the lead's `unit:`, `hygiene:` or `compile:`, on the source digest and on the order of the checks. Nothing fingerprints the toolchain, the dependencies or a service, so a classed check that reads one can be reused stale.
 - **Thin measurements.** The earlier handover figures come from one run with 15 cold steps. Two automatic handovers have been measured since, both on a cold wake in one run: a writer that held 103,537 tokens and a verifier that held 138,305. Neither has a figure for catching up alone. The writer's successor spent 276,562 tokens in 18 steps up to its READY, its whole follow-up: no step names an edit tool, and a step did not yet carry the `edited` mark that shows an edit made through Bash. The verifier's spent 137,396 in 8 up to its verdict, its whole first verification: with detached checks on a verifier runs no `test` that would mark where judging began. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
