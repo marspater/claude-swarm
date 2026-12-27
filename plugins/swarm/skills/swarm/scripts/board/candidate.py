@@ -9,8 +9,9 @@ import time
 from common import atomic_write
 
 from .commits import changed_files
-from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
-from .posts import readiness
+from .journal import COORDINATOR, VERIFICATION_FILE, loaded_posts, lock_held
+from .goals import unsettled
+from .posts import is_team_ready, readiness
 from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, policy_of, successor
 from .text import relative_word, shown
 
@@ -376,7 +377,10 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     """The verifiers no one starts now: `held_verifiers`, and every holding one while a verification action runs for a
     plan that queues checks. The plan's `prepare` runs with the board lock let go and writes the check record only
     when it returns: a poll in between saw a ready team and no check, and the verifier was started with no candidate
-    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody. Also a
+    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody. The same
+    while the team is ready and that plan prepares nothing because a READY left a part unsettled (`unsettled`): the
+    coordinator, woken for the part, was told to start the verifier too, minutes before any green (seen 2026-12-27).
+    Not while a candidate it could take stands, nor before the team is ready, when `reviews=` starts one early. Also a
     verifier's successor, until the dispatch owed to it (`for`) has brought its command or failed."""
     owed, held = state.get("owed_dispatch"), held_verifiers(d, state)
     by_checks = bool(held)
@@ -385,9 +389,13 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     if by_checks or d is None or state.get("closed") or not detached(state):
         return held
     # As `prepare --when-ready` records them: a quick check is a check of the candidate too.
-    if any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()) and verification_running(d):
-        return held | holding(state["members"], True)
-    return held
+    if not any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()):
+        return held
+    members, posts, table = state["members"], loaded_posts(d), table_of(d)
+    ready = readiness(members, posts)
+    is_testable = bool(actionable_candidate(table)) and candidate_stands(table, ready)
+    is_unprepared = not is_testable and is_team_ready(members, ready) and bool(unsettled(members, posts, ready))
+    return held | holding(members, True) if is_unprepared or verification_running(d) else held
 
 
 def failing_class(check):
