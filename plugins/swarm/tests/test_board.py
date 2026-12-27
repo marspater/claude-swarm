@@ -9640,7 +9640,10 @@ class DetachedChecks(unittest.TestCase):
         return d, project
 
     def test_a_final_check_runs_once_on_the_candidate_that_passed(self):
-        final, times = self._counted("final")
+        counted, times = self._counted("final")
+        release = os.path.join(engine.folder(self), "release")
+        final = "until test -e %s; do sleep 0.05; done; %s" % (release, counted)
+        self.addCleanup(write, release, "")  # a check still held when an assertion fails would outlive the test
         narrow, narrow_times = self._counted("narrow")
         d, project = self._final_run(final=final, narrow=narrow)
         before, cand = narrow_times(), table(d)["candidate"]  # the plan tried it at the start as well
@@ -9650,7 +9653,9 @@ class DetachedChecks(unittest.TestCase):
         verdict(d, "v", "pass", candidate=cand)
         passed = last_post(d, agent="v")
         assert passed["final_due"] is True, passed
+        until(lambda: (board.running_record(d).get("step") or {}).get("command") == final)
         code, _, err = self._verify(d, project, "accept", cand)
+        write(release, "")
         assert code and ("not green" in err or candidate.BUSY in err or "final checks have not passed" in err), err
         now = self._passed_once(d, "final")
         assert (now["candidate"], times(), narrow_times()) == (cand, 1, before), now
