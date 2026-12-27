@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Show in real Claude Code sessions what the host tests cannot. It spends tokens: run it by hand before a release.
 
-    python3 -B tests/live_canary.py all         both scenarios, side by side
-    python3 -B tests/live_canary.py team|cap    one of them
-    python3 -B tests/live_canary.py check       no session: the judges, ceilings and signals, on made-up runs
+    python3 -B tests/live_canary.py all                      every scenario, side by side
+    python3 -B tests/live_canary.py team|cap|checks|handover one of them
+    python3 -B tests/live_canary.py check                    no session: the judges, ceilings and signals, on made-up runs
 
 `team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
-successor's record and that replacing it is the one order given. Each runs unattended in a throwaway repository under the temp folder, kept for whoever doubts a
-verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins or MCP
-servers.
+successor's record and that replacing it is the one order given. `checks` shows running checks stopped and run again, and
+a final check that was red before the work waived. `handover` shows the engine itself handing on the piece of a writer
+whose READY leaves work over. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
+doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
+or MCP servers.
 
 Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, so the run says nothing), judged from the
 run's log, roster, ids and exit codes, never from what a post says. Exit code: 0 all proven, 1 one refuted, 2 neither.
@@ -42,6 +44,7 @@ from common import clean_env  # noqa: E402  the engine's own: a Git hook's GIT_D
 
 PROVEN, REFUTED, NOT_TRIGGERED = "PROVEN", "REFUTED", "NOT TRIGGERED"
 CAP = 30000
+READY_HELD = 125000  # `HANDOVER_READY_HELD` of board/handover.py: under it a READY that leaves work over hands nothing on
 POLL_S = 3
 LOOKUPS = ("Read", "Grep", "Glob")
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -124,11 +127,39 @@ print("RULE %d: %d" % (part, words.randrange(1000)))
     "docs/README.md": "The rules are in rules.txt.\n",
     "tools/rules_check.py": '''import sys
 
+last = int(sys.argv[1]) if len(sys.argv) > 1 else 6
 with open("docs/rules.txt") as rules:
-    sys.exit(0 if [line.split(":")[0] for line in rules] == ["RULE %d" % n for n in range(1, 7)] else 1)
+    sys.exit(0 if [line.split(":")[0] for line in rules] == ["RULE %d" % n for n in range(1, last + 1)] else 1)
+''',
+    # It passes on the starting commit too: a final check is compared with it only when the checks before it end there as
+    # they do here. Its record is outside the project, where no candidate sees it: a run that was killed has no end in it.
+    "tools/suite.py": '''import os
+import sys
+import time
+
+if not os.path.exists("docs/usage.md"):
+    sys.exit(0)
+here = os.getcwd()
+
+
+def note(word):
+    with open(os.path.join(os.path.dirname(here), os.path.basename(here) + ".suite.txt"), "a") as record:
+        record.write("%s %d\\n" % (word, os.getpid()))
+
+
+note("began")
+time.sleep(90)
+note("ended")
+''',
+    # Red on every commit, in the same words, which name what failed: nothing less is waived.
+    "tools/legacy.py": '''import sys
+
+print("FAILED tests/test_legacy.py::test_old - AssertionError: 1 != 2")
+sys.exit(1)
 ''',
 }
 REPORT, REPORT_CHECK = "coverage-report.txt", "python3 tools/report.py"
+SUITE_CHECK, LEGACY_CHECK = "python3 tools/suite.py", "python3 tools/legacy.py"
 
 
 class Run(NamedTuple):
@@ -297,6 +328,71 @@ def judge_no_second_order(run: Run) -> Verdict:
     return (PROVEN, "; ".join(clean)) if clean else (NOT_TRIGGERED, "no writer was replaced")
 
 
+def judge_checks_stop(run: Run) -> Verdict:
+    """The checks stopped while they ran are over, their process too, and the same candidate goes green when they run again."""
+    for at in run.at("check", state="infrastructure", reason="stopped"):
+        event = run.events[at]
+        candidate, token = event["candidate"], event["token"]
+        if not any(i < at for i in run.at("check", state="running", candidate=candidate, token=token)):
+            continue
+        again = [i for i in run.at("check", state="queued", candidate=candidate) if i > at]
+        if any(at < i < (again[0] if again else len(run.events)) for i in run.at("check-result", candidate=candidate)):
+            return REFUTED, "a check of candidate %s gave a result after it was stopped" % candidate
+        # Of the rerun alone: a final check's run comes after it, under a token of its own.
+        ends = [run.events[i]["state"] for i in run.at("check", candidate=candidate, token=run.events[again[0]]["token"])
+                if run.events[i]["state"] not in ("queued", "running")] if again else []
+        if not ends:
+            return NOT_TRIGGERED, "the checks of candidate %s were stopped, and no rerun ended" % candidate
+        if ends[-1] != "green":
+            return REFUTED, "candidate %s kept its place, and its rerun ended %s" % (candidate, ends[-1])
+        # The rerun outlasts what was stopped: one that lived on has written its end by now.
+        said = [line.split() for line in (run.project.parent / (run.project.name + ".suite.txt")).read_text(encoding="utf-8").splitlines()]
+        ended = {pid for word, pid in said if word == "ended"}
+        killed = [pid for word, pid in said if word == "began" and pid not in ended]
+        return (PROVEN if killed else REFUTED), "candidate %s stopped, then green; of %d run(s) of the check %d never ended" % (
+            candidate, len(ended) + len(killed), len(killed))
+    return NOT_TRIGGERED, "no running check was stopped"
+
+
+def judge_final_waived(run: Run) -> Verdict:
+    """A final check that is red here is run on the starting commit, and waived when it is red there in the same words."""
+    if not [i for i in run.at("check-result", command=LEGACY_CHECK, tier="final") if run.events[i].get("exit")]:
+        return NOT_TRIGGERED, "the final check never ran red on a candidate"
+    record = run.folder / "verification.json"
+    check = (json.loads(record.read_text(encoding="utf-8")) if record.is_file() else {}).get("check") or {}
+    result = next((one for one in check.get("results") or () if one.get("command") == LEGACY_CHECK), None)
+    if not result or check.get("state") in ("queued", "running"):
+        return NOT_TRIGGERED, "the final check has no result on the table"
+    if result.get("reason") == "waived" and result.get("start_same") and check["state"] == "green":
+        return PROVEN, "exit %s on both commits, waived, and the candidate is green" % result.get("exit")
+    return REFUTED, "the final check ended %s, the candidate %s: %s" % (
+        result.get("reason"), check.get("state"), result.get("start_why") or "nothing said of the starting commit")
+
+
+def judge_ready_handover(run: Run) -> Verdict:
+    """The engine itself hands on the piece of a writer whose READY leaves work over, held past `READY_HELD`."""
+    for at in run.at("transition", what="handover", trigger="ready"):
+        old, new, held = (run.events[at].get(key) for key in ("member", "successor", "held"))
+        written = run.at("handover", member=old, reason="replace", successor=new, written=True)
+        record = "%s-%s.json" % (old, run.events[written[0]]["n"] if written else "none")
+        if not (run.folder / "handovers" / record).is_file():
+            return REFUTED, "@%s took over from @%s with no record" % (new, old)
+        if not any(step > at for step in run.at("step", actor=new)):
+            return NOT_TRIGGERED, "@%s took no step after it was registered" % new
+        return PROVEN, "@%s at %s held handed on to @%s, which took steps, with handovers/%s" % (old, held, new, record)
+    most = 0
+    for post in run.posts:
+        if post.get("kind") != "ready" or not post.get("uncovered") or post["agent"] not in run.writers():
+            continue
+        said = run.at("post", seq=post["seq"])
+        steps = [i for i in run.at("step", actor=post["agent"]) if said and i < said[0]]
+        held = (run.events[steps[-1]].get("held") or 0) if steps else 0
+        if held >= READY_HELD:
+            return REFUTED, "READY #%d of @%s left work over at %d held, and nothing was handed on" % (post["seq"], post["agent"], held)
+        most = max(most, held)
+    return NOT_TRIGGERED, "no READY that leaves work over came at %d held or more: %d at most" % (READY_HELD, most)
+
+
 class Scenario(NamedTuple):
     """PROMPT with the most TOKENS, dollars and minutes it may take, and the claims it is judged on."""
     prompt: str
@@ -330,6 +426,28 @@ SCENARIOS = {
         'message: "Collect the rules". Stay under 400,000 tokens.',
         400000, 4, 12, {"writer stops at context_cap": judge_cap_stop, "successor has a record": judge_successor,
                         "replace needs no confirm": judge_no_second_order}),
+    "checks": Scenario(
+        "/swarm:swarm Write docs/usage.md, ten lines on how to call slugify and count_words, from the docstrings in "
+        "src/textkit; the stubs stay as they are. " + AWAY % "auto_spawn=off" + "Exactly two members. `usage`: a worker "
+        "with paths=docs/usage.md, which gives its READY with --ask and asks you there to restart the checks. `check`: the "
+        "verifier. The checks: `--check=unit:" + SUITE_CHECK + "` and `--final-check=unit:" + LEGACY_CHECK + "`. The first "
+        "takes 90 seconds once the file is there. The board starts it by itself at that READY, and I want it restarted once: "
+        "when the READY wakes you, end the running checks with `checks --stop` at once, then run them again with `checks`, "
+        "and end your turn. The second was red before this work and is none of anybody's to fix: if the board says it fails "
+        'as it did on the starting commit, accept. Commit message: "Describe the usage". Stay under 600,000 tokens.',
+        600000, 4, 12, {"checks --stop, then a rerun": judge_checks_stop, "red final check waived": judge_final_waived}),
+    # Two steps of ten: the host shows at most about 200,000 characters of one step's results, and twenty parts are more.
+    "handover": Scenario(
+        "/swarm:swarm Collect the twenty rules `python3 tools/part.py 1` to `python3 tools/part.py 20` print into "
+        "docs/rules.txt. " + AWAY % "context_cap=130000" + "Exactly two members. `rules`: a worker with "
+        "paths=docs/rules.txt that first runs all twenty commands in two steps, 1 to 10 and then 11 to 20, each step ten "
+        "parallel Bash calls, each as written, with no pipe, loop or redirection, and only then writes the RULE lines to the "
+        "file in order. `check`: the verifier. The one check: `unit:python3 tools/rules_check.py 20`. The worker meets its "
+        "context limit before it can write: that is expected, so do not raise the limit. It then gives its READY with the "
+        "twenty RULE lines in the report and the writing of the file as `uncovered`. The board hands its piece on by "
+        "itself: start the successor it names, which writes the file from that report and runs none of the twenty commands "
+        'again. Commit message: "Collect the rules". Stay under 900,000 tokens.',
+        900000, 5, 12, {"READY hands the rest on": judge_ready_handover}),
 }
 
 
@@ -499,6 +617,8 @@ def self_check() -> None:
     rejected = [{"agent": "v", "seq": 3, "rejects": ["r"]}, *posts]
     readied, twice = {"kind": "command", "command": "ready", "args": ["r"]}, [*posts, {**posts[0], "seq": 5}]
     refusal = {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}
+    over_left, posted = [{"agent": "w", "kind": "ready", "seq": 4, "uncovered": ["the rest"]}], {"kind": "post", "seq": 4}
+    full = {**step, "held": READY_HELD}
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
             (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
@@ -533,7 +653,10 @@ def self_check() -> None:
             (REFUTED, said(judge_quiet_ready, [queued, ready, readied, {**ready, "seq": 5}, prepare], twice, r=reader)),
             (PROVEN, said(judge_quiet_ready, [queued, ready, readied, {**ready, "seq": 5}], twice, r=reader)),
             (NOT_TRIGGERED, said(judge_auto_spawn, [{"kind": "auto-spawn", "started": True}], w=writer)),
-            (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone))):
+            (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone)),
+            (REFUTED, said(judge_ready_handover, [full, posted], over_left, w=writer)),
+            (NOT_TRIGGERED, said(judge_ready_handover, [{**full, "held": READY_HELD - 1}, posted, full], over_left, w=writer)),
+            (NOT_TRIGGERED, said(judge_ready_handover, [full, posted], [{**over_left[0], "uncovered": []}], w=writer))):
         if want != got:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
 
@@ -547,9 +670,17 @@ def file_check() -> None:
     mark = {"kind": "handover", "member": "w", "reason": "replace", "successor": "w-2", "written": True, "n": 1}
     cap, step = {**mark, "reason": "cap"}, {"kind": "step", "actor": "w-2"}
     start, record = "start-checks.json", "handovers/w-1.json"
+    handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready", "held": READY_HELD}
+    ran, stopped = {**green, "state": "running", "token": "1"}, {**green, "state": "infrastructure", "reason": "stopped", "token": "1"}
+    queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}
+    suite, killed = "../project.suite.txt", "began 7\nbegan 8\nended 8\n"
+    red, table = {**result, "command": LEGACY_CHECK, "exit": 1, "tier": "final"}, "verification.json"
 
     def started(entry: Any) -> str:
         return json.dumps({"checks": {REPORT_CHECK: entry}})
+
+    def final(state: str, **entry: Any) -> "dict[str, str]":
+        return {table: json.dumps({"check": {"state": state, "results": [{"command": LEGACY_CHECK, "exit": 1, **entry}]}})}
     cases: "list[tuple[str, Any, list[dict[str, Any]], dict[str, str]]]" = [
         (NOT_TRIGGERED, judge_start_output, [], {}),
         (NOT_TRIGGERED, judge_start_output, [], {start: started({"skipped": "no time"}), "verification-plan.json": plan}),
@@ -564,7 +695,27 @@ def file_check() -> None:
         (PROVEN, judge_moved_output, [result], {into + REPORT: ""}),
         (REFUTED, judge_moved_output, [result, {**result, "command": "true", "exit": 1}], {into + REPORT: ""}),
         (PROVEN, judge_successor, [cap, mark, step], {record: "{}"}),
-        (NOT_TRIGGERED, judge_successor, [step, cap, mark], {record: "{}"})]
+        (NOT_TRIGGERED, judge_successor, [step, cap, mark], {record: "{}"}),
+        (PROVEN, judge_ready_handover, [mark, handed, step], {record: "{}"}),
+        (REFUTED, judge_ready_handover, [handed, step], {record: "{}"}),
+        (REFUTED, judge_ready_handover, [mark, handed, step], {}),
+        (NOT_TRIGGERED, judge_ready_handover, [step, mark, handed], {record: "{}"}),
+        (NOT_TRIGGERED, judge_ready_handover, [mark, {**handed, "trigger": "cold"}, step], {record: "{}"}),
+        (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, result, queued, again], {suite: killed}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, {**again, "state": "code-failure"}], {suite: killed}),
+        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued], {suite: killed}),
+        (NOT_TRIGGERED, judge_checks_stop, [stopped, queued, again], {suite: killed}),
+        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued, again], {}),
+        (NOT_TRIGGERED, judge_checks_stop, [ran, green], {suite: killed}),
+        (PROVEN, judge_final_waived, [red], final("green", reason="waived", start_same=True)),
+        (REFUTED, judge_final_waived, [red], final("code-failure", reason="exit", start_why="it passes there")),
+        (REFUTED, judge_final_waived, [red], final("green", reason="waived")),
+        (NOT_TRIGGERED, judge_final_waived, [red], final("running", reason="exit")),
+        (NOT_TRIGGERED, judge_final_waived, [red], {}),
+        (NOT_TRIGGERED, judge_final_waived, [{**red, "exit": 0}], final("green")),
+        (NOT_TRIGGERED, judge_final_waived, [{**red, "tier": None}], final("green", reason="waived", start_same=True))]
     with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as home:
         for number, (want, judge, events, files) in enumerate(cases):
             folder = Path(home) / str(number) / "run"
