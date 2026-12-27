@@ -1053,14 +1053,24 @@ def substantive_by(ev, succ):
     if ev.get("command") not in {"post", "ready", "revise", "verdict"}:
         return False
     cargs = ev.get("args") or []
-    first_pos = next((a for a in cargs if isinstance(a, str) and not a.startswith("--")), None)
-    return first_pos == succ and "--handback" not in cargs
+    return named_first(cargs) == succ and "--handback" not in cargs
+
+
+def named(word: object) -> "str | None":
+    """The member WORD names as the board reads one (`@W` is `w`), or None for a flag or what is no word."""
+    return word.lstrip("@").lower() if isinstance(word, str) and not word.startswith("--") else None
+
+
+def named_first(args: object) -> "str | None":
+    """The first member a logged command's ARGS name, flags first or not; None where they name none or are no list."""
+    return next((name for name in map(named, args if isinstance(args, list) else []) if name is not None), None)
 
 
 def judged_by(ev: dict, succ: str) -> bool:
     """Whether command event EV is verifier SUCC's `verify.py test`, or its verdict."""
     if ev.get("tool") == "verify":
-        return ev.get("command") == "test" and succ in (ev.get("args") or [])
+        args = ev.get("args")
+        return ev.get("command") == "test" and succ in map(named, args if isinstance(args, list) else [])
     return ev.get("command") == "verdict" and substantive_by(ev, succ)
 
 
@@ -1073,23 +1083,27 @@ def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict
     that step was logged. A turn that asked its advisor did more than read, and a read typed in Bash is left out, as what
     else that command did is in no field."""
     def turn_of(name: "str | None") -> dict:
-        return turns.setdefault(name, {"tokens": 0, "first": None, "calls": Counter(), "read": False, "cause": None})
+        return turns.setdefault(name, {"tokens": 0, "first": None, "calls": Counter(), "reads": 0, "cause": None})
 
     if not any(ev.get("kind") == "turn-over" for ev in log):
         return None
     found, turns, triggers = {}, {}, {}
     for ev in log:
         kind = ev.get("kind")
+        # A line of the log may hold anything: one field that is no word skips its event, never the run's figures.
         if kind == "wake":
-            triggers[ev.get("member")] = ev.get("trigger")
+            if isinstance(ev.get("member"), str):
+                triggers[ev["member"]] = ev.get("trigger")
         elif kind == "command" and ev.get("command") == "read":
-            name = next(iter(ev.get("args") or []), None)
-            turn_of(name)["read"] = True
-        elif kind == "step" and ev.get("actor") in members and ev["actor"] != COORDINATOR:
+            name = named_first(ev.get("args"))
+            if name is not None:
+                turn_of(name)["reads"] += 1
+        elif kind == "step" and isinstance(ev.get("actor"), str) and ev["actor"] in members and ev["actor"] != COORDINATOR:
             name = ev["actor"]
             turn = turn_of(name)
             tools = ev.get("tools")
-            calls = {tool: counts.get("calls", 1) for tool, counts in (tools if isinstance(tools, dict) else {}).items()
+            calls = {tool: counts["calls"] if type(counts.get("calls")) is int else 1
+                     for tool, counts in (tools if isinstance(tools, dict) else {}).items()
                      if isinstance(counts, dict) and tool != HANDBACK_TOOL}
             turn["tokens"] += ev["charged"] if type(ev.get("charged")) is int else 0
             if ev.get("wake") == "advisor":
@@ -1100,8 +1114,9 @@ def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict
             else:
                 turn["calls"].update(calls)
         elif kind == "turn-over":
-            turn = turns.pop(ev.get("member"), None)
-            if turn and turn["read"] and (turn["calls"] or turn["first"]) == {BOARD_TOOL: 1}:
+            turn = turns.pop(ev["member"], None) if isinstance(ev.get("member"), str) else None
+            # Two reads one step names once are no bare read: the second ended the turn before its step was logged.
+            if turn and turn["reads"] == 1 and (turn["calls"] or turn["first"]) == {BOARD_TOOL: 1}:
                 row = found.setdefault(turn["cause"], {"turns": 0, "tokens": 0})
                 row["turns"] += 1
                 row["tokens"] += turn["tokens"]

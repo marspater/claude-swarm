@@ -12716,6 +12716,11 @@ class M3BoardTests(unittest.TestCase):
                 ("a file changed through Bash", [{**step("w2", Bash=1), "edited": True}, post, {**step("v2", Bash=1), "edited": True}, judged],
                  (200, 2), (400, 4)),
                 ("a post before any edit, and a verdict", [post, step("w2", Edit=1), judged, step("v2")], (200, 2), (300, 3)),
+                ("names as the board takes them, with an @ and in capitals",
+                 [command("post", "@W2", "--no-ask"), command("test", "c1", "@V2", tool="verify")], (200, 2), (300, 3)),
+                ("a verdict for @v2", [post, command("verdict", "@v2")], (200, 2), (300, 3)),
+                ("arguments that are no list", [command("post", "w2"), {**command("test", tool="verify"), "args": "c1 v2"}, judged],
+                 (200, 2), (300, 3)),
                 ("another's edit and test, and a verifier's question",
                  [step("w", Edit=1), command("test", "c1", "v", tool="verify"), command("prepare", "shared", tool="verify"),
                   command("post", "v2", "--ask")], (None, None), (None, None))):
@@ -12758,6 +12763,16 @@ class M3BoardTests(unittest.TestCase):
                 ("a turn still running", [*bare, *bare[:-1]], {"mention": {"turns": 1, "tokens": 1000}}),
                 ("the coordinator's", [{**read, "args": ["coordinator"]}, step(9, name="coordinator"),
                                        step(9, name="coordinator", calls=board_once), {**over, "member": "coordinator"}], {}),
+                # The board takes the name after a flag, with an @ and in capitals, and logs it as typed.
+                ("a read with its flag first", [woke, {**read, "args": ["--max-bytes=48000", "w"]}, *bare[2:]], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("a read of @w", [woke, {**read, "args": ["@w"]}, *bare[2:]], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("a read of W", [woke, {**read, "args": ["W"]}, *bare[2:]], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("two reads the steps name once", [woke, read, step(900), read, step(100, calls=board_once), over], {}),
+                # A line that holds a list where a word belongs is skipped, and the turns beside it are still counted.
+                ("events that hold no word", [{**woke, "member": []}, {**read, "args": [[]]}, {**read, "args": "w"}, {**step(1), "actor": []},
+                                              {**over, "member": []}, *bare], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("a call count that is no number", [woke, read, step(900), {**step(100), "tools": {"mcp__swarm__board": {"calls": []}}}, over],
+                 {"mention": {"turns": 1, "tokens": 1000}}),
                 ("a log that marks no turn's end", bare[:-1], None)):
             with self.subTest(said):
                 assert board.metrics.bare_reads(members, log) == expected, board.metrics.bare_reads(members, log)
