@@ -1438,11 +1438,11 @@ def allowances(given):
     return list(dict.fromkeys(lines))
 
 
-def check_hygiene(run, homes, base, commit, recorded, allowed=()):
+def check_hygiene(run, homes, commit, recorded, allowed=()):
     """Raise when the candidate's change has a hygiene defect that neither its workers declared in their READY reports
-    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, what the fingerprint leaves out,
-    what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
-    root = homes[0][0]
+    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, the commit its change is read
+    against, what the fingerprint leaves out, what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
+    root, base = homes[0][:2]
     state, posts = read_board(run)
     reports = {seq for seq, _ in recorded.values()}
     if commit:
@@ -1454,9 +1454,9 @@ def check_hygiene(run, homes, base, commit, recorded, allowed=()):
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
     sources = [*(post for post in posts if post["seq"] in reports), {"declares": list(allowed)}]
     removed, paths = {}, set()
-    issues = [issue for home, skip, prefix in homes
-              for issue in hygiene_issues(home, base, commit, sources, skip, removed, paths, prefix)]
-    deleted = [prefix + name for home, skip, prefix in homes for name in deleted_tests(home, base, commit, skip)]
+    issues = [issue for home, since, skip, prefix in homes
+              for issue in hygiene_issues(home, since, commit, sources, skip, removed, paths, prefix)]
+    deleted = [prefix + name for home, since, skip, prefix in homes for name in deleted_tests(home, since, commit, skip)]
     paths.update(deleted)  # a binary one is in no line count
     issues += deletion_issues(deleted, run.parent.parent, state["members"], {
         post.get("subject", post["agent"]): post for post in posts if post["seq"] in reports}, allowed)
@@ -1878,7 +1878,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     work = integration / project.relative_to(root)
     if not work.is_dir():
         raise ValueError("the requested project directory is missing in the candidate")
-    check_hygiene(run, [(integration, [run_data], "")], base, commit, recorded, allowed)
+    check_hygiene(run, [(integration, base, [run_data], "")], commit, recorded, allowed)
     return commit, work
 
 
@@ -1913,18 +1913,39 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
     return candidate
 
 
+def work_base(root: Path, start: object) -> str:
+    """The commit the run's work in the checkout ROOT is read against: START, where it began or last landed, or where
+    HEAD parted from it. HEAD itself for a run that recorded none, or on a branch that has nothing of it."""
+    found = git(root, "merge-base", start, "HEAD", optional=True) if isinstance(start, str) and start else None
+    return found.decode().strip() if found else "HEAD"
+
+
+def held_heads(project: Path) -> "dict[str, str]":
+    """{folder: its HEAD} of the repositories PROJECT holds, one with no commit yet left out."""
+    heads = {folder: git(project / folder, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
+             for folder in held_repositories(project)}
+    return {folder: head.decode().strip() for folder, head in heads.items() if head}
+
+
 def shared_hygiene(run, project, recorded, allowed):
-    """Check a shared candidate's files against the checkout's HEAD, when there is one: in a project folder that is no
-    repository, those of each repository it holds against that one's."""
-    # A shared candidate is the checkout's own files, compared with its HEAD. Outside every repository, or in one
-    # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
+    """Check a shared candidate's files against the commit the run's work starts from (`work_base`), when there is one:
+    in a project folder that is no repository, those of each repository it holds against that one's."""
+    # Never against HEAD: a member may commit in the shared checkout, and its commit would hide what it did (found in
+    # review: a committed deletion of a test file passed). Outside every repository, or in one with no commit yet,
+    # there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    homes = [(found[0], not_source(found), "")] if found is not None else [
-        (project / folder, held_skip(project / folder), folder + "/") for folder in held_repositories(project)]
-    homes = [home for home in homes if git(home[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)]
+    state, _ = read_board(run)
+    if found is not None:
+        head = git(found[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
+        homes = [(found[0], work_base(found[0], state.get("start")), not_source(found), "")] if head else []
+    else:
+        starts = state.get("start_in")
+        starts = starts if isinstance(starts, dict) else {}
+        homes = [(project / folder, work_base(project / folder, starts.get(folder)), held_skip(project / folder), folder + "/")
+                 for folder in held_heads(project)]
     if homes:
-        check_hygiene(run, homes, "HEAD", None, recorded, allowed)
+        check_hygiene(run, homes, None, recorded, allowed)
 
 
 def read_previous(run):
@@ -5677,9 +5698,12 @@ def note_landing(run, candidate, revision, within=None, base=""):
     try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
-        if within is None:  # a project that is no repository has no commit of its own to start from
+        if within is None:
             state["start"] = revision
-            save(run, state)
+        else:  # a project that is no repository has no commit of its own to start from
+            state["start_in"] = {**(state.get("start_in") or {}), **{
+                folder: made["commit"] for folder, made in candidate["landed_in"].items()}}
+        save(run, state)
         land_milestone(run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
         print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
@@ -6016,6 +6040,8 @@ def _accept_locked(run, project, identifier):
         candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
     if landed:
         state["start"] = landed
+    elif candidate["mode"] == "shared":
+        state["start_in"] = held_heads(project)
     save(run, state)
     candidate["accepted"] = True
     if guidance is None:  # no commit follows: an isolated candidate, or a project with no repository

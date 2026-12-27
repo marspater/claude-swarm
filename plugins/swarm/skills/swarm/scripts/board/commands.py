@@ -703,6 +703,7 @@ def init(d, title, policy=None, envelope=0):
             state["mode_drift"] = drift
         elif not project_is_repo(d):  # the same of each one it holds, which `accept` holds the run's own bits against
             state["mode_drift_in"] = {}
+            state["start_in"] = verify.held_heads(verify.Path(os.path.dirname(parent)))  # as `start`, of each it holds
             held = verify.held_repositories(os.path.dirname(parent))
             if held:
                 verify.note_outside(verify.Path(d), verify.Path(os.path.dirname(parent)), held)

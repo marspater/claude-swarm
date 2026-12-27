@@ -86,10 +86,10 @@ def team(proj, title):
     return board, post, gate
 
 
-def passed(post, gate, check):
-    """@w reports ready, and @v passes the shared candidate whose check is CHECK: its id."""
+def passed(post, gate, check, *flags):
+    """@w reports ready, and @v passes the shared candidate prepared with CHECK and FLAGS: its id."""
     run(*post, "ready", "w", text="done")
-    cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
+    cand = json.loads(run(*gate, "prepare", "shared", "--check", check, *flags))["candidate"]
     run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
     return cand
 
@@ -3141,7 +3141,7 @@ class DiffHygiene(Folders):
             allowed = verify.allowances(list(flags[1::2]) or None)
             recorded = verify.inputs(board, mode)
             if mode == "isolated":
-                verify.check_hygiene(board, [(proj, [verify.repository(proj)[1]], "")], base, commit[0], recorded, allowed)
+                verify.check_hygiene(board, [(proj, base, [verify.repository(proj)[1]], "")], commit[0], recorded, allowed)
             else:
                 verify.shared_hygiene(board, proj, recorded, allowed)
         except ValueError as error:
@@ -3542,6 +3542,43 @@ class DiffHygiene(Folders):
         declared = attempt(*prepare)
         assert declared.returncode == 0, declared
         assert g("status", "--porcelain")  # nothing here was committed
+
+    def test_work_a_member_committed_in_the_shared_checkout_is_held_to_the_diff_guards(self):
+        """They compared the checkout with its HEAD, so a commit hid a deleted test and a whole rewrite from them; what
+        landed already, and what another branch holds, is no work of this candidate."""
+        files = {"tests/test_a.py": "a\n", "tests/test_b.py": "b\n", "long.txt": "".join("line %d\n" % at for at in range(25))}
+        for held in (False, True):
+            with self.subTest(held=held):
+                proj = self._folder()
+                home, lead = (proj / "app", "app/") if held else (proj, "")
+                home.mkdir(exist_ok=True)
+                g = engine.repository(home, files)
+                _, post, gate = started(proj, "Committed")
+                run(*post, "member", "w", "paths=" + (lead.rstrip("/") or "tests,long.txt"))
+                run(*post, "member", "v", "role=verifier")
+                (home / "tests" / "test_b.py").unlink()
+                (home / "long.txt").write_text("rewritten\n")
+                g("commit", "-qam", "the work")
+                run(*post, "ready", "w", text="done")
+                prepare = (*gate, "prepare", "shared", "--check=true")
+                refused = attempt(*prepare)
+                assert "@w %stests/test_b.py is a test file the candidate deletes" % lead in refused.stderr, refused
+                assert "%slong.txt lost 25 of its 25 lines" % lead in refused.stderr, refused
+                (home / "tests" / "test_a.py").unlink()  # uncommitted beside it: both are named
+                assert "tests/test_a.py is a test file" in attempt(*prepare).stderr
+                g("checkout", "--", "tests/test_a.py")
+                (home / "new.py").write_text("x = 1\n")
+                cand = passed(post, gate, "true", "--allow=deleted:%stests/test_b.py" % lead, "--allow=rewrite:%slong.txt" % lead)
+                run(*gate, "accept", cand)
+                run(*gate, "commit", cand, *(["--in=app"] if held else []), "-m", "land")
+                (home / "new.py").write_text("x = 2\n")
+                run(*post, "ready", "w", text="more")
+                again = attempt(*prepare)
+                assert again.returncode == 0, again  # what landed is not judged twice
+                # A checkout moved to a commit the run's start is no part of is judged by where the two parted.
+                g("checkout", "-q", "--orphan", "apart")
+                g("commit", "-qam", "apart")
+                assert attempt(*prepare).returncode == 0
 
     def test_the_owner_of_a_deleted_test_file_is_found_from_a_project_below_its_repository(self):
         root = self._folder()
@@ -4741,7 +4778,7 @@ class LandingDataLoss(Folders):
             raise Read()
 
         with mock.patch.object(verify, "load", spy), self.assertRaises(Read):
-            verify.check_hygiene(board, [(proj, [], "")], "HEAD", None, {})
+            verify.check_hygiene(board, [(proj, "HEAD", [], "")], None, {})
         assert seen == ["held"], seen
 
     def test_a_commit_refuses_a_file_the_index_still_holds_as_a_link(self):
