@@ -20,6 +20,9 @@ turns at them (`machine_turn`): a run that waits says so.
 Test processes read and write Python bytecode in <tmp>/swarm-checks-<uid>/pyc (never in the plugin folder), so the
 standard library is compiled once, and use <tmp>/swarm-checks-<uid>/gitconfig as their global git config, so the user's
 hooks and signing do not slow every commit. Delete the folder to start from nothing.
+
+A run fails when a setting of this repository's own git config changed meanwhile (`config_changed`): a test that writes one
+there reaches every worktree.
 """
 import ast
 import contextlib
@@ -41,6 +44,7 @@ import threading
 import time
 import typing
 import unittest
+import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -81,6 +85,34 @@ SIDE = {"selector": "py", "rules": "py", "lint": "py", "pytypes": "py", "types":
 
 def git(*args):
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+
+
+def forget_git() -> None:
+    """Drop the GIT_* of a hook, an alias or a rebase this runs under: they would send the Git of the self-test, and of every
+    check started here, to that repository from whatever folder it runs in."""
+    for key in [key for key in os.environ if key.startswith("GIT_")]:
+        del os.environ[key]
+
+
+def own_config() -> "list[str]":
+    """The settings of this repository's own config files ("key\\nvalue"), but for the `branch.` ones, which a push or a new
+    worktree of another session writes at any time. [] outside a repository."""
+    try:
+        fields = git("config", "--list", "--show-scope", "-z").split("\0")
+    except subprocess.CalledProcessError:
+        return []
+    return [setting for scope, setting in zip(fields[::2], fields[1::2])
+            if scope in ("local", "worktree") and not setting.startswith("branch.")]
+
+
+def config_changed(before: "list[str]") -> str:
+    """Which settings of the repository's own config are not as in BEFORE, by key alone (a value may be private), or ""."""
+    now = own_config()
+    keys = sorted({setting.split("\n")[0] for setting in {*before} ^ {*now}})
+    if not keys:
+        return ""
+    return ("%s changed in this repository's own git config during this run, by a test or by something else: put it right "
+            "before you commit" % ", ".join(keys))
 
 
 def changed(base):
@@ -945,8 +977,31 @@ def selector():
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
-    wrong += cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
+    wrong += config_cases() + cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
     return not wrong, "\n".join(wrong), time.time() - started
+
+
+def config_cases() -> list:
+    """A setting written to the repository's own config is named without its value; a branch's own are left out."""
+    held, wrong = ROOT, []
+    with tempfile.TemporaryDirectory() as repo:
+        globals()["ROOT"] = repo
+        try:
+            git("init", "-q")
+            before = own_config()
+            git("config", "branch.a.remote", "origin")
+            quiet = config_changed(before)
+            git("config", "user.name", "Somebody")
+            told = config_changed(before)
+        finally:
+            globals()["ROOT"] = held
+    if quiet or not told.startswith("user.name changed") or "Somebody" in told:
+        wrong.append("config_changed() said %r, then %r" % (quiet, told))
+    with unittest.mock.patch.dict(os.environ, GIT_DIR="/elsewhere/.git"):
+        forget_git()
+        if "GIT_DIR" in os.environ:
+            wrong.append("forget_git() left GIT_DIR")
+    return wrong
 
 
 def type_cases() -> list:
@@ -1141,6 +1196,7 @@ def catch_signals() -> None:
 
 def main(argv):
     catch_signals()
+    forget_git()
     if argv == ["--record-types"]:
         return record_types()
     flags = {"--all", "--list", "--strict"}
@@ -1190,7 +1246,10 @@ def main(argv):
         for check in picked:
             print(check + (": %d tests" % len(ids[check]) if check in ids else ""))
         return 0
-    failures = 0
+    failures, config = 0, own_config()
+    if "user.name\nTest" in config:
+        print("WARNING: this repository's own git config names the author Test, in every worktree: set user.name and user.email "
+              "right before you commit", flush=True)
     # Both engine modules share one pool, so their long tests overlap.
     engine = [check for check in picked if check in ids]
     for check in [check for check in picked if check not in ids] + (["engine"] if engine else []):
@@ -1237,7 +1296,10 @@ def main(argv):
         print("%s %-8s %5.1fs%s" % ("ok  " if passed else "FAIL", check, took, "  " + note if note else ""), flush=True)
         if not passed:
             print(output.strip()[-6000:], flush=True)
-    return 1 if failures else 0
+    leaked = config_changed(config)
+    if leaked:
+        print("FAIL config   " + leaked, flush=True)
+    return 1 if failures or leaked else 0
 
 
 if __name__ == "__main__":
