@@ -506,8 +506,8 @@ def end_running() -> None:
 
 
 def command(args, env=None, limit: float = COMMAND_SECONDS):
-    """Whether ARGS ran and exited 0, its output, and its seconds. Past LIMIT seconds its process group is ended. The output
-    goes to files: a pipe would stay open for as long as anything the command left behind holds it."""
+    """Whether ARGS ran and exited 0, its output, and its seconds. Its process group ends with it, or past LIMIT seconds. The
+    output goes to files: a pipe would stay open for as long as a process of another group holds it."""
     started = time.time()
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -521,9 +521,8 @@ def command(args, env=None, limit: float = COMMAND_SECONDS):
             except subprocess.TimeoutExpired:
                 late = "\ntimed out after %d s: its process group was ended\n" % limit
             finally:
-                if process.poll() is None:
-                    end_group(process)
-                    process.wait()
+                end_group(process)  # also once it has exited: what it left in the background is still in its group
+                process.wait()
                 _running.discard(process)
             said = ""
             for stream in (out, err):
@@ -1088,6 +1087,14 @@ def chunk_cases() -> list:
                     os.unlink(child)
         finally:
             globals()["HANG_FLOOR"], globals()["HANG_TIMES"] = held
+        # A command that exits before the child it left in the background: the child is ended with it.
+        with contextlib.suppress(OSError):
+            os.unlink(child)
+        passed, output, _ = command(["sh", "-c", 'sleep 60 & echo $! > "$0"', child])
+        if not passed or not os.path.exists(child) or not gone(child):
+            wrong.append("a command's background child: %r, %s" % (passed, output))
+        with contextlib.suppress(OSError):
+            os.unlink(child)
         # An interrupted run ends its tests: they are in groups of their own, which no signal to it reaches.
         code = "import sys; sys.path.insert(0, 'tests'); import check; check.catch_signals(); check.python_tests(%r)" % hang
         with subprocess.Popen([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as run:  # nosec B603: this interpreter on code written here, no shell
