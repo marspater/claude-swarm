@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Show in real Claude Code sessions what the host tests cannot. It spends tokens: run it by hand before a release.
 
-    python3 -B tests/live_canary.py all                      every scenario, side by side
-    python3 -B tests/live_canary.py team|cap|checks|handover one of them
-    python3 -B tests/live_canary.py check                    no session: the judges, ceilings and signals, on made-up runs
+    python3 -B tests/live_canary.py all                       every scenario, side by side
+    python3 -B tests/live_canary.py team|cap|rerun|handover  one of them
+    python3 -B tests/live_canary.py check                     no session: the judges, ceilings and signals, on made-up runs
 
 `team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
-successor's record and that replacing it is the one order given. `checks` shows a long command of the coordinator's own that
+successor's record and that replacing it is the one order given. `rerun` shows a long command of the coordinator's own that
 does not hold its turn, running checks stopped and run again, and a final check that was red before the work waived. `handover` shows the engine itself handing on the piece of a writer
 whose READY leaves work over. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
 doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
@@ -410,7 +410,10 @@ def judge_background_wake(run: Run) -> Verdict:
         silent = logged(run.events[-1]) - ended
         return (REFUTED if silent > WAKE_S else NOT_TRIGGERED), "no turn of the coordinator's in the %d s logged after the command" % max(silent, 0)
     late, turns = logged(after[0]) - ended, [run.events[i] for i in run.at("coordinator-turn", actor="coordinator", wake="wake")]
-    woken = sum(1 for turn in turns if logged(turn) >= int(ended))
+    # Nobody is registered before that wake: from the first step of a member on, the host may have others to make.
+    others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
+    until = min((at for at in others if at >= ended), default=float("inf"))
+    woken = sum(1 for turn in turns if int(ended) <= logged(turn) <= until)
     if after[0].get("wake") != "wake" or late > WAKE_S or woken > 1:
         return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (max(late, 0), after[0].get("wake"), woken)
     return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it within %d s" % (left[0] - began, ended - began, max(late, 0) + 1)
@@ -473,7 +476,7 @@ SCENARIOS = {
         'message: "Collect the rules". Stay under 400,000 tokens.',
         400000, 4, 12, {"writer stops at context_cap": judge_cap_stop, "successor has a record": judge_successor,
                         "replace needs no confirm": judge_no_second_order}),
-    "checks": Scenario(
+    "rerun": Scenario(
         "/swarm:swarm Write docs/usage.md, ten lines on how to call slugify and count_words, from the docstrings in "
         "src/textkit; the stubs stay as they are. " + AWAY % "auto_spawn=off" + "Before it registers anybody, the "
         "coordinator itself, not you, runs our review tool once: `python3 tools/review.py`, as written. It takes 40 seconds, "
@@ -484,7 +487,7 @@ SCENARIOS = {
         "when the READY wakes you, end the running checks with `checks --stop` at once, then run them again with `checks`, "
         "and end your turn. The second was red before this work and is none of anybody's to fix: if the board says it fails "
         'as it did on the starting commit, accept. Commit message: "Describe the usage". Stay under 600,000 tokens.',
-        600000, 4, 14, {"a long command frees the turn": judge_background_wake, "checks --stop, then a rerun": judge_checks_stop,
+        600000, 4, 14, {"long command frees the turn": judge_background_wake, "checks --stop, then a rerun": judge_checks_stop,
                         "red final check waived": judge_final_waived}),
     # Two steps of ten: the host shows at most about 200,000 characters of one step's results, and twenty parts are more.
     "handover": Scenario(
@@ -761,6 +764,7 @@ def file_check() -> None:
         (NOT_TRIGGERED, judge_ready_handover, [mark, {**handed, "trigger": "cold"}, step], {record: "{}"}),
         (PROVEN, judge_background_wake, [first, off, woke], long),
         (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long),
+        (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake="wake")], long),
         (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long),
         (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long),
         (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long),
