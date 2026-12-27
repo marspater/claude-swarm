@@ -148,7 +148,7 @@ from .roster import (
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, FIGURE_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault, handlers,
-    has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of, match_writer,
+    has_pending_milestones, held_refusal, hold_milestones, hooks_start, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
     back_to_work, is_writer, keep_handled, range_said, reading_size, roster_counts, scope_refusal, set_reviews, soft, started_as, stranded, successor, targets, team_of, figure_policy_value,
@@ -1069,7 +1069,9 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
     report = latest_reports(posts).get(old, {})
     if report.get("uncovered") and members[old].get("role") == "worker":
         print("what @%s's #%d left uncovered is @%s's with the piece: it needs no confirm" % (old, report["seq"], new))
-    if not trigger:
+    if not trigger and hooks_start(state, new):
+        print("the hooks start @%s (auto_spawn=on): start it only when a wake asks you to" % new)
+    elif not trigger:
         print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
               "shows none)" % (new, kind_of(entry), new))
     try:

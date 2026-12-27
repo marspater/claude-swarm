@@ -40,22 +40,24 @@ const recorded = (led: Led): string[] => led.board().filter(command => command.s
 const outcomes = (led: Led): unknown[] => led.seen.commands.filter(command => command.startsWith('event auto-spawn '))
   .map(command => JSON.parse(command.slice('event auto-spawn '.length)))
 
-test('auto_spawn on: the hooks start the worker once, record it, and wake nobody', async ($, on) => {
-  let led!: Led
-  const asked = starts(on, () => led)
-  led = await owedRun($, on, { auto_spawn: 'on' })
-  await poll(led)
-  expect(asked).toHaveLength(1)
-  expect(asked[0]!.subagent_type ?? asked[0]!.subagentType).toBe('swarm:worker')
-  expect(asked[0]!.description).toMatch(/^@ui: src\/ui\.ts \[start \w+-\d+\]$/)
-  expect(asked[0]!.model).toBe('sonnet')
-  expect(String(asked[0]!.prompt)).toContain('You are @ui in the swarm "Led swarm".')
-  expect(String(asked[0]!.prompt)).toContain(`'${OWNED}' read ui`)
-  expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
-  expect(outcomes(led)).toEqual([{ member: 'ui', started: true }])
-  expect(spawnWakes(led)).toBe(0)
-  expect(led.stopped).toEqual([])
-})
+for (const [name, policy] of [['on', { auto_spawn: 'on' }], ['not in the roster', {}]] as const) {
+  test(`auto_spawn ${name}: the hooks start the worker once, record it, and wake nobody`, async ($, on) => {
+    let led!: Led
+    const asked = starts(on, () => led)
+    led = await owedRun($, on, policy)
+    await poll(led)
+    expect(asked).toHaveLength(1)
+    expect(asked[0]!.subagent_type ?? asked[0]!.subagentType).toBe('swarm:worker')
+    expect(asked[0]!.description).toMatch(/^@ui: src\/ui\.ts \[start \w+-\d+\]$/)
+    expect(asked[0]!.model).toBe('sonnet')
+    expect(String(asked[0]!.prompt)).toContain('You are @ui in the swarm "Led swarm".')
+    expect(String(asked[0]!.prompt)).toContain(`'${OWNED}' read ui`)
+    expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
+    expect(outcomes(led)).toEqual([{ member: 'ui', started: true }])
+    expect(spawnWakes(led)).toBe(0)
+    expect(led.stopped).toEqual([])
+  })
+}
 
 test('auto_spawn on: a worker given another effort since the board\'s report is left to the coordinator', async ($, on) => {
   let led!: Led
@@ -68,21 +70,18 @@ test('auto_spawn on: a worker given another effort since the board\'s report is 
   expect(spawnWakes(led)).toBe(1)
 })
 
-// The same expectation for both, so a run with the key off does what one made before the key did. The item says `hooks`
-// all the same: the policy alone must hold the start back.
-for (const [name, policy] of [['off', { auto_spawn: 'off' }], ['not in the roster', {}]] as const) {
-  test(`auto_spawn ${name}: the hooks start nobody and the coordinator is woken once, as before`, async ($, on) => {
-    let led!: Led
-    const asked = starts(on, () => led)
-    led = await owedRun($, on, policy)
-    await poll(led)
-    expect(asked).toEqual([])
-    expect(led.board().filter(command => !command.startsWith('read '))).toEqual(['rearm 1 c1', 'claim coordinator c1 2', `woke coordinator 2 ${'c'.repeat(32)}`])
-    expect(led.sends.map(one => one.text)).toEqual(['Swarm: Members ready to start\nRun: Led swarm\n@ui: each has a brief, nothing it waits for, and no agent yet. Start each once with Agent.'])
-    expect(led.seen.prompts).toEqual([])
-    expect(outcomes(led)).toEqual([])
-  })
-}
+// The item says `hooks` all the same: the policy alone must hold the start back.
+test('auto_spawn off: the hooks start nobody and the coordinator is woken once, as before', async ($, on) => {
+  let led!: Led
+  const asked = starts(on, () => led)
+  led = await owedRun($, on, { auto_spawn: 'off' })
+  await poll(led)
+  expect(asked).toEqual([])
+  expect(led.board().filter(command => !command.startsWith('read '))).toEqual(['rearm 1 c1', 'claim coordinator c1 2', `woke coordinator 2 ${'c'.repeat(32)}`])
+  expect(led.sends.map(one => one.text)).toEqual(['Swarm: Members ready to start\nRun: Led swarm\n@ui: each has a brief, nothing it waits for, and no agent yet. Start each once with Agent.'])
+  expect(led.seen.prompts).toEqual([])
+  expect(outcomes(led)).toEqual([])
+})
 
 test('auto_spawn on: a start the host refuses is tried once, and the coordinator is woken once for it', async ($, on) => {
   let asked = 0
