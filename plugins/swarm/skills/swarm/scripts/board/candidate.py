@@ -450,7 +450,7 @@ def drop_running_record(d: str, token: "str | None") -> None:
     a crash left running."""
     if running_record(d).get("token") == token:
         with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, CHECKS_RUNNING))
+            os.remove(os.path.join(d, CHECKS_RUNNING))  # NOSONAR pythonsecurity:S8707: a fixed name in the run folder the command was given
 
 
 def superseded_checks(d, table):
