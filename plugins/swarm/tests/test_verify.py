@@ -868,7 +868,7 @@ class VerifyRegressions(Folders):
                     assert "run this command again without it, and tell the user it was left out" in refused.stderr, refused
                     assert not (board / "verification-plan.json").exists(), refused
                     assert (proj / edit).read_text() == "the user's\n"
-                assert g("worktree", "list").count("\n") <= 1, "the checkout made for it is still there"
+                assert len(g("worktree", "list").splitlines()) == 1, "the checkout made for it is still there"
                 # New files are moved out of a shared candidate's checkout, and one that fails there may miss a tool.
                 recorded = plan("--check=unit:echo built > junk.txt", "--check=unit:false", "--quick-check=true")
                 assert recorded.returncode == 0, recorded
