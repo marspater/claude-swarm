@@ -2314,6 +2314,27 @@
   {"name": "a_relative_value_on_an_earlier_line", "line": "R=.swarm/r\npython3 /p/board.py \"$R\" show", "expect": ""},
   {"name": "a_file_the_shell_reads", "line": "R=/p/.swarm/r; . ./x.sh; python3 /p/board.py \"$R\" show", "expect": ""}
  ],
+ "hooks_start": [
+  {"name": "a_plain_worker", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "worker"}}, "expect": true},
+  {"name": "a_plain_worker_on_opus", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "worker", "model": "opus"}}, "expect": false},
+  {"name": "a_worker_sized_large", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "worker", "size": "l"}}, "expect": false},
+  {"name": "a_plain_verifier", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier"}}, "expect": false},
+  {"name": "a_worker_handed_on_on_opus", "members": {"w": {"role": "worker", "isolated": "0", "model": "opus", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "model": "opus", "effort": "medium"}}, "expect": true},
+  {"name": "a_verifier_handed_on", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "v": {"role": "verifier", "killed": "1", "replaced_by": "n", "handed_over": "heavy"}, "n": {"role": "verifier", "model": "opus"}}, "expect": true},
+  {"name": "handed_on_at_another_effort", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "high", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "effort": "high"}}, "expect": false},
+  {"name": "handed_on_at_a_size", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "size": "s"}}, "expect": false},
+  {"name": "handed_on_on_an_exact_id", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "model": "claude-opus-5-5"}}, "expect": false},
+  {"name": "handed_on_on_the_coordinators_model", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "model": "inherit"}}, "expect": false},
+  {"name": "replaced_by_the_coordinator", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n"}, "n": {"role": "worker", "model": "opus"}}, "expect": false},
+  {"name": "handed_on_to_somebody_else", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "m", "handed_over": "ready"}, "n": {"role": "worker", "model": "opus"}}, "expect": false},
+  {"name": "an_explorer_handed_on", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "v": {"role": "verifier", "killed": "1", "replaced_by": "n", "handed_over": "heavy"}, "n": {"role": "worker", "profile": "explorer"}}, "expect": false},
+  {"name": "a_designer_handed_on", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "v": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "profile": "designer"}}, "expect": false},
+  {"name": "a_consultant_handed_on", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "consult": "1"}}, "expect": false},
+  {"name": "handed_on_and_paused", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "paused": "budget"}}, "expect": false},
+  {"name": "handed_on_in_an_isolated_run", "members": {"w": {"role": "worker", "isolated": "1", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker"}}, "expect": false},
+  {"name": "handed_on_beside_an_isolated_member", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "b": {"role": "worker", "isolated": "1"}, "n": {"role": "worker"}}, "expect": false},
+  {"name": "before_a_start_shows_the_checkout", "members": {"w": {"role": "worker"}, "n": {"role": "worker"}}, "expect": false}
+ ],
  "plans": [
   {"name": "recorded_checks", "text": "[\"shared\", \"--check=npm test\"]", "recorded": true},
   {"name": "recorded_without_checks", "text": "[\"shared\", \"--no-checks\"]", "recorded": true},

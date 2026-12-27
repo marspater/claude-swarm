@@ -13,7 +13,7 @@ import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTI
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
-import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, hooksStart, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from './touched'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
@@ -22,7 +22,7 @@ import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
-import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
+import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, landingText, noticeOf, runLine, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -1078,7 +1078,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   if (named && unseen) {
     const agents = await $.agent.list().catch(() => undefined)
     if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
-    const { ids } = startedWorker({ model: '' }, agents, unseen, { name: named, type: WORKER_TYPE, plugin: $.plugin.name, model: '' })
+    const { ids } = startedWorker({ model: '' }, agents, unseen.before, { name: named, type: unseen.type, plugin: $.plugin.name, model: '' })
     await Promise.all(ids.map(id => retireLateSpawn($, id)))
     unseenStarts.delete(named)
   }
@@ -1420,16 +1420,15 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // The starts the hooks made themselves under `auto_spawn`, by run, member and the post it is owed: one attempt each, and
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
-const WORKER_TYPE = 'swarm:worker'
-// The hooks' own starts whose agent no list showed, by member name, with the agents listed before each: one may be at
+// The hooks' own starts whose agent no list showed, by member name, with its type and the agents listed before it: one may be at
 // work outside the roster, so the next start of that name stops it first.
-const unseenStarts = new Map<string, ReadonlySet<string>>()
+const unseenStarts = new Map<string, { readonly type: string; readonly before: ReadonlySet<string> }>()
 // The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
 const PIECE_CHARS = 60
 // How long a start of the hooks' own waits before it asks again for a list of agents that failed.
 const RELIST_MS = 1000
 /**
- * Asks the host for the worker START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
+ * Asks the host for the member START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
  * another model than the roster's is stopped here, before the board records it.
  */
@@ -1447,13 +1446,14 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   })
   const { ids, model, isRight } = startedWorker(launched, listed ?? [], before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
-  if (!ids.length) unseenStarts.set(name, before)
+  if (!ids.length) unseenStarts.set(name, { type: subagentType, before })
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
-/** Starts the worker an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
-async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, member: Roster[string], key: string): Promise<void> {
+/** Starts the member an `unstarted` item names for the coordinator, through every check of a start of its own. KEY is its place in `ownStarts`. */
+async function startWorker($: EngineInterface, dir: string, title: string, { member: name, seq }: AttentionItem, members: Roster, key: string): Promise<void> {
   ownStarts.set(key, 'starting')
+  const member = memberNamed(members, name)
   const epoch = generation
   const id = `auto:${key}`
   // As the coordinator's own call with no `isolation`: the board records the shared checkout.
@@ -1465,9 +1465,9 @@ async function startWorker($: EngineInterface, dir: string, title: string, { mem
     const parentAgentId = holderOf(ownedRoster)
     answer = await memberSpawn($, {
       tool_use_id: id, prompt: workerPrompt(name, title, `${$.plugin.root}/skills/swarm/scripts`, dir),
-      description: `@${name}: ${head(clean(member.paths || 'its piece'), PIECE_CHARS)}`, subagentType: WORKER_TYPE,
+      description: `@${name}: ${head(clean(member?.paths || 'its piece'), PIECE_CHARS)}`, subagentType: `swarm:${member?.profile || member?.role || 'worker'}`,
       provider: { plugin: $.plugin.name, tier: 'user' }, parentModel: '', background: true, fork: false, ...(parentAgentId && { parentAgentId }),
-    }, start => launchWorker($, name, start))
+    }, start => hooksStart(members, name) ? launchWorker($, name, start) : Promise.resolve({ deny: `The roster does not leave @${name}'s start to the hooks.` }))
   } catch (error) {
     answer = { deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }
   } finally {
@@ -1797,6 +1797,11 @@ let roleNotes: string[] = []
 let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<string, string>> } | undefined
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
+/** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran. */
+interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly turn?: string }
+// Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
+// the unread ones the notice is made from.
+const landingsSeen = new Map<string, LandingSeen>()
 let leadPause = ''
 let leadHold = 0
 /** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
@@ -2234,6 +2239,7 @@ function resetMonitoring(): void {
   stallAsks.clear()
   idleRun = 0
   leadTold.clear()
+  landingsSeen.clear()
   leadPause = ''
   leadHold = 0
   windingDown = ''
@@ -3738,8 +3744,29 @@ const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'sta
 const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'tier', 'dispatch', 'uncovered', 'goal'])
 /** The states of a member, or of the coordinator, that is in a turn. */
 const MID_TURN: ReadonlySet<string> = new Set(['working', 'coordinating'])
-/** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. CLOSES are the posts whose close is the user's. */
-function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, closes: readonly Post[]): readonly LeadWake[] {
+/**
+ * The landings of FULL the leader may hear of now: CLOSES, the posts whose close is the user's, and a shared checkout's,
+ * whose commit posts nothing. One first seen in the coordinator's turn RUNNING waits for its end: that turn may still
+ * commit, push or post (seen 2026-12-27: the leader was woken seven minutes before it ended, and told it to do so).
+ */
+function landingsDue(full: Swarm, policy: Policy, closes: readonly Post[], running: string | undefined): readonly LandingSeen[] {
+  if (full.isClosed) return []
+  const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
+  const candidate = ready?.left_open?.landed
+  // The leader hears of a landing no post says only for what it left open, by the rule a post would be.
+  const isUnsaid = Boolean(leftOpen(ready) && candidate && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === candidate) &&
+    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate } }, policy }))
+  const seen = [
+    ...closes.map(post => ({ key: `close:${post.seq}`, source: `#${post.seq}`, candidate: post.approval?.candidate ?? '' })),
+    ...(isUnsaid && candidate ? [{ key: `open:${candidate}`, source: candidate, candidate }] : []),
+  ]
+  seen.map(one => ({ id: `${full.dir}\n${one.key}`, one })).filter(({ id }) => !landingsSeen.has(id)).forEach(({ id, one }) => landingsSeen.set(id, { ...one, turn: running }))
+  // The report may name the commit a poll after the post is seen, and another candidate once one follows.
+  landingsSeen.forEach((one, id) => { if (full.landed?.candidate === one.candidate && full.landed.commit) landingsSeen.set(id, { ...one, commit: full.landed.commit }) })
+  return [...landingsSeen].filter(([id, one]) => id.startsWith(`${full.dir}\n`) && (running === undefined || one.turn !== running)).map(([, one]) => one)
+}
+/** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. LANDINGS are those it may hear of now. */
+function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, landings: readonly LandingSeen[]): readonly LeadWake[] {
   const entry = state.members.coordinator
   const why = entry?.id ? '' : entry?.revoked ?? ''
   const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
@@ -3747,10 +3774,6 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
   const unsettled = leftOpen(ready)
   const stillOpen = unsettled && ` ${unsettled}`
   const refused = entry?.refusal ? ` What refused the start, in words that are not the user's: "${clean(entry.refusal)}".` : ''
-  // A shared checkout's commit posts no landing. The leader hears of one only for what it left open, by the rule a post would be.
-  const landed = ready?.left_open?.landed
-  const isUnsaid = Boolean(unsettled && landed && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === landed) &&
-    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate: landed } }, policy }))
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
       text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${refused} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
@@ -3761,10 +3784,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
-      ...closes.map(post => ({ key: `close:${post.seq}`, trigger: 'approval' as const, source: `#${post.seq}`,
-        text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` })),
-      ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,
-        text: `Candidate ${landed} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close. ${unsettled}` }] : []),
+      ...landings.map(({ key, source, candidate, commit }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, candidate, commit) + stillOpen })),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.has(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
         text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` }] : []),
       ...lateChecks(full.posts, isChecking(full) ? full.check?.candidate : undefined).map(post => ({ key: `late:${post.seq}`, trigger: 'late' as const, source: `#${post.seq}`,
@@ -4353,7 +4373,8 @@ async function refresh($: EngineInterface): Promise<void> {
       }
     }
     if (owned && isFresh() && isAgentLed(ownedRoster)) {
-      await tellLead($, dir, full.title, leadWakes(full, state, policy, closesOf(allUnread, policy)))
+      const running = holder !== undefined && isRoleBusy(agents, holder) ? coordinatorTurn?.turn ?? '' : undefined
+      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closesOf(allUnread, policy), running)))
       if (epoch !== generation || isEnding) return
     }
     // A roster older than a pause set since queues no wake or relay: the next poll reads the one that stands.
@@ -4406,8 +4427,7 @@ async function refresh($: EngineInterface): Promise<void> {
       return { start: ownStarts.get(ownKey(item)) === 'failed' ? 'failed' : item.start }
     }
     for (const item of canStart) {
-      const member = memberNamed(state.members, item.member)
-      if (member && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, member, ownKey(item))
+      if (memberNamed(state.members, item.member) && startOf(item).start === 'hooks' && !ownStarts.has(ownKey(item))) void startWorker($, dir, full.title, item, state.members, ownKey(item))
     }
     const unstartedItems = canStart.filter(item => wakesCoordinator({ on: 'unstarted', ...startOf(item), policy }) === 'spawn')
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')

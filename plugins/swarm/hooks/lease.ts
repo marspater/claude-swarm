@@ -4,6 +4,7 @@ import { QUOTED_CHAR, shellQuote, shellWords, UNREAD, withoutRedirects, type Par
 import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
+import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, familyOf, sizedEffort } from './models'
 import type { Roster } from './roster'
 
 /** The agent type that may hold a run's coordinator role. */
@@ -192,7 +193,27 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
   'Call the board tool\'s handover with name "coordinator" and dead_ends: at most three entries of what was tried and why it failed. Start nothing new. ' +
   'Then end your turn with what you were about to do next, and each decision the board does not show: those words are kept in the record.'
 
-/** What a worker of the hooks' own is started with: the coordinator's prompt word for word (agents/coordinator.md, step 4). */
+// The kinds of member the hooks start themselves. Specialists are the coordinator's: resumed by its SendMessage they keep their board tool.
+const HOOK_STARTED: readonly string[] = ['worker', 'verifier']
+/**
+ * Whether the hooks may start NAME themselves, off the roster alone: a worker on its type's own model, or the successor
+ * the engine registered by a handover on the family the roster names, on its type's own effort and in a shared checkout.
+ * As board.py `hooks_start` (parity `hooks_start`), which also reads the policy and, for a verifier, the candidate.
+ */
+export function hooksStart(members: Roster, name: string): boolean {
+  const member = Object.hasOwn(members, name) ? members[name] : undefined
+  const kind = member?.profile || member?.role || 'worker'
+  if (!member || !HOOK_STARTED.includes(kind) || member.consult === '1' || member.paused) return false
+  if ((member.effort || sizedEffort(kind, member.size)) !== DEFAULT_EFFORT[kind]) return false
+  const everyone = Object.values(members)
+  const own = familyOf(DEFAULT_MODEL[kind] ?? '')
+  const model = member.model || own
+  const isHandedOn = everyone.some(one => one.handed_over && one.replaced_by === name)
+  if (isHandedOn ? !Object.hasOwn(LATEST, model) : kind !== 'worker' || model !== own) return false
+  return everyone.some(one => (one.profile || one.role || 'worker') === 'worker' && one.isolated === '0') && !everyone.some(one => one.isolated === '1')
+}
+
+/** What a member of the hooks' own is started with: the coordinator's prompt word for word (agents/coordinator.md, step 4). */
 export const workerPrompt = (name: string, title: string, scripts: string, dir: string): string =>
   `You are @${name} in the swarm "${title}".\nYour brief is on the board. Start with: python3 ${shellQuote(`${scripts}/board.py`)} ${shellQuote(dir)} read ${name}`
 

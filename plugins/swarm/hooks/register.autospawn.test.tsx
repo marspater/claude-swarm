@@ -22,12 +22,12 @@ async function owedRun($: Engine, on: On, policy: Record<string, string>, item: 
  * The host's side of a start: each is recorded, and the agent it makes is listed on MODEL. The test kit gives a plugin's
  * own `$.agent.spawn` no agent id, so every start here is known by the list, never by the answer.
  */
-function starts(on: On, led: () => Led, model = NEWEST, wait?: () => Promise<void>): Record<string, unknown>[] {
+function starts(on: On, led: () => Led, model = NEWEST, wait?: () => Promise<void>, type = 'swarm:worker'): Record<string, unknown>[] {
   const asked: Record<string, unknown>[] = []
   on('agent.spawn', async (_, e) => {
     asked.push({ ...e })
     await wait?.()
-    led().agents.push({ id: `u${asked.length}`, description: e.description, type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model })
+    led().agents.push({ id: `u${asked.length}`, description: e.description, type, status: 'running', spawnedBy: 'swarm', model })
     return { model: e.model ?? '' }
   })
   return asked
@@ -173,6 +173,42 @@ test('auto_spawn on: nobody is started before the team is, while the user may st
   expect(spawnWakes(led)).toBe(0)
 })
 
+const OPUS = 'claude-opus-5-6'
+for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, { role: 'verifier', predecessor: 'check' }]) {
+  test(`auto_spawn on: the ${role} registered by a handover is started on the roster's model once its predecessor rests`, async ($, on) => {
+    let led!: Led
+    const asked = starts(on, () => led, OPUS, undefined, `swarm:${role}`)
+    led = await owedRun($, on, { auto_spawn: 'on' })
+    const before = { role, id: predecessor === 'parser' ? 'a1' : 'v1', model: 'opus', effort: 'medium', last_read_seq: 1, killed: '1', replaced_by: 'ui', handed_over: 'heavy' }
+    led.state.members[predecessor] = before
+    if (role === 'verifier') led.agents.push({ id: 'v1', description: '@check: checks', type: 'swarm:verifier', status: 'running' })
+    led.state.members.ui = { role, model: 'opus', effort: 'medium', last_read_seq: 0 }
+    await poll(led)
+    // Its predecessor still ends the turn it handed over in: a try now would be refused, and its one attempt gone.
+    expect([asked, outcomes(led), spawnWakes(led)]).toEqual([[], [], 0])
+    led.agents.find(one => one.id === before.id)!.status = 'completed'
+    await poll(led)
+    expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model, one.description])).toEqual([[`swarm:${role}`, 'opus', '@ui: its piece']])
+    expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
+    expect([outcomes(led), spawnWakes(led), led.stopped]).toEqual([[{ member: 'ui', started: true }], 0, []])
+  })
+}
+
+for (const [name, fields] of [
+  ['a specialist', { role: 'worker', profile: 'explorer' }],
+  ['a verifier nobody handed over to', { role: 'verifier' }],
+  ['a worker on an exact model', { role: 'worker', model: 'claude-sonnet-5-5' }],
+] as const) {
+  test(`auto_spawn on: ${name} the report leaves to the hooks is not started by them, and the coordinator is woken`, async ($, on) => {
+    let led!: Led
+    const asked = starts(on, () => led)
+    led = await owedRun($, on, { auto_spawn: 'on' })
+    led.state.members.ui = { ...fields, last_read_seq: 0 }
+    await poll(led)
+    expect([asked, outcomes(led), spawnWakes(led)]).toEqual([[], [{ member: 'ui', started: false, why: expect.stringContaining("does not leave @ui's start to the hooks") }], 1])
+  })
+}
+
 /** A run this conversation coordinates itself, at rest, with @ui left to the hooks: what the host was asked and what this conversation heard. */
 async function ownRun($: Engine, on: On, isRefused: boolean) {
   const members: Record<string, Record<string, unknown>> = {
@@ -207,14 +243,17 @@ for (const { name, isRefused, recorded, wakes } of [
   })
 }
 
-for (const { name, lostFor, started, wakes } of [
-  { name: 'at first: it is read again and the worker recorded', lostFor: 500, started: ['started ui u1  isolated=0'], wakes: 0 },
-  { name: 'nor a second later: nothing is recorded and the coordinator is woken once', lostFor: 1500, started: [], wakes: 1 },
+for (const { name, role, lostFor, started, wakes } of [
+  { name: 'at first: it is read again and the worker recorded', role: 'worker', lostFor: 500, started: ['started ui u1  isolated=0'], wakes: 0 },
+  { name: 'nor a second later: nothing is recorded and the coordinator is woken once', role: 'worker', lostFor: 1500, started: [], wakes: 1 },
+  { name: 'nor a second later, of a verifier', role: 'verifier', lostFor: 1500, started: [], wakes: 1 },
 ]) {
   test(`auto_spawn on: the agent list cannot be read after a start, ${name}`, async ($, on) => {
     let led!: Led
-    const asked = starts(on, () => led, NEWEST, async () => { led.reach.isListLost = true })
+    const asked = starts(on, () => led, NEWEST, async () => { led.reach.isListLost = true }, `swarm:${role}`)
     led = await owedRun($, on, { auto_spawn: 'on' })
+    led.state.members.old = { role, last_read_seq: 1, killed: '1', replaced_by: 'ui', handed_over: 'heavy' }
+    led.state.members.ui = { role, paths: 'src/ui.ts', last_read_seq: 0 }
     for (let i = 0; i < 100 && !asked.length; i++) await led.clock.advance(100)
     await led.clock.advance(lostFor)
     led.reach.isListLost = false
@@ -226,7 +265,7 @@ for (const { name, lostFor, started, wakes } of [
     if (started.length) return
     // The coordinator starts it now: the worker nobody could see is stopped first, so no two write the same files.
     led.reach.isListLost = true
-    const again = { tool_use_id: 'again', prompt: 'Use the board.', description: '@ui: again', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    const again = { tool_use_id: 'again', prompt: 'Use the board.', description: '@ui: again', subagentType: `swarm:${role}`, parentAgentId: 'c1',
       provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false }
     expect((await $.agent.spawn(again)).deny).toContain('could not list the agents')
     led.reach.isListLost = false
