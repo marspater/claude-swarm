@@ -2124,8 +2124,9 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
   wakeSource = owedNow.map(wake => wake.source).join(',')
   const wake = { member: LEAD, trigger: wakeNext, source: wakeSource }
   const untold = (): void => {
-    if (epoch !== generation) return
+    // First: a run let go meanwhile keeps what was told (see `released`), and this was told to nobody.
     keys.forEach(key => leadTold.delete(key))
+    if (epoch !== generation) return
     wakeNext = wakeSource = ''
     leadHold = at + DROP_RETRY_MS
     $.ui.toast(TOASTS.leaderUntold)

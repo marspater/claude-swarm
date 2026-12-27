@@ -4670,6 +4670,32 @@ for (const [how, closes] of [
   })
 }
 
+for (const [how, fate] of [['is dropped', { isDropped: true }], ['fails', { isDeaf: true }], ['is taken', {}]] as const) {
+  test(`a landing notice that ${how} after the run was let go is ${how === 'is taken' ? 'not told again' : 'told again'}`, async ($, on) => {
+    const led = await landsMidTurn($, on)
+    const answered = gate()
+    led.reach.submitHeld = answered.wait()
+    await endsTurn($, 'c1-lands')
+    led.agents[0]!.status = 'completed'
+    await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+    // The close is found, and the run let go, while the host still holds the notice.
+    led.state.closed = true
+    led.report.closed_by = 'user'
+    await $.turn.start({ text: '', turnId: 'user-1' } as never)
+    const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'user-1', reason: 'answer', usage } as never)
+    await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+    Object.assign(led.seen, fate)
+    answered.open()
+    await led.clock.advance(1)
+    Object.assign(led.seen, { isDropped: false, isDeaf: false })
+    for (let i = 0; i < 25; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts.filter(text => text.includes('Candidate c-1 landed as commit 0ed1f1a.'))).toHaveLength(how === 'is taken' ? 1 : 2)
+  })
+}
+
 test('a landing notice carries the commit, the open goals and what waits on the user, so the leader reads nothing', async ($, on) => {
   const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
   await restRole($, led)
