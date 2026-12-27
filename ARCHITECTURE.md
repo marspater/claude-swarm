@@ -235,7 +235,7 @@ Check these first when assessing a change.
 | A module of `board/` imports only from those before it in the order `board/__init__.py` gives | the import lines of each |
 | Only `board.py` runs a board command: the guards know the engine by that name | `test_only_the_entry_point_runs_a_command` |
 
-From `plugins/swarm`, this confirms the symbols above still exist and that the hooks start no agent but those two kinds:
+This confirms the symbols above still exist and that the hooks start no agent but those two kinds. The `rules` check of `tests/check.py` runs the block as it stands here, from the repository root, and fails on any line it prints; a rule changes here alone:
 
 ```sh
 cd plugins/swarm
@@ -248,7 +248,6 @@ grep -q "^export function hooksStart(" hooks/lease.ts && grep -qF 'hooksStart(me
 for s in succeed launchWorker; do
   [ "$(sed -n "/^async function $s(/,/^}/p" hooks/register.tsx | grep -cF '$.agent.spawn(')" = 1 ] || echo "not one start in: $s"
 done
-python3 -B tests/check.py --all
 ```
 
 ## Known weak spots
