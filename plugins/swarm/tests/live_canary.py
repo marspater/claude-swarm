@@ -33,10 +33,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, NamedTuple, Tuple
+from typing import Any, Iterator, NamedTuple, Tuple
 
 PLUGIN = Path(__file__).resolve().parent.parent
 BOARD = PLUGIN / "skills/swarm/scripts/board.py"
+sys.path.insert(0, str(BOARD.parent))
+from common import clean_env  # noqa: E402  the engine's own: a Git hook's GIT_DIR outranks `git -C`
+
 PROVEN, REFUTED, NOT_TRIGGERED = "PROVEN", "REFUTED", "NOT TRIGGERED"
 CAP = 30000
 POLL_S = 3
@@ -359,7 +362,7 @@ def stats_of(project: Path, board: Path = BOARD) -> "dict[str, Any]":
         return {}
     try:
         done = subprocess.run([sys.executable, "-B", str(board), str(project / ".swarm"), "stats", "--runs=1", "--json"],  # nosec B603: this checkout's board.py on a folder the canary made, no shell
-                              capture_output=True, text=True, timeout=60, check=True)
+                              capture_output=True, text=True, timeout=60, check=True, env=clean_env())
         return next(iter(json.loads(done.stdout)["runs"]), {})
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return {"tokens": None}
@@ -372,7 +375,7 @@ def make_fixture(project: Path) -> None:
         path.write_text(text, encoding="utf-8")
     git = ["git", "-C", str(project), "-c", "user.name=canary", "-c", "user.email=canary@localhost", "-c", "commit.gpgsign=false"]
     for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "Fixture"]):
-        subprocess.run([*git, *command], check=True)  # nosec B603 B607: git with the fixture's own words, no shell
+        subprocess.run([*git, *command], check=True, env=clean_env())  # nosec B603 B607: git with the fixture's own words, no shell
 
 
 def verdicts(scenario: Scenario, run: "Run | None") -> "dict[str, Verdict]":
@@ -444,7 +447,7 @@ def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, A
     """Run SCENARIO as NAME in a repository under HOME until its claims are proven, it ends or it meets a ceiling."""
     project = home / name
     make_fixture(project)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE") or key in KEPT_ENV}
+    env = {key: value for key, value in clean_env().items() if not key.startswith("CLAUDE") or key in KEPT_ENV}
     command = [claude, "-p", "--plugin-dir", str(PLUGIN), "--add-dir", str(PLUGIN), "--model", "sonnet",
                "--setting-sources", "project", "--strict-mcp-config", "--max-budget-usd", str(scenario.usd),
                "--permission-mode", "acceptEdits", "--allowedTools", *("Bash(%s *)" % one for one in SHELL),
@@ -637,6 +640,29 @@ def end_check() -> None:
             child.returncode, left, child.stdin.closed))
 
 
+@contextlib.contextmanager
+def called_from_a_hook(caller: Path) -> "Iterator[None]":
+    """The environment a Git hook of the repository CALLER gives what it starts."""
+    before = dict(os.environ)
+    os.environ.update(GIT_DIR=str(caller / ".git"), GIT_WORK_TREE=str(caller), GIT_INDEX_FILE=str(caller / ".git/index"))
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+
+
+def fixture_check() -> None:
+    """The fixture is a repository of its own, and leaves the one whose Git hook starts the canary alone."""
+    with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as folder:
+        project, caller = Path(folder) / "project", Path(folder) / "caller"
+        caller.mkdir()
+        with called_from_a_hook(caller):
+            make_fixture(project)
+        if not (project / ".git").is_dir() or list(caller.iterdir()):
+            raise SystemExit("live_canary: the fixture is made in the repository of the Git hook the canary runs in")
+
+
 def ceiling_check() -> None:
     """A session past each ceiling is stopped and reported by its name. A shell script stands in for `claude`."""
     def never(run: Run) -> Verdict:
@@ -649,7 +675,7 @@ def ceiling_check() -> None:
         "cost": (said % '{"type":"result","total_cost_usd":0.5}' + "; " + waits, 501, 0.5, 1, "cost ceiling"),
         "host-cost": (said % '{"type":"result","subtype":"error_max_budget_usd"}' + "; exit 1", 501, 1, 1, "cost ceiling"),
         "time": (spent + "; " + waits, 501, 1, 0, "time limit"),
-        "gone": ("exit 3", 501, 1, 1, "the session ended by itself, exit 3"),
+        "gone": ('echo "$GIT_DIR$GIT_WORK_TREE" > ../gone.git; exit 3', 501, 1, 1, "the session ended by itself, exit 3"),
         "deaf": ("exit 4", 501, 1, 1, "the session ended by itself, exit 4")}  # before it read its prompt
     with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as folder:
         home = Path(folder).resolve()
@@ -664,8 +690,10 @@ def ceiling_check() -> None:
             # More than a pipe holds: the write to one that never reads fails, where a short one would go unnoticed.
             prompt = "x" * 200000 if name == "deaf" else ""
             return play(str(fake), name, Scenario(prompt, tokens, usd, minutes, {"never": never}), home)
-        with ThreadPoolExecutor(len(fakes)) as pool:
+        with called_from_a_hook(home / "caller"), ThreadPoolExecutor(len(fakes)) as pool:
             played = dict(zip(fakes, pool.map(one, fakes)))
+        if (home / "gone.git").read_text(encoding="utf-8").strip():
+            raise SystemExit("live_canary: a session is given the repository of the Git hook the canary runs in")
         with contextlib.redirect_stdout(io.StringIO()) as out:
             code = report(played)
         for name, (_, _, _, _, why) in fakes.items():
@@ -696,6 +724,7 @@ def main(args: "list[str]") -> int:
         sys.exit((__doc__ or "").strip())
     self_check()
     file_check()
+    fixture_check()
     ceiling_check()
     end_check()
     signal_check()
