@@ -103,7 +103,10 @@ def outcome_wake(post, occasion, policy):
 
     A shared candidate's acceptance leaves its commit owed (`commit_owed`) — the acceptance prints the command and
     nothing runs it — so its PASS wakes the coordinator for the turn that commits. Suppressing that wake is the stall
-    this rule once shipped without the engine-owned commit that would have made it safe."""
+    this rule once shipped without the engine-owned commit that would have made it safe. A PASS whose final checks start
+    with it (`final_due`) can be accepted only once they end, and the post of that end is the wake."""
+    if post.get("outcome") == "pass" and post.get("final_due") is True:
+        return None
     if (post.get("outcome") == "pass" and policy.get("accept") == "preapproved"
             and post.get("partial") is not True and post.get("mode") == "isolated"):
         return None

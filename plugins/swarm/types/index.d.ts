@@ -190,6 +190,8 @@ export type Post = {
   notice?: string
   /** Set on the team-completing READY when no plan is recorded. */
   owes_prepare?: true
+  /** A pass whose candidate's final checks start with it: their end wakes the coordinator, not this post. */
+  final_due?: true
   /** The candidate whose verdict the post asks its verifier for. */
   requests?: string
   /** Post's milestone transition info. */

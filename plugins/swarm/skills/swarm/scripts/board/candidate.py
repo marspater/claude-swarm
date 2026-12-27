@@ -9,8 +9,9 @@ import time
 from common import atomic_write
 
 from .commits import changed_files
-from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
-from .posts import readiness
+from .journal import COORDINATOR, VERIFICATION_FILE, loaded_posts, lock_held
+from .goals import unsettled
+from .posts import is_team_ready, readiness
 from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, policy_of, successor
 from .text import relative_word, shown
 
@@ -100,7 +101,7 @@ def sameness_measured(failing):
     return bool(failing) and all(one.get("start_same") for one in failing)
 
 
-UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
+UNPOSTED = ("killed", "superseded", "stopped")  # ends the board itself caused: whoever caused them knows
 NO_RECOVERY = {"checks", "event", "account", "stats", "tail", "plan"}
 QUEUED_STALE_S = 60  # a check queued this long with no waiter: none was started, or none can be
 LOG_TAIL = 64 << 10
@@ -120,8 +121,20 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
 
 
 def ready_to_accept(d, posts, table=None, policy=None, members=None):
-    """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
-    now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
+    """`passed_candidate`, once its final checks have passed too: what `accept` takes."""
+    table = table_of(d) if table is None else table
+    return None if table and final_owed(table) else passed_candidate(d, posts, table, policy, members)
+
+
+def final_due(d, posts, table, policy, members):
+    """Whether the final checks of the candidate TABLE are to start now: it passed, and they were never started on it."""
+    return (bool(table) and final_owed(table) and (check_of(table) or {}).get("tier") != FINAL_TIER
+            and passed_candidate(d, posts, table, policy, members) is not None)
+
+
+def passed_candidate(d, posts, table=None, policy=None, members=None):
+    """The candidate id on verification.json (TABLE, when the caller already read it) if its verifier's pass is on the
+    board and holds, whatever its final checks say, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
     post beside it, so POSTS must show one. `verify.py`'s own `files_pass`
     and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take.
     POLICY is the run's: under require_guarded=on a pass that left a test unconfirmed is none (`verify.is_guarded`),
@@ -129,11 +142,11 @@ def ready_to_accept(d, posts, table=None, policy=None, members=None):
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
-    check = table.get("check")
+    check = first_check(table)
     if isinstance(check, dict) and (check.get("state") != "green" or check.get("digest") != table.get("digest")):
         return None
     cand = table.get("candidate")
-    if not isinstance(cand, str) or stale_pass(d, table) is not None:
+    if not isinstance(cand, str):
         return None
     import verify  # late, as this module takes verify: one matcher for the post an accept takes
     cutoff = verify.verdict_cutoff(posts, table)
@@ -142,7 +155,7 @@ def ready_to_accept(d, posts, table=None, policy=None, members=None):
         return None
     if verify.owed_passes(members or {}, posts, table, policy or {}):
         return None
-    return cand
+    return cand if stale_pass(d, table) is None else None  # last: it reads every source file
 
 
 def gate_file(d, prefix, name, suffix=""):
@@ -278,6 +291,50 @@ def check_of(table):
     return table["check"]
 
 
+FINAL_TIER = "final"  # `tier` on the check record of a candidate's final checks; the checks of every candidate have none
+
+
+def tier_field(check: "dict | None") -> dict:
+    """The `tier` of CHECK's record, for an event or a post that names it: only a final one has any."""
+    return {"tier": check["tier"]} if check and check.get("tier") else {}
+
+
+def first_check(table: "dict | None") -> "dict | None":
+    """The record of the checks every candidate runs, which a pass is judged on: `check`, or where the final ones
+    have taken that place, the one they were started over (`first_check`)."""
+    table = table or {}
+    check = table.get("check")
+    return table.get("first_check") if isinstance(check, dict) and check.get("tier") == FINAL_TIER else check
+
+
+def finals_of(table: dict) -> "tuple[list[str], list[str]]":
+    """(commands, classes) of the final checks of candidate TABLE, empty without any."""
+    return table.get("final_checks") or [], table.get("final_classes") or []
+
+
+def tier_tested(table: dict) -> dict:
+    """Candidate TABLE with the checks its `check` record is of: its final ones for the final tier, else as it is. To
+    run and to name them only: the record saved is always TABLE itself."""
+    if tier_field(table.get("check")).get("tier") != FINAL_TIER:
+        return table
+    commands, classes = finals_of(table)
+    return {**table, "checks": commands, "classes": classes}
+
+
+def final_owed(table: dict) -> bool:
+    """Whether candidate TABLE has final checks that have not passed on its files: it cannot be accepted yet."""
+    check = table.get("check")
+    return bool(table.get("final_checks")) and not (
+        isinstance(check, dict) and check.get("tier") == FINAL_TIER and check.get("state") == "green"
+        and check.get("digest") == table.get("digest"))
+
+
+def final_note(table: dict) -> str:
+    """What the verifier of candidate TABLE is told of its final checks still to run, or ""."""
+    return (" Its final checks run once, by the engine, after your pass: %s. Run none of them yourself." % ", ".join(
+        "`%s`" % command for command in finals_of(table)[0])) if final_owed(table) else ""
+
+
 def write_table(d, table):
     """Under the board lock, always: verify.py writes the same file under it."""
     import verify  # late: verify.py imports this module
@@ -320,7 +377,10 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     """The verifiers no one starts now: `held_verifiers`, and every holding one while a verification action runs for a
     plan that queues checks. The plan's `prepare` runs with the board lock let go and writes the check record only
     when it returns: a poll in between saw a ready team and no check, and the verifier was started with no candidate
-    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody. Also a
+    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody. The same
+    while the team is ready and that plan prepares nothing because a READY left a part unsettled (`unsettled`): the
+    coordinator, woken for the part, was told to start the verifier too, minutes before any green (seen 2026-12-27).
+    Not while a candidate it could take stands, nor before the team is ready, when `reviews=` starts one early. Also a
     verifier's successor, until the dispatch owed to it (`for`) has brought its command or failed."""
     owed, held = state.get("owed_dispatch"), held_verifiers(d, state)
     by_checks = bool(held)
@@ -329,9 +389,13 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     if by_checks or d is None or state.get("closed") or not detached(state):
         return held
     # As `prepare --when-ready` records them: a quick check is a check of the candidate too.
-    if any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()) and verification_running(d):
-        return held | holding(state["members"], True)
-    return held
+    if not any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()):
+        return held
+    members, posts, table = state["members"], loaded_posts(d), table_of(d)
+    ready = readiness(members, posts)
+    is_testable = bool(actionable_candidate(table)) and candidate_stands(table, ready)
+    is_unprepared = not is_testable and is_team_ready(members, ready) and bool(unsettled(members, posts, ready))
+    return held | holding(members, True) if is_unprepared or verification_running(d) else held
 
 
 def failing_class(check):
@@ -360,15 +424,17 @@ def running_record(d):
 
 
 def superseded_checks(d, table):
-    """Whether the checks of a candidate the board has since moved past are still to end: running, they hold the
-    verification lock, so the BUSY a planned prepare met is theirs and stopping them lets the new candidate be
-    prepared; queued, they would take the lock before it once it frees."""
+    """Whether the checks of a candidate the board has since moved past, or that a plan recorded since asks others
+    of, are still to end: running, they hold the verification lock, so the BUSY a planned prepare met is theirs and
+    stopping them lets the new candidate be prepared; queued, they would take the lock before it once it frees."""
     import verify  # late: verify.py imports this module
     check = check_of(table)
     if not check or check.get("state") not in LIVE_CHECK:
         return False
     if check["state"] == "running" and (running_record(d).get("token") != check.get("token") or not checks_running(d)):
         return False
+    if not table.get("partial") and verify.off_plan(planned(d), verify.checks_of(table)):  # no plan holds a partial one
+        return True
     try:
         verify.check_inputs(verify.Path(os.path.abspath(d)), table)
     except Exception:  # whatever makes the candidate no longer current
@@ -547,7 +613,7 @@ def check_view(d, state):
     running = running_record(d) if check.get("state") == "running" else {}
     # Which of the checks runs now, as verify.py marks it beside the process: none once another run's mark is left.
     step = running.get("step") if running.get("token") == check.get("token") else None
-    return {"candidate": table.get("candidate"), **view, "class": failing_class(check), "step": step}
+    return {"candidate": table.get("candidate"), **view, **tier_field(check), "class": failing_class(check), "step": step}
 
 
 LIMIT_FROM = {"--timeout": "set with --timeout", "check_timeout": "the run's check_timeout",
@@ -623,7 +689,10 @@ def checks_item(d, state):
         return None
     name, now = table.get("candidate"), check.get("state")
     queued = check.get("queued")
-    if now in RERUNNABLE and check.get("reason") not in UNPOSTED:
+    if check.get("reason") == "stopped":  # nobody posts it, and nothing goes on until its coordinator says how
+        text = ("You stopped the checks of candidate %s: run checks to run them again, or record another plan with "
+                "prepare --when-ready" % name)
+    elif now in RERUNNABLE and check.get("reason") not in UNPOSTED:
         # As the post of the outcome: `checks` is refused for `dirty`, whose files changed since it was prepared.
         again = ("Run dispatch to prepare it anew from the files as they are now" if check.get("reason") == "dirty"
                  else "Raise its limit (limit check_timeout=SECONDS), drop the check or have it fixed, then run checks"
@@ -669,7 +738,11 @@ def claimed_pass(d, verifier, candidate):
     holds a preserved pass VERIFIER carries, or False. A verifier replaced between its test and its verdict files that
     pass itself (`verify.pass_claims`): the result is its now, and no candidate is left with a pass nobody may post."""
     import verify  # late: verify.py imports this module
-    check, named, by = candidate.get("check"), candidate.get("candidate"), candidate.get("verified_by")
+    check, named, by = first_check(candidate), candidate.get("candidate"), candidate.get("verified_by")
+    final = candidate["check"] if check is not candidate.get("check") else None
+    if final and not by and final.get("state") != "green":  # they ran on an earlier pass, which no longer holds
+        sys.exit("candidate %s's final checks are %s: a pass needs them green. Wait for the CANDIDATE post that says so; "
+                 "report anything else as blocked or as a note." % (named, final.get("state")))
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))

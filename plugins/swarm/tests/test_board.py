@@ -8630,7 +8630,7 @@ class DetachedChecks(unittest.TestCase):
         assert [e for e in board_events(d) if e["kind"] == "command"][-1]["command"] == "checks"  # the rerun is logged
         code, _, err = engine.board(d, "checks", "--now")
         assert code, err
-        assert "checks takes no argument but --owed" in err, err
+        assert "checks takes --stop, which ends the checks running now, or no argument" in err, err
 
     def test_a_candidate_prepared_with_no_checks_is_never_queued_for_checks(self):
         d, project = self._fresh()
@@ -9079,6 +9079,8 @@ class DetachedChecks(unittest.TestCase):
                 self.assertEqual([(p["to"], p["ask"]) for p in late], [([leader], False)])
                 self.assertIn("Check 1 of 1 runs, `sleep 5`", late[0]["text"])
                 self.assertIn("past the 1 s", late[0]["text"])
+                # an agent's run is its coordinator's to stop, and the leader told of it may not run `checks`
+                self.assertEqual("checks --stop" in late[0]["text"], who == "session")
                 self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["late"], 1)
 
     def test_the_leader_is_told_later_than_the_checks_usually_take(self):
@@ -9302,6 +9304,37 @@ class DetachedChecks(unittest.TestCase):
         assert not [p for p in board_posts(d) if p.get("check")]  # a superseded check is no news
         run(d, "kill")
 
+    def test_a_verifier_is_not_offered_while_the_plan_waits_for_a_part_nobody_settled(self):
+        """Seen 2026-12-27: the last READY completed the team, one before it had left two parts open, so the plan
+        prepared nothing, and the wake for those parts told the coordinator to start the verifier as well: it started
+        before the candidate's checks had run, and four minutes before the first green."""
+        d, project = self._fresh()
+        enroll(d, "w id=w1 paths=a.py", "v role=verifier")
+        run(d, "post", "coordinator", "--brief=v", "--no-ask", stdin="@v review what @w builds")
+
+        def offered():
+            return [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        run(d, "ready", "w", "--uncovered=" + json.dumps(["the call"]), stdin="half of it")
+        seq = str(last_post(d, agent="w")["seq"])
+        assert offered() == ["v"], "with no plan it is the coordinator's to start"
+        put_plan(d, ["shared", "--check=sleep 30"])
+        assert offered() == [], "offered with no candidate prepared"
+        put_table(d, {"candidate": "part", "path": project, "mode": "shared", "partial": True, "inputs": {"w": [int(seq)]}})
+        assert offered() == ["v"], "a candidate that stands is work for it"
+        os.remove(os.path.join(d, "verification.json"))
+        enroll(d, "x id=x1 paths=b.py")
+        run(d, "member", "v", "reviews=w")
+        assert offered() == ["v"], "while others work, reviews= starts it on the piece that is ready"
+        run(d, "member", "x", "killed=1")
+        assert offered() == [], "offered with the team ready and no candidate prepared"
+        run(d, "member", "v", "after_checks=0")
+        assert offered() == ["v"], "one that waits for no checks is started for the reports"
+        run(d, "member", "v", "after_checks=1")
+        run(d, "confirm", "w", seq, "accept=1:the user leaves it out")
+        self._running(d)
+        assert offered() == [], "offered while the checks run"
+        run(d, "kill")
+
     def test_a_held_verifier_is_woken_for_a_candidate_alone(self):
         d, project = self._fresh()
         enroll(d, "w id=w1", "v role=verifier id=v1")
@@ -9332,6 +9365,286 @@ class DetachedChecks(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", stdin="@v which of the two seams do you want first?")
         assert "checks_held" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
         assert "@v" in woken(d), woken(d)
+
+    def _verify(self, d, project, *args):
+        """verify.py's (exit code, stdout, stderr)."""
+        done = subprocess.run([sys.executable, VERIFY, d, project, *args], capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def _counted(self, name, ends=0):
+        """(a command that ends with ENDS and leaves a line outside the project each time it runs, how often it ran)."""
+        log = os.path.join(engine.folder(self), name)
+
+        def times():
+            with contextlib.suppress(FileNotFoundError):
+                with open(log, encoding="utf-8") as f:
+                    return len(f.readlines())
+            return 0
+        return "echo ran >> %s; exit %d" % (log, ends), times
+
+    def _passed_once(self, d, tier=None):
+        """The board once the checks of TIER ended and their waiter is done: the candidate on the table."""
+        until(lambda: (lambda one: one.get("tier") == tier and one.get("state") not in (None, *LIVE))(table(d).get("check") or {}))
+        until(lambda: not board.checks_running(d))
+        return table(d)
+
+    def test_a_pass_wakes_no_worker_it_only_names(self):
+        """Seen live 2026-12-26: three passes named the workers they praised, and four wakes read the board for 222k
+        tokens and ended."""
+        d, project = self._fresh()
+        enroll(d, "a", "b", "c", "v role=verifier")
+        for name in ("a", "b", "c"):
+            run(d, "ready", name, stdin="done")
+        run(d, "post", "b", "--ask", stdin="@v did the flag reach the test?")
+        cand = self._prepare(d, project, "shared", "--check", "true")
+        run(d, "checks")
+        self._passed_once(d)
+        enroll(d, "e")
+        said = verdict(d, "v", "pass", candidate=cand, note="@a @b @c @e: reviewed, all fine.")
+        # @e has not reported and @b waits for an answer of @v's: both hear. @a's and @c's reports stand.
+        self.assertEqual(sorted(last_post(d, outcome="pass")["to"]), ["b", "coordinator", "e"])
+        self.assertIn("@a and @c are not woken: this verdict asks nothing of a worker", said)
+        self.assertIn("VERIFIED " + cand, run(d, "read", "a"), "its next wake lists it")
+
+    def test_a_plan_with_other_checks_ends_the_checks_that_run_as_superseded(self):
+        """Seen 2026-12-26: the plan was refused as busy while its own run's checks ran, nothing said how to end them,
+        and the coordinator killed them by process id, which the board could only record as `crashed`."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", "--no-ask", stdin="done")
+        code, _, err = self._verify(d, project, "prepare", "shared", "--when-ready", "--check", "sleep 30")
+        assert code == 0, err
+        first, old = table(d)["candidate"], table(d)["check"]["token"]
+        running = self._running(d)
+        # The same plan makes no other candidate: its checks go on, and the refusal names the one way to end them.
+        code, _, err = self._verify(d, project, "prepare", "shared", "--when-ready", "--check", "sleep 30")
+        assert code and candidate.BUSY in err and "checks --stop" in err and first in err, err
+        assert table(d)["check"]["token"] == old and not gone(running["check_pgid"]), table(d)
+        # Nor does one that cannot be recorded, however it is refused.
+        code, _, err = self._verify(d, project, "prepare", "shared", "--when-ready", "--check", "true", "--base", "main")
+        assert code and "--base is for an isolated candidate" in err, err
+        assert table(d)["check"]["token"] == old and not gone(running["check_pgid"]), table(d)
+        code, out, err = self._verify(d, project, "prepare", "shared", "--when-ready", "--check", "true")
+        assert code == 0, (out, err)
+        assert gone(running["check_pgid"]) and gone(running["pgid"]), "the checks of the plan before still run"
+        ended = [e for e in board_events(d) if e["kind"] == "check" and e["token"] == old]
+        assert (ended[-1]["state"], ended[-1]["reason"]) == ("infrastructure", "superseded"), ended
+        now = self._passed_once(d)
+        assert (now["candidate"] != first, now["checks"], now["check"]["state"]) == (True, ["true"], "green"), now
+        assert [p["check"]["state"] for p in board_posts(d) if p.get("check")] == ["green"]  # the end of the others is no news
+
+    def test_a_plan_refused_after_it_ended_the_running_checks_queues_them_again(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", "--no-ask", stdin="done")
+        self._prepare(d, project, "shared", "--check", "sleep 30")
+        run(d, "checks")
+        old = self._running(d)["token"]
+        with mock.patch.object(verify, "start_checks", side_effect=ValueError("no plan")), \
+                mock.patch.object(sys, "argv", ["verify.py", d, project, "prepare", "shared", "--when-ready", "--check", "true"]), \
+                self.assertRaisesRegex(ValueError, "no plan"):
+            verify.main()
+        assert not os.path.exists(os.path.join(d, "verification-plan.json"))
+        check = table(d)["check"]
+        assert check["state"] in LIVE and check["token"] != old, check
+        run(d, "kill")
+
+    def test_checks_still_queued_for_a_plan_before_are_superseded_by_the_next(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project, "shared", "--check", "unit:true")
+        self._check(d, "queued")
+        put_plan(d, ["shared", "--check=unit:true"])
+        assert not board.superseded_checks(d, table(d))
+        put_plan(d, ["shared", "--check=unit:true", "--final-check=unit:false"])
+        assert board.superseded_checks(d, table(d))
+        put_table(d, {**table(d), "partial": True})  # no plan makes a partial candidate, so none moves past it
+        assert not board.superseded_checks(d, table(d))
+        run(d, "kill")
+
+    def test_checks_stop_ends_the_running_checks_and_keeps_the_candidate(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--check", "sleep 30")
+        assert "nothing to stop" in engine.board(d, "checks", "--stop")[2]
+        run(d, "checks")
+        running = self._running(d)
+        code, _, err = engine.board(d, "checks")
+        assert code and "checks are running. checks --stop ends them" in err, err
+        out = run(d, "checks", "--stop")
+        assert "stopped the checks of candidate %s" % cand in out and "Run checks to run them again" in out, out
+        until(lambda: not board.checks_running(d) and gone(running["check_pgid"]), 5)
+        assert (table(d)["candidate"], table(d)["check"]["state"], table(d)["check"]["reason"]) == (cand, "infrastructure", "stopped")
+        assert [e["args"] for e in board_events(d) if e["kind"] == "command" and e["command"] == "checks"][-1] == ["--stop"]
+        # Whoever stopped them knows: it is an item for the coordinator to act on, and no post wakes it.
+        items = [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "checks"]
+        assert len(items) == 1 and "You stopped the checks of candidate %s" % cand in items[0], items
+        assert not [p for p in board_posts(d) if p.get("check")]
+        assert "nothing to stop" in engine.board(d, "checks", "--stop")[2]
+        run(d, "checks")
+        again = self._running(d)
+        assert again["token"] != running["token"], again
+        # A waiter that died left the command it ran, which has a session of its own.
+        os.killpg(again["pgid"], 9)
+        until(lambda: not board.checks_running(d))
+        assert not gone(again["check_pgid"])
+        run(d, "checks", "--stop")
+        until(lambda: gone(again["check_pgid"]), 5)
+        assert table(d)["check"]["reason"] == "stopped", table(d)["check"]
+
+    def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true"):
+        """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project). FINAL
+        and NARROW may be lists of them."""
+        narrows = ["--check=unit:" + one for one in ([narrow] if isinstance(narrow, str) else narrow)]
+        finals = ["--final-check=unit:" + one for one in ([final] if isinstance(final, str) else final)]
+        if mode == "shared":
+            d, project = self._fresh(*policy)
+            enroll(d, "w id=a1", "v role=verifier id=a2")
+            code, out, err = self._verify(d, project, "prepare", "shared", "--when-ready", *narrows, *finals)
+            assert code == 0, (out, err)
+            run(d, "ready", "w", "--no-ask", stdin="done")
+        else:
+            project = engine.folder(self)
+            git = engine.repository(project, {"a.py": "one\n", ".gitignore": ".swarm/\n"})
+            d = run(os.path.join(project, ".swarm", "final"), "init", "Final", *policy).strip()
+            self.addCleanup(self._settle, d)
+            enroll(d, "w id=a1 isolated=1 paths=a.py", "v role=verifier id=a2")
+            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *narrows, *finals)
+            assert code == 0, (out, err)
+            run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-work", ["a.py"], "two"), stdin="done")
+        self._passed_once(d)
+        return d, project
+
+    def test_a_final_check_runs_once_on_the_candidate_that_passed(self):
+        final, times = self._counted("final")
+        narrow, narrow_times = self._counted("narrow")
+        d, project = self._final_run(final=final, narrow=narrow)
+        before, cand = narrow_times(), table(d)["candidate"]  # the plan tried it at the start as well
+        assert (table(d)["final_checks"], table(d)["final_classes"], times()) == ([final], ["unit"], 0), table(d)
+        asked = last_post(d, requests=cand)
+        assert "final checks run once, by the engine, after your pass: `%s`" % final in asked["text"], asked["text"]
+        verdict(d, "v", "pass", candidate=cand)
+        passed = last_post(d, agent="v")
+        assert passed["final_due"] is True, passed
+        code, _, err = self._verify(d, project, "accept", cand)
+        assert code and ("not green" in err or candidate.BUSY in err or "final checks have not passed" in err), err
+        now = self._passed_once(d, "final")
+        assert (now["candidate"], times(), narrow_times()) == (cand, 1, before), now
+        # Which result belongs to which tier is on record, in the candidate, the log and the post.
+        assert [one["command"] for one in now["check"]["results"]] == [final], now["check"]
+        assert [one["command"] for one in now["first_check"]["results"]] == [narrow], now["first_check"]
+        results = [(e["command"], e.get("tier")) for e in board_events(d) if e["kind"] == "check-result"]
+        assert results == [(narrow, None), (final, "final")], results
+        assert [e.get("tier") for e in board_events(d) if e["kind"] == "check" and e["state"] == "green"] == [None, "final"]
+        told = last_post(d, agent="coordinator")
+        assert (told["to"], told["check"]["tier"], told["check"]["state"]) == (["coordinator"], "final", "green"), told
+        assert "accept %s" % cand in told["text"], told["text"]
+        assert len([p for p in board_posts(d) if p.get("requests") == cand]) == 1, "a second verdict was asked for"
+        ready = [e["seq"] if "seq" in e else e["candidate"] for e in board_events(d) if e.get("what") == "ready-to-accept"]
+        assert ready == [cand], ready
+        code, out, err = self._verify(d, project, "accept", cand)
+        assert code == 0, err
+
+    def test_a_preapproved_candidate_lands_once_its_final_checks_pass(self):
+        final, times = self._counted("final")
+        d, _ = self._final_run("accept=preapproved", final=final, mode="isolated")
+        assert not table(d).get("accepted")
+        verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+        until(lambda: table(d).get("accepted"))
+        until(lambda: not board.checks_running(d))
+        assert (times(), table(d)["check"]["tier"]) == (1, "final"), table(d)
+        kinds = [(e["kind"], e.get("what") or e.get("tier")) for e in board_events(d)
+                 if e["kind"] == "check" and e["state"] == "green" or e.get("what") in ("ready-to-accept", "accepted")]
+        assert kinds == [("check", None), ("check", "final"), ("transition", "ready-to-accept"), ("transition", "accepted")], kinds
+
+    def test_a_failed_final_check_voids_the_pass_and_reaches_its_owner(self):
+        final, times = self._counted("final", ends=1)
+        d, project = self._final_run(final="echo a.py:1: wrong; " + final, mode="isolated")
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand, unguarded=[])
+        now = self._passed_once(d, "final")
+        assert (now["check"]["state"], times()) == ("code-failure", 1), now["check"]
+        assert "verified_by" not in now, now
+        sent = last_post(d, agent="coordinator")
+        assert (sent["to"], sent["outcome"], sent["rejects"], sent["route"]) == (["w"], "fail", ["w"], "one-owner"), sent
+        assert sent["check"]["tier"] == "final", sent
+        assert "w" not in board.readiness(saved(d)["members"], board_posts(d))
+        # Nothing brings the pass back: neither the verdict given again nor an accept by hand.
+        out = engine.board(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "unguarded": []}))
+        assert out[0] and "final checks are code-failure" in out[2], out
+        code, _, err = self._verify(d, project, "accept", cand)
+        assert code and "not green" in err, err
+
+    def test_a_rerun_of_the_final_checks_runs_the_one_that_failed_and_names_it(self):
+        """The place of a result is one among the final checks, never among those every candidate runs."""
+        first, firsts = self._counted("first")
+        fails_once = os.path.join(engine.folder(self), "failed")
+        second = "test -e %s || { touch %s; exit 1; }" % (fails_once, fails_once)
+        d, _ = self._final_run(final=[first, second], narrow=["echo a", "echo b", "echo c"])
+        assert table(d)["final_checks"] == [first, second], table(d)
+        verdict(d, "v", "pass", candidate=table(d)["candidate"])
+        until(lambda: (table(d)["check"].get("tries"), table(d)["check"]["state"]) == (2, "green"))
+        until(lambda: not board.checks_running(d))
+        assert firsts() == 1, "the final check that passed ran again"
+        assert [one["command"] for one in table(d)["check"]["results"]] == [first, second], table(d)["check"]
+        assert table(d)["verified_by"] == "v", "a failure that came and went voided the pass"
+        assert last_post(d, agent="coordinator")["check"]["state"] == "green"
+
+    def test_nothing_is_ready_to_accept_while_the_final_checks_run(self):
+        d, _ = self._final_run("accept=user", final=["echo a", "sleep 30"])
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand, unread=[], unguarded=["the retry"])
+        until(lambda: (board.running_record(d).get("step") or {}).get("command") == "sleep 30")
+        step = board.running_record(d)["step"]
+        assert (step["index"], step["count"]) == (2, 2), step
+        report = json.loads(run(d, "attention", "--json"))
+        assert (report["ready_to_accept"], report["quiet"], report["check"]["tier"]) == (None, None, "final"), report
+        assert not [one for one in report["items"] if one["kind"] in ("accept", "stale", "checks")], report["items"]
+        code, _, err = engine.board(d, "approve", "accept")
+        assert code and "candidate %s passed, but its final checks have not" % cand in err, err
+        assert "Candidate %s's pass left a test unconfirmed" % cand in run(d, "limit", "require_guarded=on")
+        run(d, "checks", "--stop")
+        assert (table(d)["check"]["tier"], table(d)["verified_by"]) == ("final", "v"), "stopping them voided the pass"
+
+    def test_final_checks_wait_for_every_verifier_that_owes_a_pass(self):
+        final, times = self._counted("final")
+        d, _ = self._final_run("each_verifier=on", final=final)
+        run(d, "member", "u", "role=verifier", "id=a3")
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand)
+        assert "final_due" not in last_post(d, agent="v") and "tier" not in table(d)["check"], table(d)["check"]
+        verdict(d, "u", "pass", candidate=cand)
+        assert last_post(d, agent="u")["final_due"] is True
+        assert (self._passed_once(d, "final")["check"]["state"], times()) == ("green", 1)
+
+    def test_final_checks_nobody_started_are_started_by_the_next_command(self):
+        """The verdict was posted and its command died before it queued them: the candidate would wait for good."""
+        final, times = self._counted("final")
+        d, _ = self._final_run(final=final)
+        verdict(d, "v", "pass", candidate=table(d)["candidate"])
+        now = self._passed_once(d, "final")
+        put_table(d, {**{key: value for key, value in now.items() if key != "first_check"}, "check": now["first_check"]})
+        assert not json.loads(run(d, "attention", "--json"))["ready_to_accept"]
+        self._passed_once(d, "final")
+        assert times() == 2
+
+    def test_final_checks_that_ended_with_no_result_keep_the_pass_and_run_again(self):
+        final, times = self._counted("final")
+        d, _ = self._final_run(final="sleep 30; " + final)
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand)
+        until(lambda: board.running_record(d).get("check_pgid"))
+        run(d, "checks", "--stop")
+        assert (table(d)["check"]["tier"], table(d)["check"]["reason"], table(d)["verified_by"]) == ("final", "stopped", "v")
+        now = table(d)
+        now["final_checks"] = [final]  # the same tier again, with nothing to wait for
+        put_table(d, now)
+        run(d, "checks")
+        now = self._passed_once(d, "final")
+        assert (now["check"]["state"], now["verified_by"], times()) == ("green", "v", 1), now
+        assert last_post(d, agent="coordinator")["to"] == ["coordinator"]
 
     def test_a_busy_lock_that_is_not_this_runs_check_stops_nothing(self):
         d, project = self._fresh()
@@ -14952,7 +15265,7 @@ class LeanTests(unittest.TestCase):
         self._says("investigator", "ask for the one failing test or the smallest command that shows it, never the suite.")
 
     def test_a_coordinator_puts_the_suite_in_the_checks_once_and_in_no_brief(self):
-        self._says("coordinator", "The whole suite belongs in these checks, once: leave out a check that only repeats another.",
+        self._says("coordinator", "the whole suite as `--final-check`: it runs once, after the pass.",
                    "Never ask a member to run the whole suite.")
 
 

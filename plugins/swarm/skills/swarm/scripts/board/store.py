@@ -35,7 +35,8 @@ def hold_checks(d, state):
     asked = {recipient for _, asker, recipient in unanswered(members, loaded_posts(d)) if asker == COORDINATOR}
     table = None if state.get("closed") else table_of(d)
     candidate = actionable_candidate(table)
-    # No candidate on the table holds nobody: a verifier with nothing to test is the coordinator's to start.
+    # No candidate on the table holds nobody here: a verifier with nothing to test is the coordinator's to start, but
+    # for one the recorded plan is still to prepare a candidate for (`waiting_verifiers`).
     waiting = (holding(members, detached_for(table, state))
                if isinstance(table, dict) and not table.get("accepted") else set())
     changed = False

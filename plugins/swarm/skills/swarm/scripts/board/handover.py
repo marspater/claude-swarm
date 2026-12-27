@@ -6,7 +6,7 @@ import time
 from common import atomic_write
 
 from .budget import budget_usage, cold_wake, heavy, member_budget, used_by
-from .candidate import table_of
+from .candidate import table_of, tier_tested
 from .journal import STAMP, COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
 from .posts import ledger, readiness, rejected, unmet
@@ -106,6 +106,7 @@ def handover_next_check(candidate_obj, name):
             "log": fail_res.get("log"),
             "reason": fail_res.get("reason"),
         }
+    candidate_obj = tier_tested(candidate_obj)
     if candidate_obj.get("checks") and (not chk or chk.get("state") != "green"):
         classes = candidate_obj.get("classes") if isinstance(candidate_obj.get("classes"), list) else []
         return {

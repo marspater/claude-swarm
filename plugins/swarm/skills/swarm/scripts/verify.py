@@ -22,16 +22,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator, NamedTuple, NoReturn
+from typing import Any, Callable, Iterator, List, NamedTuple, NoReturn, Tuple
 import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board.candidate import paths_said
+from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, finals_of, first_check, paths_said, running_record, table_of, tier_field, tier_tested
 from board.goals import tied
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
 from board.roster import briefed, own_claim, put_on_call
+from board.waiters import stop_checks
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
@@ -793,6 +794,18 @@ def planned_checks(quick, checks):
     return list(found), list(found.values())
 
 
+def final_tier(commands: "list[str]", finals: "list[str]") -> "tuple[list[str], list[str]]":
+    """(commands, classes) of these `--final-check` values: the checks run once, on the candidate that passed. One of
+    COMMANDS, the checks every candidate runs, is refused: it would have passed on the same files already."""
+    commands_once, classes = planned_checks([], finals)
+    if both := [command for command in commands_once if command in commands]:
+        raise ValueError("`%s` is given as a check of every candidate and as a final check: give it once" % both[0])
+    if finals and not commands:
+        raise ValueError("--final-check runs on a candidate that passed: give at least one --check or --quick-check for "
+                         "every candidate beside it")
+    return commands_once, classes
+
+
 def check_checks_field(run, candidate, recorded):
     # An empty list passes only when `prepare --no-checks` asked for it: a candidate that lost its commands does not.
     deliberate = candidate.get("no_checks") is True and candidate.get("checks") == []
@@ -805,6 +818,9 @@ def check_checks_field(run, candidate, recorded):
     if (not isinstance(classes, list) or len(classes) != len(candidate["checks"])
             or any(cls not in CHECK_CLASSES for cls in classes)):
         raise ValueError("the candidate's check classes do not match its commands; prepare a new candidate")
+    finals, final_classes = finals_of(candidate)
+    if len(finals) != len(final_classes) or any(cls not in CHECK_CLASSES for cls in final_classes):
+        raise ValueError("the candidate's final checks do not match their classes; prepare a new candidate")
 
 
 def subset_of(candidate):
@@ -1506,7 +1522,8 @@ def landed_files_stand(candidate):
 
 def plan_arguments(plan: "list[str]") -> "tuple[dict[str, list[str]], set[str]]":
     """({option: its values}, the other flags) of PLAN, the `prepare` arguments `--when-ready` recorded."""
-    given, flags, rest = {"--check": [], "--quick-check": [], "--base": [], "--allow": [], "--symlink": []}, set(), list(plan[1:])
+    given: "dict[str, list[str]]" = {key: [] for key in ("--check", "--quick-check", "--final-check", "--base", "--allow", "--symlink")}
+    flags, rest = set(), list(plan[1:])
     while rest:
         key, equals, value = rest.pop(0).partition("=")
         if key in given:
@@ -1516,16 +1533,35 @@ def plan_arguments(plan: "list[str]") -> "tuple[dict[str, list[str]], set[str]]"
     return given, flags
 
 
-def refuse_off_plan(run: Path, checks: "tuple[list[str], list[str]]") -> None:
-    """Refuse a `prepare` by hand of CHECKS, as `planned_checks` gives them, while the run's recorded plan asks for
-    others: the next READY would prepare the plan's candidate and replace this one, its checks run for nothing."""
-    plan = planned(str(run))
+Tiers = Tuple[Tuple[List[str], List[str]], Tuple[List[str], List[str]]]  # (commands, classes) of every candidate's checks, and of the final ones
+
+
+def plan_checks(given: "dict[str, list[str]]") -> Tiers:
+    """The checks of a plan's options GIVEN (`plan_arguments`), by tier. ValueError when they cannot be read."""
+    commands, classes = planned_checks(given["--quick-check"], given["--check"])
+    return (commands, classes), final_tier(commands, given["--final-check"])
+
+
+def checks_of(candidate: "dict[str, Any]") -> Tiers:
+    """The checks CANDIDATE was prepared with, by tier, as `plan_checks` gives a plan's."""
+    return (candidate.get("checks") or [], candidate.get("classes") or []), finals_of(candidate)
+
+
+def off_plan(plan: "list[str] | None", checks: Tiers) -> bool:
+    """Whether PLAN, when there is one, asks for other checks than CHECKS."""
     if plan is None:
+        return False
+    try:
+        return plan_checks(plan_arguments(plan)[0]) != checks
+    except ValueError:  # a plan whose checks cannot be read asks for no known ones
+        return True
+
+
+def refuse_off_plan(run: Path, checks: Tiers) -> None:
+    """Refuse a `prepare` by hand of CHECKS while the run's recorded plan asks for others: the next READY would prepare
+    the plan's candidate and replace this one, its checks run for nothing."""
+    if not off_plan(planned(str(run)), checks):
         return
-    given, _ = plan_arguments(plan)
-    with suppress(ValueError):  # a plan whose checks cannot be read asks for no known ones
-        if planned_checks(given["--quick-check"], given["--check"]) == checks:
-            return
     raise ValueError("these checks differ from the plan this run has recorded, and the next READY would prepare the plan's "
                      "candidate in place of this one. Run the same command with --when-ready: that records these checks as "
                      "the plan and prepares the candidate as soon as the team is ready")
@@ -1535,11 +1571,11 @@ def same_plan(plan, candidate):
     """Whether PLAN, the `prepare` arguments `--when-ready` recorded, asks for the candidate CANDIDATE was prepared as."""
     given, flags = plan_arguments(plan)
     try:
-        checks = planned_checks(given["--quick-check"], given["--check"])
+        checks = plan_checks(given)
         symlinks = validate_symlinks(Path(candidate["project"]), given["--symlink"]) if given["--symlink"] else []
     except ValueError:
         return False
-    return (plan[0] == candidate.get("mode") and checks == (candidate.get("checks") or [], candidate.get("classes"))
+    return (plan[0] == candidate.get("mode") and checks == checks_of(candidate)
             and ("--no-checks" in flags) == bool(candidate.get("no_checks"))
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
@@ -1847,9 +1883,10 @@ def integrate(run, project, integration, base, root, recorded, allowed):
 
 
 def candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries, subset, baseline,
-                     allowed):
+                     allowed, finals=((), ())):
     """The record of a new candidate, its fingerprints taken now; ENTRIES fills with each source entry's. PLACED holds
-    its base, onto, commit, branch and integration checkout, and the --symlink names linked into it."""
+    its base, onto, commit, branch and integration checkout, and the --symlink names linked into it. FINALS is the
+    (commands, classes) of its final checks (`final_tier`)."""
     symlinks = placed["symlinks"]
     base, onto, commit, branch, integration = (placed[key] for key in ("base", "onto", "commit", "branch", "integration"))
     candidate = {
@@ -1871,6 +1908,8 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
     }
     if allowed:  # the record of what the coordinator let through, for the verifier's report and the export
         candidate["allowed"] = list(allowed)
+    if finals[0]:
+        candidate["final_checks"], candidate["final_classes"] = finals
     return candidate
 
 
@@ -1939,7 +1978,7 @@ def stands_again(previous, candidate, recorded, landed=False):
     return (isinstance(previous.get("candidate"), str)
             and bool(previous.get("accepted")) == landed
             and all(previous.get(key) == candidate[key] for key in same)
-            and previous.get("classes") == candidate["classes"]
+            and previous.get("classes") == candidate["classes"] and finals_of(previous) == finals_of(candidate)
             and previous.get("allowed", []) == candidate.get("allowed", [])
             and list(previous.get("symlinks") or []) == list(candidate.get("symlinks") or [])
             and isinstance(previous.get("members"), list) and previous.get("inputs") == {
@@ -1958,8 +1997,9 @@ SAME_FILES = ("mode", "digest", "exact", "symlink_digest")
 
 def checked_of(candidate: "dict[str, Any]") -> "dict[str, Any]":
     """{"checked": what CANDIDATE's detached checks said of which files} for the record a candidate that replaces it keeps
-    (`reused_results`), or {} when they said nothing of them: they never ended, or ended as infrastructure, `dirty` too."""
-    check = candidate.get("check")
+    (`reused_results`), or {} when they said nothing of them: they never ended, or ended as infrastructure, `dirty` too.
+    Those of every candidate only: a final check's result is of the candidate it ran on and is handed to no other."""
+    check = first_check(candidate)
     if (not isinstance(check, dict) or check.get("state") not in ("green", "code-failure", "timeout")
             or check.get("digest") != candidate.get("digest")):
         return {}
@@ -2170,12 +2210,14 @@ def refuse_unsettled(state, posts):
 
 def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", onto: "str | None" = None,
             subset: "list[str] | None" = None, baseline: bool = False, allowed: "list[str] | tuple[str, ...]" = (),
-            keep_standing: bool = False, classes: "list[str] | None" = None, symlinks: "tuple[str, ...]" = ()) -> None:
+            keep_standing: bool = False, classes: "list[str] | None" = None, symlinks: "tuple[str, ...]" = (),
+            finals: "tuple[list[str], list[str]]" = ([], [])) -> None:
     """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets. CLASSES names
     each check's class (integration when not given).
     KEEP_STANDING leaves the candidate on the table in place when this one would be the same thing again.
     ONTO names the commit an isolated candidate is built on when that is not the checkout's own HEAD.
-    SUBSET names the workers of a partial candidate, which is tested and never accepted."""
+    SUBSET names the workers of a partial candidate, which is tested and never accepted.
+    FINALS is the (commands, classes) of its final checks (`final_tier`)."""
     identifier = uuid.uuid4().hex[:16]
     with board_lock(run):
         recorded = inputs(run, mode, subset)
@@ -2200,7 +2242,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
         placed = {"base": base, "onto": onto, "commit": commit, "branch": branch, "integration": integration,
                   "symlinks": symlinks}
         candidate = candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries,
-                                     subset, baseline, allowed)
+                                     subset, baseline, allowed, finals)
         if mode != "isolated":
             shared_hygiene(run, project, recorded, allowed)
         with board_lock(run):
@@ -4093,7 +4135,7 @@ def note_result(run: Path, candidate: "dict[str, Any]", result: "dict[str, Any]"
     `recovered`: it failed before on these same files, and passed."""
     before = {one.get("command") for one in (candidate.get("check") or {}).get("failed_before") or ()}
     event(run, "check-result", candidate=candidate["candidate"], recovered=result["reason"] is None and result["command"] in before,
-          **{key: result.get(key) for key in ("command", "class", "exit", "seconds", "reason", "output", "limit", "limit_from")})
+          **tier_field(candidate.get("check")), **{key: result.get(key) for key in ("command", "class", "exit", "seconds", "reason", "output", "limit", "limit_from")})
 
 def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     verifier = verifier.lstrip("@").lower()
@@ -4301,7 +4343,8 @@ def check_event(run, candidate):
     check = candidate["check"]
     seconds = check["finished"] - check["started"] if check.get("finished") and check.get("started") else None
     event(run, "check", candidate=candidate["candidate"], state=check["state"], token=check["token"], seconds=seconds,
-          reason=check.get("reason"), tries=check.get("tries"), **{"class": failing_class(check.get("results") or [])})
+          reason=check.get("reason"), tries=check.get("tries"), **tier_field(check),
+          **{"class": failing_class(check.get("results") or [])})
 
 
 def checks_in(run, project, identifier, token, state):
@@ -4637,13 +4680,14 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
     """The results CANDIDATE's checks need not be run for, by place: those KEPT from its own run before, and each pass a
     candidate it replaced holds of the same command on the same files (`checked_of`), `reused` naming that candidate. A
     command that ever failed on these files is run, and so is one that other checks ran ahead of then, and one that is or
-    was `integration`, as a bare check is. So is one that may have left something for a check still to run, where this run
+    was `integration`, as a bare check is, and so is every final check, a rerun's own KEPT ones aside. So is one that may have left something for a check still to run, where this run
     may not have it: in an output folder, in files moved out, in another isolated checkout, or as what a
     `compile` check built, which other sources may have been built over since."""
     passed: "dict[str, dict[str, Any]]" = {}
     before: "dict[str, list[str]]" = {}  # the checks that ran ahead of each pass, in order
     failed = {one.get("command") for one in candidate["check"].get("failed_before") or []}
-    for earlier in candidate.get("superseded") or []:
+    is_final = candidate["check"].get("tier") == FINAL_TIER
+    for earlier in () if is_final else candidate.get("superseded") or []:
         checked = earlier.get("checked") if isinstance(earlier, dict) else None
         if not isinstance(checked, dict) or any(checked.get(key) != candidate.get(key) for key in SAME_FILES):
             continue
@@ -4678,13 +4722,14 @@ def detached_checks(run, project, identifier, token):
     began_at = time.monotonic()
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "queued")
-        commands = candidate["checks"]
+        tested = tier_tested(candidate)
+        commands = tested["checks"]
         limits, attempt_timeout = check_limits(run, commands)
         deadline = began_at + attempt_timeout
         policy, known = policy_of(load_state(run)), known_checks(str(run))
         # A failure the base may waive ends nothing: the rest can still pass the candidate.
         stop = policy["stop_on_failure"] == "on" and not candidate.get("baseline")
-        order = cheap_first(commands, candidate["classes"], known) if stop else list(range(len(commands)))
+        order = cheap_first(commands, tested["classes"], known) if stop else list(range(len(commands)))
         if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
             return conclude(run, candidate, "infrastructure", "superseded", [])
         try:
@@ -4714,11 +4759,11 @@ def detached_checks(run, project, identifier, token):
         step = {"index": turn, "count": len(commands), "command": commands[index], "started": time.time(),
                 "limit": round(limits[index][0])}
 
-    kept = reused_results(candidate, logs, kept_results(candidate["check"], logs))
+    kept = reused_results(tested, logs, kept_results(candidate["check"], logs))
     reused = [{"command": one["command"], "candidate": one["reused"]} for one in kept if one and one.get("reused")]
     if reused:
         event(run, "checks-reused", candidate=identifier, reused=reused)
-    results, _ = run_checks(candidate, logs, number, output_dir, limits, deadline, on_start, detached=True, on_step=on_step,
+    results, _ = run_checks(tested, logs, number, output_dir, limits, deadline, on_start, detached=True, on_step=on_step,
                             on_result=functools.partial(note_result, run, candidate),
                             kept=kept, order=order, stop=stop)
     skipped = sum(1 for result in results if result["reason"] == "skipped")
@@ -5774,6 +5819,10 @@ def _accept_locked(run, project, identifier):
     if "check" in candidate and (candidate["check"] or {}).get("state") != "green":
         raise ValueError("candidate %s's checks are %s, not green: nothing a pass says can be accepted"
                          % (identifier, (candidate["check"] or {}).get("state")))
+    if final_owed(candidate):
+        raise ValueError("candidate %s's final checks have not passed on it: the engine runs them once its verifier's "
+                         "VERIFIED is on the board, and `board.py %s checks` starts them where nothing runs them"
+                         % (identifier, run))
     if not candidate.get("verified_by"):
         raise ValueError("no passing verification for this candidate: a verifier's NOT PASSED or NOT VERIFIED "
                          "withdraws an earlier pass. The candidate needs a new VERIFIED: the verifier runs test again, "
@@ -5931,6 +5980,141 @@ def log_command(run, action, typed):
               args=[arg if len(arg) <= 160 else arg[:160] + "…" for arg in typed])
 
 
+class Preparation(NamedTuple):
+    """The arguments of one `prepare`, checked, before anything is locked, stopped or written."""
+    quick: "list[str]"
+    raw: "list[str]"  # the --check values as given, class and all
+    commands: "list[str]"
+    classes: "list[str]"
+    finals: "tuple[list[str], list[str]]"
+    subset: "list[str] | None"
+    allowed: "list[str] | tuple[str, ...]"
+    symlinks: "tuple[str, ...]"
+    gates: "list[tuple[str, str]]"
+    plan: "list[str] | None"  # what --when-ready records
+
+
+def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparation:
+    """What `prepare` was asked for, or ValueError."""
+    quick = list(dict.fromkeys(args.quick_check or []))
+    raw = args.check or []
+    # Quick ones first: the cheapest failure is found first, and one list is what a candidate records.
+    commands, classes = planned_checks(quick, raw)
+    finals = final_tier(commands, args.final_check or [])
+    if bool(commands) == args.no_checks:
+        raise ValueError("prepare takes --check or --quick-check commands, or --no-checks, and not both")
+    if args.base is not None and args.mode != "isolated":
+        raise ValueError("--base is for an isolated candidate; a shared one is the checkout as it stands")
+    if args.base is not None and (not args.base.strip() or args.base.startswith("-")):
+        # One starting with "-" would reach `git rev-parse` as an option.
+        raise ValueError("--base takes a ref, such as a branch name or a commit")
+    subset = None
+    if args.members is not None and args.mode != "isolated":
+        # A shared candidate is the whole checkout, edits of the other workers included: no part of it stands alone.
+        raise ValueError("--members is for an isolated candidate; a shared one always holds every worker's edits")
+    if args.members is not None and finals[0]:
+        raise ValueError("--final-check runs on a candidate that passed, and a partial one is never accepted: leave it out")
+    if finals[0] and not detached(load_state(run)):
+        raise ValueError("--final-check is run by the engine once a candidate passed, which it does only with "
+                         "detached_checks=on: turn that on with limit, or give the command with --check")
+    if args.members is not None:
+        subset = list(dict.fromkeys(n.strip().lstrip("@").lower() for n in args.members.split(",") if n.strip()))
+        if not subset:
+            raise ValueError("--members takes worker names, separated by commas")
+    if args.baseline_diff and (args.mode != "isolated" or args.no_checks):
+        # A shared candidate runs in the user's checkout, with dependencies no fresh checkout of its base has.
+        raise ValueError("--baseline-diff is for an isolated candidate with checks")
+    allowed = allowances(args.allow)
+    if args.symlink and args.mode != "isolated":
+        raise ValueError("--symlink is for an isolated candidate; a shared one already has the folder")
+    if args.mode == "isolated" and (args.when_ready or args.symlink):
+        refuse_isolated(project)  # before the plan is recorded: every READY after it would only find this out
+    symlinks = validate_symlinks(project, args.symlink)
+    gates, seen_gates = [], set()
+    if args.gate:
+        if not args.when_ready:
+            raise ValueError("--gate is recorded with --when-ready: the board runs it on each worker's READY")
+        if args.mode == "shared":
+            raise ValueError("--gate is for an isolated candidate: a worker in the shared checkout cannot be gated alone")
+        for raw_gate in args.gate:
+            cls, cmd = split_gate(raw_gate)
+            if cmd not in seen_gates:
+                seen_gates.add(cmd)
+                gates.append((cls, cmd))
+    plan = None
+    if args.when_ready:
+        if subset is not None:
+            raise ValueError("--when-ready plans the whole candidate; a partial one is prepared by hand")
+        # The command as given, for `ready` to run again: every later READY that completes the team makes a
+        # candidate from it, so no turn of the coordinator's is spent on a step the board's state decides.
+        plan = [args.mode]
+        plan.extend("--quick-check=" + check for check in quick)
+        # As given, class and all: `same_plan` and the next prepare parse it as this one did.
+        plan.extend("--check=" + check for check in raw if split_check(check)[1] not in quick)
+        plan.extend("--final-check=" + check for check in args.final_check or [])
+        plan.extend(f"--gate={cls}:{cmd}" for cls, cmd in gates)
+        if args.no_checks:
+            plan.append("--no-checks")
+        if args.base is not None:
+            plan.append("--base=" + args.base)
+        for rule in args.allow or []:
+            plan.append("--allow=" + rule)
+        for link_name in symlinks:
+            plan.append("--symlink=" + link_name)
+        if args.baseline_diff:
+            plan.append("--baseline-diff")
+    return Preparation(quick, raw, commands, classes, finals, subset, allowed, symlinks, gates, plan)
+
+
+def own_checks(run: Path) -> "dict[str, Any] | None":
+    """The candidate on RUN's table whose own checks run now, and so hold the checkout's verification lock, or None."""
+    table = table_of(run)
+    check = check_of(table)
+    return table if (check and check.get("state") == "running" and checks_running(run)
+                     and running_record(run).get("token") == check.get("token")) else None
+
+
+def make_way(run: Path, plan: "list[str]") -> bool:
+    """Stop the checks RUN has running when PLAN, about to be recorded, asks for another candidate than theirs: they
+    decide nothing any more, and hold the lock the plan needs. Whether they were stopped."""
+    with board_lock(run):
+        table = own_checks(run)
+        # A partial candidate is no plan's: its checks are the coordinator's own, to wait for or to stop.
+        return table is not None and not table.get("partial") and not same_plan(plan, table) and stop_checks(run, "superseded")
+
+
+def busy_with_own(run: Path) -> str:
+    """What to add to the refusal while RUN's own checks hold the lock, or ""."""
+    table = own_checks(run)
+    return "" if table is None else (
+        ": the checks of candidate %s, which this run's plan started. They go on; `board.py %s checks --stop` ends them"
+        % (table["candidate"], run))
+
+
+def board_action(run: Path, project: Path, *command: str) -> int:
+    """Run the board's COMMAND on RUN once the verification lock is let go. Its exit code."""
+    # By the run's path through the project: the board reads the project off that path, and RUN is where the
+    # run is stored, which is somewhere else when .swarm is a link.
+    return subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("board.py")),
+                           str(project / ".swarm" / run.name), *command]).returncode
+
+
+@contextmanager
+def action_lock(run: Path, project: Path, plan: "list[str] | None", wait: int) -> "Iterator[None]":
+    """The verification lock for one action. For one that records PLAN the checks it makes void are stopped first
+    (`make_way`), and queued again when it was then refused: the plan they belong to still stands."""
+    stopped = plan is not None and make_way(run, plan)
+    try:
+        with verification_lock(lock_directory(project, run), wait):
+            yield
+        stopped = False
+    except LockBusy as busy:
+        raise LockBusy(str(busy) + busy_with_own(run)) from None
+    finally:
+        if stopped:
+            board_action(run, project, "checks")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=Path)
@@ -5942,6 +6126,9 @@ def main():
     prep.add_argument("--quick-check", action="append", metavar="COMMAND",
                       help="a check of seconds (a formatter, a linter): run before the other checks, and with --when-ready "
                            "once at once on the commit the run starts from, so a failure already there is known as such")
+    prep.add_argument("--final-check", action="append", metavar="CLASS:COMMAND",
+                      help="a check run once, by the engine, on the candidate its verifier passed and before it is accepted: "
+                           "the whole suite, where each --check covers only what changed")
     prep.add_argument("--gate", action="append", metavar="CLASS:COMMAND",
                       help="compile or hygiene check run on each worker's isolated READY when gate=on (with --when-ready)")
     prep.add_argument("--no-checks", action="store_true")
@@ -5989,68 +6176,11 @@ def main():
     if args.action == "gate":
         sys.exit(gate_action(run, project, args.member, args.token))
     dispatching = False
-    with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
-        if args.action == "prepare":
-            quick = list(dict.fromkeys(args.quick_check or []))
-            raw = args.check or []
-            # Quick ones first: the cheapest failure is found first, and one list is what a candidate records.
-            commands, classes = planned_checks(quick, raw)
-            args.check = commands or None
-            if bool(args.check) == args.no_checks:
-                raise ValueError("prepare takes --check or --quick-check commands, or --no-checks, and not both")
-            if args.base is not None and args.mode != "isolated":
-                raise ValueError("--base is for an isolated candidate; a shared one is the checkout as it stands")
-            if args.base is not None and (not args.base.strip() or args.base.startswith("-")):
-                # One starting with "-" would reach `git rev-parse` as an option.
-                raise ValueError("--base takes a ref, such as a branch name or a commit")
-            subset = None
-            if args.members is not None and args.mode != "isolated":
-                # A shared candidate is the whole checkout, edits of the other workers included: no part of it stands alone.
-                raise ValueError("--members is for an isolated candidate; a shared one always holds every worker's edits")
-            if args.members is not None:
-                subset = list(dict.fromkeys(n.strip().lstrip("@").lower() for n in args.members.split(",") if n.strip()))
-                if not subset:
-                    raise ValueError("--members takes worker names, separated by commas")
-            if args.baseline_diff and (args.mode != "isolated" or args.no_checks):
-                # A shared candidate runs in the user's checkout, with dependencies no fresh checkout of its base has.
-                raise ValueError("--baseline-diff is for an isolated candidate with checks")
-            allowed = allowances(args.allow)
-            if args.symlink and args.mode != "isolated":
-                raise ValueError("--symlink is for an isolated candidate; a shared one already has the folder")
-            if args.mode == "isolated" and (args.when_ready or args.symlink):
-                refuse_isolated(project)  # before the plan is recorded: every READY after it would only find this out
-            symlinks = validate_symlinks(project, args.symlink)
-            gates, seen_gates = [], set()
-            if args.gate:
-                if not args.when_ready:
-                    raise ValueError("--gate is recorded with --when-ready: the board runs it on each worker's READY")
-                if args.mode == "shared":
-                    raise ValueError("--gate is for an isolated candidate: a worker in the shared checkout cannot be gated alone")
-                for raw_gate in args.gate:
-                    cls, cmd = split_gate(raw_gate)
-                    if cmd not in seen_gates:
-                        seen_gates.add(cmd)
-                        gates.append((cls, cmd))
-            if args.when_ready:
-                if subset is not None:
-                    raise ValueError("--when-ready plans the whole candidate; a partial one is prepared by hand")
-                # The command as given, for `ready` to run again: every later READY that completes the team makes a
-                # candidate from it, so no turn of the coordinator's is spent on a step the board's state decides.
-                plan = [args.mode]
-                plan.extend("--quick-check=" + check for check in quick)
-                # As given, class and all: `same_plan` and the next prepare parse it as this one did.
-                plan.extend("--check=" + check for check in raw if split_check(check)[1] not in quick)
-                plan.extend(f"--gate={cls}:{cmd}" for cls, cmd in gates)
-                if args.no_checks:
-                    plan.append("--no-checks")
-                if args.base is not None:
-                    plan.append("--base=" + args.base)
-                for rule in args.allow or []:
-                    plan.append("--allow=" + rule)
-                for link_name in symlinks:
-                    plan.append("--symlink=" + link_name)
-                if args.baseline_diff:
-                    plan.append("--baseline-diff")
+    asked = read_prepare(args, run, project) if args.action == "prepare" else None
+    with action_lock(run, project, asked and asked.plan, DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
+        if asked is not None:
+            quick, raw, gates, symlinks = asked.quick, asked.raw, asked.gates, asked.symlinks
+            if asked.plan is not None:
                 start_cmds = quick + [cmd for _, cmd in gates if cmd not in quick]
                 apart = [cmd for _, cmd in gates if cmd not in quick]
                 # The plan's other checks too, each for a short time and after the rest.
@@ -6109,13 +6239,13 @@ def main():
                         "again; a check that changes tracked files cannot be planned: run this command again "
                         "without it, and tell the user it was left out"
                         % (named, standing))
-                atomic_write(run / PLAN_FILE, json.dumps(plan))  # only now: a refused plan leaves the earlier one
+                atomic_write(run / PLAN_FILE, json.dumps(asked.plan))  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:
-                if subset is None:  # no plan can hold a partial candidate, which is never accepted
-                    refuse_off_plan(run, (commands, classes))
-                prepare(run, project, args.mode, None if args.no_checks else args.check, args.base, subset,
-                        args.baseline_diff, allowed, args.keep_standing, classes, symlinks)
+                if asked.subset is None:  # no plan can hold a partial candidate, which is never accepted
+                    refuse_off_plan(run, ((asked.commands, asked.classes), asked.finals))
+                prepare(run, project, args.mode, None if args.no_checks else asked.commands, args.base, asked.subset,
+                        args.baseline_diff, asked.allowed, args.keep_standing, asked.classes, symlinks, asked.finals)
         elif args.action == "test":
             test_candidate(run, project, args.candidate, args.verifier, args.timeout)
         elif args.action == "commit":
@@ -6129,11 +6259,7 @@ def main():
     if dispatching:
         # Prepared and handed to the verifier by the board, as each later READY will have it: one path for both. Run
         # once the lock above is let go, since the board's prepare takes it.
-        # By the run's path through the project: the board reads the project off that path, and RUN is where the
-        # run is stored, which is somewhere else when .swarm is a link.
-        done = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("board.py")),
-                               str(project / ".swarm" / run.name), "dispatch"])
-        sys.exit(done.returncode)
+        sys.exit(board_action(run, project, "dispatch"))
 
 
 if __name__ == "__main__":
