@@ -31,7 +31,7 @@ EOF
 ## Addressing
 
 - `@name` reaches one member. `@group` reaches a numbered pool. `@verifiers` reaches every verifier, `@dependents` every member whose `depends=` names the sender (nobody, for you). `@all` reaches everyone. No member or group can be named `all`, `verifiers` or `dependents`.
-- A post reaches exactly the members it mentions. A post with no mention is a note on the record: nobody is woken for it. A `ready` sent `--no-ask` is the one post whose prose names nobody: it reaches you, the verifiers holding it and its dependents, and a member it merely mentions in passing is not woken.
+- A post reaches exactly the members it mentions. A verdict is the exception: a worker it names and does not reject, whose report stands, is not woken and reads it at its next wake. A post with no mention is a note on the record: nobody is woken for it. A `ready` sent `--no-ask` is the one post whose prose names nobody: it reaches you, the verifiers holding it and its dependents, and a member it merely mentions in passing is not woken.
 - A member reads in full only what mentions it, and the `READY` reports below. Anything else a member must know has to be in a post that mentions it.
 - Recipients are fixed when the post is written. A member removed later stays in the history.
 - A mention is `@` at the start of a word. An email address or a scoped package name is not a mention.

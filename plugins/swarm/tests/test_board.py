@@ -9355,6 +9355,24 @@ class DetachedChecks(unittest.TestCase):
         until(lambda: not board.checks_running(d))
         return table(d)
 
+    def test_a_pass_wakes_no_worker_it_only_names(self):
+        """Seen live 2026-12-26: three passes named the workers they praised, and four wakes read the board for 222k
+        tokens and ended."""
+        d, project = self._fresh()
+        enroll(d, "a", "b", "c", "v role=verifier")
+        for name in ("a", "b", "c"):
+            run(d, "ready", name, stdin="done")
+        run(d, "post", "b", "--ask", stdin="@v did the flag reach the test?")
+        cand = self._prepare(d, project, "shared", "--check", "true")
+        run(d, "checks")
+        self._passed_once(d)
+        enroll(d, "e")
+        said = verdict(d, "v", "pass", candidate=cand, note="@a @b @c @e: reviewed, all fine.")
+        # @e has not reported and @b waits for an answer of @v's: both hear. @a's and @c's reports stand.
+        self.assertEqual(sorted(last_post(d, outcome="pass")["to"]), ["b", "coordinator", "e"])
+        self.assertIn("@a and @c are not woken: this verdict asks nothing of a worker", said)
+        self.assertIn("VERIFIED " + cand, run(d, "read", "a"), "its next wake lists it")
+
     def test_a_plan_with_other_checks_ends_the_checks_that_run_as_superseded(self):
         """Seen 2026-12-26: the plan was refused as busy while its own run's checks ran, nothing said how to end them,
         and the coordinator killed them by process id, which the board could only record as `crashed`."""

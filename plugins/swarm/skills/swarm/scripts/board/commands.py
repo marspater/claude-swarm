@@ -3484,16 +3484,19 @@ def main(argv):
 
                     verdict["rejects"] = [name for name in verdict["rejects"] if answers(name)]
             spared, unmoved = [], []
-            if verdict.get("rejects"):
+            if verdict.get("rejects") or verdict.get("outcome") == "pass":
                 # A worker the verdict only mentions, its own report standing, has nothing to act on: it reads the
                 # post at its next wake. Seen live: "@core: both fixes pass" in a NOT PASSED for another worker woke
-                # @core at 130k tokens to answer that no change was asked of it.
+                # @core at 130k tokens to answer that no change was asked of it, and three passes that named their
+                # workers woke four of them for 222k. One that waits for this member's answer to a question is told.
                 # As the verdict leaves it: a worker that depends on a rejected one is no longer ready, and hears.
+                asks = {asker for _, asker, asked in unanswered(members, posts) if asked == sender}
                 after = [*posts, {"seq": len(posts) + 1, "agent": sender, "text": text, "to": recipients, **verdict}]
                 standing = readiness(members, after)
-                spared = [name for name in recipients if name not in verdict["rejects"] and name in standing
+                spared = [name for name in recipients if name not in verdict.get("rejects", ()) and name in standing and name not in asks
                           and members[name].get("role") == "worker" and members[name].get("consult") != "1"]
                 recipients = [name for name in recipients if name not in spared]
+            if verdict.get("rejects"):
                 judged, earlier = judged_commits(d, answer, verdict["rejects"], members, posts), last_judged(state, after)
                 try:
                     place_findings(d, given["raised"], {(earlier.get(name), judged.get(name)) for name in (
@@ -3663,10 +3666,10 @@ def main(argv):
                 print("note: this pass is of a partial candidate holding %s. It is not the run's pass, and verify.py never "
                       "accepts it" % ", ".join("@" + name for name in verdict["members"]))
             if spared:
-                print("note: %s not woken: this verdict rejects only %s. To ask something of a worker whose report "
+                print("note: %s not woken: this verdict %s. To ask something of a worker whose report "
                       "stands, post to it apart from the verdict" % (
                           " and ".join("@" + name for name in spared) + (" is" if len(spared) == 1 else " are"),
-                          ", ".join("@" + name for name in verdict["rejects"])))
+                          "rejects only " + ", ".join("@" + name for name in verdict["rejects"]) if verdict.get("rejects") else "asks nothing of a worker"))
             if unmoved:
                 print("note: %s not woken: every defect here is one an earlier review missed, so the coordinator decides on it"
                       % (" and ".join("@" + name for name in unmoved) + (" is" if len(unmoved) == 1 else " are")))
