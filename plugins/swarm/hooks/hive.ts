@@ -143,6 +143,10 @@ function beeTokens(effective: BeeStatus, hasCrown: boolean): string {
   const dark = groups.map(g => g[1]).join(';')
   const lightP3 = groups.map(g => g[2]).join(';')
   const darkP3 = groups.map(g => g[3]).join(';')
+  return themed([light, dark, lightP3, darkP3])
+}
+
+function themed([light, dark, lightP3, darkP3]: ThemeGroup): string {
   return (
     `svg{${light}}` +
     `@media(prefers-color-scheme:dark){svg:not([data-mode=light]){${dark}}}` +
@@ -158,15 +162,152 @@ const hiveWingFrames =
   '@keyframes hw-up{0%{opacity:1}50%,100%{opacity:0}}' +
   '@keyframes hw-dn{0%{opacity:0}50%,100%{opacity:1}}'
 
-function beeBody(resting: boolean): string {
-  const wings = resting
-    ? '<path fill="var(--wing)" fill-opacity=".9" d="M2 1h2v1H2zM5 1h2v1H5z"/>'
-    : '<g class="hw-a"><path fill="var(--wing)" fill-opacity=".92" d="M2 0h2v2H2zM5 0h2v2H5z"/><path fill="#fff" fill-opacity=".45" d="M2 0h1v1H2zM5 0h1v1H5z"/></g>' +
-      '<g class="hw-b"><path fill="var(--wing)" fill-opacity=".86" d="M1 1h2v1H1zM4 1h3v1H4z"/></g>'
-  return wings +
-    '<path fill="var(--honey)" d="M1 2h6v1h1v2H7v1H2V5H0V3h1z"/>' +
+// What the hive's bee takes from the member bee's palette, under the member bee's own names.
+const HIVE_BEE_TOKENS = themed([
+  '--wing-front:#7bc2c6;--wing-edge:#31676a;--antennae:#4a3022;--blush:#f29b91',
+  '--wing-front:#bee4e6;--wing-edge:#53888b;--antennae:#7a675a;--blush:#f5a49a',
+  '--wing-front:color(display-p3 .5456 .7536 .7715);--wing-edge:color(display-p3 .2461 .3990 .4122);--antennae:color(display-p3 .2752 .1926 .1423);--blush:color(display-p3 .9005 .6233 .5809)',
+  '--wing-front:color(display-p3 .7743 .8897 .8990);--wing-edge:color(display-p3 .3732 .5280 .5414);--antennae:color(display-p3 .4663 .4067 .3595);--blush:color(display-p3 .9147 .6570 .6153)',
+])
+
+// The fine drawing is the same scene on a grid of three cells to one pixel of the art, for the hive drawn at three
+// times its size: a cell is then one CSS pixel, where a pixel of the art would be a block of three. Its shapes stay
+// pixel art: whole cells, straight edges, nothing round. The scene's places and its motion stay in the art's own
+// pixels, so every fine shape sits in a `FINE_SCALE` wrapper inside the element the stylesheet moves, never on it:
+// a move by the stylesheet replaces that element's own `transform`.
+const FINE = 3
+const FINE_SCALE = `scale(${1 / FINE})`
+
+type Spans = readonly number[]
+
+/** `count` rows of the same spans. */
+const rowsOf = (count: number, spans: Spans): Spans[] => Array.from({ length: count }, () => spans)
+
+/**
+ * Whole cells as path data: `rows[i]` holds the spans of row `top + i`, each from a column up to another. Rows that
+ * follow each other with the same spans become one taller box, which keeps the drawing short.
+ */
+function cells(top: number, rows: readonly Spans[]): string {
+  const boxes = rows.reduce<{ row: number; height: number; spans: Spans }[]>((stack, spans, index) => {
+    const above = stack.at(-1)
+    if (above && above.spans.join() === spans.join()) return [...stack.slice(0, -1), { ...above, height: above.height + 1 }]
+    return [...stack, { row: top + index, height: 1, spans }]
+  }, [])
+  return boxes
+    .flatMap(({ row, height, spans }) =>
+      spans.flatMap((from, index) => {
+        const to = spans[index + 1]
+        // A span is a pair: the odd places are its ends.
+        return index % 2 || to === undefined ? [] : [`M${from} ${row}h${to - from}v${height}h${from - to}z`]
+      }),
+    )
+    .join('')
+}
+
+/** A path of fine cells, scaled to the art's pixels. */
+const fine = (d: string, attributes = ''): string => `<path transform="${FINE_SCALE}"${attributes} d="${d}"/>`
+
+// A Z with bars three cells thick and a diagonal that steps one cell a row, the middle of the mark.
+const Z_BAR = 3
+const Z_SLANT = 4
+function zMark(width: number, height: number): string {
+  const steps = height - 2 * Z_BAR
+  const first = Math.round((width - Z_SLANT + steps - 1) / 2)
+  return cells(0, [
+    ...rowsOf(Z_BAR, [0, width]),
+    ...Array.from({ length: steps }, (_, step) => [first - step, first - step + Z_SLANT]),
+    ...rowsOf(Z_BAR, [0, width]),
+  ])
+}
+
+/** Sparks as small crosses of fine cells, each given by its left column and top row. */
+const fineSparks = (places: readonly (readonly [number, number])[]): string =>
+  `<g class="spark" fill="var(--spark)">${fine(places.map(([x, y]) => cells(y, [[x + 1, x + 2], [x, x + 3], [x + 1, x + 2]])).join(''))}</g>`
+
+/**
+ * The hive's bee on one grid. It is one sprite in every scene and on both sides: `figure` (body, stripes, face) never
+ * changes, and a pose is only which wings and which eye are drawn. It faces left, as the member bee does, so the bee
+ * left of the hive is the mirrored one. `left` and `right` are the transforms that seat it in its 8x6 box.
+ */
+type BeeArt = {
+  figure: string
+  eyeOpen: string
+  eyeShut: string
+  backUp: string
+  backFolded: string
+  frontUp: string
+  frontFolded: string
+  left: string
+  right: string
+}
+
+// The art's own grid: a bee of 8x6 pixels, the member bee brought down to them. Its head is the end with the antenna
+// and the eye, its stripes are on the body behind it, and nothing dark sits at the tail. At this grain an eye is one
+// pixel, open or shut.
+const COARSE_BEE: BeeArt = {
+  figure:
+    '<path fill="var(--honey)" d="M1 2h6v1h1v2H6v1H1V5H0V3h1z"/>' +
     '<path fill="var(--spark)" fill-opacity=".42" d="M2 2h4v1H2z"/>' +
-    `<path fill="var(--ink)" d="M1 3h1v2H1zM3 2h1v4H3z${resting ? 'M5 4h2v1H5z' : 'M6 3h1v1H6z'}"/>`
+    '<path fill="var(--ink)" d="M3 2h1v4H3zM5 2h1v4H5z"/>' +
+    '<path fill="var(--antennae)" d="M0 1h1v1H0z"/>',
+  eyeOpen: '<path fill="var(--ink)" d="M1 3h1v1H1z"/>',
+  eyeShut: '<path fill="var(--ink)" d="M1 3h1v1H1z"/>',
+  backUp: '',
+  backFolded: '',
+  frontUp: '<path fill="var(--wing)" fill-opacity=".92" d="M3 0h2v2H3zM6 0h2v2H6z"/><path fill="#fff" fill-opacity=".45" d="M3 0h1v1H3zM6 0h1v1H6z"/>',
+  frontFolded: '<path fill="var(--wing)" fill-opacity=".92" d="M3 1h2v1H3zM6 1h2v1H6z"/>',
+  left: 'translate(8 0) scale(-1 1)',
+  right: '',
+}
+
+// The fine grid: the member bee's own design at 24x18 cells, one and a half times its 16x13, so it fills the box the
+// art's bee has. Outline, body, its light top and dark underside, two stripes, blush, antennae and stinger are the
+// member bee's, part for part.
+const FINE_BEE: BeeArt = {
+  figure:
+    `<path fill="var(--ink)" d="${cells(10, rowsOf(2, [23, 24]))}"/>` +
+    `<path fill="var(--ink)" d="${cells(4, [[3, 17], [2, 18], [1, 19], [0, 20], [0, 21], [0, 22], [0, 23], [0, 23], [0, 22], [0, 21], [0, 20], [1, 19], [2, 18], [3, 17]])}"/>` +
+    `<path fill="var(--honey)" d="${cells(5, [[3, 17], [2, 18], [1, 19], [1, 20], [1, 21], [1, 22], [1, 22], [1, 21], [1, 20], [1, 19], [2, 18], [3, 17]])}"/>` +
+    `<path fill="#fff" fill-opacity=".32" d="${cells(5, [[3, 17], [2, 18], [1, 3]])}"/>` +
+    `<path fill="var(--ink)" fill-opacity=".22" d="${cells(14, [[1, 19], [2, 18], [3, 17]])}"/>` +
+    `<path fill="var(--ink)" d="${cells(7, [...rowsOf(9, [9, 12, 15, 18]), [9, 12, 15, 17]])}"/>` +
+    `<path fill="var(--ink)" fill-opacity=".75" d="${cells(5, [[9, 12, 15, 17], [9, 12, 15, 18]])}"/>` +
+    `<path fill="var(--blush)" fill-opacity=".78" d="${cells(11, rowsOf(2, [1, 4]))}"/>` +
+    `<path fill="var(--antennae)" d="${cells(1, [[1, 2, 4, 5], [2, 3, 5, 6], [2, 3, 5, 6]])}"/>`,
+  eyeOpen: `<path fill="var(--ink)" d="${cells(8, rowsOf(3, [3, 6]))}"/><path fill="#fff" d="${cells(8, [[3, 5]])}"/>`,
+  eyeShut: `<path fill="var(--ink)" d="${cells(10, [[3, 6]])}"/>`,
+  backUp:
+    `<path fill="var(--wing-edge)" d="${cells(-1, [[15, 19], [14, 21], [14, 21], [14, 21], [14, 20], [15, 19]])}"/>` +
+    `<path fill="var(--wing)" d="${cells(0, [[15, 20], [15, 20], [15, 20], [15, 19]])}"/>` +
+    `<path fill="#fff" d="${cells(0, [[15, 17]])}"/>`,
+  backFolded:
+    `<path fill="var(--wing-edge)" d="${cells(1, [[15, 20], [14, 21], [14, 21], [15, 20]])}"/>` +
+    `<path fill="var(--wing)" d="${cells(2, rowsOf(2, [15, 20]))}"/>` +
+    `<path fill="#fff" d="${cells(2, [[15, 17]])}"/>`,
+  frontUp:
+    `<path fill="var(--wing-edge)" d="${cells(-1, [[11, 15], [9, 16], [9, 16], [9, 16], [10, 16], [11, 15], [12, 15]])}"/>` +
+    `<path fill="var(--wing-front)" d="${cells(0, [[10, 15], [10, 15], [10, 15], [11, 15], [12, 14]])}"/>` +
+    `<path fill="#fff" d="${cells(0, [[10, 12]])}"/>`,
+  frontFolded:
+    `<path fill="var(--wing-edge)" d="${cells(2, [[12, 18], [11, 19], [11, 19], [12, 18]])}"/>` +
+    `<path fill="var(--wing-front)" d="${cells(3, rowsOf(2, [12, 18]))}"/>` +
+    `<path fill="#fff" d="${cells(3, [[12, 14]])}"/>`,
+  left: `translate(8 0) scale(${-1 / FINE} ${1 / FINE})`,
+  right: FINE_SCALE,
+}
+
+/** The bee in a pose: at rest its wings are folded and its eye shut; in flight the wings beat between up and folded. */
+function beeBody(resting: boolean, art: BeeArt): string {
+  const wings = (up: string, folded: string): string => {
+    if (!up) return ''
+    return resting ? folded : `<g class="hw-a">${up}</g><g class="hw-b">${folded}</g>`
+  }
+  return (
+    wings(art.backUp, art.backFolded) +
+    `<g class="bee-figure">${art.figure}</g>` +
+    `<g class="bee-eye">${resting ? art.eyeShut : art.eyeOpen}</g>` +
+    wings(art.frontUp, art.frontFolded)
+  )
 }
 
 // Integer-pixel stepped flight path: every frame lands on whole art pixels with zero sub-pixel blur or loop seam jump.
@@ -177,7 +318,7 @@ function stepOrbit(points: readonly (readonly [number, number])[]): string {
     .join('')
 }
 
-function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: string } {
+function sleepMarks(elapsed: number, moodPhase: number, isFine: boolean): { style: string; art: string } {
   const duration = 3400
   return {
     style:
@@ -191,8 +332,11 @@ function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: s
       '@keyframes rest{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}' +
       '@media(prefers-reduced-motion:reduce){.sleep-mark,.bee{animation:none!important}.sleep-mark{opacity:var(--peak)}}',
     // Symmetric Zzz above the sleeping bees, clear of the skep (14..30) even at peak drift.
-    art:
-      '<g transform="translate(6 8)"><path class="sleep-mark sleep-mark-small sleep-mark-left" d="M0 0h3v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h3v1H0z"/></g>' +
+    art: isFine
+      ? `<g transform="translate(6 8)"><g class="sleep-mark sleep-mark-small sleep-mark-left">${fine(zMark(9, 12))}</g></g>` +
+        `<g transform="translate(31 7)"><g class="sleep-mark">${fine(zMark(15, 15))}</g></g>` +
+        `<g transform="translate(37 4)"><g class="sleep-mark sleep-mark-small">${fine(zMark(12, 12))}</g></g>`
+      : '<g transform="translate(6 8)"><path class="sleep-mark sleep-mark-small sleep-mark-left" d="M0 0h3v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h3v1H0z"/></g>' +
       '<g transform="translate(31 7)"><path class="sleep-mark" d="M0 0h5v1H0zM3 1h1v1H3zM2 2h1v1H2zM1 3h1v1H1zM0 4h5v1H0z"/></g>' +
       '<g transform="translate(37 4)"><path class="sleep-mark sleep-mark-small" d="M0 0h4v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h4v1H0z"/></g>',
   }
@@ -895,7 +1039,38 @@ export function memberBee(accent: `#${string}`, status: string, elapsed = 0, see
 
 type ActiveHiveMood = Exclude<SceneMood, 'sleep' | 'paused'>
 
-const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: string }> = {
+// The fine skep: a dome 48 cells wide about its middle column, by the half width of each row from its top row down,
+// the rows its honey coils take, and the lit lines on its wax coils (a top row, then the spans of each row).
+const SKEP = {
+  top: 21,
+  middle: 66,
+  halves: [6, 9, 11, 13, 14, 16, 17, 18, 19, 20, 20, 21, 21, 22, 22, 22, 23, 23, 23, 23, ...Array.from({ length: 19 }, () => 24)],
+  coils: [
+    [27, 30],
+    [36, 42],
+    [45, 51],
+    [57, 60],
+  ],
+  lights: [
+    [23, [61, 71], [60, 72]],
+    [32, [49, 56, 79, 83], [48, 57, 78, 84]],
+    [42, [46, 53, 82, 86], [45, 54, 81, 87]],
+    [53, [46, 50, 82, 86], [45, 51, 81, 87]],
+  ],
+} as const satisfies { top: number; middle: number; halves: readonly number[]; coils: readonly (readonly [number, number])[]; lights: readonly (readonly [number, ...Spans[]])[] }
+
+/** The dome's rows from one up to another, as wide as the dome is there. */
+const skepRows = (from: number, to: number): string =>
+  cells(from, SKEP.halves.slice(from - SKEP.top, to - SKEP.top).map(half => [SKEP.middle - half, SKEP.middle + half]))
+
+// Fine cells of a hammer (head and handle, from its top row), a pause bar (from its left column) and a grain of
+// pollen (from both).
+const fineHammer = (top: number): string => cells(top, [[58, 74], ...rowsOf(4, [57, 75]), [58, 74], ...rowsOf(9, [63, 69])])
+const fineBar = (x: number): string => cells(3, [[x + 1, x + 5], ...rowsOf(13, [x, x + 6]), [x + 1, x + 5]])
+const fineGrain = (x: number, y: number): string => cells(y, [[x + 1, x + 5], ...rowsOf(4, [x, x + 6]), [x + 1, x + 5]])
+
+// `fine` is `art` on the fine grid, under the same classes and the same outer transforms.
+const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: string; fine: string }> = {
   attention: {
     duration: 2000,
     css:
@@ -904,6 +1079,9 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
     art:
       '<path class="prop" fill="var(--warn)" d="M21 1h2v3h-2zM21 5h2v1h-2z"/>' +
       '<path class="spark" fill="var(--spark)" d="M17 2h1v1h-1zM26 2h1v1h-1zM18 5h1v1h-1zM25 5h1v1h-1z"/>',
+    fine:
+      `<g class="prop" fill="var(--warn)">${fine(cells(3, [[64, 68], ...rowsOf(6, [63, 69]), ...rowsOf(2, [64, 68])]) + cells(15, rowsOf(3, [64, 68])))}</g>` +
+      fineSparks([[51, 6], [78, 6], [54, 15], [75, 15]]),
   },
   inspect: {
     duration: 2800,
@@ -914,6 +1092,15 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
       '<g class="prop">' +
       '<path fill="var(--wing)" d="M20 0h3v1h-3zM19 1h1v3h-1zM23 1h1v3h-1zM20 4h3v1h-3zM23 4h1v1h-1zM24 5h1v1h-1z"/>' +
       '<path class="spark" fill="#fff" fill-opacity=".85" d="M20 1h1v1h-1z"/>' +
+      '</g>',
+    fine:
+      '<g class="prop">' +
+      fine(
+        cells(0, [[62, 67], [60, 69], [59, 70], [58, 62, 67, 71], [58, 61, 68, 71], ...rowsOf(5, [57, 60, 69, 72]), [58, 61, 68, 71], [58, 62, 67, 71], [59, 70], [60, 69], [62, 67]]) +
+          cells(12, [[68, 72], [69, 73], [70, 74], [71, 75], [72, 76]]),
+        ' fill="var(--wing)"',
+      ) +
+      `<g class="spark" fill="#fff" fill-opacity=".85">${fine(cells(4, [[62, 64], [61, 63]]))}</g>` +
       '</g>',
   },
   build: {
@@ -927,6 +1114,10 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
       '<path class="prop prop-a" fill="var(--wing)" d="M19 0h6v2h-6zM21 2h2v3h-2z"/>' +
       '<g class="prop-b"><path fill="var(--wing)" d="M19 1h6v2h-6zM21 3h2v3h-2z"/><path fill="#fff" fill-opacity=".4" d="M20 1h4v1h-4z"/></g>' +
       '<path class="spark" fill="var(--spark)" d="M16 3h1v1h-1zM27 3h1v1h-1zM17 5h1v1h-1zM26 5h1v1h-1z"/>',
+    fine:
+      `<g class="prop prop-a" fill="var(--wing)">${fine(fineHammer(0))}</g>` +
+      `<g class="prop-b">${fine(fineHammer(3), ' fill="var(--wing)"')}${fine(cells(4, rowsOf(2, [60, 72])), ' fill="#fff" fill-opacity=".4"')}</g>` +
+      fineSparks([[48, 9], [81, 9], [51, 15], [78, 15]]),
   },
   verify: {
     duration: 2400,
@@ -936,6 +1127,11 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
     art:
       '<path class="prop" fill="var(--ok)" d="M18 3h2v1h-2zM19 4h2v2h-2zM21 3h2v2h-2zM23 2h2v2h-2zM24 1h2v1h-2z"/>' +
       '<path class="spark" fill="var(--spark)" d="M15 2h1v1h-1zM28 2h1v1h-1z"/>',
+    fine:
+      `<g class="prop" fill="var(--ok)">${fine(
+        cells(3, [[72, 77], [71, 76], [70, 75], [69, 74], [68, 73], [67, 72], [66, 71], [65, 70], [64, 69], [53, 58, 63, 68], [54, 59, 62, 67], [55, 60, 61, 66], [56, 65], [57, 64], [58, 63]]),
+      )}</g>` +
+      fineSparks([[45, 6], [84, 6]]),
   },
   relay: {
     duration: 2800,
@@ -946,6 +1142,11 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
       '<path fill="var(--wing)" d="M0 0h7v5H0z"/>' +
       '<path fill="var(--ink)" d="M0 0h1v1H0zM6 0h1v1H6zM1 1h1v1H1zM5 1h1v1H5zM2 2h3v1H2z"/>' +
       '</g></g>',
+    fine:
+      '<g transform="translate(9 1)"><g class="prop">' +
+      fine(cells(0, [[1, 20], ...rowsOf(13, [0, 21]), [1, 20]]), ' fill="var(--wing)"') +
+      fine(cells(1, [[1, 3, 18, 20], [2, 4, 17, 19], [3, 5, 16, 18], [4, 6, 15, 17], [5, 7, 14, 16], [6, 8, 13, 15], [7, 9, 12, 14], [8, 10, 11, 13], [9, 12]]), ' fill="var(--ink)"') +
+      '</g></g>',
   },
   forage: {
     duration: 2400,
@@ -955,14 +1156,19 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
     art:
       '<path class="prop" fill="var(--wing)" d="M19 3h2v2h-2zM23 2h2v2h-2z"/>' +
       '<path class="spark" fill="var(--spark)" d="M17 4h1v1h-1zM22 1h1v1h-1zM26 4h1v1h-1z"/>',
+    fine:
+      `<g class="prop" fill="var(--wing)">${fine(fineGrain(57, 9) + fineGrain(69, 6))}</g>` +
+      fineSparks([[51, 12], [66, 3], [78, 12]]),
   },
 }
 
 /**
  * Pixel-perfect centerpiece beehive skep centered at x=22 inside viewBox="0 0 44 22", with layered honey coils,
  * warm doorway hearth glow, grounded apiary sill, and stepped integer-pixel bee choreography across all 8 moods.
+ * `isFine` draws the scene on the fine grid, three cells to a pixel, for the hive shown at three times its size: the
+ * same places, colours and stylesheet, so the motion is the art's own, and still nothing but whole cells.
  */
-export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): string {
+export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0, isFine = false): string {
   // The mood comes from stored state and the time from a clock: unknown moods fall back cleanly to sleep.
   const mood: SceneMood = Object.hasOwn(scenes, shown) ? (shown as SceneMood) : 'sleep'
   const [leftPath, rightPath] = scenes[mood]
@@ -970,11 +1176,12 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): stri
   const paused = mood === 'paused'
   const resting = sleeping || paused
   const moodPhase = hashSeed(mood) % 400
-  const body = beeBody(resting)
-  const bee = (x: number, y: number, side: 'left' | 'right') =>
-    `<g transform="translate(${x} ${y})"><g class="bee ${side}">${
-      side === 'right' ? `<g transform="translate(8 0) scale(-1 1)">${body}</g>` : body
-    }</g></g>`
+  const beeArt = isFine ? FINE_BEE : COARSE_BEE
+  const body = beeBody(resting, beeArt)
+  const bee = (x: number, y: number, side: 'left' | 'right') => {
+    const seat = beeArt[side]
+    return `<g transform="translate(${x} ${y})"><g class="bee ${side}">${seat ? `<g transform="${seat}">${body}</g>` : body}</g></g>`
+  }
   const isWarningMood = mood === 'attention' || paused
   const auraColor = isWarningMood ? 'var(--warn)' : 'var(--honey)'
   const auraInner = paused ? '.28' : '.42'
@@ -984,13 +1191,14 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): stri
     ? ''
     : `<defs><radialGradient id="hg"><stop offset="0%" stop-color="${auraColor}" stop-opacity="${auraInner}"/><stop offset="70%" stop-color="var(--honey)" stop-opacity="${auraMid}"/><stop offset="100%" stop-color="var(--honey)" stop-opacity="0"/></radialGradient></defs>` +
       '<ellipse class="aura" cx="22" cy="14" rx="13" ry="7" fill="url(#hg)" shape-rendering="auto"/>'
-  const doorwayGlow = sleeping
-    ? ''
+  const doorGlow = isFine
+    ? `<g class="door-glow" fill="${doorFill}">${fine(cells(47, [[64, 68], [63, 69], ...rowsOf(11, [62, 70])]))}</g>`
     : `<path class="door-glow" d="M21 16h2v1h1v3h-4v-3h1z" fill="${doorFill}"/>`
+  const doorwayGlow = sleeping ? '' : doorGlow
 
   let scene: { style: string; art: string }
   if (sleeping) {
-    scene = sleepMarks(elapsed, moodPhase)
+    scene = sleepMarks(elapsed, moodPhase, isFine)
   } else if (paused) {
     scene = {
       style:
@@ -1003,7 +1211,9 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): stri
         '@keyframes pause-glow{0%,100%{opacity:.55}50%{opacity:1}}' +
         '@keyframes glow{0%,100%{opacity:.36;transform:scale(.97)}50%{opacity:.66;transform:scale(1.03)}}' +
         '@media(prefers-reduced-motion:reduce){.bee,.prop,.aura{animation:none!important}}',
-      art: '<path class="prop" fill="var(--warn)" d="M19 1h2v5h-2zM23 1h2v5h-2z"/>',
+      art: isFine
+        ? `<g class="prop" fill="var(--warn)">${fine(fineBar(57) + fineBar(69))}</g>`
+        : '<path class="prop" fill="var(--warn)" d="M19 1h2v5h-2zM23 1h2v5h-2z"/>',
     }
   } else {
     const spec = HIVE_PROPS[mood]
@@ -1032,16 +1242,25 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): stri
         '@keyframes glow{0%,100%{opacity:.45;transform:scale(.96)}50%{opacity:.85;transform:scale(1.06)}}' +
         '@keyframes door-glow{0%,100%{opacity:.14}50%{opacity:.4}}' +
         '@media(prefers-reduced-motion:reduce){.bee,.hw-a,.hw-b,.prop,.prop-b,.spark,.aura,.door-glow{animation:none!important}.hw-a,.prop{opacity:1!important}.hw-b,.prop-b{opacity:0!important}}',
-      art: spec.art,
+      art: isFine ? spec.fine : spec.art,
     }
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 22" shape-rendering="crispEdges"><style>${HIVE_TOKENS}${scene.style}</style>` +
-    `${aura}<path fill="var(--wax)" d="M19 7h6v1h2v2h2v3h1v7H14v-7h1v-3h2V8h2z"/>` +
-    '<path fill="var(--honey)" d="M17 9h10v1H17zM15 12h14v2H15zM14 15h16v2H14zM14 19h16v1H14z"/>' +
-    '<path fill="var(--spark)" fill-opacity=".3" d="M20 8h4v1h-4zM16 11h3v1h-3zM26 11h2v1h-2zM15 14h3v1h-3zM27 14h2v1h-2zM15 18h2v1h-2zM27 18h2v1h-2z"/>' +
-    '<path stroke="var(--honey)" stroke-opacity=".55" stroke-width="1" d="M14 20.5h16"/>' +
-    `<path fill="var(--ink)" d="M21 15h2v1h1v4h-4v-4h1z"/>${doorwayGlow}` +
+  // The skep: a dome of wax with honey coils across it, a lit line on each wax coil, the doorway and the sill.
+  const skep = isFine
+    ? fine(skepRows(SKEP.top, SKEP.top + SKEP.halves.length), ' fill="var(--wax)"') +
+      fine(SKEP.coils.map(([from, to]) => skepRows(from, to)).join(''), ' fill="var(--honey)"') +
+      fine(SKEP.lights.map(([top, ...rows]) => cells(top, rows)).join(''), ' fill="var(--spark)" fill-opacity=".3"') +
+      fine(cells(60, [[42, 90], [42, 90], [43, 89]]), ' fill="var(--honey)" fill-opacity=".55"') +
+      fine(cells(45, [[63, 69], [62, 70], [61, 71], [61, 71], ...rowsOf(11, [60, 72])]), ' fill="var(--ink)"')
+    : '<path fill="var(--wax)" d="M19 7h6v1h2v2h2v3h1v7H14v-7h1v-3h2V8h2z"/>' +
+      '<path fill="var(--honey)" d="M17 9h10v1H17zM15 12h14v2H15zM14 15h16v2H14zM14 19h16v1H14z"/>' +
+      '<path fill="var(--spark)" fill-opacity=".3" d="M20 8h4v1h-4zM16 11h3v1h-3zM26 11h2v1h-2zM15 14h3v1h-3zM27 14h2v1h-2zM15 18h2v1h-2zM27 18h2v1h-2z"/>' +
+      '<path stroke="var(--honey)" stroke-opacity=".55" stroke-width="1" d="M14 20.5h16"/>' +
+      '<path fill="var(--ink)" d="M21 15h2v1h1v4h-4v-4h1z"/>'
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 22" shape-rendering="crispEdges"><style>${HIVE_TOKENS}${HIVE_BEE_TOKENS}${scene.style}</style>` +
+    `${aura}${skep}${doorwayGlow}` +
     `${bee(resting ? 3 : 2, resting ? 14 : 11, 'left')}${bee(resting ? 33 : 34, resting ? 14 : 8, 'right')}` +
     `${scene.art}</svg>`
 }
