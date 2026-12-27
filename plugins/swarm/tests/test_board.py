@@ -15615,8 +15615,8 @@ class LeanTests(unittest.TestCase):
     def test_an_investigator_asks_for_the_one_failing_test(self):
         self._says("investigator", "ask for the one failing test or the smallest command that shows it, never the suite.")
 
-    def test_a_coordinator_puts_the_suite_in_the_checks_once_and_in_no_brief(self):
-        self._says("coordinator", "the whole suite as `--final-check`: it runs once, after the pass.",
+    def test_a_coordinator_puts_the_suite_in_the_final_checks_and_in_no_brief(self):
+        self._says("coordinator", "the whole suite as `--final-check`: it runs after the pass only.",
                    "Never ask a member to run the whole suite.")
 
 
