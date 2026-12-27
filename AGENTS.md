@@ -47,7 +47,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
 - **Tests, contracts & manifests**
   - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
   - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript; both sides assert the exact key set and that no block is empty.
-  - `tests/engine.py`: in-process `board.py` and `verify.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI, save inside `engine.patched`), and `engine.patched`, which patches an engine name in every module that holds it.
+  - `tests/engine.py`: in-process `board.py` and `verify.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI, save inside `engine.patched`), and `engine.patched`, which patches an engine name in every module that holds it. Importing `tests/engine.py` drops every inherited `GIT_*` but `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`, so a test module run directly reaches no repository a hook or `rebase --exec` names. A new test module that runs Git imports it.
   - `tests/pyright-baseline.json`: the type errors the engine and its tests already had; `check.py` fails on any other.
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
   - `tests/live_canary.py`: paid runs in real sessions, by hand before a release; `check` starts none. `tests/test_canary.py` tries its judges on the runs kept in `tests/fixtures/canary/`.
