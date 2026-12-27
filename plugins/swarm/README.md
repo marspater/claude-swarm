@@ -146,6 +146,7 @@ The coordinator can select these profiles when splitting a task. You can also as
 | --- | --- | --- |
 | `swarm` | You, to start a swarm (`/swarm:swarm`) | The coordinator's procedure: board commands, start-up, the loop, verification, finishing |
 | `plan` | You, to preview a split (`/swarm:plan`) | Dry-run split: file ownership, dependencies, models, checks, and rough cost estimate without starting a run |
+| `swarm/references/starting.md` | Whoever makes the run, read once before anyone is registered | The token budget and the limits you name, sizing a piece, and the rules for writers that share a checkout |
 | `swarm/references/orchestrating.md` | Coordinator, read when needed | When a swarm fits, how to split work, and the team shapes: parallel pieces, pool, pipeline, design then build, investigate then fix, competing explanations, review fan-out |
 | `swarm/references/agent-types.md` | Coordinator, read when needed | Which agent for which piece: the swarm's six member types, the built-in agents, and other plugins' agents |
 | `swarm/references/team-management.md` | Coordinator, read when needed | The roster, workspaces, permissions, adding, replacing and removing members, shutdown, recovery, closing a run |
