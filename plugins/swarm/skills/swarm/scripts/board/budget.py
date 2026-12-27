@@ -214,6 +214,27 @@ def allocate(state):
         state.setdefault("limits", {})["budget"] = str(total)
 
 
+def team_estimate(state: dict) -> int:
+    """What the team as it is registered is expected to spend, the coordinator's part and the reserve included."""
+    shares, coordinator, reserve = allocation(state)
+    return sum(shares.values()) + coordinator + reserve
+
+
+def keep_figures(state: dict) -> None:
+    """Keep the team's estimate in the run while it has a budget (`estimate`, which the hooks read), and the budget it had
+    when its first member started (`budget_start`). A closed run keeps both as they stood: `kill` retires the team."""
+    members = state.get("members", {})
+    if state.get("closed") or COORDINATOR not in members:
+        return
+    team = team_of(members)
+    if budget_usage(state)[0] and team:
+        state["estimate"] = team_estimate(state)
+    else:
+        state.pop("estimate", None)
+    if any(member.get("id") for member in team.values()):
+        state.setdefault("budget_start", budget_usage(state)[0])
+
+
 def budget_line(state: dict) -> str:
     """The run's budget as it stands and who sets it: the figure the user is told, read here and never from memory. Seen
     live: a leader told the user "default 3M" of a run the board had set to 2,580,000, which then paused under it."""
@@ -234,8 +255,7 @@ def outgrown(state: dict) -> str:
     bound = budget_bound(state)
     if not bound or state.get("auto_budget") in (None, True):
         return ""
-    shares, coordinator, reserve = allocation(state)
-    estimate = sum(shares.values()) + coordinator + reserve
+    estimate = team_estimate(state)
     if estimate <= bound:
         return ""
     return (f"{budget_line(state)}. This team is now estimated at {estimate:,}, so the run may pause before it is done: ask "

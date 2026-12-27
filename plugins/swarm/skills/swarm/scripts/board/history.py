@@ -131,6 +131,9 @@ def run_record(d: str) -> dict:
             "status", "elapsed_seconds", "tokens", "roles", "members", "candidates", "failed_verdicts", "ceiling_stops",
             "causes", "gate_failures", "check_failures", "checks", "reconstruction",
             "bare_reads")},
+        # What the team was expected to spend, and the budget when its first member started and at the close: null where
+        # the run had none.
+        "estimate": state.get("estimate"), "budget_start": state.get("budget_start"), "budget_close": figures["budget"],
         "reread_tax": {one["member"]: one["reread_tax"] for one in figures["context_ledger"]},
         "changed_hands": [{key: entry.get(key) for key in ("member", "successor", "trigger", "held")}
                           for entry in log if entry["kind"] == "transition" and entry.get("what") == "handover"],
@@ -250,6 +253,12 @@ def print_ledger(d: str, args: "list[str]") -> None:
         """How many of the runs hold KEY: a line an older plugin wrote has none, which is no zero."""
         return "recorded by %d of %d run(s)" % (sum(one.get(key) is not None for one in kept), len(kept))
 
+    print("\nwhat the team was estimated at, and what the run spent (%s):" % recorded("estimate"))
+    printed(("run", "estimate", "spent", "of it", "budget at start", "at close"),
+            [[one["run"], figure(one["estimate"]), figure(one.get("tokens")),
+              "%d%%" % round(100 * one["tokens"] / one["estimate"]) if type(one.get("tokens")) is int else "-",
+              figure(one.get("budget_start")), figure(one.get("budget_close"))]
+             for one in kept if type(one.get("estimate")) is int and one["estimate"] > 0])
     print("\nwhat a successor spent catching up, and the context its predecessor held (%s):" % recorded("reconstruction"))
     printed(("run", "successor", "of", "tokens", "steps", "shed"),
             [[one["run"], "@%s" % row.get("member"), "@%s" % row.get("predecessor"),

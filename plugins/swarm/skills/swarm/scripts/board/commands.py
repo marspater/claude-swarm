@@ -105,7 +105,7 @@ from .budget import (
     advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
     charged_member, cold_wake, decision_args, envelope_note, heavy, held_name, hold, is_held, keys_by_name, member_budget, member_stop, outgrown,
     parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
-    showed, spent, stalled, usage_key, usage_keys, used_by,
+    showed, spent, stalled, team_estimate, usage_key, usage_keys, used_by,
 )
 from .candidate import (
     BUSY, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
@@ -2862,9 +2862,7 @@ def main(argv):
             if budget and team:
                 # The budget stands, whoever set it, so the plan is what has to fit it: said before anyone starts, not
                 # at the pause. An allocated one is short too when the team is estimated past what the board allocates.
-                shares, coordinator, reserve = allocation(state)
-                estimate = sum(shares.values()) + coordinator + reserve
-                bound = budget_bound(state)
+                shares, estimate, bound = allocation(state)[0], team_estimate(state), budget_bound(state)
                 if estimate > bound:
                     costly = sorted(shares, key=shares.get, reverse=True)[:3]
                     print("  over budget: this team is estimated at %s tokens, the %s is %s. Before anyone starts, merge or "

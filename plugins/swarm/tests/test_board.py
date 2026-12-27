@@ -16019,6 +16019,37 @@ class RunLedger(unittest.TestCase):
         run(d, "close")
         self.assertEqual(self._lines()[-1]["host"], "2.1.7")
 
+    def test_a_line_holds_the_teams_estimate_and_the_budget_at_the_start_and_the_close(self):
+        d = self._open("r", "close=coordinator")
+        self.assertNotIn("estimate", saved(d))  # nobody is registered yet
+        enroll(d, "w paths=src", "v role=verifier")
+        first = saved(d)
+        self.assertEqual(str(first["estimate"]), first["limits"]["budget"])
+        self.assertNotIn("budget_start", first)
+        run(d, "member", "w", "id=w1")
+        started = saved(d)["budget_start"]
+        run(d, "member", "w-2", "paths=lib")
+        grown = saved(d)["estimate"]
+        self.assertGreater(grown, first["estimate"])
+        self.assertIn("estimated at %s" % f"{grown:,}", run(d, "plan"))
+        run(d, "limit", "--raise", "budget=9000000")
+        run(d, "account", "%064x" % 1, "coordinator", "600000", "user:100,500,0,0,150000", "claude-opus-5-6")
+        run(d, "kill")  # it retires the team, and the figures stay
+        line = self._lines()[0]
+        self.assertEqual([line[key] for key in ("estimate", "budget_start", "budget_close")], [grown, started, 9_000_000])
+        row = [line["run"], f"{grown:,}", "600,000", "%d%%" % round(60_000_000 / grown), f"{started:,}", "9,000,000"]
+        self.assertIn(row, [text.split() for text in run(d, "ledger").splitlines()])
+
+    def test_a_run_with_no_budget_keeps_no_estimate(self):
+        d = self._open("r", "close=coordinator")
+        enroll(d, "w paths=src id=w1")
+        self.assertIn("estimate", saved(d))
+        run(d, "limit", "--raise", "budget=")
+        self.assertNotIn("estimate", saved(d))
+        run(d, "kill")
+        self.assertIsNone(self._lines()[0]["estimate"])
+        self.assertIn("(recorded by 0 of 1 run(s))", run(d, "ledger"))
+
     def test_the_plugins_commit_is_its_checkouts_or_the_install_records(self):
         plugin = os.path.join(self.project, "repo", "plugins", "swarm")
         manifest = {"plugins/swarm/.claude-plugin/plugin.json": "{}", "other.txt": "1"}
@@ -16189,6 +16220,7 @@ class RunLedger(unittest.TestCase):
                      changed_hands={"a": 1}, reread_tax=[1], rejected_together=[{"paths": ["a"], "count": 1}, {"paths": 3}], bare_reads=None)
         text = run(d, "ledger")
         self.assertEqual(text.count("(recorded by 1 of 2 run(s))"), 4, text)
+        self.assertIn("what the run spent (recorded by 0 of 2 run(s))", text)
         rows = [line.split() for line in text.splitlines()]
         self.assertIn(["odd", "@w-2", "@w", "-", "-", "-"], rows)
         self.assertEqual([row for row in rows if row[:1] == ["old"]], [])
