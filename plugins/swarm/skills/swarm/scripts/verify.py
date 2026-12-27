@@ -2781,13 +2781,14 @@ def replay_on_base(ran, asked, verdicts, run_base, printed, short):
     for index, (command, returncode, log) in enumerate(ran[:asked[-1] + 1]):
         if diverged is not None:
             if index in asked:
-                verdicts[index] = (False, "an earlier check ends or prints otherwise on the base, so the two runs are not "
+                verdicts[index] = (False, "an earlier check ends or fails otherwise on the base, so the two runs are not "
                                           "set up alike: " + diverged)
             continue
         base_log = base_log_of(log)
         on_base, overran = run_base(command, base_log)
         here, there = printed(log), printed(base_log)
-        if on_base != returncode or here is None or here != there:
+        # One that passes on both sides left the same setup, whatever it printed: a formatter counts the files it read.
+        if on_base != returncode or returncode and (here is None or here != there):
             diverged = command
         if index in asked:
             verdicts[index] = base_verdict(returncode, on_base, overran, here, there, short, base_log)
@@ -2814,8 +2815,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
     may hold the old failure and a new one, so only identical failure output is waived, and a check with unstable or
-    no output stays failed. Once a check ends or prints otherwise on the base the two runs are no longer set up alike,
-    and nothing after it is waived. A check that names PROJECT by an absolute path is judged false outright: the replay
+    no output stays failed. Once a check ends with another code on the base, or fails there with other output, the two
+    runs are no longer set up alike, and nothing after it is waived; one that passes on both is alike whatever it printed. A check that names PROJECT by an absolute path is judged false outright: the replay
     would run the candidate's own files and compare it with itself."""
     ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
     verdicts = unjudgeable_verdicts(ran)

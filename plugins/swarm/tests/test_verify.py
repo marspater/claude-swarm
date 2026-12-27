@@ -3764,10 +3764,10 @@ class BaselineDiff(Folders):
         assert result.returncode == 0 and "Waived" in result.stdout, (result.stdout, result.stderr)
         # A setup that works here and not on the base leaves the two runs set up differently.
         result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("test -f new.txt", "sh check.sh"))
-        assert result.returncode and "Not waived: an earlier check ends or prints otherwise on the base" in result.stdout, result.stdout
-        # The same exit and other output is another setup too.
-        result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("cat new.txt 2>/dev/null; echo set up", "sh check.sh"))
-        assert result.returncode and "Not waived: an earlier check ends or prints otherwise on the base" in result.stdout, result.stdout
+        assert result.returncode and "Not waived: an earlier check ends or fails otherwise on the base" in result.stdout, result.stdout
+        # An earlier check that fails on both sides with other output is another setup too.
+        result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("cat new.txt 2>/dev/null; echo set up; exit 1", "sh check.sh"))
+        assert result.returncode and "Not waived: an earlier check ends or fails otherwise on the base" in result.stdout, result.stdout
         # The rows that turn on the output alone are judged in this process (`_judged`); the setups above and the
         # first dependency list below need the base's checkout, and run end to end.
         # Counts name no failure: one failed test of two may be another one.
@@ -3789,6 +3789,27 @@ class BaselineDiff(Folders):
         assert result.returncode and "Not waived: the candidate changes requirements-dev.txt" in result.stdout, result.stdout
         npmrc = self._dependency_inputs({".npmrc": "a\n"}, {".npmrc": "b\n"})  # in this process
         assert npmrc == [".npmrc"], (".npmrc", npmrc)
+
+    def test_an_earlier_check_that_passes_on_both_sides_is_alike_whatever_it_printed(self):
+        """Seen live: `dart format` counts the files it read, and the failure after it was never compared."""
+        here, there = ("Formatted 291 files (0 changed) in 1.88 seconds.\n", "Formatted 289 files (0 changed) in 1.56 seconds.\n")
+        failure = "FAILED tests/test_old.py::test_a\n"
+
+        def judged(code, on_base, first=here):
+            ran = [("dart format", code, Path("a.log")), ("golden", 1, Path("b.log"))]
+            printed = {"a.log": first, "a-base.log": there, "b.log": failure, "b-base.log": failure}
+            verdicts = {}
+            verify.replay_on_base(ran, [1], verdicts, lambda command, log: (on_base if command == "dart format" else 1, False),
+                                  lambda path: printed[path.name], "base")
+            return verdicts[1]
+        self.assertEqual(judged(0, 0)[0], True, judged(0, 0))
+        self.assertTrue(judged(0, 0, None)[0], "a log too long to compare changes nothing for a pass")
+        for code, on_base, first in ((1, 1, here), (0, 1, there), (1, 0, there), (0, None, there), (1, 1, None)):
+            with self.subTest(code=code, on_base=on_base, first=first):
+                same, why = judged(code, on_base, first)
+                self.assertFalse(same)
+                self.assertIn("not set up alike: dart format", why)
+        self.assertTrue(judged(1, 1, there)[0], "the same failure is the same setup, as before")
 
     @staticmethod
     def _dependency_inputs(files: "dict[str, str]", changes: "dict[str, str]") -> "list[str]":
