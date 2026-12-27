@@ -2566,6 +2566,16 @@ function relist($: EngineInterface): void {
   $.ui.invalidate('command.describe')
 }
 
+/** Logs the engine this conversation drives DIR on, under the board's names. A host that answers none gets no line. */
+async function logHost($: EngineInterface, dir: string): Promise<void> {
+  try {
+    const { version, base, builtAt } = await $.session.version()
+    logEvent($, dir, 'host', { version, ...(base ? { base } : {}), ...(builtAt ? { built_at: builtAt } : {}) })
+  } catch {
+    // No version to log: the run goes on without the line.
+  }
+}
+
 async function own($: EngineInterface, dir: string, restoreGeneration?: number): Promise<void> {
   const sEpoch = sessionEpoch
   const valid = () => sEpoch === sessionEpoch && !isEnding
@@ -2604,6 +2614,7 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
   // Another run bound meanwhile: this one is no longer the conversation's to offer.
   if (sEpoch !== sessionEpoch || isEnding || owner !== generation) return
   const isClosed = state?.closed === true
+  if (!isClosed) void logHost($, dir)
   if (!isClosed) await $.ui.place({ id: openerOf(dir) }).catch(() => undefined)
   // The desktop app queues /swarm-board typed while the coordinator works, so a run opens its own pane once.
   if (!isClosed && opened !== dir && valid() && owner === generation) {

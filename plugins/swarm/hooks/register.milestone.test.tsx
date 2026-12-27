@@ -1774,6 +1774,24 @@ test('coordinator edits inside the project are refused during an open run and al
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
 })
 
+test('a run bound by the hooks logs the engine it runs on once, with the release and build time only where the host gives them', async ($, on) => {
+  let host: { version: string; base?: string; builtAt?: string } = { version: '2.1.280+src' }
+  const { seen } = served(on, { board: () => '', roster: () => ROSTER })
+  on('session.version', () => ({ value: host }))
+  idleHost(on)
+  const clock = mock.clock(on)
+  const logged = () => seen.commands.filter(command => command.startsWith('event host '))
+    .map(command => JSON.parse(command.slice('event host '.length)) as unknown)
+  await drives($)
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(logged()).toEqual([{ version: '2.1.280+src' }])
+  host = { version: '2.1.281', base: '2.1.281', builtAt: '2026-12-27T10:15:00Z' }
+  await drives($, '/project/.swarm/other-20261227-101500')
+  await clock.advance(2000)
+  expect(logged().at(-1)).toEqual({ version: '2.1.281', base: '2.1.281', built_at: '2026-12-27T10:15:00Z' })
+})
+
 test('coordinator edit guard resolves relative paths against session cwd rather than run checkout', async ($, on) => {
   // the shell stands in a subfolder of the project, whose `.swarm` holds the run
   served(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' } } }), cwd: () => '/project/subdir', root: () => '/project' })
