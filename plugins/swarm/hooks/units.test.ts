@@ -3535,8 +3535,8 @@ const blockKeys = (text: string, opens: string, key: RegExp): string[] => {
 }
 
 test('a start of the hooks\' own is right only as one agent on the model asked for', () => {
-  const want = { name: 'ui', type: 'swarm:worker', plugin: 'swarm', model: 'claude-sonnet-5-6' }
-  const made = { id: 'u1', description: '@ui: src', type: 'swarm:worker', spawnedBy: 'swarm', model: 'claude-sonnet-5-6' }
+  const want = { mark: '[start a-2]', plugin: 'swarm', model: 'claude-sonnet-5-6' }
+  const made = { id: 'u1', description: '@ui: src [start a-2]', spawnedBy: 'swarm', model: 'claude-sonnet-5-6' }
   const cases: readonly [string, Parameters<typeof startedWorker>[0], Parameters<typeof startedWorker>[1], readonly string[], boolean][] = [
     ['an answered id, listed', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [made], ['u1'], true],
     ['an answered id, the list unread', { model: 'claude-sonnet-5-6', agentId: 'u1' }, [], ['u1'], true],
@@ -3545,13 +3545,13 @@ test('a start of the hooks\' own is right only as one agent on the model asked f
     ['an alias alone proves no model', { model: 'sonnet', agentId: 'u1' }, [], ['u1'], false],
     ['a host\'s own form of the id', { model: 'us.anthropic.claude-sonnet-5-6-v1', agentId: 'u1' }, [], ['u1'], true],
     ['no id, known by the list', { model: 'sonnet' }, [made], ['u1'], true],
-    ['no id, listed before the start', { model: 'sonnet' }, [{ ...made, id: 'old' }], [], false],
+    ['no id, another start of the same member', { model: 'sonnet' }, [{ ...made, description: '@ui: src [start a-1]' }], [], false],
     ['no id, another\'s agent', { model: 'sonnet' }, [{ ...made, spawnedBy: 'other' }], [], false],
-    ['no id, another member', { model: 'sonnet' }, [{ ...made, description: '@ui-2: src' }], [], false],
+    ['no id, a start with no mark', { model: 'sonnet' }, [{ ...made, description: '@ui: src' }], [], false],
     ['no id, two agents', { model: 'sonnet' }, [made, { ...made, id: 'u2' }], ['u1', 'u2'], false],
   ]
   for (const [name, answer, listed, ids, isRight] of cases) {
-    const got = startedWorker(answer, listed, new Set(['old']), want)
+    const got = startedWorker(answer, listed, want)
     expect([name, got.ids]).toEqual([name, ids])
     expect([name, got.isRight]).toEqual([name, isRight])
   }

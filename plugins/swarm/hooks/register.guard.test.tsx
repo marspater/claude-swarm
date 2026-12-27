@@ -4947,7 +4947,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
   expect(started[0]!.subagent_type).toBe('swarm:coordinator')
-  expect(started[0]!.description).toBe('@coordinator: runs the board')
+  expect(started[0]!.description).toMatch(/^@coordinator: runs the board \[start \w+-\d+\]$/)
   expect(started[0]!.model).toBe('sonnet')  // the family: the host refuses a full id on a plugin's own spawn
   for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
@@ -5008,7 +5008,7 @@ test('a successor\'s start the host never answers is this conversation\'s after 
   expect(led.seen.prompts).toEqual([])
   for (let i = 0; i < 25; i++) await led.clock.advance(2000)
   expect(asked).toBe(1)
-  expect(rolesOf(led).at(-1)).toBe('revoke c1 start-failed The host did not answer the start of @coordinator within 60 seconds.')
+  expect(rolesOf(led).at(-1)).toStartWith('revoke c1 start-failed The host did not answer the start of @coordinator within 60 seconds.')
   expect(led.seen.prompts).toHaveLength(1)
   expect(led.seen.prompts[0]).toContain('its successor could not be started')
   expect(led.seen.prompts[0]).toContain('did not answer the start of @coordinator')

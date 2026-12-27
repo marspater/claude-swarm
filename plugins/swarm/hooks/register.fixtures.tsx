@@ -769,10 +769,10 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
   // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles.
-  // `fileOf`: what a file of another run holds.
+  // `fileOf`: what a file of another run holds. `isStopLost`: a stopped agent runs on.
   // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -842,7 +842,11 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     return { value: agents as never }
   })
   on('tool.call', (_, e) => {
-    if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
+    if (e.tool === 'TaskStop') {
+      const id = String((e as { task_id?: unknown }).task_id)
+      stopped.push(id)
+      if (!reach.isStopLost) agents.filter(one => one.id === id).forEach(one => { one.status = 'killed' })
+    }
     else ran.push(e.tool)
     return { result: printed(), ...(e.tool === 'Read' && reach.isReadFailing && { isError: true }) }
   })
