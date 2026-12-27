@@ -20,7 +20,7 @@ function told(on: On): Told {
   return seen
 }
 
-interface Run { title: string; closed?: boolean; paused?: string; paused_by?: string; started_at: number; limits: Record<string, string>; usage: { tokens: Record<string, number> }; policy: Record<string, string>; members: Record<string, Record<string, unknown>> }
+interface Run { title: string; estimate?: unknown; closed?: boolean; paused?: string; paused_by?: string; started_at: number; limits: Record<string, string>; usage: { tokens: Record<string, number> }; policy: Record<string, string>; members: Record<string, Record<string, unknown>> }
 /** A run an agent coordinates, with one worker, whose attention report the test sets field by field. */
 function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: () => Promise<void> } = {}) {
   const state: Run = {
@@ -38,6 +38,10 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: 
   const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
   const board = { isDown: false }
   on('process.run', (_, e) => {
+    const [action, ...args] = e.argv.slice(3)
+    // As the board raises: an increment onto the budget as saved then, or the envelope's own figure.
+    const raise = action === 'limit' ? /^(budget|budget_envelope)=(\+?)(\d+)$/.exec(args.at(-1) ?? '') : null
+    if (raise) state.limits[raise[1]!] = String(Number(raise[3]) + (raise[2] ? Number(state.limits[raise[1]!]) : 0))
     if (e.argv[3] !== 'attention') return engine.answer(engine.board(e))
     return board.isDown ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : engine.answer(JSON.stringify(report))
   })
@@ -391,6 +395,38 @@ test('the banner of a spent budget holds the button that lifts it, and that of a
   expect((await pane.find({ key: 'needs-you-resume' }))?.text).toBe('+500k & resume')
   await pane.press({ key: 'needs-you-resume' })
   expect(run.seen.commands.filter(command => /^(limit|resume)\b/.test(command))).toEqual(['limit --raise budget=+500000', 'resume --budget'])
+  await pane.unmount()
+})
+
+test('an estimate over the unspent budget offers its raises at once, and a press raises the limit with no turn taken', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'run-details' })
+  const raises = async (): Promise<(string | undefined)[]> => [await textAt(pane, 'run-raise-250000'), await textAt(pane, 'run-raise-500000')]
+  const tokens = (): Promise<string | undefined> => textAt(pane, 'fact-Tokens')
+  // No estimate, or one no board writes: nothing is said of it.
+  for (const estimate of [undefined, '7000000', -1, 0, 1.5, null]) {
+    await run.next(() => { run.state.estimate = estimate })
+    expect([estimate, (await tokens())?.includes('estimate'), await raises()]).toEqual([estimate, false, [undefined, undefined]])
+  }
+  await run.next(() => { run.state.estimate = 4_900_000 })
+  expect([(await tokens())?.includes('2.9M of 5.0M · estimate 4.9M'), await raises()]).toEqual([true, [undefined, undefined]])
+  await run.next(() => { run.state.estimate = 5_400_000 })
+  expect(await raises()).toEqual(['+250k', '+500k'])
+  expect(await textAt(pane, 'run-short')).toContain('estimated at 5.4M, over the 5.0M the run may spend')
+  const [prompts, steps] = [run.seen.prompts.length, () => run.seen.commands.filter(command => /^(limit|resume|pause)\b/.test(command))]
+  await pane.press({ key: 'run-raise-500000' })
+  await run.clock.advance(POLL_MS)
+  expect([run.state.limits.budget, steps()]).toEqual(['5500000', ['limit --raise budget=+500000']])
+  expect([run.seen.prompts.length - prompts, await raises()]).toEqual([0, [undefined, undefined]])
+  // An envelope is what such a run pauses at: it is the figure raised.
+  await run.next(() => { run.state.limits.budget_envelope = '6000000'; run.state.estimate = 6_200_000 })
+  await pane.press({ key: 'run-raise-250000' })
+  expect(steps().at(-1)).toBe('limit --raise budget_envelope=6250000')
+  // A run already paused for its budget has the raise that resumes it, and one only looked at has none.
+  await run.next(() => { run.state.estimate = 9_000_000; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget' }) })
+  expect(await raises()).toEqual([undefined, undefined])
   await pane.unmount()
 })
 

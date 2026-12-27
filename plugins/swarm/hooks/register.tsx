@@ -143,7 +143,7 @@ const query = atom({ plugin: 'swarm', key: 'query' } as const, '')
 // A run looked at through the pane's run switcher: read once and drawn read-only. The live run goes on being
 // polled, woken and charged behind it; nothing done for this one binds it, wakes its members or accounts to it.
 // `boardUnavailable`: its board could not be read, which is not a board with no posts.
-let browsed: (Swarm & { boardUnavailable?: boolean }) | undefined
+let browsed: (Swarm & { boardUnavailable?: boolean; estimate?: number }) | undefined
 // Whether the run in `dir` has an older and a newer run beside it, false once the run list showed it has none;
 // unknown until the switcher read the list.
 let runEdge: { dir: string; older?: boolean; newer?: boolean } = { dir: '' }
@@ -481,6 +481,13 @@ function forgetSpend(): void {
 }
 /** What a shown run may spend before it pauses, as `budgetBound` reads the roster. */
 const boundOf = (shown: Swarm): number => shown.budgetEnvelope ?? shown.budget
+/** What the board estimates the team of the run at DIR to spend in all, as the last poll read it. */
+let estimated: { readonly dir: string; readonly tokens: number } | undefined
+/** The `estimate` of a roster read as STATE: a whole number of tokens, undefined while the board keeps none or for anything else a file may hold. */
+function estimateIn(state: unknown): number | undefined {
+  const estimate = typeof state === 'object' && state !== null && 'estimate' in state ? state.estimate : undefined
+  return typeof estimate === 'number' && Number.isSafeInteger(estimate) && estimate > 0 ? estimate : undefined
+}
 /** A run whose budget was changed and is no longer near it is no longer winding down. */
 function windUp(dir: string, used: number, budget: number): void {
   if (windingDown !== dir || budget === windBudget || isWindingDown(used, budget)) return
@@ -4178,6 +4185,11 @@ async function refresh($: EngineInterface): Promise<void> {
       else ownedRoster = undefined
     }
     windUp(dir, tokensUsed(state.usage?.tokens), budgetBound(state))
+    const estimate = estimateIn(state)
+    // The snapshot has no word of it, so a new one draws the pane by itself.
+    const isEstimateNew = estimate !== (estimated?.dir === dir ? estimated.tokens : undefined)
+    estimated = estimate === undefined ? undefined : { dir, tokens: estimate }
+    if (isEstimateNew) invalidateRender($, 'status')
     // Never awaited: a figure for the run's log, and no poll waits on it.
     if (owned && !state.closed) void noteCacheLifetimes($, dir, state.policy?.coordinator === 'agent' ? LEAD : COORDINATOR, state.members, agents).catch(() => undefined)
     const agentStates = JSON.stringify(agents.map(a => [a.id, a.teammateId, a.status, isHeldByOwnWork(a)]))
@@ -7054,7 +7066,8 @@ async function pausedWhy($: EngineInterface, dir: string): Promise<string> {
 /** Runs board commands for the owned run straight from a pane button, with no coordinator turn; the first that fails is told. */
 async function control($: EngineInterface, dir: string, ...steps: string[][]): Promise<void> {
   if (dir === '' || dir !== await read($, run)) return
-  const mayPause = steps.some(args => args[0] === 'pause' || args[0] === 'resume' || args[0] === 'limit')
+  // A raise alone, before the budget is spent, pauses and resumes nothing.
+  const mayPause = steps.some(args => args[0] === 'pause' || args[0] === 'resume')
   if (mayPause) isPausedHere = true
   if (mayPause) pausing++  // what the person does from the pane is not news to tell the coordinator
   try {
@@ -7111,7 +7124,7 @@ async function readRun($: EngineInterface, dir: string, roster: string, isClosed
   const mood: Mood = parsed.isClosed ? 'sleep'
     : parsed.isPaused ? 'paused'
       : (parsed.attention.length > 0 || parsed.members.some(needsMemberAttention)) ? 'attention' : 'sleep'
-  return { ...parsed, mood, attentionUnavailable: !report, boardUnavailable }
+  return { ...parsed, mood, attentionUnavailable: !report, boardUnavailable, estimate: estimateIn(JSON.parse(roster)) }
 }
 
 /** Reads the browsed run again in place: the tab, the open post and the scroll stay as they are. */
@@ -8616,7 +8629,7 @@ export const register: Register = on => {
           windingDown = snapshot.dir
           windBudget = boundOf(snapshot)
           windTold.clear()
-          notesOwed.push(`The run has spent 80% of its token budget of ${compact(boundOf(snapshot))}${snapshot.budgetEnvelope ? ' (the user\'s envelope)' : ''} and pauses at 100%. Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
+          notesOwed.push(`The run has spent 80% of its token budget of ${compact(boundOf(snapshot))}${snapshot.budgetEnvelope ? ' (the user\'s envelope)' : ''} and pauses at 100%.${estimated?.dir === snapshot.dir ? ` The board estimates ${compact(estimated.tokens)} for the whole team.` : ''} Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
         }
         if (snapshot && !isApart && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= boundOf(snapshot) && !halted) {
           appliedRev = ++rosterRev
@@ -10791,6 +10804,17 @@ export const register: Register = on => {
       }),
       none: () => disabledControl($, e, 'run-pause', 'Resume run'),
     } as const
+    const live = estimated?.dir === shown.dir ? estimated.tokens : undefined
+    const planned = browsed ? browsed.estimate : live
+    const estimate = shown.budget > 0 ? planned : undefined
+    // Offered before the pause: the run goes on under the new budget, with no word to anyone. An envelope is what such a
+    // run pauses at, and the board takes no increment for one.
+    const raiseBy = (tokens: number): ReturnType<typeof pillButton> => pillButton($, e, {
+      key: `run-raise-${tokens}`, label: `+${compact(tokens)}`,
+      onPress: () => pressOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise',
+        shown.budgetEnvelope ? `budget_envelope=${shown.budgetEnvelope + tokens}` : `budget=+${tokens}`])),
+    })
+    const isShort = isDriven && !shown.isPaused && !shown.finished && estimate !== undefined && estimate > boundOf(shown)
     const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? 'other']
     const runResume = runResumes[pausedAction]()
 
@@ -10833,6 +10857,8 @@ export const register: Register = on => {
           // The only word on why the Run row's resume is disabled, where the banner opens on something else.
           pause: waits[0]?.key.startsWith(PAUSE_KEY) ? undefined : pauseReason,
           // A close that is all the run waits for has no banner: its button stands under the header's own line.
+          estimate,
+          raises: isShort && [MEMBER_RAISE, RUN_RAISE].map(raiseBy),
           closeStep: waits.every(wait => wait.kind === 'close') && waits.length > 0 && approvals.close,
           lead: led && { state: led.state, room, stage: stageOf() },
           milestone: MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' }),

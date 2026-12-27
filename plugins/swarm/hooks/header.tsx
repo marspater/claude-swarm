@@ -78,10 +78,12 @@ interface FactsProps {
   readonly checks: string
   readonly milestone: Drawing
   readonly budgetTone: BarTone
+  /** What the board estimates the team to spend in all, while a budget is set. */
+  readonly estimate?: number
 }
 
 /** The run's figures, a name and a value each, on two edges: what the header's own line has no room for. */
-function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, isDriven, lead, checks, milestone, budgetTone, standings }: FactsProps): Drawing {
+function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, isDriven, lead, checks, milestone, budgetTone, standings, estimate }: FactsProps): Drawing {
   const { Box, Text } = $.ui.resolve(e)
   const isTerminal = e.surface === 'terminal'
   const width = meterWidth(Math.min(columns, COORDINATOR_WORDS_COLUMNS - 1))
@@ -96,7 +98,8 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
   const waitsFor = lead && phaseOf(lead.state, lead.room) === 'waiting' && lead.stage !== 'paused' ? runWaitsFor(shown, isDriven) : ''
   const envelope = shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''
   const share = isTerminal ? ` · ${percent}% spent` : ''
-  const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${share}` : compact(total)
+  const planned = estimate === undefined ? '' : ` · estimate ${compact(estimate)}`
+  const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${share}${planned}` : compact(total)
   const facts: readonly (readonly [name: string, value: Drawing | undefined | false])[] = [
     ['Goals', count && (
       <Box flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
@@ -152,6 +155,8 @@ export interface RunHeaderProps extends FactsProps {
   readonly pause?: string
   /** The button that closes a run which waits for nothing else. */
   readonly closeStep?: Drawing | false
+  /** The buttons that raise a budget the estimate has passed, before it is spent. */
+  readonly raises?: readonly Drawing[] | false
   readonly isOpen: boolean
   readonly onToggle: () => void
 }
@@ -193,6 +198,12 @@ export function RunHeader($: EngineInterface, e: AnyRenderEvent, props: RunHeade
       {said.slice(beside)}
       {next && props.closeStep && <Box {...STEP_ROW}>{props.closeStep}</Box>}
       {props.budgetBar}
+      {props.raises && props.estimate !== undefined && (
+        <Box key="run-short" {...STEP_ROW}>
+          <Text size="caption" color="warning" wrap="wrap">{`The team is estimated at ${compact(props.estimate)}, over the ${compact(shown.budgetEnvelope ?? shown.budget)} the run may spend`}</Text>
+          {props.raises}
+        </Box>
+      )}
       {disclosure($, e, { key: 'run-details', label: 'Details', isOpen: props.isOpen, onPress: props.onToggle })}
       {props.isOpen && RunFacts($, e, props)}
     </Box>
