@@ -107,8 +107,15 @@ def own_config() -> "list[str]":
 
 def config_changed(before: "list[str]") -> str:
     """Which settings of the repository's own config are not as in BEFORE, by key alone (a value may be private), or ""."""
-    now = own_config()
-    keys = sorted({setting.split("\n")[0] for setting in {*before} ^ {*now}})
+    def values(settings: "list[str]") -> "dict[str, list[str]]":
+        """Each key's values in order: git uses the last of several."""
+        found = {}
+        for setting in settings:
+            key, _, value = setting.partition("\n")
+            found.setdefault(key, []).append(value)
+        return found
+    was, now = values(before), values(own_config())
+    keys = sorted(key for key in {*was, *now} if was.get(key) != now.get(key))
     if not keys:
         return ""
     return ("%s changed in this repository's own git config during this run, by a test or by something else: put it right "
@@ -992,10 +999,18 @@ def config_cases() -> list:
             quiet = config_changed(before)
             git("config", "user.name", "Somebody")
             told = config_changed(before)
+            # One key twice, then its values the other way round: git now uses the other one.
+            git("config", "--add", "user.name", "Another")
+            before = own_config()
+            for name, option in (("Another", "--replace-all"), ("Somebody", "--add")):
+                git("config", option, "user.name", name)
+            turned = config_changed(before)
         finally:
             globals()["ROOT"] = held
     if quiet or not told.startswith("user.name changed") or "Somebody" in told:
         wrong.append("config_changed() said %r, then %r" % (quiet, told))
+    if not turned.startswith("user.name changed"):
+        wrong.append("config_changed() said %r of one key's values in another order" % turned)
     with unittest.mock.patch.dict(os.environ, GIT_DIR="/elsewhere/.git"):
         forget_git()
         if "GIT_DIR" in os.environ:
@@ -1040,6 +1055,23 @@ class Hang(unittest.TestCase):
         with subprocess.Popen(["sleep", "60"]) as child:
             with open(os.environ["CHECK_CHILD"], "w") as file: file.write(str(child.pid))
 """
+
+
+def ended_once(run: "subprocess.Popen[bytes]", ready: "typing.Callable[[], bool]") -> bool:
+    """Whether RUN ends within 20 seconds of a SIGTERM, sent once READY() or after 30 seconds. It is ended and reaped also
+    when this process is interrupted while it waits."""
+    until = time.monotonic() + 30
+    try:
+        while not ready() and time.monotonic() < until:
+            time.sleep(0.05)
+    finally:
+        run.terminate()
+        try:
+            run.wait(20)
+        except subprocess.TimeoutExpired:
+            run.kill()
+            run.wait()
+    return run.returncode != -signal.SIGKILL
 
 
 def chunk_cases() -> list:
@@ -1098,17 +1130,17 @@ def chunk_cases() -> list:
         # An interrupted run ends its tests: they are in groups of their own, which no signal to it reaches.
         code = "import sys; sys.path.insert(0, 'tests'); import check; check.catch_signals(); check.python_tests(%r)" % hang
         with subprocess.Popen([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as run:  # nosec B603: this interpreter on code written here, no shell
-            until = time.monotonic() + 30
-            while not (os.path.exists(child) and os.path.getsize(child)) and time.monotonic() < until:
-                time.sleep(0.05)
-            run.terminate()
-            try:
-                run.wait(20)
-            except subprocess.TimeoutExpired:
-                run.kill()
+            if not ended_once(run, lambda: os.path.exists(child) and os.path.getsize(child) > 0):
                 wrong.append("an interrupted run waited for its hung test")
         if not gone(child):
             wrong.append("an interrupted run left its test running")
+        # This self-test interrupted while it waits: what it started is ended first.
+        with subprocess.Popen(["sleep", "60"]) as run:  # nosec B603 B607: a fixed command, no shell
+            with contextlib.suppress(SystemExit):
+                ended_once(run, sys.exit)
+            if run.poll() is None:
+                run.kill()
+                wrong.append("an interrupted wait left its process running")
     held_popen = subprocess.Popen
     try:
         def refused(*_args, **_options):
