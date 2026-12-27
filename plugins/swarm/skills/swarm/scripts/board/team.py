@@ -82,7 +82,7 @@ def team_rows(d: str, state: dict, posts: list) -> "dict[str, tuple[str, str]]":
         ids = [one for path, those in placed.items() if any(path_covers(claim, path) for claim in [*own, *before, *changed]) for one in those]
         said = [part for part in (
             shown(member["owns"])[:120] if member.get("owns") else "",
-            "paths " + some(own) if own else "",
+            "paths " + some(own) + (" lines " + member["lines"] if member.get("lines") else "") if own else "",
             "handled before " + some(before) if before else "",
             "changed " + some(changed) if changed else "",
             "read in full " + some(read) if read else "",

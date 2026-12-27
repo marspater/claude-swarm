@@ -114,6 +114,8 @@ def reading_stdin(proc: subprocess.Popen, seconds: float = 30) -> None:
 
 
 def run(d, *args, stdin=None, ok=True):
+    if args[:1] in (("member",), ("replace",)) and "profile=investigator" in args and not any(str(arg).startswith("paths=") for arg in args):
+        args = (*args, "paths=any.txt")  # the board asks for them: a test that is not about what it reads names a file
     code, out, err = engine.board(d, *args, stdin=stdin)
     assert (code == 0) == ok, (args, out, err)
     return out
@@ -3019,7 +3021,7 @@ class BoardRegressions(unittest.TestCase):
     def test_a_new_agent_or_a_replacement_starts_without_room_told(self):
         for number, (name, change) in enumerate((("scout", ("started", "scout", "a2", "scout-address")),
                                                  ("scout", ("member", "scout", "id=a2")),
-                                                 ("scout-2", ("replace", "scout", "scout-2")))):
+                                                 ("scout-2", ("replace", "scout", "scout-2", "paths=any.txt")))):
             with self.subTest(change=change):
                 d = self.init_run("fresh%d" % number)
                 self._with_room(d, room_told="1")
@@ -4395,6 +4397,73 @@ class BoardRegressions(unittest.TestCase):
         assert "tokens to read" not in run(d, "member", "w", "paths=core")
         # what a reader reads is no claim: a writer may own the same files
         assert "tokens to read" not in run(d, "member", "note", "size=s")
+
+    def _files(self, **sizes):
+        """Files of about SIZES thousand tokens below the project, 100 bytes a line; `a__b` is `a/b.src`."""
+        for name, tokens in sizes.items():
+            path = os.path.join(os.path.dirname(self.swarm), name.replace("__", "/") + ".src")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write(path, ("x" * 99 + "\n") * (tokens * 20))
+
+    def test_an_investigator_is_registered_with_files_that_fit_its_context(self):
+        # Seen live: four given a question and no files, one of them from 23k to 200k held in 86 seconds.
+        d = self.init_run()
+        self._files(core__a=100, core__b=100, net__a=90, net__b=50, ui__a=170, db__a=30)
+        for piece in ("core", "net", "ui", "db"):
+            code, _, err = engine.board(d, "member", piece, "profile=investigator", "owns=what is wrong in " + piece)
+            assert code == 1, piece
+            assert "@%s is an investigator with no paths=" % piece in err, err
+        code, _, err = engine.board(d, "member", "core", "profile=investigator", "paths=core")
+        assert code == 1, err
+        assert "@core would have about 200k tokens to read in its paths=core" in err, err
+        assert "split it" in err, err
+        assert "lines=" not in err, err  # no one file is the trouble
+        assert list(saved(d)["members"]) == ["coordinator"]
+        enroll(d, "core-a profile=investigator paths=core/a.src", "core-b profile=investigator paths=core/b.src",
+               "net profile=investigator paths=net", "db profile=investigator paths=db")
+        run(d, "member", "db", "paths=core", ok=False)  # nor by a later change
+        run(d, "member", "db", "paths=", ok=False)
+        run(d, "member", "db", "size=s", "id=db-1")  # what is no change of its files is not measured again
+        run(d, "replace", "db", "db-2", "paths=core", ok=False)
+        assert saved(d)["members"]["db"]["paths"] == "db" and "db-2" not in saved(d)["members"]
+        run(d, "member", "arch", "profile=architect", "paths=core")  # it looks for a design and reads no scope whole
+        run(d, "limit", "context_cap=120000")  # the line follows the stop in force
+        assert "stopped at 120k held, and past 90k" in engine.board(d, "member", "x", "profile=investigator", "paths=core/a.src")[2]
+
+    def test_a_file_too_big_for_one_investigator_is_read_by_ranges_of_its_lines(self):
+        # Seen live: three investigators read one file of 470,689 bytes in turn, eight minutes for what ranges read at once.
+        d = self.init_run()
+        self._files(src__big=235, src__small=10)
+        code, _, err = engine.board(d, "member", "big", "profile=investigator", "paths=src")
+        assert code == 1, err
+        assert "src/big.src alone is about 235k (470,000 bytes)" in err, err
+        ranges = re.findall(r"lines=\d+-\d+", err)
+        assert ranges == ["lines=1-1175", "lines=1176-2350", "lines=2351-3525", "lines=3526-4700"], err
+        for name, lines in (("one", "1-1600"), ("two", "1601-3200"), ("three", "3201-4700")):
+            said = run(d, "member", name, "profile=investigator", "paths=src/big.src", "lines=" + lines)
+            assert "k tokens to read in its paths=src/big.src lines=%s" % lines in said, said
+        run(d, "post", "coordinator", "--brief=two", stdin="Look for races.")
+        brief = board_posts(d)[-1]["text"]
+        assert "Your part: lines 1601-3200 of src/big.src." in brief, brief
+        assert "- one (at work): paths src/big.src lines 1-1600" in brief, brief
+        assert "- three (at work): paths src/big.src lines 3201-4700" in brief, brief
+        run(d, "replace", "two", "two-2")
+        assert saved(d)["members"]["two-2"]["lines"] == "1601-3200"
+        assert "Your part: lines 1601-3200 of src/big.src." in board_posts(d)[-1]["text"]
+        run(d, "member", "two-2", "paths=src/small.src")  # another file: the old range is not its
+        assert "lines" not in saved(d)["members"]["two-2"]
+        run(d, "member", "w", "paths=src/small.src")
+        for refused in ("w lines=1-5", "three lines=5-1", "three lines=0-5", "three lines=4701-4800", "three lines=1-4000", "three lines=",
+                        "x writes=0 paths=src lines=1-5", "x writes=0 paths=src,lib lines=1-5", "x writes=0 lines=1-5"):
+            run(d, "member", *refused.split(), ok=False)
+        run(d, "member", "note", "writes=0", "paths=src/big.src", "lines=1-20")  # any member that only reads
+
+    def test_a_picture_is_nothing_to_read(self):
+        d = self.init_run()
+        self._files(app__a=10)
+        with open(os.path.join(os.path.dirname(self.swarm), "app", "logo.png"), "wb") as f:
+            f.write(b"\x89PNG\0" + b"x" * 900_000)
+        assert "@probe has about 10k tokens to read" in run(d, "member", "probe", "profile=investigator", "paths=app")
 
     def test_only_a_member_that_ever_wrote_may_have_written(self):
         d = self.init_run()
@@ -15340,7 +15409,7 @@ class WhatWasNotCovered(unittest.TestCase):
         git("add", "a.py", "c.py")
         git("commit", "-qm", "Change a and add c")
         write(os.path.join(project, "b.py"), "uncommitted\n")
-        enroll(d, "probe profile=investigator writes=0", "w paths=src")
+        enroll(d, "probe profile=architect writes=0", "w paths=src")
         said = run(d, "diff", "probe", "start")
         path = said.split(": ")[0]
         assert re.fullmatch(r"probe-[0-9a-f]{12}-[0-9a-f]{12}\.patch", os.path.basename(path)), said
@@ -15398,7 +15467,7 @@ class WhatWasNotCovered(unittest.TestCase):
         os.symlink("app", os.path.join(project, "link"))
         engine.repository(os.path.join(project, "docs", "deep"), {})
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
-        enroll(d, "probe profile=investigator writes=0")
+        enroll(d, "probe profile=architect writes=0")
         said = run(d, "diff", "probe", "app:HEAD~1")
         assert "1 commit(s) and 1 file(s) changed since app:HEAD~1" in said, said
         assert re.search(r"lines \d+-\d+  app/a\.py$", said, re.M), said
@@ -15422,7 +15491,7 @@ class WhatWasNotCovered(unittest.TestCase):
                 write(os.path.join(project, name, path), "two\n")
             git("commit", "-qam", "Change " + name)
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
-        enroll(d, "every profile=investigator writes=0", "ui profile=investigator writes=0 paths=app/UI,app/none",
+        enroll(d, "every profile=architect writes=0", "ui profile=investigator writes=0 paths=app/UI,app/none",
                "whole profile=investigator writes=0 paths=app", "far profile=investigator writes=0 paths=deps/ui")
 
         def files(name):
@@ -15448,7 +15517,7 @@ class WhatWasNotCovered(unittest.TestCase):
         git("commit", "-qam", "Change it")
         shutil.copytree(os.path.join(project, "app"), os.path.join(project, "deps"))
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
-        enroll(d, "probe profile=investigator writes=0")
+        enroll(d, "probe profile=architect writes=0")
         paths = [run(d, "diff", "probe", base).split(": ")[0] for base in ("app:HEAD~1", "deps:HEAD~1", "app:HEAD~1")]
         self.assertEqual(paths[0], paths[2])
         for name, path in zip(("app", "deps"), paths):
@@ -15464,7 +15533,7 @@ class WhatWasNotCovered(unittest.TestCase):
         write(os.path.join(root, "other", "secret.py"), "three\n")
         git("commit", "-qam", "Change the other")
         d = run(os.path.join(root, "mine", ".swarm", "one"), "init", "One").strip()
-        enroll(d, "probe profile=investigator writes=0")
+        enroll(d, "probe profile=architect writes=0")
         said = run(d, "diff", "probe", "HEAD~2")
         self.assertIn("1 commit(s) and 1 file(s) changed", said)
         self.assertIn("nor is anything outside mine/", said)
@@ -15568,6 +15637,8 @@ class MemberReading(unittest.TestCase):
 
     def test_a_brief_lists_the_files_under_its_members_paths_once(self):
         project, d = self._run()
+        run(d, "member", "probe", "killed=1")
+        enroll(d, "arch profile=architect id=a1")
         subprocess.run(["git", "init", "-q", project], check=True)
         for name, text in (("src/a.py", "1\n2\n3"), ("src/sub/b.py", "1\n"), ("src/x.png", "\0\n"), ("src/out.log", "1\n"),
                            ("other.py", "1\n"), ("dep/own.c", "1\n2\n"), (".gitignore", "*.log\n")):
@@ -15579,24 +15650,24 @@ class MemberReading(unittest.TestCase):
         self.assertEqual(self._brief(d, "w"), "")
         # One that claims nothing is told who owns what, once, and by a name that wakes nobody.
         owner = ROW_HEAD + "\n- w (at work): paths src"
-        self.assertEqual(self._brief(d, "probe"), owner)
-        self.assertEqual(last_post(d)["to"], ["probe"])
-        self.assertEqual(self._brief(d, "probe"), "")
+        self.assertEqual(self._brief(d, "arch"), owner)
+        self.assertEqual(last_post(d)["to"], ["arch"])
+        self.assertEqual(self._brief(d, "arch"), "")
         # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
         subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
         run(d, "member", "w", "paths=other.py,new.py,dep")
         self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1\n" + LEAN_TESTS)
-        run(d, "member", "probe", "writes=0", "paths=other.py")
-        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1\n"
+        run(d, "member", "arch", "writes=0", "paths=other.py")
+        self.assertEqual(self._brief(d, "arch"), "Files under your paths, with their line counts:\n./ other.py 1\n"
                          + owner.replace("src", "other.py, new.py, dep; handled before src"), "it runs no test, and hears that the owner's files changed")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
-        self.assertIn("- w-2 (at work): paths other.py, new.py, dep", self._brief(d, "probe"))
+        self.assertIn("- w-2 (at work): paths other.py, new.py, dep", self._brief(d, "arch"))
         # A question to the owner an older brief named is turned to the one that holds the file now, or to the coordinator.
         count = len(board_posts(d))
-        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "arch", "--ask", "@w which lexer?")[2])
         run(d, "member", "w-2", "killed=1")
-        self.assertIn("Ask @coordinator.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertIn("Ask @coordinator.", engine.board(d, "post", "arch", "--ask", "@w which lexer?")[2])
         self.assertEqual(len(board_posts(d)), count)
 
     def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
@@ -15626,6 +15697,7 @@ class MemberReading(unittest.TestCase):
         project, d = self._run()
         os.makedirs(os.path.join(project, "src"))
         write(os.path.join(project, "src", "a.py"), "1\n")
+        run(d, "member", "probe", "killed=1")  # it has a file of its own, which the brief would name
         self.assertEqual(self._brief(d, "w"), "")
         with mock.patch.object(slices, "git", side_effect=slices.GitTimeout("late")):
             self.assertEqual(file_map(project, ["src"]), "")

@@ -1,7 +1,7 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
-       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
+       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= lines=<from-to> goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
        board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure, or its final checks that nobody started; checks --stop ends the ones queued or running, with every process they started, and keeps the candidate; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own; the kind touched goes to touched.jsonl, the index of files read and changed)
@@ -151,7 +151,7 @@ from .roster import (
     has_pending_milestones, held_refusal, hold_milestones, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
-    back_to_work, is_writer, keep_handled, reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, figure_policy_value,
+    back_to_work, is_writer, keep_handled, range_said, reading_size, roster_counts, scope_refusal, set_reviews, soft, started_as, stranded, successor, targets, team_of, figure_policy_value,
     usable_name, validate_member, widens, writes,
 )
 from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, notes_path, write_slice
@@ -730,6 +730,11 @@ def init(d, title, policy=None, envelope=0):
     print("note: when the user names another total, set it with limit --raise budget=<tokens>, or limit --raise budget= for none", file=sys.stderr)
 
 
+def project_of(d: str) -> str:
+    """The project folder of run folder D."""
+    return os.path.dirname(os.path.dirname(os.path.abspath(d)))
+
+
 def close_by_policy(d):
     """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
     d = os.path.abspath(d)
@@ -870,6 +875,8 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
     if entry.get("role") != "verifier" and "after_checks" not in given:
         entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
     validate_member(new, entry, given, members)
+    if refusal := scope_refusal(project_of(d), state, new, entry):
+        sys.exit(refusal + NOTHING_CHANGED)
     why = tie_refusal(state, entry) if {"goals", "role"} & given.keys() else None
     if why:
         sys.exit(why + NOTHING_CHANGED)
@@ -986,6 +993,8 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
     else:
         # With nothing settled the newest brief of its own is the piece; after a report each one is more work.
         parts += [brief_body(p) for p in (own if settled else own[-1:])]
+    if entry.get("lines"):
+        parts.append(range_said(entry))
     if earlier:
         parts.append("Its earlier briefs, reported on in #%d: %s. Read them, each with show --post=<n>, for the rules %s"
                      % (settled, " ".join("#%d" % seq for seq in earlier), "and checks they set."
@@ -2439,6 +2448,9 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            if (created or {"paths", "lines", "profile"} & changes.keys()) and not member.get("killed"):
+                if refusal := scope_refusal(project_of(d), state, name, member):
+                    sys.exit(refusal + NOTHING_CHANGED)
             if previous.get("id") and "paths" in changes:
                 keep_handled(member, claims(previous))
             if previous.get("on_call") == "1" and not member.get("killed") and assignment_scope(previous) != assignment_scope(member):
@@ -2575,9 +2587,9 @@ def main(argv):
             save(d, state)
             if created and (short := outgrown(state)):
                 print("note: " + short)
-            if {"paths", "writes", "profile"} & changes.keys() and claims(member) and only_reads(member) and not member.get("killed"):
-                tokens = reading_size(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(member))
-                print("@%s has about %dk tokens to read in its paths=%s%s" % (name, round(tokens / 1000), ",".join(claims(member)), (
+            if {"paths", "lines", "writes", "profile"} & changes.keys() and claims(member) and only_reads(member) and not member.get("killed"):
+                tokens = reading_size(project_of(d), member)
+                print("@%s has about %dk tokens to read in its paths=%s%s%s" % (name, round(tokens / 1000), ",".join(claims(member)), " lines=" + member["lines"] if member.get("lines") else "", (
                     ". One member reads about %dk and still has room to report: split the scope, or tell the user what will be left out"
                     % (SCOPE_TOKENS // 1000)) if tokens > SCOPE_TOKENS else ""))
             if changes.get("killed"):
@@ -3470,11 +3482,13 @@ def main(argv):
                                and not members[name].get("killed")]
             # Once for the paths it has: a later brief to the same member repeats it only when they changed.
             listed = ""
-            if cmd == "post" and len(briefs) == 1 and members[briefs[0]].get("mapped") != members[briefs[0]].get("paths"):
-                listed = file_map(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(members[briefs[0]]))
+            briefed_one = members[briefs[0]] if cmd == "post" and len(briefs) == 1 else {}
+            mapped = "%s %s" % (briefed_one["paths"], briefed_one["lines"]) if briefed_one.get("lines") else briefed_one.get("paths")
+            if briefed_one.get("mapped") != mapped:
+                listed = range_said(briefed_one) or file_map(project_of(d), claims(briefed_one))
                 if listed:
-                    text += "\n" + listed + ("\n" + LEAN_TESTS if writes(members[briefs[0]]) else "")
-                    members[briefs[0]]["mapped"] = members[briefs[0]]["paths"]
+                    text += "\n" + listed + ("\n" + LEAN_TESTS if writes(briefed_one) else "")
+                    briefed_one["mapped"] = mapped
             # A verifier is told of nobody to ask about the work it judges, so a brief it shares carries no rows either.
             told_to = [] if any(members[name].get("role") == "verifier" for name in briefs) else [name for name in briefs if name != COORDINATOR]
             if cmd == "post" and told_to:
