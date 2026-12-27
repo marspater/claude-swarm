@@ -8883,6 +8883,23 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--owed")  # the post step again: one post per token
         assert len(board_posts(d)) == count
 
+    def test_a_waiter_outlasts_a_held_board_lock_and_a_typed_command_does_not(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        for waiter in (("checks", "--owed"), ("checks", "--gate=w"), ("dispatch", "--owed")):
+            with self.subTest(waiter), open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1):
+                self._check(d, "queued")
+                fcntl.flock(held, fcntl.LOCK_EX)
+                assert engine.board(d, waiter[0])[2].startswith("The board is busy: ")
+                timer = threading.Timer(0.5, fcntl.flock, (held, fcntl.LOCK_UN))
+                timer.start()
+                run(d, *waiter)
+                timer.join()
+                if waiter == ("checks", "--owed"):
+                    assert table(d)["check"]["state"] == "green", table(d)["check"]
+
     def test_the_green_post_tells_the_verifier_what_the_revert_probe_found(self):
         d, project, _ = self._git_project()
         enroll(d, "w", "v role=verifier")

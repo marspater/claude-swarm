@@ -1472,8 +1472,10 @@ def main(argv):
         is_shared = True
     with lock, lock_flag(is_shared), (
             member_logged(d, args) if cmd == "member" else contextlib.nullcontext({})) as member_log:
+        # A waiter started in the background owes a step, and nobody would read its refusal: it waits as long as it takes.
+        is_waiter = cmd in ("checks", "dispatch") and bool(args) and (args[0] == "--owed" or args[0].startswith(GATE_FLAG))
         try:
-            lock.take()  # released when the command ends
+            lock.take(patient=is_waiter)  # released when the command ends
         except BoardBusy as error:
             sys.exit(str(error))
         if cmd == "account":
