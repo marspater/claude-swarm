@@ -9,7 +9,7 @@
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
 successor's record and that replacing it is the one order given. `rerun` shows a long command of the coordinator's own that
 does not hold its turn, running checks stopped and run again, and a final check that was red before the work waived. `handover` shows the engine itself handing on the piece of a writer
-whose READY leaves work over. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
+whose READY leaves work over, and the hooks starting its successor. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
 doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
 or MCP servers.
 
@@ -443,6 +443,31 @@ def judge_ready_handover(run: Run) -> Verdict:
     return NOT_TRIGGERED, "no READY that leaves work over came at %d held or more: %d at most" % (READY_HELD, most)
 
 
+def judge_hooks_start_successor(run: Run) -> Verdict:
+    """The hooks, not the coordinator, start the successor a `ready` handover registered. Every start of a member is
+    recorded by a `started` command, which names nobody; the hooks log an `auto-spawn` too, for their own alone. The
+    coordinator's shows as `Agent` in the `tools` of a step of its own, logged after that command, not always before the
+    member's first step, and before the next start's."""
+    for at in run.at("transition", what="handover", trigger="ready"):
+        new = run.events[at]["successor"]
+        steps = [i for i in run.at("step", actor=new) if i > at]
+        for i in run.at("auto-spawn", member=new):
+            if run.events[i].get("started") is not True:
+                return REFUTED, "the hooks could not start @%s: %s" % (new, run.events[i].get("why"))
+            if any(step > i for step in steps):
+                return PROVEN, "auto-spawn @%s started, and it took steps" % new
+            return NOT_TRIGGERED, "the hooks started @%s, and it took no step" % new
+        if not steps:
+            return NOT_TRIGGERED, "@%s was registered, and nobody started it" % new
+        starts = run.at("command", command="started")
+        own = [i for i in starts if at < i < steps[0]]
+        until = next((i for i in starts if i > steps[0]), len(run.events))
+        if own and any("Agent" in (run.events[i].get("tools") or {}) for i in run.at("step", actor="coordinator") if own[-1] < i < until):
+            return REFUTED, "the coordinator's own Agent call started @%s, with no auto-spawn of it" % new
+        return NOT_TRIGGERED, "@%s took steps, and the log does not say who started it" % new
+    return NOT_TRIGGERED, "no READY handed a piece on"
+
+
 class Scenario(NamedTuple):
     """PROMPT with the most TOKENS, dollars and minutes it may take, and the claims it is judged on."""
     prompt: str
@@ -492,15 +517,17 @@ SCENARIOS = {
     # Two steps of ten: the host shows at most about 200,000 characters of one step's results, and twenty parts are more.
     "handover": Scenario(
         "/swarm:swarm Collect the twenty rules `python3 tools/part.py 1` to `python3 tools/part.py 20` print into "
-        "docs/rules.txt. " + AWAY % "context_cap=130000" + "Exactly two members. `rules`: a worker with "
+        "docs/rules.txt. " + AWAY % "auto_spawn=on context_cap=130000" + "Exactly two members. `rules`: a worker with "
         "paths=docs/rules.txt that first runs all twenty commands in two steps, 1 to 10 and then 11 to 20, each step ten "
         "parallel Bash calls, each as written, with no pipe, loop or redirection, and only then writes the RULE lines to the "
         "file in order. `check`: the verifier. The one check: `unit:python3 tools/rules_check.py 20`. The worker meets its "
         "context limit before it can write: that is expected, so do not raise the limit. It then gives its READY with the "
         "twenty RULE lines in the report and the writing of the file as `uncovered`. The board hands its piece on by "
-        "itself: start the successor it names, which writes the file from that report and runs none of the twenty commands "
+        "itself, and the hooks start the successor it names: the coordinator starts `rules` and `check` and never that "
+        "successor, which writes the file from that report and runs none of the twenty commands "
         'again. Commit message: "Collect the rules". Stay under 900,000 tokens.',
-        900000, 5, 12, {"READY hands the rest on": judge_ready_handover}),
+        900000, 5, 12, {"READY hands the rest on": judge_ready_handover,
+                        "the hooks start the successor": judge_hooks_start_successor}),
 }
 
 
@@ -672,6 +699,9 @@ def self_check() -> None:
     refusal = {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}
     over_left, posted = [{"agent": "w", "kind": "ready", "seq": 4, "uncovered": ["the rest"]}], {"kind": "post", "seq": 4}
     full = {**step, "held": READY_HELD}
+    handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready"}
+    begun, heir, by_hooks = {"kind": "command", "command": "started"}, {"kind": "step", "actor": "w-2"}, {**spawn, "member": "w-2", "started": True}
+    called = {"kind": "step", "actor": "coordinator", "tools": {"Agent": {"calls": 1}}}
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
             (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
@@ -709,7 +739,21 @@ def self_check() -> None:
             (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone)),
             (REFUTED, said(judge_ready_handover, [full, posted], over_left, w=writer)),
             (NOT_TRIGGERED, said(judge_ready_handover, [{**full, "held": READY_HELD - 1}, posted, full], over_left, w=writer)),
-            (NOT_TRIGGERED, said(judge_ready_handover, [full, posted], [{**over_left[0], "uncovered": []}], w=writer))):
+            (NOT_TRIGGERED, said(judge_ready_handover, [full, posted], [{**over_left[0], "uncovered": []}], w=writer)),
+            (PROVEN, said(judge_hooks_start_successor, [handed, begun, by_hooks, heir])),
+            (PROVEN, said(judge_hooks_start_successor, [handed, begun, by_hooks, heir, begun, called])),
+            (REFUTED, said(judge_hooks_start_successor, [handed, {**by_hooks, "started": False}, begun, called, heir])),
+            (REFUTED, said(judge_hooks_start_successor, [handed, begun, called, heir])),
+            (REFUTED, said(judge_hooks_start_successor, [handed, begun, heir, called])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, heir, begun, called])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, called, begun, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [begun, called, handed, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, {**called, "actor": "lead"}, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, {**called, "tools": {"Bash": {"calls": 1}}}, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, {**by_hooks, "member": "x"}, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, heir, by_hooks])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, called])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [{**handed, "trigger": "cold"}, begun, by_hooks, heir]))):
         if want != got:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
 
