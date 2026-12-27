@@ -10353,7 +10353,8 @@ export const register: Register = on => {
         const own = isCoordinator && !member.detail && !shown.isClosed ? coordinatorStatus(shown, isDriven) : undefined
         const standing = standings.get(member.name)
         // Its report alone reads as an end: what it waits for is said beside it.
-        const detail = own?.detail ?? [member.detail, standing?.isReported && `waits for ${standing.on}`].filter(Boolean).join(' · ')
+        const stored = own?.detail ?? member.detail
+        const detail = [stored, standing?.isReported && `waits for ${standing.on}`].filter(Boolean).join(' · ')
         // The state's own words where the roster has none (never written back into `member.detail`): the row under
         // "owns …" is never blank. The mood is the one the member's last tool call set, read at this redraw.
         const fallbackDetail = detail === '' ? statusLine(effectiveStatus, {
@@ -10374,12 +10375,12 @@ export const register: Register = on => {
         const memberSpend = spentBy(member)
         // A line the state itself says takes the state's own ink and icon, not the verdict colour an empty detail reads
         // as; a detail the roster stores keeps its own.
-        const isStateLine = detail === ''
-        const unsetColor = isStateLine ? statusColor : stateColor(isBroken || member.status === 'killed', detail)
+        const isStateLine = stored === ''
+        const unsetColor = isStateLine ? statusColor : stateColor(isBroken || member.status === 'killed', stored)
         const detailColor = member.status === 'closed' || member.detail.startsWith(LAST_REPORT)
           ? verdictColor(member.detail)
           : own?.color ?? unsetColor
-        const detailIcon = own?.icon ?? (isStateLine ? statusIcon(effectiveStatus) : detailIconOf(detail, member.status, isBroken))
+        const detailIcon = own?.icon ?? (isStateLine ? statusIcon(effectiveStatus) : detailIconOf(stored, member.status, isBroken))
         const identity = (
           <Text wrap="truncate-end">
             <Text weight="semibold" color={nameInk(e.surface, hue)} strikethrough={member.status === 'killed'}>@{member.name}</Text>

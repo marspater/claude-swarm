@@ -95,7 +95,7 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
   const phase = runPhase(shown, now)
   const row = lead && lead.stage !== 'closed' ? coordinatorRow(phaseOf(lead.state, lead.room), lead.stage) : undefined
   // A coordinator at rest waits for more than news, where the board says what comes next.
-  const waitsFor = lead && phaseOf(lead.state, lead.room) === 'waiting' && lead.stage !== 'paused' ? runWaitsFor(shown, isDriven) : ''
+  const waitsFor = lead && phaseOf(lead.state, lead.room) === 'waiting' && lead.stage === 'open' ? runWaitsFor(shown, isDriven) : ''
   const envelope = shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''
   const share = isTerminal ? ` · ${percent}% spent` : ''
   const planned = estimate === undefined ? '' : ` · estimate ${compact(estimate)}`

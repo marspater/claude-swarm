@@ -310,7 +310,11 @@ test('the Team line tells who works, who waits for the verdict and who is done, 
   await run.next(() => { run.report.items = [asks]; run.agents[1]!.status = 'completed'; Object.assign(run.report, { goals: { registered: true, left: {}, items: ['deps', 'codeql'].map(name => own(name, 'verified')) } }) })
   expect((await facts())[0]).toContain('2 waiting for the landing')
   await pane.press({ key: 'tab-members' })
-  expect(await pane.find({ text: /reported ready · waits for the landing/ })).toBeDefined()
+  // What it waits for changes neither the ink nor the icon of a report that was taken.
+  expect((await pane.find({ type: 'Text', text: /^reported ready · waits for the landing$/ }))?.props.color).toBe('success')
+  await pane.press({ key: 'tab-board' })
+  await run.next(() => { run.agents[1]!.status = 'running'; run.state.closed = true })
+  expect(await textAt(pane, 'run-holder')).not.toContain('waiting for')
   await pane.unmount()
 })
 
@@ -400,6 +404,8 @@ test('the banner of a spent budget holds the button that lifts it, and that of a
 
 test('an estimate over the unspent budget offers its raises at once, and a press raises the limit with no turn taken', async ($, on) => {
   const run = ledRun(on)
+  let sent = 0
+  on('session.send', () => { sent += 1; return { isDelivered: true } })
   await opened($, run)
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await pane.press({ key: 'run-details' })
@@ -415,11 +421,15 @@ test('an estimate over the unspent budget offers its raises at once, and a press
   await run.next(() => { run.state.estimate = 5_400_000 })
   expect(await raises()).toEqual(['+250k', '+500k'])
   expect(await textAt(pane, 'run-short')).toContain('estimated at 5.4M, over the 5.0M the run may spend')
-  const [prompts, steps] = [run.seen.prompts.length, () => run.seen.commands.filter(command => /^(limit|resume|pause)\b/.test(command))]
+  await pane.press({ key: 'run-details' })
+  expect([await tokens(), await raises()]).toEqual([undefined, ['+250k', '+500k']])
+  await pane.press({ key: 'run-details' })
+  const told = (): number => run.seen.prompts.length + sent
+  const [before, steps] = [told(), () => run.seen.commands.filter(command => /^(limit|resume|pause)\b/.test(command))]
   await pane.press({ key: 'run-raise-500000' })
   await run.clock.advance(POLL_MS)
   expect([run.state.limits.budget, steps()]).toEqual(['5500000', ['limit --raise budget=+500000']])
-  expect([run.seen.prompts.length - prompts, await raises()]).toEqual([0, [undefined, undefined]])
+  expect([told() - before, await raises()]).toEqual([0, [undefined, undefined]])
   // An envelope is what such a run pauses at: it is the figure raised.
   await run.next(() => { run.state.limits.budget_envelope = '6000000'; run.state.estimate = 6_200_000 })
   await pane.press({ key: 'run-raise-250000' })
