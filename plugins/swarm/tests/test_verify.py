@@ -1114,7 +1114,8 @@ class VerifyRegressions(Folders):
         # a shared plan's candidates run in the folder, and what they write there is moved out: so is the start's
         said = run(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
         into = next((board / "check-output").glob("start-*-from-checkout"))
-        assert "wrote new files in the folder: report.txt" in said and str(into) in said, said
+        assert "wrote new files in the folder: report.txt" in said, said
+        assert str(into) in said, said
         assert (into / "report.txt").read_text() == "done\n", "nothing is lost"
         assert not (proj / "report.txt").exists(), "a commit would take the file"
         assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:" + report]
@@ -1122,7 +1123,8 @@ class VerifyRegressions(Folders):
         # not while a member may have written the file: it stays, and the plan is refused as before
         verify.event(board, "step", actor="w")
         refused = attempt(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
-        assert refused.returncode != 0 and "wrote into the project folder" in refused.stderr, refused.stdout + refused.stderr
+        assert refused.returncode, refused.stdout + refused.stderr
+        assert "wrote into the project folder" in refused.stderr, refused.stdout + refused.stderr
         assert (proj / "report.txt").exists()
 
     def test_a_full_check_that_fails_at_once_on_the_starting_commit_is_named_before_any_work(self):
@@ -5297,20 +5299,30 @@ class DetachedChecks(Folders):
         board, _ = self._run("true")
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
         record = self._final(board, narrow, final, ends=False)
-        self.assertEqual((record["checks"], record["final_checks"], record["final_classes"]), ([narrow], [final], ["unit"]))
-        self.assertEqual((record["check"]["state"], narrows(), finals()), ("green", 1, 0))
+        self.assertEqual(record["checks"], [narrow])
+        self.assertEqual(record["final_checks"], [final])
+        self.assertEqual(record["final_classes"], ["unit"])
+        self.assertEqual(record["check"]["state"], "green")
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 0)
         record = self._final(board, narrow, final)
-        self.assertEqual((record["check"]["tier"], record["check"]["state"], narrows(), finals()), ("final", "green", 1, 1))
+        self.assertEqual(record["check"]["tier"], "final")
+        self.assertEqual(record["check"]["state"], "green")
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 1)
         self.assertEqual([one["command"] for one in record["check"]["results"]], [final])
         # the same files again: the narrow pass is handed on, through the final record that took its place, the final one never
         record = self._final(board, narrow, final)
-        self.assertEqual((narrows(), finals()), (1, 2), record["check"])
+        self.assertEqual(narrows(), 1, record["check"])
+        self.assertEqual(finals(), 2, record["check"])
         self.assertTrue(all("reused" not in one for one in record["check"]["results"]))
         kept = [one["checked"]["results"] for one in record["superseded"] if "checked" in one]
         self.assertEqual({one["command"] for results in kept for one in results if one["command"] in (narrow, final)}, {narrow})
         # nor as a check of every candidate, when a later plan makes it one
         _, check = self._again(board, "unit:" + narrow, "unit:" + final)
-        self.assertEqual((check["state"], narrows(), finals()), ("green", 1, 3), check)
+        self.assertEqual(check["state"], "green", check)
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 3)
 
     def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
         board, _ = self._run("true")
