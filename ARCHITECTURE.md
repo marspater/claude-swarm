@@ -213,7 +213,7 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `outputs/` | members' command outputs past 12,000 characters, whole | hooks |
 | `touched.jsonl` | one line for each file a member read whole or edited | hooks |
 
-Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`). Beside the summary it keeps what tuning needs, from the figures `stats` prints: what each successor spent catching up, the reread tax by member, each automatic handover's trigger and held tokens, and the `paths=` whose owners a verdict rejected together. A line from an older plugin lacks these, which reads as absent and never as zero.
+Beside the run folders, `<project>/.swarm/ledger.jsonl` holds one line for each run that closed (`record_run` in `history.py`). Beside the summary it keeps what tuning needs, from the figures `stats` prints: what each successor spent catching up, the reread tax by member, each automatic handover's trigger and held tokens, the tokens of member turns that read the board once and did nothing else by wake cause, and the `paths=` whose owners a verdict rejected together. A line from an older plugin lacks these, which reads as absent and never as zero.
 
 Two locks matter: the board lock for the run, and `<git dir>/.verification.lock` for the checkout. Detached waiters hold a lock while they live, so a lock and not a process id says one is running.
 

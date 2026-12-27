@@ -12282,6 +12282,35 @@ class M3BoardTests(unittest.TestCase):
                 rows = {row["member"]: (row["tokens"], row["steps"]) for row in board.metrics.reconstruction_stats(members, start + log)}
                 assert rows == {"w2": writer, "v2": verifier}, rows
 
+    def test_stats_counts_the_tokens_of_turns_that_made_a_bare_read(self):
+        # Seen 2026-12-27: four wakes on a passed verdict each read the board and ended, 222,322 tokens together.
+        def step(charged, wake="wake", name="w", calls=None):
+            return {"kind": "step", "actor": name, "charged": charged, "wake": wake,
+                    "tools": {tool: {"calls": count, "bytes": 9} for tool, count in (calls or {}).items()}}
+        woke, over = {"kind": "wake", "member": "w", "trigger": "mention"}, {"kind": "turn-over", "member": "w"}
+        read = {"kind": "command", "command": "read", "args": ["w", "--max-bytes=48000"]}
+        ready = {"kind": "command", "command": "ready", "args": ["w"]}
+        board_once = {"mcp__swarm__board": 1}
+        # The first step names the last call of the turn before, whatever that was.
+        bare = [woke, read, step(900, calls={"Bash": 1}), step(100, calls=board_once), over]
+        members = {"coordinator": {"role": "coordinator"}, "w": {"role": "worker"}}
+        for said, log, expected in (
+                ("a bare read", bare, {"mention": {"turns": 1, "tokens": 1000}}),
+                ("two, and one it was started with", [*bare, *bare, read, step(5, "start"), step(6, "start", calls=board_once), over],
+                 {"mention": {"turns": 2, "tokens": 2000}, "start": {"turns": 1, "tokens": 11}}),
+                ("a read that ended before the first step was logged",
+                 [woke, read, step(900, calls={"SubagentHandback": 1, **board_once}), step(100), over], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("a read, then work", [woke, read, step(900), step(100, calls=board_once), step(50, calls={"Bash": 1}), over], {}),
+                ("a read and a READY", [woke, read, step(900), ready, step(100, calls={"mcp__swarm__board": 2}), over], {}),
+                ("a call that was no read", [woke, ready, step(900), step(100, calls=board_once), over], {}),
+                ("a read and the advisor", [woke, read, step(900), step(70, "advisor"), step(100, calls=board_once), over], {}),
+                ("a turn still running", [*bare, *bare[:-1]], {"mention": {"turns": 1, "tokens": 1000}}),
+                ("the coordinator's", [{**read, "args": ["coordinator"]}, step(9, name="coordinator"),
+                                       step(9, name="coordinator", calls=board_once), {**over, "member": "coordinator"}], {}),
+                ("a log that marks no turn's end", bare[:-1], None)):
+            with self.subTest(said):
+                assert board.metrics.bare_reads(members, log) == expected, board.metrics.bare_reads(members, log)
+
 
 class M4BoardTests(unittest.TestCase):
     def setUp(self):
@@ -15346,25 +15375,31 @@ class RunLedger(unittest.TestCase):
                     {"kind": "transition", "what": "handover", "member": "a", "successor": "a-2", "held": 103_537, "trigger": "cold", "why": ""},
                     {"kind": "transition", "what": "handover-refused", "member": "b", "successor": "", "held": 1, "trigger": "cold", "why": "x"},
                     {"kind": "step", "actor": "a-2", "charged": 700, "held": 20_000, "cold": 0},
-                    {"kind": "step", "actor": "a-2", "charged": 900, "held": 30_000, "cold": 0, "tools": {"Edit": {"calls": 1, "bytes": 9}}})):
+                    {"kind": "step", "actor": "a-2", "charged": 900, "held": 30_000, "cold": 0, "tools": {"Edit": {"calls": 1, "bytes": 9}}},
+                    {"kind": "turn-over", "member": "a-2"},
+                    {"kind": "command", "command": "read", "args": ["b"]},
+                    {"kind": "step", "actor": "b", "charged": 800, "wake": "wake", "cold": 0},
+                    {"kind": "step", "actor": "b", "charged": 40, "wake": "wake", "cold": 0, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 9}}},
+                    {"kind": "turn-over", "member": "b"})):
                 f.write(json.dumps({"time": "2026-12-27T10:00:%02d+0100" % at, **event}) + "\n")
         run(d, "kill")
         line = self._lines()[0]
         self.assertEqual(line["reconstruction"], [{"member": "a-2", "predecessor": "a", "tokens": 700, "steps": 1, "shed": 103_537}])
         self.assertEqual(line["reconstruction"], json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["reconstruction"])
-        self.assertEqual(line["reread_tax"], {"a": 90_000, "a-2": 0})
+        self.assertEqual(line["reread_tax"], {"a": 90_000, "a-2": 0, "b": 0})
+        self.assertEqual(line["bare_reads"], {"wake": {"turns": 1, "tokens": 840}})
         self.assertEqual(line["changed_hands"], [{"member": "a", "successor": "a-2", "trigger": "cold", "held": 103_537}])
         self.assertEqual(line["rejected_together"], [{"paths": ["src/a.ts", "src/b.ts"], "count": 1}])
         rows = [text.split() for text in run(d, "ledger").splitlines()]
         for row in ([line["run"], "@a-2", "@a", "700", "1", "103,537"], [line["run"], "@a", "@a-2", "cold", "103,537"],
-                    [line["run"], "@a", "90,000"], ["1", "1", "src/a.ts", "src/b.ts"]):
+                    [line["run"], "@a", "90,000"], [line["run"], "wake", "1", "840"], ["1", "1", "src/a.ts", "src/b.ts"]):
             self.assertIn(row, rows)
 
     def test_ledger_reads_a_line_without_the_newer_fields_as_absent(self):
         d = self._open("now")
         self._record("old", roles={"workers": 5})
         self._record("odd", reconstruction=[7, {"member": "w-2", "predecessor": "w", "tokens": None, "steps": "x"}],
-                     changed_hands={"a": 1}, reread_tax=[1], rejected_together=[{"paths": ["a"], "count": 1}, {"paths": 3}])
+                     changed_hands={"a": 1}, reread_tax=[1], rejected_together=[{"paths": ["a"], "count": 1}, {"paths": 3}], bare_reads=None)
         text = run(d, "ledger")
         self.assertEqual(text.count("(recorded by 1 of 2 run(s))"), 4, text)
         rows = [line.split() for line in text.splitlines()]

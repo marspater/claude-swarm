@@ -936,6 +936,7 @@ def run_stats(path):
         "policy": policy_of(state),
         "handovers": sum(1 for e in log if e["kind"] == "handover" and e.get("written") is True),
         "reconstruction": reconstruction_stats(members, log),
+        "bare_reads": bare_reads(members, log),
         "workers": sum(1 for name, m in members.items()
                        if name != COORDINATOR and m.get("role") == "worker" and (m.get("id") or m.get("spent_as"))),
         "milestones": milestone_stats(state, log),
@@ -1019,6 +1020,8 @@ def milestone_stats(state, log):
     return rows
 
 
+BOARD_TOOL = "mcp__swarm__board"
+HANDBACK_TOOL = "SubagentHandback"  # how a member ends its turn
 EDITS = frozenset(("Edit", "Write", "NotebookEdit"))  # hooks/touched.ts EDITS
 
 
@@ -1059,6 +1062,50 @@ def judged_by(ev: dict, succ: str) -> bool:
     if ev.get("tool") == "verify":
         return ev.get("command") == "test" and succ in (ev.get("args") or [])
     return ev.get("command") == "verdict" and substantive_by(ev, succ)
+
+
+def bare_reads(members: "dict[str, dict]", log: "list[dict]") -> "dict[str, dict[str, int]] | None":
+    """{wake cause: {turns, tokens}} of the members' turns that made one call, a board `read`, and ended: what the wakes
+    that bought nothing cost. None for a log that marks no turn's end (`turn-over`), so nothing was measured.
+
+    A cause is the trigger of the last `wake` event before the turn's first step, else the word the step carries. The
+    calls a first step names were the turn before's, or, when no later step names one, a read quick enough to end before
+    that step was logged. A turn that asked its advisor did more than read, and a read typed in Bash is left out, as what
+    else that command did is in no field."""
+    def turn_of(name: "str | None") -> dict:
+        return turns.setdefault(name, {"tokens": 0, "first": None, "calls": Counter(), "read": False, "cause": None})
+
+    if not any(ev.get("kind") == "turn-over" for ev in log):
+        return None
+    found, turns, triggers = {}, {}, {}
+    for ev in log:
+        kind = ev.get("kind")
+        if kind == "wake":
+            triggers[ev.get("member")] = ev.get("trigger")
+        elif kind == "command" and ev.get("command") == "read":
+            name = next(iter(ev.get("args") or []), None)
+            turn_of(name)["read"] = True
+        elif kind == "step" and ev.get("actor") in members and ev["actor"] != COORDINATOR:
+            name = ev["actor"]
+            turn = turn_of(name)
+            tools = ev.get("tools")
+            calls = {tool: counts.get("calls", 1) for tool, counts in (tools if isinstance(tools, dict) else {}).items()
+                     if isinstance(counts, dict) and tool != HANDBACK_TOOL}
+            turn["tokens"] += ev["charged"] if type(ev.get("charged")) is int else 0
+            if ev.get("wake") == "advisor":
+                turn["calls"]["advisor"] += 1
+            elif turn["cause"] is None:
+                turn["first"] = calls
+                turn["cause"] = str((triggers.pop(name, None) if ev.get("wake") == "wake" else None) or ev.get("wake") or "unknown")
+            else:
+                turn["calls"].update(calls)
+        elif kind == "turn-over":
+            turn = turns.pop(ev.get("member"), None)
+            if turn and turn["read"] and (turn["calls"] or turn["first"]) == {BOARD_TOOL: 1}:
+                row = found.setdefault(turn["cause"], {"turns": 0, "tokens": 0})
+                row["turns"] += 1
+                row["tokens"] += turn["tokens"]
+    return found
 
 
 def reconstruction_stats(members, log):
@@ -1237,6 +1284,10 @@ def stats(root, args):
     print("\ntokens by wake cause (steps, tokens, wake events logged):")
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
+    print("member turns that read the board once and did nothing else (tokens a wake spent for nothing):")
+    printed(("run", "wake", "turns", "tokens"),
+            ([[row["name"], cause, str(one["turns"]), f"{one['tokens']:,}"]
+              for row in rows for cause, one in sorted((row.get("bare_reads") or {}).items())]))
     print("coordinator steps: %d" % result["coordinator_steps"])
     own = [row["auto_spawn"] for row in rows if "auto_spawn" in row]
     print("members the hooks started (auto_spawn): %d, handed back to the coordinator: %d"
