@@ -19,11 +19,12 @@ const boardAction = (command: string) => {
 // A command that only looks is a lookup whatever its arguments are called: `cat test.py` runs no test. Any `cd` and
 // any variable set in front of it change nothing of that: "cd app && cd sub && git status", "FOO=1 git status" and
 // "git -C app status" look; "cd app && make" does not.
-// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Acd%20%5B%5E%26%3B%5D%2B%28%3F%3A%26%26%7C%3B%29%5Cs*%7C%5Cw%2B%3D%5CS*%5Cs%2B%29*%28%3F%3Agit%28%3F%3A%20-C%20%5CS%2B%29%3F%20%28%3F%3Adiff%7Clog%7Cshow%7Cstatus%7Cblame%7Cbranch%29%7Ccat%7Crg%7Cls%7Cfind%7Cgrep%7Chead%7Ctail%7Cwc%7Ctree%7Cstat%29%5Cb&flags=gm&testString=cd%20app%20%26%26%20cd%20sub%20%26%26%20git%20status%0AFOO%3D1%20git%20status%0Agit%20-C%20app%20status%0Acd%20app%20%26%26%20make
-const LOOKUP = /^(?:cd [^&;]+(?:&&|;)\s*|\w+=\S*\s+)*(?:git(?: -C \S+)? (?:diff|log|show|status|blame|branch)|cat|rg|ls|find|grep|head|tail|wc|tree|stat)\b/
-// Where one command of a line ends and the next begins: "cd app && npm test; echo done" is three.
-// https://regex101.com/?flavor=javascript&regex=%26%26%7C%5C%7C%5C%7C%7C%5B%3B%7C%5D&flags=g&testString=cd%20app%20%26%26%20npm%20test%3B%20echo%20done
-const COMMAND_BREAK = /&&|\|\||[;|]/
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Acd%20%5B%5E%26%3B%5Cn%5D%2B%28%3F%3A%26%26%7C%3B%7C%5Cn%29%5Cs%2A%7C%5Cw%2B%3D%5CS%2A%5Cs%2B%29%2A%28%3F%3Agit%28%3F%3A%20-C%20%5CS%2B%29%3F%20%28%3F%3Adiff%7Clog%7Cshow%7Cstatus%7Cblame%7Cbranch%29%7Ccat%7Crg%7Cls%7Cfind%7Cgrep%7Chead%7Ctail%7Cwc%7Ctree%7Cstat%29%5Cb&flags=gm&testString=cd%20app%20%26%26%20cd%20sub%20%26%26%20git%20status%0AFOO%3D1%20git%20status%0Agit%20-C%20app%20status%0Acd%20app%20%26%26%20make
+const LOOKUP = /^(?:cd [^&;\n]+(?:&&|;|\n)\s*|\w+=\S*\s+)*(?:git(?: -C \S+)? (?:diff|log|show|status|blame|branch)|cat|rg|ls|find|grep|head|tail|wc|tree|stat)\b/
+// Where one command ends and the next begins, a new line included: "cd app && npm test; echo done" is three, and
+// so is the same on three lines.
+// https://regex101.com/?flavor=javascript&regex=%26%26%7C%5C%7C%5C%7C%7C%5B%3B%7C%5Cn%5D&flags=g&testString=cd%20app%20%26%26%20npm%20test%3B%20echo%20done
+const COMMAND_BREAK = /&&|\|\||[;|\n]/
 // A quoted argument is one word of its command, whatever it holds: in 'rg "lint|test" src' the bar is the pattern's.
 // Matches "lint|test" and 'a; b'; rejects a bare word.
 // https://regex101.com/?flavor=javascript&regex=%27%5B%5E%27%5D*%27%7C%22%5B%5E%22%5D*%22&flags=g&testString=rg%20%22lint%7Ctest%22%20src%0Aecho%20%27a%3B%20b%27%0Anpm%20test
