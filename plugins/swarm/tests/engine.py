@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 from unittest import mock
@@ -89,6 +90,24 @@ def folder(test: "unittest.TestCase") -> str:
     made = tempfile.TemporaryDirectory()
     test.addCleanup(made.cleanup)
     return made.name
+
+
+def outlives(pid_file: "str | os.PathLike[str]", seconds: float = 20) -> bool:
+    """Whether the process whose id PID_FILE holds still runs SECONDS on: one that was ended is gone well before, and one
+    that was not sleeps for longer than that. No file: it was ended before it wrote its id."""
+    try:
+        with open(pid_file, encoding="utf-8") as f:
+            pid = int(f.read())
+    except (OSError, ValueError):
+        return False
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def git_in(path: "str | os.PathLike[str]") -> "Callable[..., str]":
