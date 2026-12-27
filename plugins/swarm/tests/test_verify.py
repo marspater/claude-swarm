@@ -6057,7 +6057,6 @@ class DetachedChecks(Folders):
                               ("again", "BOARD rearm 900 id-w", "STEP", "BOARD member w killed=1")):  # its second turn is open
             with self.subTest(name):
                 board, post = self._scripted(name, "STEP", *retire, "sleep 0.1", "echo built > junk.txt")
-                run(*post, "member", "w", "id=id-w")
                 run(*post, "checks", "--owed")
                 check = self._check(board)
                 # superseded and never dirty: its writer is gone, and the next candidate finds a clean checkout
@@ -6070,7 +6069,6 @@ class DetachedChecks(Folders):
         """Its last turn's end stands: a later one would make what the checks wrote until then read as its own."""
         board, post = self._scripted("rested", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", "echo built > junk.txt",
                                      "BOARD member w killed=1")
-        run(*post, "member", "w", "id=id-w")
         run(*post, "checks", "--owed")
         self.assertEqual(self._check(board)["moved"]["paths"], ["junk.txt"], self._check(board))
 
