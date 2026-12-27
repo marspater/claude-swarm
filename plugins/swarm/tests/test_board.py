@@ -7496,6 +7496,8 @@ class PieceHandover(unittest.TestCase):
         for said in ("Its earlier briefs, reported on in #3: #1 #2.", "Paths: src", "@w's work is done and reported in #3",
                      "#%d " % seq, "@w One more case", "Read #3 before you start", "Handover record: ", "w-1.json"):
             assert said in brief["text"], (said, brief["text"])
+        # Seen in two runs: given `show --post=<n>` alone, a successor's first call was a shell command the guard refused.
+        assert brief["text"].count("the board tool's show action (seq: ") == 2 and "show --post" not in brief["text"], brief["text"]
         assert "Build the parser" not in brief["text"] and "tokens are tuples" not in brief["text"], brief["text"]
         assert seq in questions(d)  # quoting it answers nothing: it is the successor's to answer
         # Its own successor, once it finishes too, is still pointed to the brief shared with the first holder, and has only the new ask.
@@ -7528,6 +7530,7 @@ class PieceHandover(unittest.TestCase):
         run(d, "replace", "x", "x-2")
         text = last_post(d, brief="x-2")["text"]
         self.assertIn("Shared brief #2: Seams: tokens are tuples\nPredecessor: x was retired.", text)
+        self.assertIn("with the board tool's show action (member: x)", text)
 
     def test_a_verifiers_successor_is_told_the_candidate_on_the_table(self):
         # Seen in a run: a successor's brief quoted its predecessor's, which named a candidate three behind.
@@ -14410,6 +14413,14 @@ class TaskGoals(unittest.TestCase):
         assert code, err
         assert "names no goal of this run: nope. Its goals are: parser, push" in err, err
         assert "wb" not in saved(d)["members"]
+        # Seen 2026-12-26: goals=audit.core, refused twice, as the goal was `audit` and the refusal named no part.
+        code, _, err = engine.board(d, "member", "wb", "goals=parser.core")
+        assert code, err
+        assert "A part is registered first, as a goal is (goals parser.core=<label>); or name its goal, parser" in err, err
+        run(d, "goals", "parser.core=The core")
+        run(d, "member", "wb", "paths=b.py", "goals=parser.core")
+        assert saved(d)["members"]["wb"]["goals"] == "parser.core"
+        run(d, "goals", "parser.core=")
         run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
         assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
@@ -14831,7 +14842,7 @@ class FreshVerifier(unittest.TestCase):
         asked = board_posts(d)[-1]["seq"]
         fail(d, "v", ["w"], "the retry sends two fetches")
         brief = board_posts(d)[-1]["text"]
-        assert "read its briefs first (#%d)" % asked in brief, brief
+        assert "read its briefs first (#%d), each with the board tool's show action (seq: <n>)." % asked in brief, brief
 
     def test_verifier_tier_match_moves_a_fresh_verifiers_slot_up_to_its_writer(self):
         for policy, expect in (("verifier_tier=match", "opus"), ("verifier_tier=warn", "sonnet")):

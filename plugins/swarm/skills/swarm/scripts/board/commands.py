@@ -1,7 +1,7 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
-       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= lines=<from-to> goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
+       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= lines=<from-to> goals=<id,id.part> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
        board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure, or its final checks that nobody started; checks --stop ends the ones queued or running, with every process they started, and keeps the candidate; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own; the kind touched goes to touched.jsonl, the index of files read and changed)
@@ -995,7 +995,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
     if entry.get("lines"):
         parts.append(range_said(entry))
     if earlier:
-        parts.append("Its earlier briefs, reported on in #%d: %s. Read them, each with show --post=<n>, for the rules %s"
+        parts.append("Its earlier briefs, reported on in #%d: %s. Read them, each with the board tool's show action (seq: <n>), for the rules %s"
                      % (settled, " ".join("#%d" % seq for seq in earlier), "and checks they set."
                         if entry.get("role") == "verifier" else "they set: the work they ask for is done."))
     if entry.get("role") == "verifier":
@@ -1055,9 +1055,9 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
                 "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
     post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. %sIts posts: %s. "
-                 "Read %s before you start, with the show command for %s, and do not redo what they report as done.%s%s%s"
+                 "Read %s before you start, with the board tool's show action (%s), and do not redo what they report as done.%s%s%s"
                  % (new, old, body, old, "".join(one + " " for one in work), history,
-                    "#%d" % done["seq"] if done else "them", "that post" if done else old, notes_line(d, old) + start_from,
+                    "#%d" % done["seq"] if done else "them", "seq: %d" % done["seq"] if done else "member: " + old, notes_line(d, old) + start_from,
                     " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                     tail),
                  [new], save_roster=True, told=not trigger, brief=new)
@@ -1439,7 +1439,7 @@ def main(argv):
             # Fresh, but held to what its predecessor was asked: the checks and the repository's rules are in those briefs,
             # which a successor's own read, starting after them, never shows.
             asked = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p))
-            earlier = ("\nWhat @%s was asked to check is yours to check: read its briefs first (%s), each with show --post=<n>. A candidate they name is an earlier one."
+            earlier = ("\nWhat @%s was asked to check is yours to check: read its briefs first (%s), each with the board tool's show action (seq: <n>). A candidate they name is an earlier one."
                        % (old, asked)) if asked else ""
             if "after_candidate" in entry:  # the brief about to be posted: a later one starts it early
                 entry["after_brief"] = len(posts) + 1

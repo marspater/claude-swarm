@@ -46,8 +46,12 @@ def tie_refusal(state: dict[str, Any], member: dict[str, Any]) -> str | None:
     known = [goal["id"] for goal in goals_of(state)]
     unknown = [name for name in names if name not in known]
     if unknown:
-        return "goals= names no goal of this run: %s. %s" % (", ".join(unknown), (
-            "Its goals are: " + ", ".join(known)) if known else "Register them first: goals <id>=<label>")
+        said = "Its goals are: " + ", ".join(known) if known else "Register them first: goals <id>=<label>"
+        parts = [name for name in unknown if goal_of(name) in known and GOAL_ID.fullmatch(name)]
+        if parts:  # seen 2026-12-26: a part named before it was registered, refused twice as if a goal took none
+            said += ". A part is registered first, as a goal is (goals %s); or name its goal, %s" % (
+                " ".join(name + "=<label>" for name in parts), ", ".join(dict.fromkeys(map(goal_of, parts))))
+        return "goals= names no goal of this run: %s. %s" % (", ".join(unknown), said)
     return None
 
 
