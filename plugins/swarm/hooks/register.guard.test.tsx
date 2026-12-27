@@ -4277,7 +4277,9 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   const listed = agents.splice(0)
   expect([await charge('t0-empty', 'c1'), (await charge('t0-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
   agents.push(...listed.filter(one => one.id !== 'c1'))
-  expect((await charge('t0-other', 'c1'))[0]).toHaveLength(64)
+  expect((await charge('t0-other', 'x1'))[0]).toHaveLength(64)
+  // Its type was listed before.
+  expect(await charge('t0-typed', 'c1')).toEqual(['coordinator'])
   agents.splice(0, agents.length, ...listed)
   reach.isListLost = true
   expect([await charge('t0-lost', 'c1'), (await charge('t0-lost-member', 'a1'))[0]!.length]).toEqual([['coordinator'], 64])
@@ -4289,6 +4291,48 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   delete (state as Record<string, unknown>).policy
   delete state.members.coordinator!.id
   expect(await charge('t5')).toEqual(['coordinator'])
+})
+
+test('with the list of agents lost, a member whose start is not recorded yet is charged as itself, never as the coordinator', async ($, on) => {
+  const held = gate()
+  on('agent.spawn', async (_, e) => {
+    await held.wait()
+    return { model: e.model ?? '' }
+  })
+  const { seen, state, agents, reach, clock } = await ledRun($, on)
+  const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const charge = async (turnId: string, agentId: string): Promise<string | undefined> => {
+    seen.commands.length = 0
+    await $.turn.start({ text: '', turnId, agentId } as never)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer', usage, agentId } as never)
+    return seen.commands.find(command => command.startsWith('account'))?.split(' ')[2]
+  }
+  const itself = expect.stringMatching(/^[0-9a-f]{64}$/)
+  // The role is held, so an address nobody knows is no coordinator on its way to it.
+  reach.isListLost = true
+  expect(await charge('held', 'x1')).toEqual(itself)
+  // With the role empty: by the type an earlier list gave.
+  reach.isListLost = false
+  const { id } = state.members.coordinator!
+  delete state.members.coordinator!.id
+  agents.push({ id: 'x2', description: '@ui: src/ui.ts', type: 'swarm:worker', status: 'running' })
+  expect(await charge('listed', 'x2')).toEqual(itself)
+  reach.isListLost = true
+  expect(await charge('typed', 'x2')).toEqual(itself)
+  expect(await charge('nobody', 'x3')).toBe('coordinator')
+  // By a start of a member still under way.
+  reach.isListLost = false
+  state.members.coordinator!.id = id!
+  state.members.ui = { role: 'worker', paths: 'src/ui.ts', last_read_seq: 0 }
+  await clock.advance(2000)
+  const starting = $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@ui: the pane', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false } as never)
+  for (let i = 0; i < 20; i++) await clock.advance(1)
+  delete state.members.coordinator!.id
+  reach.isListLost = true
+  expect(await charge('starting', 'x4')).toEqual(itself)
+  held.open()
+  await starting
 })
 
 /** One turn of an agent's, or of this conversation's, from its start to its end. */
@@ -4559,6 +4603,20 @@ test('a landing notice carries the commit, the open goals and what waits on the 
     expect(notice).toContain(fact)
   }
   expect(notice).not.toContain('All seven fixes')
+})
+
+test('a landing notice names a member held for the user, and says nothing waits only when none is', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  Object.assign(led.state.members.parser!, { paused: 'Which dialect?', paused_by: 'pause' })
+  Object.assign(led.report, { landed: { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: true } })
+  led.list.push(LANDED)
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  const said = led.seen.prompts.join('\n')
+  expect(said).toContain('Candidate c-1 landed')
+  expect(said).toContain('Waits on the user: @parser is held for a decision.')
+  expect(said).not.toContain('Nothing else waits')
 })
 
 test('a compaction takes the leader\'s guide out of its conversation, and the next prompt that enters brings it back once', async ($, on) => {

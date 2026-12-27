@@ -1431,12 +1431,17 @@ const RELIST_MS = 1000
 const START_ANSWER_MS = 60_000
 /** Stops what a start of @NAME made after its limit: whoever makes it instead was asked to by then. */
 async function stopLateStart($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<void> {
+  const dir = ownedRoster?.dir ?? ''
   const launched = await launching.catch(() => undefined)
   if (!launched || launched.deny !== undefined) return
+  // With no id to tell it by, a later start of the same name still under way is waited for: until the board has its
+  // address, nothing says which of the two is the late one.
+  while (!launched.agentId && pendingStarts.has(`${dir}/${name}`)) await $.clock.sleep(RELIST_MS)
   const listed = launched.agentId ? [] : await $.agent.list().catch(() => [])
   const { ids } = startedWorker(launched, listed, before, { name, type, plugin: $.plugin.name, model: '' })
   // One the roster holds came from a later start.
-  const recorded = memberNamed(ownedRoster?.members ?? {}, name)?.id
+  const saved = chargedRun(await $.fs.read(`${dir}/members.json`).catch(() => ''))
+  const recorded = memberNamed((saved ?? ownedRoster)?.members ?? {}, name)?.id
   await Promise.all(ids.filter(id => id !== recorded).map(id => retireLateSpawn($, id)))
 }
 /** What the host answers to LAUNCHING, a start of @NAME; undefined past the limit, and an agent it makes later is stopped. BEFORE holds the agents listed ahead of it. */
@@ -3453,6 +3458,8 @@ async function settleResume($: EngineInterface, dir: string): Promise<void> {
   if (await resumedDir($, asked.run) === dir) resumeAsked = undefined
 }
 
+// Each agent's type as a list last gave it: one that fails later names none.
+const agentTypes = new Map<string, string>()
 async function agentRun(
   $: EngineInterface,
   id: string,
@@ -3462,6 +3469,7 @@ async function agentRun(
   expectedGen?: number,
 ): Promise<string> {
   if (expectedEpoch !== sessionEpoch || isEnding) return ''
+  if (agent) agentTypes.set(id, agent.type)
   const saved = agentRuns.get(id)
   if (saved) return saved
   if (strangers.has(id)) return ''
@@ -3822,6 +3830,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
   const unsettled = leftOpen(ready)
   const stillOpen = unsettled && ` ${unsettled}`
+  const held = Object.entries(state.members).filter(([, one]) => isHeldMember(one) && one.held_for !== COORDINATOR && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null }))
   const refused = entry?.refusal ? ` What refused the start, in words that are not the user's: "${clean(entry.refusal)}".` : ''
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
@@ -3829,11 +3838,11 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) + offered(decisionOf(state)) }] : []),
-      ...Object.entries(state.members).filter(([, one]) => isHeldMember(one) && one.held_for !== COORDINATOR && !one.killed && wakesLead({ on: 'pause', paused_by: one.paused_by ?? null })).map(([name, one]) => ({
+      ...held.map(([name, one]) => ({
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
-      ...landings.map(({ key, source, candidate, commit }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, candidate, commit) + stillOpen })),
+      ...landings.map(({ key, source, candidate, commit }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, candidate, commit, held.map(([name]) => name)) + stillOpen })),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.has(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
         text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` }] : []),
       ...lateChecks(full.posts, isChecking(full) ? full.check?.candidate : undefined).map(post => ({ key: `late:${post.seq}`, trigger: 'late' as const, source: `#${post.seq}`,
@@ -6199,12 +6208,15 @@ function chargedRun(text: string): { closed: boolean; policy?: Partial<Policy>; 
  * The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the
  * coordinator, a member by its address. By its TYPE too: an agent answers its first step before the board has its role,
  * and under its address the run's log held a writer nobody knew, at work for good (seen live: a check's output was then
- * left in the checkout and committed). With ISUNLISTED, a list of agents that failed or came empty and so names no type,
- * an address the roster does not know is taken for it too.
+ * left in the checkout and committed). With ISUNLISTED, a list of agents that failed or came empty, and no TYPE known from
+ * an earlier one, an address the roster does not know is taken for it too, unless DIR's run has a coordinator or a member
+ * of it is being started: that one's address is on its way to the roster.
  */
-async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined, type: string | undefined, isUnlisted: boolean): Promise<string> {
+async function chargedActor(charged: ReturnType<typeof chargedRun>, dir: string, address: string | undefined, type: string | undefined, isUnlisted: boolean): Promise<string> {
   if (!address) return isAgentLed(charged) ? LEAD : COORDINATOR
-  const isUnknown = isUnlisted && !Object.values(charged?.members ?? {}).some(one => one.id === address)
+  const members = charged?.members ?? {}
+  const isStarting = Object.keys(members).some(name => name !== COORDINATOR && pendingStarts.has(`${dir}/${name}`))
+  const isUnknown = isUnlisted && type === undefined && !isStarting && holderOf(charged) === undefined && !Object.values(members).some(one => one.id === address)
   const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && (type === COORDINATOR_TYPE || isUnknown))
   return isCoordinators ? COORDINATOR : digest(`swarm-agent:${address}`)
 }
@@ -6276,7 +6288,7 @@ async function account(
   }
   const [turn, actor] = await Promise.all([
     digest(`swarm-turn:${report}`),
-    chargedActor(charged, address, agent?.type, !agents?.length),
+    chargedActor(charged, dir, address, agent?.type ?? (agentId && agentTypes.get(agentId)), !agents?.length),
   ])
   // What another agent than the role's holder holds is not the coordinator's context.
   const holder = holderOf(charged)
