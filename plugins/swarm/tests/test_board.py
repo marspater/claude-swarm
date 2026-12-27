@@ -9443,7 +9443,7 @@ class DetachedChecks(unittest.TestCase):
         until(lambda: gone(again["check_pgid"]), 5)
         assert table(d)["check"]["reason"] == "stopped", table(d)["check"]
 
-    def _final_run(self, *policy, final, mode="shared", narrow="true"):
+    def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true"):
         """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project). FINAL
         and NARROW may be lists of them."""
         narrows = ["--check=unit:" + one for one in ([narrow] if isinstance(narrow, str) else narrow)]
