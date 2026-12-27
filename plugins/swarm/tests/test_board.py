@@ -4512,6 +4512,23 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", *refused.split(), ok=False)
         run(d, "member", "note", "writes=0", "paths=src/big.src", "lines=1-20")  # any member that only reads
 
+    def test_every_range_a_refusal_suggests_is_one_the_board_accepts(self):
+        d = self.init_run()
+        run(d, "limit", "context_cap=30000")  # leaves an investigator 22,500 tokens
+        self._files(src__big=120)
+        err = engine.board(d, "member", "big", "profile=investigator", "paths=src/big.src")[2]
+        ranges = re.findall(r"lines=(\d+)-(\d+)", err)
+        assert len(ranges) == 6, err
+        assert [int(first) for first, _ in ranges] == [1, *(int(last) + 1 for _, last in ranges[:-1])], ranges
+        for number, (first, last) in enumerate(ranges):
+            run(d, "member", "part%d" % number, "profile=investigator", "paths=src/big.src", "lines=%s-%s" % (first, last))
+        # Lines of any length: no part is over the room, every line is in one, and a line over it alone gets no advice.
+        for lengths in ([30, 30, 30, 30, 90, 5], [90] * 7, [1, 99, 1, 99, 1], [100]):
+            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, 50)]
+            assert all(0 < sum(lengths[first - 1:last]) <= 100 for first, last in cuts), (lengths, cuts)
+            assert [n for first, last in cuts for n in range(first, last + 1)] == list(range(1, len(lengths) + 1)), (lengths, cuts)
+        assert roster.split_at([10, 101], 50) == []
+
     def test_a_picture_is_nothing_to_read(self):
         d = self.init_run()
         self._files(app__a=10)
@@ -8865,6 +8882,23 @@ class DetachedChecks(unittest.TestCase):
         count = len(board_posts(d))
         run(d, "checks", "--owed")  # the post step again: one post per token
         assert len(board_posts(d)) == count
+
+    def test_a_waiter_outlasts_a_held_board_lock_and_a_typed_command_does_not(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        for waiter in (("checks", "--owed"), ("checks", "--gate=w"), ("dispatch", "--owed")):
+            with self.subTest(waiter), open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1):
+                self._check(d, "queued")
+                fcntl.flock(held, fcntl.LOCK_EX)
+                assert engine.board(d, waiter[0])[2].startswith("The board is busy: ")
+                timer = threading.Timer(0.5, fcntl.flock, (held, fcntl.LOCK_UN))
+                timer.start()
+                run(d, *waiter)
+                timer.join()
+                if waiter == ("checks", "--owed"):
+                    assert table(d)["check"]["state"] == "green", table(d)["check"]
 
     def test_the_green_post_tells_the_verifier_what_the_revert_probe_found(self):
         d, project, _ = self._git_project()

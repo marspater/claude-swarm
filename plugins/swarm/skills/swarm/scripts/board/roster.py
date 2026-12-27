@@ -648,15 +648,22 @@ def reading_size(home: str, member: dict) -> int:
     return int(total / SCOPE_BYTES_PER_TOKEN)
 
 
-def split_at(lengths: "list[int]") -> "list[str]":
-    """The `lines=` ranges that cut a file of these line LENGTHS into parts of about SCOPE_TOKENS each."""
-    total, ranges, first, read = sum(lengths), [], 1, 0
-    parts = math.ceil(total / SCOPE_BYTES_PER_TOKEN / SCOPE_TOKENS)
+def split_at(lengths: "list[int]", room: int) -> "list[str]":
+    """The `lines=` ranges that cut a file of these line LENGTHS into parts of about SCOPE_TOKENS each, none over the ROOM
+    of tokens its reader has; [] when one line alone is over it, which no range makes smaller."""
+    most = room * SCOPE_BYTES_PER_TOKEN
+    if max(lengths, default=0) > most:
+        return []
+    total, ranges, first, read, part = sum(lengths), [], 1, 0, 0
+    parts = math.ceil(total / SCOPE_BYTES_PER_TOKEN / min(SCOPE_TOKENS, room))
     for number, length in enumerate(lengths, 1):
-        read += length
+        if part + length > most:
+            ranges.append("lines=%d-%d" % (first, number - 1))
+            first, part = number, 0
+        read, part = read + length, part + length
         if read >= total * (len(ranges) + 1) / parts or number == len(lengths):
             ranges.append("lines=%d-%d" % (first, number))
-            first = number + 1
+            first, part = number + 1, 0
     return ranges
 
 
@@ -684,7 +691,7 @@ def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
             % (name, round(tokens / 1000), member["paths"], " lines=" + member["lines"] if part else "", stop // 1000, room // 1000))
     whole = {} if part else {path: size for path, size in reading_sizes(home, claims(member)).items() if size / SCOPE_BYTES_PER_TOKEN > room}
     for path, size in sorted(whole.items(), key=lambda one: -one[1])[:SPLITS_SHOWN]:
-        ranges = split_at(line_lengths(home, path))
+        ranges = split_at(line_lengths(home, path), room)
         said += ". %s alone is about %dk (%s bytes)" % (shown(path), round(size / SCOPE_BYTES_PER_TOKEN / 1000), f"{size:,}")
         if len(ranges) > 1:
             said += ": give it to %d members, each with paths=%s and one of %s%s" % (
