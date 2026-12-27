@@ -3709,9 +3709,35 @@ def forget_folder_entries(path: Path, apart: "list[str] | tuple[str, ...]") -> N
         atomic_write(path, json.dumps(record, indent=2))
 
 
+def clear_start_output(probe: "dict[str, Any]", start: "TreeStart", into: Path) -> None:
+    """Move the new files PROBE's checks wrote in the project folder since START to INTO, as each candidate's are
+    (`clear_output`): an entry then names them as "moved", and as "changed" only what is still there, which refuses
+    the plan. All at once and last, since the checks share the folder; files not known to be theirs stay."""
+    run, project = probe["run"], probe["project"]
+    wrote = [entry for entry in probe["record"]["checks"].values() if entry.get("changed")]
+    if not wrote:
+        return
+    with suppress(OSError, ValueError):
+        created = untracked_sources(project) - start.untracked
+        output = check_output_of(run, {"path": str(project), "mode": "shared"}, created, start)
+        moved = clear_output(run, project, output, start, into)
+        if not moved:
+            return
+        for name in moved:
+            probe["leftovers"]["left"].pop(name, None)
+        for entry in wrote:  # before the folder is read again, which may fail: the files are gone from it either way
+            entry["moved"], entry["into"] = capped(moved), str(into)
+        left = [shown(os.fsdecode(name)) for name in pending_changes(project, timeout=LEFT_READ_TIMEOUT)[:8]]
+        for entry in wrote:
+            if left:
+                entry["changed"] = left
+            else:
+                del entry["changed"]
+
+
 def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | None" = None,
                  apart: "list[str] | tuple[str, ...]" = (), symlinks: "tuple[str, ...]" = (),
-                 full: "list[str] | tuple[str, ...]" = ()) -> "dict[str, Any]":
+                 full: "list[str] | tuple[str, ...]" = (), clears: bool = False) -> "dict[str, Any]":
     """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
     {"exit": code, "log": path, "digest": d} or {"skipped": why}} under that commit's id. The commands in APART (the
     gate's, and an isolated plan's other checks) run in a checkout of that commit of their own, as a gate or an
@@ -3727,7 +3753,8 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     run with the --symlink links is not run (LINKED_FULL), nor is a gate (LINKED_GATE).
     One run per commit, command and context, but for the quick checks of a plan with a full check to measure: they run
     again first, into this plan's output folder, as a candidate runs them before its full checks.
-    What an earlier measurement left in the folder is judged here, for every run in the checkout (`read_leftovers`)."""
+    What an earlier measurement left in the folder is judged here, for every run in the checkout (`read_leftovers`).
+    With CLEARS, a shared plan's, the new files these checks wrote there are moved out (`clear_start_output`)."""
     head, why = start_commit(project, onto)
     path = run / START_FILE
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
@@ -3755,9 +3782,15 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
         again = any(command not in apart or not symlinks for command in full)
         todo = [command for command in commands if stale_start(record, command, apart, full)
                 or (again and command not in apart and command not in full)]
+        before = None
+        if clears:
+            with tempfile.NamedTemporaryFile(dir=run, prefix="start-began-") as mark:
+                before = tree_start(run, project, {"path": str(project), "mode": "shared"}, Path(mark.name))
         for command in todo:
             if command not in apart:
                 measure(command, project, root)
+        if before:
+            clear_start_output(probe, before, moved_to(run / "check-output" / ("start-%s" % head[:12])))
         measured = start_apart(run, project, head, [c for c in todo if c in apart], measure, symlinks)
         record["apart"].update({command: {**entry, "where": "apart"} for command, entry in measured.items()})
     write_leftovers(project, run, leftovers)
@@ -6059,7 +6092,8 @@ def main():
                 start_cmds += full
                 if args.mode == "isolated":  # its candidates run them in a checkout: measured in one, never the folder
                     apart += full
-                record = start_checks(run, project, start_cmds, args.base, apart, symlinks, full) if start_cmds else {"checks": {}}
+                record = start_checks(run, project, start_cmds, args.base, apart, symlinks, full,
+                                      clears=args.mode == "shared") if start_cmds else {"checks": {}}
                 for command in start_cmds:
                     entry = record["checks"][command]
                     if "skipped" in entry:  # one that ran keeps its exit (QUICK_ABSENT)
@@ -6073,6 +6107,9 @@ def main():
                               % (command, entry["exit"], record["head"][:12], entry["log"]))
                     else:
                         print("START CHECK passes: `%s` on the starting commit %s" % (command, record["head"][:12]))
+                    if entry.get("moved"):
+                        print("START CHECK `%s` wrote new files in the folder: %s. They are no source, and were moved to %s, as "
+                              "each candidate's will be" % (command, paths_said(entry["moved"]), entry["into"]))
                     if entry.get("changed"):
                         print("START CHECK `%s` left files changed in %s: %s" % (
                             command, "a checkout of the starting commit" if command in apart else "the folder",

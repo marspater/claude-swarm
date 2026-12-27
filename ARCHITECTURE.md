@@ -204,7 +204,7 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `verification-plan.json` | the recorded `--when-ready` plan | `verify.py` |
 | `candidate-sources.json` | the files the candidate's fingerprint read, each with its digest | `verify.py` |
 | `checks/` | what each check attempt printed, one log an attempt | `verify.py` |
-| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR`, and in `<attempt>-from-checkout` the new files it left in a shared checkout | `verify.py` |
+| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR`, and in `<attempt>-from-checkout` the new files it left in a shared checkout, a start check's in `start-<commit>-from-checkout` | `verify.py` |
 | `events.jsonl` | debug log, source of `stats` | both, plus the hooks through `board.py event` |
 | `handovers/` | handover records, named to a successor by path | `write_handover`; `close_record` adds a coordinator's closing words |
 | `handbacks/` | members' closing words | hooks |
@@ -252,7 +252,7 @@ python3 -B tests/check.py --all
 
 ## Known weak spots
 
-- **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session. Neither has anything 0.12.0 added: the plan before the first writer, the READY that prepares no candidate, the reuse of a pass, the moved check output and the pane's kept tree.
+- **Not proven live.** The verifier stop, the `heavy` and `ready` handover triggers and the pane's kept tree have run only in tests, never in a real session. `tests/live_canary.py` shows the moved check output, the READY that prepares no candidate, a writer's stop at `context_cap` and `auto_spawn` in real sessions: run it by hand before a release, since it spends tokens.
 - **A class is a claim.** A reused pass rests on the lead's `unit:`, `hygiene:` or `compile:`, on the source digest and on the order of the checks. Nothing fingerprints the toolchain, the dependencies or a service, so a classed check that reads one can be reused stale.
 - **Thin measurements.** The handover figures come from one run with 15 cold steps. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
 - **Large files.** `board/commands.py` is about 5,000 lines, some 4,200 of them `main`, and `hooks/register.tsx` about 10,600. `replace_member` is a closure inside `main`, so it can only be tested through commands.

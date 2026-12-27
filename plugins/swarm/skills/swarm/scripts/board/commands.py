@@ -2191,6 +2191,9 @@ def main(argv):
                             tail),
                          [new], save_roster=True, told=not trigger, brief=new)
             tell_match(new, above)
+            report = latest_reports(posts).get(old, {})
+            if report.get("uncovered") and members[old].get("role") == "worker":
+                print("what @%s's #%d left uncovered is @%s's with the piece: it needs no confirm" % (old, report["seq"], new))
             if not trigger:
                 print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
                       "shows none)" % (new, kind_of(entry), new))
@@ -4187,6 +4190,12 @@ def main(argv):
             # What a writer left is work undone: its READY's own list is settled by the numbers too, and stays the
             # writer's until then. Accepted, the candidate goes ahead without the part and its goal stays open.
             is_own_list = is_writer(member) and bool(settling)
+            is_its_report = any(p["agent"] == name and str(p["seq"]) == args[1] for p in posts)
+            if settling and member.get("replaced_by") and is_its_report:  # `replace` gave the successor the piece, what its reports left with it
+                print("nothing to settle: @%s has @%s's whole piece since `replace`, what #%s left uncovered included. Brief "
+                      "@%s on it; to give a part to another member, brief that one too" % (
+                          successor(name, members), name, args[1], successor(name, members)))
+                return
             if settling and isinstance(held, dict) and str(held.get("seq")) == args[1]:  # confirmed before
                 if state.get("closed"):
                     sys.exit(RUN_CLOSED)

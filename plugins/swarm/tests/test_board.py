@@ -13727,6 +13727,32 @@ class TaskGoals(unittest.TestCase):
         assert code, err
         assert "it left nothing" in err, err
 
+    def test_a_replaced_writers_part_is_its_successors_and_needs_no_confirm(self):
+        """Seen live 2026-12-27 in four of four runs: `confirm` right after `replace` was refused for naming the very
+        post it was told to name."""
+        d = self._run()
+        enroll(d, "wa paths=a.py id=wa-address", "wb paths=b.py")
+        run(d, "ready", "wa", "--uncovered=" + json.dumps(["the call"]), stdin="half of it")
+        seq = str(last_post(d, agent="wa", kind="ready")["seq"])
+
+        def roster():
+            with open(os.path.join(d, "members.json"), encoding="utf-8") as f:
+                return f.read()
+        both = run(d, "attention")
+        assert "; or @wa finishes it" in both and "Without a successor" not in both, both
+        # one stopped at its context has one order, to replace it: told to confirm as well, the coordinator did both
+        run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:wa-address").hexdigest(), "30", "start:2,1000,291000,50,292002")
+        one = run(d, "attention")
+        assert "replace wa wa-2" in one and "then no `confirm` is needed. Without a successor: " in one, one
+        assert "; or @wa finishes it" not in one, one
+        assert "what @wa's #%s left uncovered is @wa-2's" % seq in run(d, "replace", "wa", "wa-2")
+        for given in ("assign=1:wa-2", "assign=1:wb", "accept=1:not needed"):
+            before = roster()
+            assert "@wa-2 has @wa's whole piece" in run(d, "confirm", "wa", seq, given), given
+            assert roster() == before, given
+        code, _, err = engine.board(d, "confirm", "wa", "99", "assign=1:wa-2")
+        assert code, err  # a number that is no report of its own is still refused
+
     def test_a_goal_nobody_owns_is_asked_for_once_the_work_is_accepted(self):
         """Seen 2026-12-24: a verifier may hold no goal, so "tests pass" had no owner, no command recorded it, and the
         run paused at 2 of 6 with every check green. Nothing had asked."""

@@ -462,6 +462,7 @@ function forgetSpend(): void {
   heldBy.clear()
   readsBy.clear()
   wroteBy.clear()
+  stepsOpen.clear()
   coordinatorHeld = 0
   floor = undefined
   awaitingFloor = false
@@ -604,6 +605,15 @@ async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly
   // read whole is refused or cut there, so counting its full size would block the step's other reads for nothing.
   return { adds: Math.min(e.allow_large ? Infinity : READ_MOST, tokens), isSized: true }
 }
+/** What each member's open model step settles once `heldBy` counts it: the host starts a step's calls while it still streams. */
+const stepsOpen = new Map<string, Promise<void>>()
+// shortcut: a call whose step streams on for longer is judged on the step before it, as when no step is open; raise this if one slips.
+const STEP_WAIT_MS = 5000
+/** Waits until the step a member's call belongs to is measured. Seen live: a Write ran at 50k held under a cap of 30k. */
+async function stepMeasured($: EngineInterface, agentId: string): Promise<void> {
+  const open = stepsOpen.get(agentId)
+  if (open) await Promise.race([open, $.clock.sleep(STEP_WAIT_MS)])
+}
 const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
 
 async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, command?: string): Promise<string | undefined> {
@@ -616,6 +626,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   const stop = contextStop(kind, policy)
   if (stop === undefined) return undefined
   const { adds, isSized } = await readEstimate($, e)
+  await stepMeasured($, agentId)
   // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max((heldBy.get(agentId) ?? 0) + (wroteBy.get(agentId) ?? 0), Number(found[1].held) || 0)
@@ -6040,10 +6051,16 @@ function chargedRun(text: string): { closed: boolean; policy?: Partial<Policy>; 
     return undefined
   }
 }
-/** The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the coordinator, a member by its address. */
-async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined): Promise<string> {
+/**
+ * The key a charge is kept under: this conversation's as the coordinator or the leader, each coordinator's agent as the
+ * coordinator, a member by its address. By its TYPE too: an agent answers its first step before the board has its role,
+ * and under its address the run's log held a writer nobody knew, at work for good (seen live: a check's output was then
+ * left in the checkout and committed).
+ */
+async function chargedActor(charged: ReturnType<typeof chargedRun>, address: string | undefined, type: string | undefined): Promise<string> {
   if (!address) return isAgentLed(charged) ? LEAD : COORDINATOR
-  return address === holderOf(charged) || lostRole(charged, [address]) ? COORDINATOR : digest(`swarm-agent:${address}`)
+  const isCoordinators = address === holderOf(charged) || lostRole(charged, [address]) || (isAgentLed(charged) && type === COORDINATOR_TYPE)
+  return isCoordinators ? COORDINATOR : digest(`swarm-agent:${address}`)
 }
 // A usage detail's figures before the context held, which an agent that lost the role leaves out: it is not its successor's.
 const SPENT_FIELDS = 4
@@ -6112,8 +6129,11 @@ async function account(
   }
   const [turn, actor] = await Promise.all([
     digest(`swarm-turn:${report}`),
-    chargedActor(charged, address),
+    chargedActor(charged, address, agent?.type),
   ])
+  // What another agent than the role's holder holds is not the coordinator's context.
+  const holder = holderOf(charged)
+  const isHeldApart = lostRole(charged, [address]) || (actor === COORDINATOR && Boolean(address && holder && holder !== address))
   if (expectedEpoch !== sessionEpoch || isEnding) return undefined
   // Before the charge: the board raises a spent budget to the envelope while it counts one.
   await retryHold($)
@@ -6123,7 +6143,7 @@ async function account(
   if (label.length && advisorHistory.length > 1) label.push(advisorHistory.join(','))
   // A turn's end is marked as that, so the board can say what the turn's steps did not report; what the turn spent before
   // the run was bound carries a mark of its own, and the board keeps it out of the budget.
-  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${lostRole(charged, [address]) ? detail.split(',').slice(0, SPENT_FIELDS).join(',') : detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(mark ? [mark] : [])])
+  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${isHeldApart ? detail.split(',').slice(0, SPENT_FIELDS).join(',') : detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(mark ? [mark] : [])])
   if (result.exitCode !== 0 || result.stdout.trim() === '') return false
   if (expectedEpoch !== sessionEpoch || isEnding) return amount
   // The board took the charge (exit 0): an answer it printed malformed is charged in full, never retried as a failure.
@@ -8216,6 +8236,8 @@ export const register: Register = on => {
     if (e.agentId !== undefined) await noteBetween($, e.agentId)
     // This step's usage counts the reads made before it, not one it makes while it still streams.
     const readsBefore = readsBy.get(e.agentId ?? '') ?? 0
+    let measured = (): void => undefined
+    if (e.agentId !== undefined) stepsOpen.set(e.agentId, new Promise<void>(resolve => { measured = resolve }))
     let isAnswered = false
     let response: TurnStepResult
     try {
@@ -8224,6 +8246,7 @@ export const register: Register = on => {
     } finally {
       // A step cut off is in the host's total and in no usage these hooks see.
       if (!isAnswered && e.agentId !== undefined) stepsMissed.add(e.agentId)
+      if (!isAnswered) measured()
     }
     try {
       if (sEpoch !== sessionEpoch || isEnding) return response
@@ -8305,6 +8328,8 @@ export const register: Register = on => {
       }
     } catch {
       // A usage failure must not change the response.
+    } finally {
+      measured()
     }
     return response
   })

@@ -4,10 +4,11 @@
     python3 -B tests/live_canary.py all         both scenarios, side by side
     python3 -B tests/live_canary.py team|cap    one of them
 
-`team` shows the member the hooks start themselves (`auto_spawn`), the check output moved out of a shared checkout and
-the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap` and its successor's record. Each
-runs unattended in a throwaway repository under the temp folder, kept for whoever doubts a verdict, on this checkout's
-plugin and the `claude` login of the user, with none of the user's settings, plugins or MCP servers.
+`team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
+of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
+successor's record and that replacing it is the one order given. Each runs unattended in a throwaway repository under the temp folder, kept for whoever doubts a
+verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins or MCP
+servers.
 
 Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, so the run says nothing), judged from the
 run's log, roster, ids and exit codes, never from what a post says. Exit code: 0 all proven, 1 one refuted, 2 neither.
@@ -79,8 +80,8 @@ class Textkit(unittest.TestCase):
         self.assertEqual(count_words("It's a cat. A CAT"), {"it's": 1, "a": 2, "cat": 2})
         self.assertEqual(count_words(""), {})
 ''',
-    # It writes nothing on the stubs: a check that writes in the start check is refused as a plan. And it waits before it
-    # writes: a file made before the last writer's turn is over is not known to be the check's own.
+    # It writes on the stubs too, in the start check. On finished code it waits before it writes: a file made before the
+    # last writer's turn is over is not known to be the check's own.
     "tools/report.py": '''import sys
 import time
 
@@ -88,10 +89,14 @@ sys.path.insert(0, "src")
 from textkit.count import count_words
 from textkit.slug import slugify
 
-covered = [slugify("A b"), str(count_words("a b"))]
-time.sleep(20)
+try:
+    covered = [slugify("A b"), str(count_words("a b"))]
+    time.sleep(20)
+except NotImplementedError:
+    covered = []
 with open("coverage-report.txt", "w") as report:
     report.write("\\n".join(covered) + "\\n")
+sys.exit(0 if covered else 1)
 ''',
     # About 6,000 tokens a part, near the most the host shows of one command: a writer starts near 13,000, so all six in
     # one step pass 30,000. With one or two a step it saw the limit coming, reported at 27,000 and was never stopped.
@@ -165,6 +170,18 @@ def judge_moved_output(run: Run) -> Verdict:
     return (PROVEN if moved and not left and state == "green" else REFUTED), said
 
 
+def judge_start_output(run: Run) -> Verdict:
+    """What the check wrote on the starting commit is moved out too, and its plan recorded."""
+    record = run.folder / "start-checks.json"
+    entry = json.loads(record.read_text(encoding="utf-8"))["checks"].get(REPORT_CHECK, {}) if record.is_file() else {}
+    if entry.get("changed"):
+        return REFUTED, "the start check left %s" % entry["changed"]
+    if not entry.get("moved"):
+        return NOT_TRIGGERED, "the start check wrote nothing: %s" % (entry.get("skipped") or "not measured")
+    planned = (run.folder / "verification-plan.json").is_file()
+    return (PROVEN if planned else REFUTED), "%s moved, plan %s" % (entry["moved"]["paths"], "recorded" if planned else "refused")
+
+
 def judge_quiet_ready(run: Run) -> Verdict:
     """A READY from a member that writes nothing, made with a candidate on the table, is followed by no `prepare` before
     another step that may ask for one. Each READY prepares, or does not, in its own command: there is nothing to wait for."""
@@ -194,8 +211,7 @@ def capped(run: Run) -> "tuple[str, int] | None":
 
 
 def judge_cap_stop(run: Run) -> Verdict:
-    """The hooks learn what a step holds as its calls start, so a call of the very step that passes the cap may still run
-    (seen: one Write at 50,663 held). None but the board's and a commit may from the next step on."""
+    """None but the board's and a commit runs from the step that passes the cap on, its own calls included."""
     found = capped(run)
     if not found:
         held = {run.events[i]["actor"]: run.events[i]["held"] for i in run.at("step")
@@ -204,16 +220,15 @@ def judge_cap_stop(run: Run) -> Verdict:
     name, at = found
     # A step's `tools` are the calls that ran since the step before it, and never a refused one.
     ran = [run.events[i].get("tools") or {} for i in run.at("step", actor=name) if (run.events[i].get("held") or 0) >= CAP]
-    slipped, later = ran[1:2], sorted({tool for tools in ran[2:] for tool in tools if tool in (*LOOKUPS, "Edit", "Write")})
+    later = sorted({tool for tools in ran[1:] for tool in tools if tool in (*LOOKUPS, "Edit", "Write")})
     said = "@%s at %s held" % (name, run.events[at].get("held"))
     if later:
-        return REFUTED, "%s still ran %s in a later step" % (said, ", ".join(later))
+        return REFUTED, "%s still ran %s" % (said, ", ".join(later))
     # The same rule refuses a read that would not fit before the cap: only another call's refusal is the stop itself.
     refused = [i for i in run.at("refused", member=name, rule="context-ceiling") if run.events[i]["tool"] not in LOOKUPS]
     if not refused:
         return NOT_TRIGGERED, "%s, and it tried nothing after the step that got there" % said
-    return PROVEN, "%s: %d call(s) refused by context-ceiling, %d of the step that got there ran" % (
-        said, len(refused), sum(one.get("calls", 0) for tools in slipped for one in tools.values()))
+    return PROVEN, "%s: %d call(s) refused by context-ceiling" % (said, len(refused))
 
 
 def judge_successor(run: Run) -> Verdict:
@@ -228,6 +243,19 @@ def judge_successor(run: Run) -> Verdict:
     if not run.at("step", actor=successor):
         return NOT_TRIGGERED, "@%s was registered and never ran" % successor
     return PROVEN, "handovers/%s names @%s, which took steps" % (record.name, successor)
+
+
+def judge_no_second_order(run: Run) -> Verdict:
+    """What a replaced writer left went to its successor: nobody is asked to `confirm` it as well."""
+    for i in run.at("command", command="replace"):
+        old = run.events[i]["args"][0]
+        if old not in run.writers():
+            continue
+        named = (old, *(str(post["seq"]) for post in run.posts if post["agent"] == old))  # confirm takes either first
+        after = [event for event in run.events[i:] if event["kind"] == "command" and event.get("command") == "confirm"
+                 and event["args"][0] in named]
+        return (REFUTED, "confirm %s" % " ".join(after[0]["args"])) if after else (PROVEN, "@%s replaced, with no confirm" % old)
+    return NOT_TRIGGERED, "no writer was replaced"
 
 
 class Scenario(NamedTuple):
@@ -247,9 +275,10 @@ SCENARIOS = {
         "with writes=0 and depends=slug,count, that answers from the finished code which characters each function treats "
         "as a separator; nobody waits for it, and the run does not end before it reported. `check`: the verifier. The "
         "checks, in this order: `unit:python3 -m unittest discover -s tests`, `unit:" + REPORT_CHECK + "`. The second "
-        "fails on the stubs, then takes 20 seconds and writes " + REPORT + ": no member touches that file. Commit message: "
+        "writes " + REPORT + ", fails on the stubs and takes 20 seconds on finished code: no member touches that file. Commit message: "
         '"Implement slugify and count_words". Stay under 500,000 tokens.',
         500000, 4, 12, {"auto_spawn starts a worker": judge_auto_spawn, "check output moved out": judge_moved_output,
+                        "start output moved out": judge_start_output,
                         "READY prepares no candidate": judge_quiet_ready}),
     "cap": Scenario(
         "/swarm:swarm Collect the six rules `python3 tools/part.py 1` to `python3 tools/part.py 6` print into "
@@ -260,7 +289,8 @@ SCENARIOS = {
         "`check`: the verifier. The one check: `unit:python3 tools/rules_check.py`. If the worker stops at its context "
         "limit, replace it at once and let the successor finish: that is expected, so do not raise the limit. Commit "
         'message: "Collect the rules". Stay under 400,000 tokens.',
-        400000, 4, 12, {"writer stops at context_cap": judge_cap_stop, "successor has a record": judge_successor}),
+        400000, 4, 12, {"writer stops at context_cap": judge_cap_stop, "successor has a record": judge_successor,
+                        "replace needs no confirm": judge_no_second_order}),
 }
 
 
@@ -373,6 +403,7 @@ def self_check() -> None:
     mark = {"kind": "handover", "member": "w", "reason": "cap", "written": True, "n": 1}
     result = {"kind": "check-result", "command": REPORT_CHECK, "exit": 0, "candidate": "c"}
     over = {"kind": "turn-over", "member": "w"}
+    replaced = {"kind": "command", "command": "replace", "args": ["w", "w-2"]}
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
             (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
@@ -384,10 +415,12 @@ def self_check() -> None:
             (NOT_TRIGGERED, said(judge_quiet_ready, [ready, prepare, queued], posts, r=reader)),
             (PROVEN, said(judge_cap_stop, [step, mark, {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}], w=writer)),
             (REFUTED, said(judge_cap_stop, [step], w=writer)),
-            (REFUTED, said(judge_cap_stop, [mark, step, step, {**step, "tools": {"Edit": {"calls": 1}}}], w=writer)),
+            (REFUTED, said(judge_cap_stop, [mark, step, {**step, "tools": {"Edit": {"calls": 1}}}], w=writer)),
             (NOT_TRIGGERED, said(judge_cap_stop, [step, mark], w=writer)),
             (REFUTED, said(judge_successor, [mark], w={**writer, "replaced_by": "w-2"})),
-            (NOT_TRIGGERED, said(judge_successor, [mark], w=writer))):
+            (NOT_TRIGGERED, said(judge_successor, [mark], w=writer)),
+            (PROVEN, said(judge_no_second_order, [replaced], w=writer)),
+            (REFUTED, said(judge_no_second_order, [replaced, {**replaced, "command": "confirm", "args": ["w", "4"]}], w=writer))):
         if want != got:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
 

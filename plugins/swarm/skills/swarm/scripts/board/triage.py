@@ -179,11 +179,16 @@ def attention(state, posts, d=None):
     # A writer's own READY, which no `confirm` has taken yet: nobody holds what it left, and no candidate is prepared.
     for name, seq, undecided in unsettled(members, posts, ready):
         if undecided and not open_leftovers(name, members, posts):
+            # One stopped at its context finishes nothing: told to `replace` it and to `confirm` too, the coordinator did both.
+            is_stopped = heavy(name, members[name], posts, policy)
+            first = ("`replace` gives all of it to the successor, and then no `confirm` is needed. Without a successor: "
+                     if is_stopped else "")
+            last = "" if is_stopped else "; or @%s finishes it and reports again with --uncovered='[]'" % name
             items.append({"kind": "uncovered", "member": name, "seq": seq,
                           "text": "@%s's READY #%d left %d part(s) uncovered that no member holds, and no candidate is prepared "
-                                  "meanwhile: %s. %s (the candidate then goes ahead without it, and its goal stays open); or "
-                                  "@%s finishes it and reports again with --uncovered='[]'" % (
-                                      name, seq, len(undecided), leftover_list(undecided), LEFTOVER_HOW % ((name, seq) * 2), name)})
+                                  "meanwhile: %s. %s%s (the candidate then goes ahead without it, and its goal stays open)%s" % (
+                                      name, seq, len(undecided), leftover_list(undecided), first,
+                                      LEFTOVER_HOW % ((name, seq) * 2), last)})
     # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
     # the wake rules read the same answer (see `can_receive_turn`).
     startable = set()

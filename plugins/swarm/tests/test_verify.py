@@ -788,23 +788,27 @@ class VerifyRegressions(Folders):
         run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
         # Found 2026-12-10: a plan-time check left a build file, the candidate's checks then saw nothing new, and
         # the shared commit landed the file in the user's history.
-        writes = ["prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"]
+        # New files alone are moved out, as a candidate's are; one beside a tracked change that stays is refused.
+        (proj / "seed.txt").write_text("one\n")
+        subprocess.run(["git", "-C", str(proj), "add", "seed.txt"], check=True, env=NO_GIT_ENV)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "seed"], check=True, env=NO_GIT_ENV)
+        writes = ["prepare", "shared", "--check", "unit:echo built > junk.txt; echo two >> seed.txt", "--when-ready"]
         refused = attempt(*gate, *writes)
         assert refused.returncode != 0, refused.stdout
-        assert "the plan is not recorded: `echo built > junk.txt` wrote into the project folder" in refused.stderr, refused.stderr
+        assert "the plan is not recorded: `echo built > junk.txt; echo two >> seed.txt` wrote into the project folder" in refused.stderr, refused.stderr
         assert "No plan is recorded" in refused.stderr, refused.stderr
         assert not (board / "verification-plan.json").exists()
-        assert (proj / "junk.txt").exists()  # never undone: someone may have edited the folder meanwhile
+        assert (proj / "seed.txt").read_text() == "one\ntwo\n"  # never undone: someone may have edited the folder meanwhile
         # asked again with the file still there it is not measured (the folder differs), and still refused
         again = attempt(*gate, *writes)
         assert again.returncode != 0, again.stdout
         assert not (board / "verification-plan.json").exists()
-        (proj / "junk.txt").unlink()
+        subprocess.run(["git", "-C", str(proj), "checkout", "--", "seed.txt"], check=True, env=NO_GIT_ENV)
         # a check skipped because one before it edited the folder is measured again once the folder is clean
         refused = subprocess.run([*gate, "prepare", "shared", "--quick-check", "echo x > junk.txt", "--quick-check",
                                   "true", "--when-ready"], capture_output=True, text=True)
         assert "START CHECK not run: `true`" in refused.stdout, "the folder was edited before it: " + refused.stdout
-        (proj / "junk.txt").unlink()
+        assert not (proj / "junk.txt").exists(), refused.stdout
         said = run(*gate, "prepare", "shared", "--quick-check", "true", "--when-ready")
         assert "START CHECK passes: `true`" in said, "a skip for an edited folder was reused: " + said
         run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
@@ -936,13 +940,12 @@ class VerifyRegressions(Folders):
         board, post, gate = team(proj, "Keep")
         run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready", env=NO_GIT_ENV)
         kept = (board / "verification-plan.json").read_bytes()
-        refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"],
+        refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo built >> file.txt", "--when-ready"],
                                  capture_output=True, text=True, env=NO_GIT_ENV)
         assert refused.returncode != 0, "the writing plan was recorded: " + refused.stdout
         assert "The earlier plan still stands" in refused.stderr, "the refusal names the plan in force: " + refused.stderr
         assert (board / "verification-plan.json").exists(), "the earlier plan was removed"
         assert (board / "verification-plan.json").read_bytes() == kept, "the earlier plan was changed"
-        (proj / "junk.txt").unlink()
         (proj / "file.txt").write_text("v2")
         run(*post, "ready", "w", text="done")
         candidate = json.loads((board / "verification.json").read_text())
@@ -953,6 +956,7 @@ class VerifyRegressions(Folders):
         board, post, gate = started(proj, "Left")
         run(*post, "member", "w")
         writes = "echo built > junk.txt"
+        verify.event(board, "step", actor="w")  # at work: the new file may be its own, so it is not moved out
         refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:" + writes, "--when-ready"],
                                  capture_output=True, text=True, env=NO_GIT_ENV)
         assert refused.returncode != 0, "the writing plan was recorded: " + refused.stdout
@@ -1075,12 +1079,19 @@ class VerifyRegressions(Folders):
         assert "the project folder is untouched" in refused.stderr, refused.stderr
         assert not (board / "verification-plan.json").exists(), "a refused plan was recorded"
         assert [p.name for p in board.iterdir() if p.name.startswith("baseline-")] == [], "the checkout was left"
-        # a shared plan's candidates run in the folder: measured there, refused, and the file it left stays
-        refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready"],
-                                 capture_output=True, text=True, env=NO_GIT_ENV)
-        assert refused.returncode != 0, "the shared plan was recorded: " + refused.stdout
-        assert "wrote into the project folder" in refused.stderr, refused.stderr
-        assert (proj / "report.txt").read_text() == "done\n", "the shared plan's check did not run in the folder"
+        # a shared plan's candidates run in the folder, and what they write there is moved out: so is the start's
+        said = run(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
+        into = next((board / "check-output").glob("start-*-from-checkout"))
+        assert "wrote new files in the folder: report.txt" in said and str(into) in said, said
+        assert (into / "report.txt").read_text() == "done\n", "nothing is lost"
+        assert not (proj / "report.txt").exists(), "a commit would take the file"
+        assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:" + report]
+        assert verify.read_leftovers(proj, board)["left"] == {}, "the record holds a file that is gone"
+        # not while a member may have written the file: it stays, and the plan is refused as before
+        verify.event(board, "step", actor="w")
+        refused = attempt(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
+        assert refused.returncode != 0 and "wrote into the project folder" in refused.stderr, refused.stdout + refused.stderr
+        assert (proj / "report.txt").exists()
 
     def test_a_full_check_that_fails_at_once_on_the_starting_commit_is_named_before_any_work(self):
         proj, _ = self._repo()
