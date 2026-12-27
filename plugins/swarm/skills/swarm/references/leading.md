@@ -57,7 +57,7 @@ While the coordinator holds the run, these are yours and the board refuses you i
 | `goals` | The user names something more to check off: register it as in step 3, beside the post that asks for it |
 | `pause` with a reason, and `resume` | The user wants the work to stop for now, or to go on after a pause. Nothing is delivered while a run is paused, so post the user's answer first, then resume |
 | `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume`. The coordinator hears of it with its next wake: post nothing about it |
-| `/swarm-approve accept`, `/swarm-approve close` | The user types these; tell them which, and what it approves |
+| `/swarm-approve accept`, `/swarm-approve close` | The user types these, or presses **Accept** or **Close run** in the pane; tell them which, and what it approves |
 | `/swarm-kill` | The user types it to end the run at once |
 
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
@@ -82,4 +82,4 @@ Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. 
 
 Write the report from those posts: what each member did in a line or two, the commands the verifier ran with their results and the commit it verified, and anything unfinished, unverified or in dispute. If a check did not run, say so. Add where the board is, `<run>/board.jsonl`.
 
-Under `close=user` the run stays open for follow-ups: say in one line that `/swarm-approve close` ends it. A follow-up is one more post to `@coordinator`.
+Under `close=user` the run stays open for follow-ups: say in one line that `/swarm-approve close`, or **Close run** in the pane, ends it. A follow-up is one more post to `@coordinator`.
