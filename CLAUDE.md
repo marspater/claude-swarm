@@ -18,6 +18,7 @@ The plugin lives in `plugins/swarm`; run everything below from there. This file 
 ## Working here
 - Claude Code loads the plugin from this folder. An edit reaches a session at its next start or `/reload-plugins`. When your own Bash calls are refused for no reason after one, suspect uncommitted edits in `hooks/guard/` or `command.ts` first.
 - Never run a swarm in this checkout: the commit after `accept` would take every uncommitted change.
+- Never run `git config user.name` or `user.email` here, a throwaway `git worktree` included: worktrees share one config, so it renames the author of every session's commits. For a probe use `git -c user.name=Test -c user.email=test@example.com …`, or a clone.
 
 ## Shipping
 - Two commits on a branch that reaches `main` by pull request: the fixes, then `Swarm plugin X.Y.Z` bumping `.claude-plugin/plugin.json`; once merged, `claude plugin update swarm@swarm-local`.
