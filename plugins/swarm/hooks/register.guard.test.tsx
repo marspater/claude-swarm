@@ -4492,6 +4492,12 @@ for (const [name, land] of LANDINGS) {
     await led.clock.advance(2000)
     land(led)
     for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+    // The report names the commit only now, then moves on to a later candidate.
+    led.report.landed = { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: false }
+    led.state.accepted_seq = 2
+    await led.clock.advance(4000)
+    led.report.landed = null
+    led.state.accepted_seq = 3
     // The turn reads its own landing post, which leaves the unread ones.
     led.state.members.coordinator!.last_read_seq = led.list.length
     for (let i = 0; i < 6; i++) await led.clock.advance(2000)
@@ -4500,7 +4506,7 @@ for (const [name, land] of LANDINGS) {
     // The next turn starts before a poll: the landing was not made in that one, so it waits no longer.
     await startsTurn($, 'c1-next')()
     for (let i = 0; i < 8; i++) await led.clock.advance(2000)
-    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed')])
+    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
   })
 }
 

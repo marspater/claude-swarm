@@ -3747,11 +3747,9 @@ function landingsDue(full: Swarm, policy: Policy, closes: readonly Post[], runni
     ...closes.map(post => ({ key: `close:${post.seq}`, source: `#${post.seq}`, candidate: post.approval?.candidate ?? '' })),
     ...(isUnsaid && candidate ? [{ key: `open:${candidate}`, source: candidate, candidate }] : []),
   ]
-  for (const one of seen) {
-    const id = `${full.dir}\n${one.key}`
-    const commit = full.landed?.candidate === one.candidate ? full.landed.commit : undefined
-    if (!landingsSeen.has(id)) landingsSeen.set(id, { ...one, commit, turn: running })
-  }
+  seen.map(one => ({ id: `${full.dir}\n${one.key}`, one })).filter(({ id }) => !landingsSeen.has(id)).forEach(({ id, one }) => landingsSeen.set(id, { ...one, turn: running }))
+  // The report may name the commit a poll after the post is seen, and another candidate once one follows.
+  landingsSeen.forEach((one, id) => { if (full.landed?.candidate === one.candidate && full.landed.commit) landingsSeen.set(id, { ...one, commit: full.landed.commit }) })
   return [...landingsSeen].filter(([id, one]) => id.startsWith(`${full.dir}\n`) && (running === undefined || one.turn !== running)).map(([, one]) => one)
 }
 /** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. LANDINGS are those it may hear of now. */
