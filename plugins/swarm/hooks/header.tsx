@@ -7,7 +7,7 @@ import { COORDINATOR } from './lease'
 import { coordinatorRow, holderOf, meterText, meterWidth, phaseOf, type ContextRoom, type CoordinatorState, type RunStage } from './lead'
 import { progressBar, semanticIcon, type BarTone } from './palette'
 import { AGENT_AT_REST } from './roster'
-import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, readyCount, runPhase, uncoveredText, userWaits, type RunTone } from './status'
+import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, readyCount, runPhase, uncoveredText, userWaits, type RunTone, type WaitKind } from './status'
 import { compact, counted } from './text'
 import { STEP_ROW, disclosure, imageSlot, pillButton, type AnyRenderEvent } from './view'
 
@@ -34,20 +34,22 @@ export interface WaitBannerProps {
   readonly pause?: string
   /** The button that moves a paused run on, where one does. */
   readonly pauseStep?: Drawing | false
+  /** The buttons of what the person approves, by the kind of wait each ends; none where this conversation does not drive the run. */
+  readonly approvals: { readonly [Kind in WaitKind]?: Drawing }
   readonly onOpenPost: (seq: number) => Promise<void>
 }
 /**
  * What waits on the person, above everything else on the pane: the first thing large, any other in a line of its own. A
  * run that is over and waits for nothing but its close is told by the header's own first lines.
  */
-export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, pauseStep, onOpenPost }: WaitBannerProps): Drawing {
+export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, pauseStep, approvals, onOpenPost }: WaitBannerProps): Drawing {
   const waits = userWaits(shown)
   const [first, ...others] = waits.filter(wait => wait.kind !== 'close')
   if (!first) return null
   const rest = [...others, ...waits.filter(wait => wait.kind === 'close')]
   const { Box, Text } = $.ui.resolve(e)
   const isPause = first.key.startsWith(PAUSE_KEY)
-  const step = isPause && isDriven && pauseStep
+  const steps = [isPause && isDriven && pauseStep, ...waits.map(wait => approvals[wait.kind])].filter(Boolean)
   const heading = isDriven ? 'NEEDS YOU' : 'WAITS FOR THE USER'
   return (
     <Box key="needs-you" flexDirection="column" gap="xs" borderStyle="round" borderColor="warning" paddingX="sm" paddingY="xs" marginBottom="sm" minWidth={0}>
@@ -59,7 +61,7 @@ export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDri
       {first.detail !== '' && <Text wrap="wrap">{first.detail}</Text>}
       {isDriven && <Text weight="medium" color="warning" wrap="wrap">{(isPause && pause) || `Next: ${first.step}`}</Text>}
       {rest.map(wait => <Text key={`also-${wait.key}`} size="caption" wrap="wrap">{[`Also: ${wait.what}`, isDriven && wait.step].filter(Boolean).join(' · ')}</Text>)}
-      {step && <Box {...STEP_ROW}>{step}</Box>}
+      {steps.length > 0 && <Box {...STEP_ROW}>{steps}</Box>}
       {first.seq > 0 && <Box {...STEP_ROW}>{pillButton($, e, { key: 'needs-you-post', label: `Open post #${first.seq}`, onPress: () => onOpenPost(first.seq) })}</Box>}
     </Box>
   )
@@ -153,6 +155,8 @@ export interface RunHeaderProps extends FactsProps {
   /** The budget's bar, as wide as the pane. */
   readonly budgetBar: Drawing | false
   readonly pause?: string
+  /** The button that closes a run which waits for nothing else. */
+  readonly closeStep?: Drawing | false
   readonly isOpen: boolean
   readonly onToggle: () => void
 }
@@ -192,6 +196,7 @@ export function RunHeader($: EngineInterface, e: AnyRenderEvent, props: RunHeade
         {props.hive}
       </Box>
       {said.slice(beside)}
+      {next && props.closeStep && <Box {...STEP_ROW}>{props.closeStep}</Box>}
       {props.budgetBar}
       {disclosure($, e, { key: 'run-details', label: 'Details', isOpen: props.isOpen, onPress: props.onToggle })}
       {props.isOpen && RunFacts($, e, props)}

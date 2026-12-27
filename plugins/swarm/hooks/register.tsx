@@ -2839,6 +2839,35 @@ const APPROVAL_FAILED = {
   accept: { lead: '', silent: 'the acceptance did not land, and the board gave no reason. Ask the coordinator why.' },
   close: { lead: 'the run was not closed: ', silent: 'the run was not closed, and the board gave no reason. Ask the coordinator why.' },
 } as const satisfies Record<'accept' | 'close', { lead: string; silent: string }>
+/** What /swarm-approve and the pane's Accept and Close run do: the user's approval of WHAT, given to the board. SHOWN is the run and the candidate a button was drawn for; the command takes those on the pane now. */
+async function approve($: EngineInterface, what: keyof typeof APPROVED, shown?: { readonly dir: string; readonly candidate: string }): Promise<void> {
+  const owned = await read($, run)
+  if (!owned || (shown && shown.dir !== owned)) {
+    $.ui.toast(TOASTS.noActiveRun)
+    return
+  }
+  // The candidate the pane shows: the board refuses the approval once another has taken its place.
+  const onPane = shown?.candidate ?? (snapshot?.dir === owned ? snapshot.readyToAccept : null)
+  const candidate = what === 'accept' ? onPane : null
+  if (what === 'accept' && !candidate) {
+    $.ui.toast(TOASTS.noCandidate)
+    return
+  }
+  const res = await boardCommand($, owned, ['approve', what, ...(candidate ? [candidate] : [])]).catch(() => undefined)
+  // A command that could not be run at all says nothing of the approval: the pane's next read shows where it stands.
+  if (!res) {
+    $.ui.toast(TOASTS.approvalUnknown(what))
+    void refresh($)
+    return
+  }
+  // Exit 0: the approval and what it did (the landing, the close), line by line. Any other exit is a failure, told by
+  // its stderr line alone: the approval line stdout may still hold is no success.
+  const said = clean(res.exitCode === 0 ? res.stdout : res.stderr).trim().split('\n').filter(Boolean).join(' · ')
+  const outcome = res.exitCode === 0 ? APPROVED[what] : APPROVAL_FAILED[what]
+  const told = said ? `${outcome.lead}${said}` : outcome.silent
+  $.ui.toast(TOASTS.said(told))
+  void refresh($)
+}
 /**
  * The member a write is checked for: its call, its roster entry, the roster, the project's folder and the folder its
  * shell is in. Only a relative path is read from the shell's folder: a `cd` in any command moves it, and the claims
@@ -6982,20 +7011,20 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
 // a figure worked out from what the pane last drew.
 const RUN_RAISE = 500_000
 const MEMBER_RAISE = 250_000
-/** Raise buttons whose board calls still run, by run generation, run and button. */
-const raisesInFlight = new Set<string>()
+/** Buttons whose board calls still run, by run generation, run and button. */
+const stepsInFlight = new Set<string>()
 /**
- * A raise button's steps, run once at a time: a second press while the first still runs adds nothing, as each press is
- * an increment and two would add twice. A press once the first is done adds another.
+ * A button's steps, run once at a time: a second press while the first still runs does nothing, as each raise is an
+ * increment and two would add twice, and an approval may land for minutes. A press once the first is done runs again.
  */
-async function raiseOnce(dir: string, button: string, raise: () => Promise<void>): Promise<void> {
+async function pressOnce(dir: string, button: string, step: () => Promise<void>): Promise<void> {
   const key = `${generation}\n${dir}\n${button}`
-  if (raisesInFlight.has(key)) return
-  raisesInFlight.add(key)
+  if (stepsInFlight.has(key)) return
+  stepsInFlight.add(key)
   try {
-    await raise()
+    await step()
   } finally {
-    raisesInFlight.delete(key)
+    stepsInFlight.delete(key)
   }
 }
 // A pane step the board refused, as the person is told it. The board's own words are written for the coordinator, so
@@ -8913,35 +8942,8 @@ export const register: Register = on => {
   on('command.run', { command: 'swarm-kill' }, ($, e) => killRun($, e.args))
   on('command.run', { command: 'swarm-approve' }, async ($, e) => {
     const arg = (e.args ?? '').trim().toLowerCase()
-    if (arg !== 'accept' && arg !== 'close') {
-      $.ui.toast(TOASTS.approveUsage)
-      return {}
-    }
-    const owned = await read($, run)
-    if (!owned) {
-      $.ui.toast(TOASTS.noActiveRun)
-      return {}
-    }
-    // The candidate the pane shows: the board refuses the approval once another has taken its place.
-    const shownCandidate = arg === 'accept' && snapshot?.dir === owned ? snapshot.readyToAccept : null
-    if (arg === 'accept' && !shownCandidate) {
-      $.ui.toast(TOASTS.noCandidate)
-      return {}
-    }
-    const res = await boardCommand($, owned, ['approve', arg, ...(shownCandidate ? [shownCandidate] : [])]).catch(() => undefined)
-    // A command that could not be run at all says nothing of the approval: the pane's next read shows where it stands.
-    if (!res) {
-      $.ui.toast(TOASTS.approvalUnknown(arg))
-      void refresh($)
-      return {}
-    }
-    // Exit 0: the approval and what it did (the landing, the close), line by line. Any other exit is a failure, told by
-    // its stderr line alone: the approval line stdout may still hold is no success.
-    const said = clean(res.exitCode === 0 ? res.stdout : res.stderr).trim().split('\n').filter(Boolean).join(' · ')
-    const outcome = res.exitCode === 0 ? APPROVED[arg] : APPROVAL_FAILED[arg]
-    const told = said ? `${outcome.lead}${said}` : outcome.silent
-    $.ui.toast(TOASTS.said(told))
-    void refresh($)
+    if (arg !== 'accept' && arg !== 'close') $.ui.toast(TOASTS.approveUsage)
+    else await approve($, arg)
     return {}
   })
   // A run that was killed gives the swarm skill's text back only to a new /swarm:swarm.
@@ -10129,7 +10131,7 @@ export const register: Register = on => {
                   key: `attention-budget-${itemKey}`,
                   label: '+500k & resume',
                   variant: 'primary',
-                  onPress: () => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
+                  onPress: () => pressOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
                 })}
                 {item.kind === 'paused' && isDriven && pausedAction === 'resume' && pillButton($, e, {
                   key: `attention-resume-run-${itemKey}`,
@@ -10147,7 +10149,7 @@ export const register: Register = on => {
                   key: `attention-resume-${itemKey}`,
                   label: '+250k & resume',
                   variant: 'primary',
-                  onPress: () => raiseOnce(shown.dir, `member\n${item.member}`, () => control($, shown.dir, ['member', item.member, `budget=+${MEMBER_RAISE}`], ['resume', item.member])),
+                  onPress: () => pressOnce(shown.dir, `member\n${item.member}`, () => control($, shown.dir, ['member', item.member, `budget=+${MEMBER_RAISE}`], ['resume', item.member])),
                 })}
                 {item.kind === 'ignored' && isDriven && pillButton($, e, {
                   key: `attention-retry-${itemKey}`,
@@ -10785,12 +10787,20 @@ export const register: Register = on => {
       resume: (key = 'run-pause') => pillButton($, e, { key, label: 'Resume run', variant: 'primary', onPress: () => control($, shown.dir, ['resume']) }),
       raise: (key = 'run-budget') => pillButton($, e, {
         key, label: '+500k & resume', variant: 'primary',
-        onPress: () => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
+        onPress: () => pressOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
       }),
       none: () => disabledControl($, e, 'run-pause', 'Resume run'),
     } as const
     const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? 'other']
     const runResume = runResumes[pausedAction]()
+
+    // What /swarm-approve does, one press each. A second press while the first still lands or closes does nothing.
+    const approveStep = (what: 'accept' | 'close', label: string): ReturnType<typeof pillButton> => pillButton($, e, {
+      key: `approve-${what}`, label, variant: 'primary',
+      onPress: () => pressOnce(shown.dir, `approve-${what}`, () => approve($, what, { dir: shown.dir, candidate: shown.readyToAccept ?? '' })),
+    })
+    const waits = userWaits(shown)
+    const approvals = isDriven ? { accept: approveStep('accept', 'Accept'), close: approveStep('close', 'Close run') } : {}
 
     const budgetRatio = shown.budget > 0 ? total / shown.budget : 0
     const budgetPercent = Math.round(budgetRatio * 100)
@@ -10801,7 +10811,7 @@ export const register: Register = on => {
 
     const tree = (
       <Box flexDirection="column" minWidth={0}>
-        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, pauseStep: pausedAction !== 'none' && runResumes[pausedAction]('needs-you-resume'), onOpenPost: openPost })}
+        {WaitBanner($, e, { shown, isDriven, pause: pauseReason, pauseStep: pausedAction !== 'none' && runResumes[pausedAction]('needs-you-resume'), approvals, onOpenPost: openPost })}
         {RunHeader($, e, {
           shown, now, columns, isDriven, checks, budgetTone, isLineBeside: Boolean(HeaderArt) && hiveSize.isLineBeside,
           // The host clamps no lines, so a title longer than two lines of its column is cut at a word.
@@ -10821,7 +10831,9 @@ export const register: Register = on => {
             alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,
           }),
           // The only word on why the Run row's resume is disabled, where the banner opens on something else.
-          pause: userWaits(shown)[0]?.key.startsWith(PAUSE_KEY) ? undefined : pauseReason,
+          pause: waits[0]?.key.startsWith(PAUSE_KEY) ? undefined : pauseReason,
+          // A close that is all the run waits for has no banner: its button stands under the header's own line.
+          closeStep: waits.every(wait => wait.kind === 'close') && waits.length > 0 && approvals.close,
           lead: led && { state: led.state, room, stage: stageOf() },
           milestone: MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' }),
           isOpen: detailsOf === shown.dir,

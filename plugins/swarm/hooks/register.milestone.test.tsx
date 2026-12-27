@@ -1674,7 +1674,7 @@ test('the pane names the candidate ready to accept and offers /swarm-approve onl
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const banner = async (): Promise<string | undefined> => (await ui.find({ key: 'needs-you' }))?.text
-  expect(await banner()).toBe('NEEDS YOUThe work is verified and waits for approvalCandidate c-liveNext: /swarm-approve accept')
+  expect(await banner()).toBe('NEEDS YOUThe work is verified and waits for approvalCandidate c-liveNext: /swarm-approve acceptAccept')
   await ui.press({ key: 'run-prev' })
   expect(await banner()).toBe('WAITS FOR THE USERThe work is verified and waits for approvalCandidate c-older')
   await ui.unmount()

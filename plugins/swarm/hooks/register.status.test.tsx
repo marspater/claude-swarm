@@ -298,14 +298,56 @@ test('a run with nothing to land ends as finished, though the board holds it pau
   await pane.unmount()
 })
 
-test('the banner of a spent budget holds the button that lifts it, and that of an approval owed holds none', async ($, on) => {
+/** What the pane offers to approve with a press, by the buttons' words. */
+const buttonsOf = async (pane: Mounted): Promise<{ readonly accept: string | undefined; readonly close: string | undefined }> =>
+  ({ accept: await textAt(pane, 'approve-accept'), close: await textAt(pane, 'approve-close') })
+
+for (const policy of ['user', 'coordinator', 'preapproved'] as const) {
+  test(`Accept and Close run are offered under accept=${policy} and close=${policy} only where the policy leaves it to the user, and only while it waits`, async ($, on) => {
+    const isUsers = policy === 'user'
+    const run = ledRun(on)
+    run.report.policy = { ...run.state.policy, accept: policy, close: policy }
+    await opened($, run)
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: undefined })
+    await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1' })
+    expect(await buttonsOf(pane)).toEqual({ accept: isUsers ? 'Accept' : undefined, close: undefined })
+    await run.next(() => { run.report.ready_to_accept = null; run.report.landed = landing() })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: isUsers ? 'Close run' : undefined })
+    // Beside another wait the close is a line of the banner's, and its button is there.
+    await run.next(() => { run.list.push({ agent: 'wiring', to: ['lead'], text: '@lead which glossary?', ask: true }) })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: isUsers ? 'Close run' : undefined })
+    // At work again there is nothing to close.
+    await run.next(() => { run.list.pop(); run.agents[1]!.status = 'running' })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: undefined })
+    await pane.unmount()
+  })
+}
+
+test('a press of Accept or Close run gives the board what /swarm-approve gives it, once, for the candidate on the button', async ($, on) => {
+  const run = ledRun(on)
+  run.report.policy = { ...run.state.policy, accept: 'user', close: 'user' }
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const approved = (): string[] => run.seen.commands.filter(command => command.startsWith('approve'))
+  await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1' })
+  await Promise.all([pane.press({ key: 'approve-accept' }), pane.press({ key: 'approve-accept' })])
+  expect(approved()).toEqual(['approve accept c1'])
+  await run.next(() => { run.report.ready_to_accept = null; run.report.landed = landing() })
+  await pane.press({ key: 'approve-close' })
+  expect(approved()).toEqual(['approve accept c1', 'approve close'])
+  // The board's answer is told as the command tells it.
+  expect(run.seen.toasts).toEqual(expect.arrayContaining(['Swarm: the acceptance was approved.', 'Swarm: the run was closed.']))
+  await pane.unmount()
+})
+
+test('the banner of a spent budget holds the button that lifts it, and that of an approval owed the one that gives it', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1'; run.report.policy = { ...run.state.policy, accept: 'user' } })
   expect(await textAt(pane, 'needs-you')).toContain('/swarm-approve accept')
-  // An approval is typed on purpose: no press stands for one.
-  expect((await pane.find({ key: 'needs-you' }))?.children?.some(child => JSON.stringify(child).includes('"Button"'))).toBe(false)
+  expect(await buttonsOf(pane)).toEqual({ accept: 'Accept', close: undefined })
   await run.next(() => { run.report.ready_to_accept = null; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget', limits: { budget: '2900000' } }) })
   expect((await pane.find({ key: 'needs-you-resume' }))?.text).toBe('+500k & resume')
   await pane.press({ key: 'needs-you-resume' })
