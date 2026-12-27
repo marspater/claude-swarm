@@ -3,6 +3,7 @@
 
     python3 -B tests/live_canary.py all         both scenarios, side by side
     python3 -B tests/live_canary.py team|cap    one of them
+    python3 -B tests/live_canary.py check       no session: the judges and the ceilings, on made-up runs
 
 `team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
@@ -18,8 +19,11 @@ it ends when its last background agent does: the hooks then wake nobody, and the
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -340,10 +344,26 @@ def verdicts(scenario: Scenario, run: "Run | None") -> "dict[str, Verdict]":
     return {claim: judge(run) if run else (NOT_TRIGGERED, "no run was made") for claim, judge in scenario.claims.items()}
 
 
-def ended(scenario: Scenario, child: "subprocess.Popen[bytes]", project: Path, deadline: float) -> str:
+def results_of(stream: Path) -> "list[dict[str, Any]]":
+    """What the session writing STREAM said at each turn's end, its cost so far included."""
+    return [entry for entry in lines_of(stream) if entry.get("type") == "result"]
+
+
+def cost_of(results: "list[dict[str, Any]]") -> float:
+    return max((entry.get("total_cost_usd") or 0 for entry in results), default=0)
+
+
+CEILINGS = ("token ceiling", "cost ceiling", "time limit")
+
+
+def ended(scenario: Scenario, child: "subprocess.Popen[bytes]", project: Path, stream: Path, deadline: float) -> str:
     """Why the session in PROJECT is over, or "" while it goes on."""
-    run, stats = read_run(project), stats_of(project)
-    if child.poll() is not None:
+    is_over = child.poll() is not None  # before the stream is read, which then holds its last words
+    run, stats, results = read_run(project), stats_of(project), results_of(stream)
+    # The host stops at `--max-budget-usd` by itself: without this, that read as a session that ended for no reason.
+    if cost_of(results) >= scenario.usd or any(entry.get("subtype") == "error_max_budget_usd" for entry in results):
+        return "cost ceiling"
+    if is_over:
         return "the session ended by itself, exit %d" % child.returncode
     if stats.get("tokens", 0) >= scenario.tokens:
         return "token ceiling"
@@ -354,9 +374,9 @@ def ended(scenario: Scenario, child: "subprocess.Popen[bytes]", project: Path, d
     return "time limit" if time.monotonic() > deadline else ""
 
 
-def play(claude: str, name: str, home: Path) -> "dict[str, Any]":
-    """Run scenario NAME in a repository under HOME until its claims are proven, it ends or it meets a ceiling."""
-    scenario, project = SCENARIOS[name], home / name
+def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, Any]":
+    """Run SCENARIO as NAME in a repository under HOME until its claims are proven, it ends or it meets a ceiling."""
+    project = home / name
     make_fixture(project)
     env = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE") or key in KEPT_ENV}
     command = [claude, "-p", "--plugin-dir", str(PLUGIN), "--add-dir", str(PLUGIN), "--model", "sonnet",
@@ -373,8 +393,8 @@ def play(claude: str, name: str, home: Path) -> "dict[str, Any]":
             child.stdin.flush()  # and never closed: closing it ends the session with its last background agent
             while not why:
                 time.sleep(POLL_S)
-                why = ended(scenario, child, project, began + 60 * scenario.minutes)
-            if why not in ("token ceiling", "time limit"):
+                why = ended(scenario, child, project, stream, began + 60 * scenario.minutes)
+            if why not in CEILINGS:
                 time.sleep(SETTLE_S)
         finally:
             child.terminate()
@@ -383,10 +403,9 @@ def play(claude: str, name: str, home: Path) -> "dict[str, Any]":
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
-    results = [entry for entry in lines_of(stream) if entry.get("type") == "result"]
-    stats = stats_of(project)
+    results, stats = results_of(stream), stats_of(project)
     return {"why": why, "seconds": time.monotonic() - began, "tokens": stats.get("tokens", 0),
-            "usd": max((entry.get("total_cost_usd") or 0 for entry in results), default=0),
+            "usd": cost_of(results),
             "denied": sum(len(entry.get("permission_denials") or ()) for entry in results),
             "verdicts": verdicts(scenario, read_run(project))}
 
@@ -425,19 +444,44 @@ def self_check() -> None:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
 
 
-def main(args: "list[str]") -> int:
-    if len(args) != 1 or args[0] not in ("all", *SCENARIOS):
-        sys.exit((__doc__ or "").strip())
-    self_check()
-    claude = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
-    if not claude:
-        sys.exit("live_canary: no `claude` on the PATH")
-    names = list(SCENARIOS) if args[0] == "all" else args
-    home = Path(tempfile.mkdtemp(prefix="swarm-canary-")).resolve()
-    print("At most %s tokens and $%g. Kept in %s" % (
-        format(sum(SCENARIOS[name].tokens for name in names), ","), sum(SCENARIOS[name].usd for name in names), home), flush=True)
-    with ThreadPoolExecutor(len(names)) as pool:
-        played = dict(zip(names, pool.map(lambda name: play(claude, name, home), names)))
+def ceiling_check() -> None:
+    """A session past each ceiling is stopped and reported by its name. A shell script stands in for `claude`."""
+    def never(run: Run) -> Verdict:
+        return NOT_TRIGGERED, "made up"
+    board, waits = "%s -B %s" % (shlex.quote(sys.executable), shlex.quote(str(BOARD))), "exec sleep 60"
+    spent = '%s .swarm/r init Fake && %s "$(echo .swarm/r-*)" account %s coordinator 500' % (board, board, "1" * 64)
+    said = "echo '%s'"
+    fakes = {  # what each does once it read its prompt, and its tokens, dollars and minutes
+        "tokens": (spent + "; " + waits, 500, 1, 1, "token ceiling"),
+        "cost": (said % '{"type":"result","total_cost_usd":0.5}' + "; " + waits, 501, 0.5, 1, "cost ceiling"),
+        "host-cost": (said % '{"type":"result","subtype":"error_max_budget_usd"}' + "; exit 1", 501, 1, 1, "cost ceiling"),
+        "time": (spent + "; " + waits, 501, 1, 0, "time limit"),
+        "gone": ("exit 3", 501, 1, 1, "the session ended by itself, exit 3")}
+    with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as folder:
+        home = Path(folder).resolve()
+
+        def one(name: str) -> "dict[str, Any]":
+            script, tokens, usd, minutes, _ = fakes[name]
+            fake = home / (name + ".sh")
+            fake.write_text("#!/bin/sh\nread -r prompt\necho $$ > ../%s.pid\n%s\n" % (name, script), encoding="utf-8")
+            fake.chmod(0o755)
+            return play(str(fake), name, Scenario("", tokens, usd, minutes, {"never": never}), home)
+        with ThreadPoolExecutor(len(fakes)) as pool:
+            played = dict(zip(fakes, pool.map(one, fakes)))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = report(played)
+        for name, (_, _, _, _, why) in fakes.items():
+            if "\n%s: %s after " % (name, why) not in out.getvalue():
+                raise SystemExit("live_canary: %s owes %r, and the report says:\n%s" % (name, why, out.getvalue()))
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int((home / (name + ".pid")).read_text()), 0)
+                raise SystemExit("live_canary: the session of %s was reported stopped and still runs" % name)
+        if code != 2:
+            raise SystemExit("live_canary: a run stopped at a ceiling exits %d, not 2" % code)
+
+
+def report(played: "dict[str, dict[str, Any]]") -> int:
+    """Print how each scenario of PLAYED ended and its verdicts; the exit code they make."""
     words = []
     for name, got in played.items():
         print("\n%s: %s after %d s, %s tokens, $%.2f, %d permission(s) denied" % (
@@ -448,6 +492,26 @@ def main(args: "list[str]") -> int:
     print("\nTotal: %s tokens, $%.2f (as of each session's last finished turn)" % (
         format(sum(got["tokens"] for got in played.values()), ","), sum(got["usd"] for got in played.values())))
     return 1 if REFUTED in words else 2 if NOT_TRIGGERED in words else 0
+
+
+def main(args: "list[str]") -> int:
+    if len(args) != 1 or args[0] not in ("all", "check", *SCENARIOS):
+        sys.exit((__doc__ or "").strip())
+    self_check()
+    ceiling_check()
+    if args[0] == "check":
+        print("the judges and the ceilings hold; no session was started")
+        return 0
+    claude = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
+    if not claude:
+        sys.exit("live_canary: no `claude` on the PATH")
+    names = list(SCENARIOS) if args[0] == "all" else args
+    home = Path(tempfile.mkdtemp(prefix="swarm-canary-")).resolve()
+    print("At most %s tokens and $%g. Kept in %s" % (
+        format(sum(SCENARIOS[name].tokens for name in names), ","), sum(SCENARIOS[name].usd for name in names), home), flush=True)
+    with ThreadPoolExecutor(len(names)) as pool:
+        played = dict(zip(names, pool.map(lambda name: play(claude, name, SCENARIOS[name], home), names)))
+    return report(played)
 
 
 if __name__ == "__main__":

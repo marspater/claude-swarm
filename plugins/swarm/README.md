@@ -237,6 +237,8 @@ bunx -p typescript@7.1.2 tsc --noEmit
 bun test hooks/units.test.ts hooks/graph.test.tsx
 ```
 
+`tests/live_canary.py` shows in real Claude Code sessions what those checks cannot: run it by hand before a release, since it spends tokens (about 250,000, near $1, for `python3 -B tests/live_canary.py all`). With `check` in place of `all` it starts no session and tests its own judges and its token, cost and time ceilings. A headless swarm lives only while its input is held open, as the script does: `claude -p "<prompt>"` ends with its last background agent, before the hooks can wake the next member. An eval case cannot hold its input open, so the plugin has no `evals/` suite.
+
 The hook tests (`hooks/*.test.ts*`) import `claude-code/testing`, which `claude plugin test` provides. The pure ones also run without the claude CLI:
 
 ```
