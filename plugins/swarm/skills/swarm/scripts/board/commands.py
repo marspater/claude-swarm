@@ -112,7 +112,7 @@ from .candidate import (
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
     came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, passed_candidate, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
-    drop_running_record, red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
+    drop_running_record, end_open_turn, red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -931,6 +931,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
     record_takeover(d, state, new, new_paths, over, old if was_on_call else "")  # past every refusal
     stop_gate(d, state, old, "killed", persist=False)
+    end_open_turn(d, old, members[old])
     if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
         print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
     done = finished_ready(members, posts, old)
@@ -1398,6 +1399,7 @@ def main(argv):
                         member[key] = ",".join(dict.fromkeys(
                             new if dep == old else dep for dep in member[key].split(",") if dep))
             stop_gate(d, state, old, "killed", persist=False)
+            end_open_turn(d, old, members[old])
             # What tests the candidate it starts on went to OLD by name, and dispatch counts that as sent. As in `replace`,
             # the plan runs again and sends NEW its command: owed in the save that registers it, and served by the waiter.
             # A candidate prepared by hand has the coordinator's own requests, which go along in the brief.
@@ -2532,6 +2534,7 @@ def main(argv):
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
+                end_open_turn(d, name, previous)
                 table = table_of(d) or {}
                 # another verifier's pass settles its goals too (`verify.pass_record`)
                 given = table.get("verifiers") or {}

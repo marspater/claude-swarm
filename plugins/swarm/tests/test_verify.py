@@ -5971,8 +5971,30 @@ class DetachedChecks(Folders):
         board, post = self._scripted("retired", "echo work > new.py", "BOARD member w killed=1")
         verify.event(board, "step", actor="w")
         run(*post, "checks", "--owed")
-        self.assertIn("@w may have written there", self._check(board)["changed"]["why"])
+        self.assertIn("new.py was there before a writer's last turn had ended", self._check(board)["changed"]["why"])
         self.assertTrue(self._left_alone(board))
+
+    def test_what_the_checks_write_after_a_writer_is_retired_is_their_output(self):
+        """A writer killed or replaced in the middle of a turn never logs that turn's end: each later file read as its own."""
+        for name, retire in (("dropped", "BOARD member w killed=1"), ("replaced", "BOARD replace w w2")):
+            with self.subTest(name):
+                board, post = self._scripted(name, "STEP", retire, "sleep 0.1", "echo built > junk.txt")
+                run(*post, "member", "w", "id=id-w")
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                # superseded and never dirty: its writer is gone, and the next candidate finds a clean checkout
+                self.assertEqual((check["reason"], (check.get("moved") or {}).get("paths")), ("superseded", ["junk.txt"]), check)
+                self.assertFalse((self.proj / "junk.txt").exists())
+                ends = [e for e in map(json.loads, filter(None, (board / "events.jsonl").read_text().splitlines())) if e["kind"] == "turn-over"]
+                self.assertEqual([e["member"] for e in ends], ["w"], "one end, of the turn that was open")
+
+    def test_retiring_a_writer_at_rest_ends_no_turn_of_its(self):
+        """Its last turn's end stands: a later one would make what the checks wrote until then read as its own."""
+        board, post = self._scripted("rested", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", "echo built > junk.txt",
+                                     "BOARD member w killed=1")
+        run(*post, "member", "w", "id=id-w")
+        run(*post, "checks", "--owed")
+        self.assertEqual(self._check(board)["moved"]["paths"], ["junk.txt"], self._check(board))
 
     def test_a_writer_retired_before_the_checks_started_wrote_none_of_it(self):
         board, _ = self._run(self.WRITES, name="before")

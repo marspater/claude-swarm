@@ -9,10 +9,10 @@ import time
 from common import atomic_write
 
 from .commits import changed_files
-from .journal import COORDINATOR, VERIFICATION_FILE, loaded_posts, lock_held
+from .journal import COORDINATOR, VERIFICATION_FILE, event, loaded_posts, lock_held
 from .goals import unsettled
 from .posts import is_team_ready, readiness
-from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, policy_of, successor
+from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, may_have_written, planned, policy_of, successor
 from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
@@ -282,6 +282,21 @@ def note_turn_files(d: str, at_ns: int) -> None:
         found = verify.untracked_sources(verify.Path(table["path"]), deadline=time.monotonic() + TURN_FILES_TIMEOUT)
         names = sorted(map(os.fsdecode, found))
         atomic_write(os.path.join(d, TURN_FILES), json.dumps({"at_ns": at_ns, "names": names}))
+
+
+def end_open_turn(d: str, name: str, member: dict) -> None:
+    """MEMBER, called NAME, is being retired: log the end of a turn of its still open, with the files there now, as the
+    hooks do for one that ends by itself. No later line would, and each file written after it would pass for its own.
+    One at rest keeps the end it has. A log that cannot be read says nothing, so nothing is logged."""
+    if not may_have_written(member):
+        return
+    import verify  # late
+    with contextlib.suppress(OSError, ValueError):
+        stepped, ended = verify.turns_in(verify.Path(d))
+        if name in stepped and name not in ended:
+            at_ns = time.time_ns()
+            event(d, "turn-over", member=name, at_ns=at_ns)
+            note_turn_files(d, at_ns)
 
 
 def check_of(table):
