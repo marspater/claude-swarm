@@ -346,7 +346,7 @@ def final_owed(table: dict) -> bool:
 
 def final_note(table: dict) -> str:
     """What the verifier of candidate TABLE is told of its final checks still to run, or ""."""
-    return (" Its final checks run once, by the engine, after your pass: %s. Run none of them yourself." % ", ".join(
+    return (" The engine runs its final checks after your pass: %s. Run none of them yourself." % ", ".join(
         "`%s`" % command for command in finals_of(table)[0])) if final_owed(table) else ""
 
 

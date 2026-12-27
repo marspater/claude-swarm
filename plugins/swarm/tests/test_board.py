@@ -9663,7 +9663,7 @@ class DetachedChecks(unittest.TestCase):
         before, cand = narrow_times(), table(d)["candidate"]  # the plan tried it at the start as well
         assert (table(d)["final_checks"], table(d)["final_classes"], times()) == ([final], ["unit"], 0), table(d)
         asked = last_post(d, requests=cand)
-        assert "final checks run once, by the engine, after your pass: `%s`" % final in asked["text"], asked["text"]
+        assert "The engine runs its final checks after your pass: `%s`" % final in asked["text"], asked["text"]
         verdict(d, "v", "pass", candidate=cand)
         passed = last_post(d, agent="v")
         assert passed["final_due"] is True, passed
