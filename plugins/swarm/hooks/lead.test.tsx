@@ -4,7 +4,8 @@ import {
   CoordinatorCard, LeaderCard, PHASE_VIEWS, coordinatorRow, holderOf, leaderRow, meterRatio, meterText, meterWidth, phaseOf,
   seenChange, type ContextRoom, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
 } from './lead'
-import type { Swarm } from '../types'
+import { leadItems } from './lease'
+import type { Policy, Post, Swarm } from '../types'
 import { GoalsView } from './goals'
 import { RunHeader, type HeaderLead } from './header'
 import { GROW_MS, SUCCESSION_MS, progressBar, successionMark } from './palette'
@@ -144,7 +145,6 @@ test('the attention items, the pause lines and the toasts of a run with a leader
     ['lead-accept', 'READY FOR YOU', 'The work is verified and waits for your approval. Type /swarm-approve accept.'],
     ['lead-close', 'READY TO CLOSE', 'The work is over. Type /swarm-approve close to end the run, or ask for more in the chat.'],
     ['lead-question', 'QUESTION FOR YOU', '@parser asked the leader a question. Open the post to read it, then answer in the chat.'],
-    ['lead-complete', 'RUN COMPLETE', 'The run is complete. The leader reports the result in the chat.'],
     ['lead-unreachable', 'COORDINATOR LOST', 'The coordinator could not be reached. The leader has the run again.'],
     ['lead-replaced', 'COORDINATOR REPLACED', 'The coordinator was replaced and no new one has started. The leader has the run again.'],
     ['lead-unknown', 'COORDINATOR GONE', 'The coordinator no longer has the run, and no reason was recorded. The leader has the run again.'],
@@ -152,6 +152,11 @@ test('the attention items, the pause lines and the toasts of a run with a leader
   for (const [kind, label, sentence] of items) {
     expect([formatAttentionKind(kind), attentionSentence({ kind, member: 'parser', seq: 7, text: 'for the model' })]).toEqual([label, sentence])
   }
+  // Each has words because the hooks raise it, and none has words for nothing: a complete run is a closed one, with no item.
+  const run = { isClosed: false, readyToAccept: 'c1', policy: { accept: 'user', close: 'user' } as Policy, members: [],
+    posts: [{ seq: 1, agent: 'parser', to: ['lead'], text: '', time: '', ask: true }, { seq: 2, agent: 'coordinator', to: ['lead'], text: '', time: '', ask: false, approval: { what: 'close', candidate: 'c1' } }] as Post[] }
+  const raised = (['unreachable', 'replaced', 'unknown'] as const).flatMap(why => leadItems({ ...run, lead: { state: { kind: 'returned', why } } })).map(item => item.kind)
+  expect([...new Set(raised)].sort()).toEqual(items.map(([kind]) => kind).sort())
   const milestones = { accepted: 'M1', next: 'M2', milestone: 'M1' }
   expect(pauseLine('boundary', milestones, true)).toBe('Milestone M1 landed. Say in the chat to start milestone M2; the leader passes it to the coordinator.')
   expect(pauseLine('boundary-compact', milestones, true)).toBe('Milestone M1 landed. Milestone M2 has not started yet.')
