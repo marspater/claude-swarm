@@ -5010,6 +5010,103 @@ class DetachedChecks(Folders):
         self.assertNotEqual(same["candidate"], first)
         self.assertEqual(json.loads((board / verify.PLAN_FILE).read_text()), plan)
 
+    def _again(self, board, *checks, **fields):
+        """The next candidate of the same files with CHECKS, its checks run: (its id, its check)."""
+        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for check in checks for arg in ("--check", check))))["candidate"]
+        done = self._checks(cand, self._queue(board, **fields))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return cand, self._check(board)
+
+    def _counting(self, name, ends=0):
+        """A check that counts its runs outside the checkout and exits ENDS, and how often it ran."""
+        count = self.root / name
+        return "echo x >> %s; exit %d" % (shlex.quote(str(count)), ends), lambda: len(count.read_text().split()) if count.exists() else 0
+
+    def test_a_check_that_passed_on_the_same_files_is_not_run_for_the_next_candidate(self):
+        """Seen live: two candidates of one digest and the same checks, and the whole suite ran twice."""
+        from board.candidate import tree_note
+        (quick, quicks), (suite, suites), (extra, extras) = map(self._counting, ("quick", "suite", "extra"))
+        board, first = self._run("true")
+        first, check = self._again(board, quick, suite)
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 1, 1))
+        second, check = self._again(board, quick, suite)
+        self.assertNotEqual(second, first)
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 1, 1), check)
+        self.assertEqual([one["reused"] for one in check["results"]], [first, first])
+        self.assertTrue(all(Path(one["log"]).is_file() for one in check["results"]))
+        events = board_module.events_of(str(board))
+        self.assertEqual([one["reused"] for one in events if one["kind"] == "checks-reused"],
+                         [[{"command": command, "candidate": first} for command in (quick, suite)]])
+        self.assertEqual(sum(one["kind"] == "check-result" for one in events), 2, "a pass not run is no measured one")
+        self.assertIn("Not run again, for it passed on the same files in this run: `%s` (candidate %s), " % (quick, first),
+                      tree_note(check))
+        # a third names the run that measured it, a new check runs, and other files run everything
+        _, check = self._again(board, quick, extra, suite)
+        self.assertEqual((quicks(), suites(), extras()), (1, 1, 1))
+        self.assertEqual([one.get("reused") for one in check["results"]], [first, None, first])
+        (self.proj / "file.txt").write_text("changed\n")
+        _, check = self._again(board, quick, suite)
+        self.assertEqual((check["state"], quicks(), suites()), ("green", 2, 2))
+        # a log that is gone is no evidence
+        Path(check["results"][0]["log"]).unlink()
+        self._again(board, quick, suite)
+        self.assertEqual((quicks(), suites()), (3, 2))
+
+    def test_only_a_pass_of_a_run_that_said_something_of_the_files_is_reused(self):
+        for name, ends, state in (("red", 1, "code-failure"), ("missing", 127, "infrastructure")):
+            with self.subTest(name):
+                board, _ = self._run("true", name=name)
+                first, check = self._again(board, "echo a", "exit %d" % ends)
+                self.assertEqual(check["state"], state, check)
+                _, check = self._again(board, "echo a", "exit %d" % ends)
+                # the pass beside a code failure stands; an infrastructure run says nothing of any check
+                self.assertEqual([one.get("reused") for one in check["results"]], [first if name == "red" else None, None])
+        (slow, slows), (quick, quicks) = self._counting("slow"), self._counting("beside")
+        board, _ = self._run("true", name="late")
+        for turn in (1, 2):
+            cand = json.loads(run(*self.gate, "prepare", "shared", "--check", quick, "--check", slow.replace("exit", "sleep 5; exit")))["candidate"]
+            self._checks(cand, self._queue(board), {"SWARM_VERIFY_TIMEOUT": "1"})
+            self.assertEqual((self._check(board)["state"], quicks(), slows()), ("timeout", 1, turn))
+        # a check that changed what it read leaves no result, whatever it exited
+        dirties, ran = self._counting("dirties")
+        board, _ = self._run("true", name="dirtied")
+        _, check = self._again(board, "echo v2 > file.txt; " + dirties)
+        self.assertEqual(check["reason"], "dirty")
+        engine.git_in(self.proj)("checkout", "--", "file.txt")
+        self._again(board, "echo v2 > file.txt; " + dirties)
+        self.assertEqual(ran(), 2)
+        # one that failed and then passed on the same files comes and goes: it is run
+        flaky, runs = self._counting("flaky")
+        board, _ = self._run("true", name="unsteady")
+        self._again(board, flaky, failed_before=[{"command": flaky, "reason": "exit"}])
+        self._again(board, flaky)
+        self.assertEqual(runs(), 2)
+
+    def test_a_pass_whose_output_a_later_check_may_read_is_reused_only_with_all_after_it(self):
+        count, counted = self._counting("made")
+        makes = 'echo made > "$SWARM_VERIFY_OUTPUT_DIR/a"; ' + count
+        reads = 'test -s "$SWARM_VERIFY_OUTPUT_DIR/a"'
+        board, _ = self._run("true")
+        self._again(board, makes, reads)
+        _, check = self._again(board, makes, reads)
+        self.assertEqual((check["state"], counted()), ("green", 1), "nothing is left to read it")
+        _, check = self._again(board, makes, reads + " && true")
+        self.assertEqual((check["state"], counted()), ("green", 2), check)
+        # an isolated candidate has a checkout of its own: what a pass left in another is not there
+        log = board / "checks" / "a.log"
+        log.write_text("")
+        done = [{"command": name, "class": "unit", "exit": 0, "seconds": 1, "log": str(log), "reason": None} for name in "ab"]
+        same = {"mode": "isolated", "digest": "d", "exact": "e", "symlink_digest": None}
+        table = {**same, "checks": ["a", "b"], "classes": ["unit", "unit"], "check": {},
+                 "superseded": [{"candidate": "c0", "checked": {**same, "results": done, "failed": []}}]}
+        self.assertEqual([one and one["reused"] for one in verify.reused_results(table, log.parent, [])], ["c0", "c0"])
+        table["checks"][1] = "other"
+        self.assertEqual(verify.reused_results(table, log.parent, []), [None, None])
+        table["checks"][1] = "b"
+        for key in ("digest", "exact", "symlink_digest", "mode"):
+            with self.subTest(key):
+                self.assertEqual(verify.reused_results({**table, key: "x"}, log.parent, []), [None, None])
+
     def test_a_duplicate_completion_records_once(self):
         board, cand = self._run("sleep 1")
         token = self._queue(board)
@@ -5382,7 +5479,7 @@ class DetachedChecks(Folders):
         self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
         self.assertEqual(self._check(board)["state"], "green")
         # the next candidate is the same files, and its checks may write the same output anew
-        again = json.loads(run(*self.gate, "prepare", "shared", "--check", self.STUCK))
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", self.STUCK + "; true"))
         self.assertEqual((again["digest"], again["changed_files"]), (digest, []))
         self.assertEqual(self._checks(again["candidate"], self._queue(board)).returncode, 0)
         self.assertEqual((self._check(board)["state"], self._check(board)["output"]["count"]), ("green", 2))

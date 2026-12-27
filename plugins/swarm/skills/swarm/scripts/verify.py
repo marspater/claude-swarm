@@ -1952,6 +1952,21 @@ def awaits_commit(candidate, project):
                 and (repository(project) is not None or candidate.get("lands_in")))
 
 
+# What two candidates must share for a check's result on one to hold for the other.
+SAME_FILES = ("mode", "digest", "exact", "symlink_digest")
+
+
+def checked_of(candidate: "dict[str, Any]") -> "dict[str, Any]":
+    """{"checked": what CANDIDATE's detached checks said of which files} for the record a candidate that replaces it keeps
+    (`reused_results`), or {} when they said nothing of them: they never ended, or ended as infrastructure, `dirty` too."""
+    check = candidate.get("check")
+    if (not isinstance(check, dict) or check.get("state") not in ("green", "code-failure", "timeout")
+            or check.get("digest") != candidate.get("digest")):
+        return {}
+    return {"checked": {**{key: candidate.get(key) for key in SAME_FILES}, "results": check.get("results") or [],
+                        "failed": [one.get("command") for one in check.get("failed_before") or []]}}
+
+
 def supersede(run, project, mode, previous, candidate, entries):
     """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown)."""
     earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
@@ -1961,7 +1976,7 @@ def supersede(run, project, mode, previous, candidate, entries):
     # And where its links are: one whose removal here was interrupted is left to `prune`, which reads them from this.
     kept = {key: previous[key] for key in ("worktree", "path", "project", "symlinks") if previous.get(key)}
     candidate["superseded"] = [*earlier, {"candidate": previous["candidate"], "inputs": previous.get("inputs"),
-                                          "commit": previous.get("commit"), **kept,
+                                          "commit": previous.get("commit"), **kept, **checked_of(previous),
                                           **({"unlanded": True} if awaits_commit(previous, project) else {})}]
     old_entries = sources_of(run, previous)
     if (isinstance(old_entries, dict) and previous.get("mode") == mode
@@ -4025,7 +4040,8 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
     read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
-    KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
+    KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run
+    (`reused`, when it is another candidate's run, names that one)."""
     aborted, stopped = {}, False
     commands, classes = candidate["checks"], candidate["classes"]
     results: "list[dict[str, Any]]" = [{} for _ in commands]  # each is filled in its turn
@@ -4617,6 +4633,37 @@ def kept_results(check, logs):
     return found
 
 
+def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | None]") -> "list[dict | None]":
+    """The results CANDIDATE's checks need not be run for, by place: those KEPT from its own run before, and each pass a
+    candidate it replaced holds of the same command on the same files (`checked_of`), `reused` naming that candidate. A
+    command that ever failed on these files is run. So is one that may have left something for a check still to run,
+    where this run does not have it: in an output folder, in files moved out, in another isolated checkout."""
+    passed: "dict[str, dict[str, Any]]" = {}
+    failed = {one.get("command") for one in candidate["check"].get("failed_before") or []}
+    for earlier in candidate.get("superseded") or []:
+        checked = earlier.get("checked") if isinstance(earlier, dict) else None
+        if not isinstance(checked, dict) or any(checked.get(key) != candidate.get(key) for key in SAME_FILES):
+            continue
+        failed.update(checked["failed"])
+        for one in checked["results"]:
+            if one["reason"] is None and one["exit"] == 0:
+                passed[one["command"]] = {"reused": earlier["candidate"], **one}
+            elif one["reason"] not in NOT_RUN:
+                failed.add(one["command"])
+    found, run_after = [], False
+    for index in reversed(range(len(candidate["checks"]))):
+        command = candidate["checks"][index]
+        one = kept[index] if index < len(kept) else None
+        if one is None and command in passed and command not in failed:
+            result = passed[command]
+            log = logs / os.path.basename(str(result.get("log")))  # as `kept_results` reads one
+            if log.is_file() and not (run_after and (result.get("output") or candidate["mode"] == "isolated")):
+                one = {**result, "class": candidate["classes"][index], "log": str(log)}
+        run_after = run_after or one is None
+        found.append(one)
+    return found[::-1]
+
+
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
     began_at = time.monotonic()
@@ -4658,9 +4705,13 @@ def detached_checks(run, project, identifier, token):
         step = {"index": turn, "count": len(commands), "command": commands[index], "started": time.time(),
                 "limit": round(limits[index][0])}
 
+    kept = reused_results(candidate, logs, kept_results(candidate["check"], logs))
+    reused = [{"command": one["command"], "candidate": one["reused"]} for one in kept if one and one.get("reused")]
+    if reused:
+        event(run, "checks-reused", candidate=identifier, reused=reused)
     results, _ = run_checks(candidate, logs, number, output_dir, limits, deadline, on_start, detached=True, on_step=on_step,
                             on_result=functools.partial(note_result, run, candidate),
-                            kept=kept_results(candidate["check"], logs), order=order, stop=stop)
+                            kept=kept, order=order, stop=stop)
     skipped = sum(1 for result in results if result["reason"] == "skipped")
     if skipped:
         event(run, "checks-stopped", candidate=identifier, skipped=skipped,

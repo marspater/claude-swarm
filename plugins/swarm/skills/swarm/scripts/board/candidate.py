@@ -593,13 +593,18 @@ def paths_said(found):
 
 
 def tree_note(check):
-    """What CHECK's record says of the files beside the results, a line each, "" for nothing: the paths a `dirty`
-    candidate differs in, and the files its checks wrote: those moved out of the checkout, and those set aside in it."""
+    """What CHECK's record says beside the results, a line each, "" for nothing: the paths a `dirty` candidate differs
+    in, the checks not run because they passed on the same files before, and the files its checks wrote: those moved out
+    of the checkout, and those set aside in it."""
     lines, changed, output, moved = [], check.get("changed"), check.get("output"), check.get("moved")
     if changed and check.get("reason") == "dirty":
         said = "Differs from the candidate as prepared (%d): %s" % (changed["count"], paths_said(changed)) \
             if changed["count"] else "The candidate could not be matched with the files as they are"
         lines.append(said + (". Why: %s." % changed["why"] if changed.get("why") else "."))
+    reused = [one for one in check.get("results") or [] if one.get("reused")]
+    if reused:
+        lines.append("Not run again, for it passed on the same files in this run: %s." % ", ".join(
+            "`%s` (candidate %s)" % (one["command"], one["reused"]) for one in reused))
     if moved:
         lines.append("The checks wrote new files in the checkout (%d): %s. They are no part of the candidate, and were removed "
                      "from the checkout: they are in %s." % (moved["count"], paths_said(moved), moved["into"]))
