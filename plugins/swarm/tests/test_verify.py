@@ -850,6 +850,34 @@ class VerifyRegressions(Folders):
         assert results[0]["reason"] == "cannot-run", "%s names no file of the project: %s" % (needs, results[0])
         assert results[1]["reason"] == "cannot-run", "other was not runnable at the start: %s" % results[1]
 
+    def test_a_check_not_measured_in_an_edited_folder_is_tried_for_tracked_changes_in_a_checkout_of_the_start(self):
+        """Such a plan was recorded, and each of its candidates ended dirty: an edit of the user's hid what the check does."""
+        for name, edit in (("tracked", "seed.txt"), ("untracked", "mine.txt")):
+            with self.subTest(name):
+                proj = self._folder()
+                g = engine.repository(proj, {"seed.txt": "one\n"})
+                board, post, gate = started(proj, "Edited")
+                run(*post, "member", "w")
+                (proj / edit).write_text("the user's\n")
+                plan = lambda *checks: attempt(*gate, "prepare", "shared", *checks, "--when-ready")
+                for flag in ("--check=unit:echo two >> seed.txt", "--quick-check=echo two >> seed.txt"):
+                    refused = plan(flag)
+                    assert "START CHECK not run: `echo two >> seed.txt`: the folder already differs from its commit in %s" % edit in refused.stdout, refused
+                    assert refused.returncode != 0, refused
+                    assert "`echo two >> seed.txt` changes files Git tracks (seed.txt)" in refused.stderr, refused
+                    assert "run this command again without it, and tell the user it was left out" in refused.stderr, refused
+                    assert not (board / "verification-plan.json").exists(), refused
+                    assert (proj / edit).read_text() == "the user's\n"
+                assert g("worktree", "list").count("\n") <= 1, "the checkout made for it is still there"
+                # New files are moved out of a shared candidate's checkout, and one that fails there may miss a tool.
+                recorded = plan("--check=unit:echo built > junk.txt", "--check=unit:false", "--quick-check=true")
+                assert recorded.returncode == 0, recorded
+                assert not (proj / "junk.txt").exists()
+                assert not verify.started_failing(board, {"mode": "shared", "base": None}, proj), "no base for a comparison"
+                (proj / "seed.txt").write_text("one\n")
+                (proj / "mine.txt").unlink(missing_ok=True)
+                assert "START CHECK passes: `true`" in plan("--quick-check=true").stdout, "a clean folder is measured itself"
+
     def test_a_probe_is_skipped_while_a_started_writer_may_be_editing(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Edit")

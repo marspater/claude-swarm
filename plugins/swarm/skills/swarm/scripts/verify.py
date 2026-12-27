@@ -3828,6 +3828,20 @@ def forget_folder_entries(path: Path, apart: "list[str] | tuple[str, ...]") -> N
         atomic_write(path, json.dumps(record, indent=2))
 
 
+def note_rewrites(probe: "dict[str, Any]", commands: "list[str]", isolated: bool) -> None:
+    """Try each of COMMANDS, not measured since the project folder is edited, in a checkout of the starting commit, and
+    name in its entry's "rewrites" what no candidate could take from it: the tracked files it changed, or for an
+    ISOLATED plan every file. Its exit is no measurement: that checkout lacks what is installed in the folder.
+    shortcut: a check that fails there for that before it writes is recorded as today, and its candidate ends dirty."""
+    def tried(command: str, folder: Path, root: Path, links: "set[bytes] | tuple[bytes, ...]") -> "dict[str, Any]":
+        log = start_log(probe["logs"], probe["record"]["head"], command, "apart")
+        return probe_entry(probe, command, folder, root, links, log.with_name(log.stem + "-tried.log"))
+
+    for command, entry in start_apart(probe["run"], probe["project"], probe["record"]["head"], commands, tried).items():
+        if entry.get("changed" if isolated else "tracked"):
+            probe["record"]["checks"][command]["rewrites"] = entry["changed" if isolated else "tracked"]
+
+
 def clear_start_output(probe: "dict[str, Any]", start: "TreeStart", into: Path) -> None:
     """Move the new files PROBE's checks wrote in the project folder since START to INTO, as each candidate's are
     (`clear_output`): an entry then names them as "moved", and as "changed" only what is still there, which refuses
@@ -3873,7 +3887,8 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     One run per commit, command and context, but for the quick checks of a plan with a full check to measure: they run
     again first, into this plan's output folder, as a candidate runs them before its full checks.
     What an earlier measurement left in the folder is judged here, for every run in the checkout (`read_leftovers`).
-    With CLEARS, a shared plan's, the new files these checks wrote there are moved out (`clear_start_output`)."""
+    With CLEARS, a shared plan's, the new files these checks wrote there are moved out (`clear_start_output`).
+    One skipped for an edited folder is tried in a checkout of the commit, for what it writes alone (`note_rewrites`)."""
     head, why = start_commit(project, onto)
     path = run / START_FILE
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
@@ -3910,6 +3925,7 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
                 measure(command, project, root)
         if before:
             clear_start_output(probe, before, moved_to(run / "check-output" / ("start-%s" % head[:12])))
+        note_rewrites(probe, [c for c in todo if c not in apart and record["checks"][c].get("edited")], isolated=not clears)
         measured = start_apart(run, project, head, [c for c in todo if c in apart], measure, symlinks)
         record["apart"].update({command: {**entry, "where": "apart"} for command, entry in measured.items()})
     write_leftovers(project, run, leftovers)
@@ -6369,6 +6385,16 @@ def main():
                         "again; a check that changes tracked files cannot be planned: run this command again "
                         "without it, and tell the user it was left out"
                         % (named, standing))
+                rewriting = {command: record["checks"][command]["rewrites"] for command in start_cmds
+                             if record["checks"][command].get("rewrites")}
+                if rewriting:
+                    raise ValueError(
+                        "the plan is not recorded: %s, so each candidate's checks would end dirty for it. It was tried in a "
+                        "checkout of the starting commit, since the project folder is edited, and the folder is untouched. "
+                        "%s: run this command again without it, and tell the user it was left out" % (" and ".join(
+                            "`%s` changes files %s (%s)" % (command, "Git tracks" if args.mode == "shared" else "Git does not ignore",
+                                                            ", ".join(names)) for command, names in rewriting.items()),
+                            "The earlier plan still stands" if planned(str(run)) is not None else "No plan is recorded"))
                 atomic_write(run / PLAN_FILE, json.dumps(asked.plan))  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:
