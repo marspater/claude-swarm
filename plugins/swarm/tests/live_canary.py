@@ -452,7 +452,7 @@ def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, A
     stream = home / (name + ".stream.jsonl")
     began, why = time.monotonic(), ""
     with open(stream, "wb") as out, open(home / (name + ".stderr"), "wb") as err:
-        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,  # nosec B603  # nosemgrep: the claude binary found on PATH and arguments fixed above, no shell
+        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,  # the claude binary found on PATH and arguments fixed above, no shell  # nosec B603  # nosemgrep
                                  start_new_session=True)
         try:
             assert child.stdin is not None
