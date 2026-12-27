@@ -5,11 +5,11 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, namedIn, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
 import { EDITS, holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch, VERIFY_CHECKS_DENIAL } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
@@ -471,6 +471,25 @@ test('F16: board calls are recognised quoted, wrapped, flagged and run directly,
   expect(COORDINATOR_READ.test('read --all coordinators')).toBe(false)
 })
 
+test('a board call typed flags first names the member the board reads, and one a flag may bring its own name into names nobody', () => {
+  const run = '/project/.swarm/demo-20261116-101010'
+  const worker = { role: 'worker', last_read_seq: 0 }
+  const typed = (call: string) => `python3 /p/board.py ${run} ${call}`
+  const named = (call: string) => boardCalls(typed(call))[0]?.subarg
+  for (const call of ['ready --no-ask parser', "ready --uncovered='[]' parser", `ready --uncovered='["the retry path"]' "@Parser" HEAD`, 'post --no-ask parser hello',
+    'post --re=3 --no-ask >out parser "to @lexer"', 'read --headers parser', 'show --json parser', 'ready --no-ask < report.txt parser']) {
+    expect([call, named(call), actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, 'parser', undefined])
+  }
+  for (const call of ["ready --uncovered='[]' lexer", 'post --no-ask lexer @parser']) expect([call, actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, expect.stringContaining('names @lexer')])
+  // `$N` may hold "3 lexer": the name typed after it would be the text of @lexer's post.
+  for (const call of ['post --re=$N --no-ask parser hi', 'post --re=`n` --no-ask parser hi', 'post --no-ask $M hi', 'post --why parser hi', 'ready --no-ask']) {
+    expect([call, named(call), actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, undefined, expect.stringMatching(/names nobody|checked only when/)])
+  }
+  // the leader, whose name was read off the first word alone
+  expect(leaderMayRun(boardCalls(typed('post --no-ask lead hello'))[0]!)).toBe(true)
+  expect(leaderMayRun(boardCalls(typed('post --no-ask coordinator hello'))[0]!)).toBe(false)
+})
+
 test('a grouped command in process substitution stays inside its parameter word', () => {
   const word = '${source:-<( { printf ok; } )}'
   expect(shellWords(`echo ${word} tail`)).toEqual(['echo', word, 'tail'])
@@ -680,6 +699,8 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     check_policy: [keyof Policy, unknown, string][]
     holds?: { name: string; entry: { paused?: string; paused_by?: string; decision?: unknown }; held: boolean; decision: Decision }[]
     plans?: { name: string; text: string; recorded: boolean }[]
+    board_folders: { name: string; line: string; expect: string }[]
+    board_names?: { name: string; action: string; args: string[]; expect: string }[]
     held_names?: { name: string; args: string[]; expect: string }[]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
@@ -721,13 +742,20 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'plans', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'step_tools', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'board_folders', 'board_names', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'plans', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'step_tools', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
   // which member a `pause` holds: what keeps the leader to the run's own pause
   const team = { coordinator: { last_read_seq: 0 }, parser: { last_read_seq: 0 } }
   for (const one of parity.held_names ?? []) expect([one.name, heldName(one.args, team)]).toEqual([one.name, one.expect])
+  // whom a call names, its flags read past as the board reads past them
+  for (const one of parity.board_names ?? []) expect([one.name, namedIn(one.action, one.args) ?? '']).toEqual([one.name, one.expect])
+  // a run folder its own line holds in a name is read as the literal it was given, and as nothing where this cannot be sure
+  for (const one of parity.board_folders) {
+    const denied = actsAsAnother(one.line, 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')
+    expect([one.name, denied === undefined]).toEqual([one.name, one.expect !== ''])
+  }
   for (const one of parity.plans ?? []) expect([one.name, isPlan(one.text)]).toEqual([one.name, one.recorded])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -4033,6 +4061,48 @@ test('bashWriteTargets: a literal name that may not hold, or not here, stays unr
     'O=/tmp/T\necho x > $O/a', 'O=/tmp/T; bash -c \'echo x > $O/a\'', 'HOME=/tmp/T; echo x > $HOME/a', 'path=/tmp/T; echo x > $path/a',
     'O=/tmp/T/../../project; echo x > $O/a', 'O=/tmp/$X; echo x > $O/a', 'O="/tmp/T a"; echo x > $O/a', 'O=tmp; echo x > $O/a', 'O=/tmp/T; echo x > $O:h',
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
+})
+
+test('a run folder held on the same line is read for the folder alone, never for the script, the action or the name', () => {
+  const verdict = (command: string, role = 'worker') => actsAsAnother(command, 'a', { last_read_seq: 0, role }, '/p/.swarm/r', '/p')
+  const R = 'R=/p/.swarm/r; '
+  expect(verdict(`${R}python3 /p/board.py "$R" ready a --uncovered='[]'`)).toBeUndefined()
+  expect(verdict(`${R}python3 /p/verify.py "$R" /p test c1 a`, 'verifier')).toBeUndefined()
+  for (const [command, why] of [
+    ['R=/p/.swarm/other; python3 /p/board.py "$R" show', 'targets "/p/.swarm/other"'],
+    [`${R}python3 /p/board.py "$R/../other" show`, 'may only access its own run'],
+    [`${R}IFS=/; python3 /p/board.py $R show`, 'cannot be read'],
+    [`${R}python3 /p/board.py "$R" post b hi`, 'names @b'],
+    [`${R}python3 /p/board.py "$R" close`, "is the coordinator's"],
+    ['B=/p/board.py; python3 $B /p/.swarm/r show', 'typed plainly'],
+    ['R=/p/.swarm/other; python3 /p/verify.py "$R" /p test c1 a', 'targets "/p/.swarm/other"'],
+  ] as const) expect([command, verdict(command)]).toEqual([command, expect.stringContaining(why)])
+})
+
+test('runsVerifyChecks: a run or project folder held on the same line hides no action, and nothing else held is read', () => {
+  const R = 'R=/p/.swarm/r; '
+  for (const [command, expected] of [
+    [`${R}python3 /p/verify.py "$R" /p prepare shared`, false], ['R=/r; P=/p; python3 /p/verify.py "$R" "$P" accept c1', false],
+    [`${R}rtk python3 /p/verify.py $R /p prepare shared`, false],
+    [`${R}python3 /p/verify.py "$R" /p checks`, true], ['R=/r; A=/p; python3 /p/verify.py "$R" /p $A', true],
+    ['R=$(cat f); python3 /p/verify.py "$R" /p prepare', true], ['S=/r; R=$S; python3 /p/verify.py "$R" /p prepare', true],
+    ['R=/r*; python3 /p/verify.py $R /p prepare', true], ['R=.swarm/r; python3 /p/verify.py "$R" /p prepare', false],
+    ['V=/p/verify.py; R=/r; python3 $V "$R" /p gate', true],
+  ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
+  // On an earlier line only a line of plain assignments counts, and only while nothing in the command may change the name.
+  const call = 'python3 /p/verify.py "$R" /p prepare shared'
+  for (const command of [`R=/r\n${call}`, `B='/p/board.py'; R='/r'\nls\n${call}`, `R=.swarm/r\n${call}`]) expect([command, runsVerifyChecks(command)]).toEqual([command, false])
+  for (const command of [
+    `R=/r\n${call.replace('prepare shared', 'checks')}`, `R=/r; ls\n${call}`, `readonly R=/r\n${call}`, `declare R=/r\n${call}`, `local R=/r\n${call}`, `export -n R=/r\n${call}`,
+    `R=/r\nR=/q\n${call}`, `R=/r\n${call}\nR=/q`, `R=/r\nunset R\n${call}`, `R=/r\nreadonly R\n${call}`, `R=/r\nread R < f\n${call}`, `R=/r\nprintf -v R x\n${call}`,
+    `R=/r\nfor R in a b; do ${call}; done`, `R=/r\nsource ./x\n${call}`, `R=/r\neval "$X"\n${call}`, `R=$(cat f)\n${call}`, `if true; then\nR=/r\nfi\n${call}`,
+  ]) expect([command, runsVerifyChecks(command)]).toEqual([command, true])
+})
+
+test('a script held in a variable is refused with what works instead', () => {
+  const works = "type the script's path plainly"
+  expect(actsAsAnother('B=/p/board.py; python3 "$B" /p/.swarm/r show', 'a', { last_read_seq: 0, role: 'worker' }, '/p/.swarm/r', '/p')).toContain(`Use the board tool, or ${works}`)
+  expect(VERIFY_CHECKS_DENIAL).toContain(`use the board tool, or ${works}`)
 })
 
 test('actsAsAnother: only a glob the shell reads as one may name the board', () => {

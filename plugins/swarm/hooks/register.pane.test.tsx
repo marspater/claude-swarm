@@ -3977,8 +3977,7 @@ test('a mention older than the tail of a large board is still delivered', async 
     members: { coordinator: { role: 'coordinator', last_read_seq: 2000 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } },
   }
   const tail = JSON.stringify({ seq: 2000, agent: 'coordinator', to: [], text: 'a later note for nobody', ask: false, time: '2026-11-16T14:03:22+0100' }) + '\n'
-  const { seen, answer, board } = owning(on, { board: () => tail, roster: () => JSON.stringify(state) })
-  on('fs.stat', () => ({ value: { size: 5_000_000, mtimeMs: 1 } as never }))
+  const { seen, answer, board } = owning(on, { stat: () => ({ size: 5_000_000, mtimeMs: 1 }), board: () => tail, roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => {
     const stdout = board(e)
     const action = e.argv[3]
@@ -4003,8 +4002,7 @@ test('a mention of the coordinator older than the tail of a large board still pr
     members: { coordinator: { role: 'coordinator', last_read_seq: 5 }, parser: { role: 'worker', id: 'a1', last_read_seq: 2000 } },
   }
   const tail = JSON.stringify({ seq: 2000, agent: 'coordinator', to: [], text: 'a later note for nobody', ask: false, time: '2026-11-16T14:03:22+0100' }) + '\n'
-  const { seen, answer, board } = owning(on, { board: () => tail, roster: () => JSON.stringify(state) })
-  on('fs.stat', () => ({ value: { size: 5_000_000, mtimeMs: 1 } as never }))
+  const { seen, answer, board } = owning(on, { stat: () => ({ size: 5_000_000, mtimeMs: 1 }), board: () => tail, roster: () => JSON.stringify(state) })
   // The board counts over the whole journal: #7 asks the coordinator something, and the tail starts long after it.
   const report_ = { text: '' }
   report_.text = JSON.stringify({ items: [{ kind: 'question', member: 'parser', seq: 7, text: '@parser asks: which file?' }], members: {}, sent: {}, unread: { coordinator: 1 }, unread_through: { coordinator: 7 } })
@@ -4218,7 +4216,7 @@ test('hardening: runtime file edit guards, shared git commit guard, coordinator 
   expect((await toolCall($, { tool: 'Edit', file_path: '/worktrees/wt1/src/bob/b.ts', old_string: 'a', new_string: 'b', agentId: 'bob-1' })).deny).toBeUndefined()
 
   // A wait on a substring process match is refused; an exact one runs
-  expect((await toolCall($, { tool: 'Bash', command: 'while pgrep -f xcodebuild >/dev/null; do sleep 10; done', agentId: 'alice-1' })).deny).toContain('pgrep -x NAME')
+  expect((await toolCall($, { tool: 'Bash', command: 'while pgrep -f xcodebuild >/dev/null; do sleep 10; done', agentId: 'alice-1' })).deny).toMatch(/pgrep -x NAME.*you started\.$/)
   expect((await toolCall($, { tool: 'Bash', command: 'while pgrep -x xcodebuild >/dev/null; do sleep 10; done', agentId: 'alice-1' })).deny).toBeUndefined()
 
   // Shared git commit guard
@@ -4457,16 +4455,13 @@ test('a member whose agent ended without a report is flagged while others work, 
 test('F3: the shared-checkout commit guard reads a commit however it is quoted, wrapped, nested or pointed elsewhere', async ($, on) => {
   const state = swarmOf({ alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } })
   served(on, {
+    stat: path => path === '/link' || path === '/project' ? { realPath: '/project' } : undefined,
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     read: path => (path === '/project/.claude/worktrees/w/.git' ? 'gitdir: /project/.git/worktrees/w\n' : undefined),
     roster: () => JSON.stringify(state),
   })
   idleHost(on, agent('alice-1', 'alice'))
   // /link is another name for the checkout
-  on('fs.stat', (_, e) => {
-    if (e.path === '/link' || e.path === '/project') return { value: { realPath: '/project' } as never }
-    throw new Error('ENOENT')
-  })
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)

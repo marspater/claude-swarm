@@ -2,7 +2,7 @@
 // runs one that is the user's or the hooks' alone.
 import { boardCalls, COMMAND_CAP, hasOutputRedirect, isOverlong, launches, type ParsedBoardCall, scanShell, scriptIndex, shellWords, type Statement, substitutions, UNREAD, unwrap, withoutRedirects } from '../command'
 import type { Roster } from '../roster'
-import { executableIndex, FUNCTION_HEAD, hasXargs, LOOP_OR_FUNCTION, normalizePath, PGREP_VALUED, plainCd, possibleCommands, prefixAssignment, runsParallel, TEMP_DIR, withoutRtk } from './shell'
+import { executableIndex, FUNCTION_HEAD, hasXargs, heldStatements, LOOP_OR_FUNCTION, normalizePath, PGREP_VALUED, plainCd, possibleCommands, prefixAssignment, runsParallel, TEMP_DIR, withoutRtk } from './shell'
 
 function boardActionHidden(words: readonly string[], scriptAt: number, action: string, expand: (word: string) => string[]): boolean {
   const dir = words[scriptAt + 1] ?? ''
@@ -271,7 +271,7 @@ function approveUnnamed(text: string, words: readonly string[], script: string, 
 }
 
 // Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.
-export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
+export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action, and checks --stop ends the ones that run. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A script path in a variable hides what runs: use the board tool, or type the script\'s path plainly. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
 const VERIFY_SCRIPT = 'verify.py'
 // verify.py as a word of its own or a path's last part, never `test_verify.py`.
 // verify.py as a word of its own or a path's last part. Matches "verify.py", "/p/scripts/verify.py"; rejects "test_verify.py", "verify.pyc".
@@ -303,6 +303,8 @@ const SPELLED = /[$`*?[{]/
  * The action is verify.py's third positional word (run, project, action). It counts when it may be `checks`: one xargs
  * may append, a `--` (argparse reads past it), or a word up to it that a variable, a substitution or a glob may spell
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
+ * A run or project folder the line, or an earlier line of assignments alone, holds in a name (`R=/run; verify.py "$R" …`)
+ * is read as `heldStatements` spells it.
  */
 export function runsVerifyChecks(command: string): boolean {
   if (isOverlong(command)) return true
@@ -311,7 +313,8 @@ export function runsVerifyChecks(command: string): boolean {
   if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
-  return statements.some(({ words: given, script }) => {
+  const held = heldStatements(command, true)
+  return statements.some(({ text, words: given, script }, index) => {
     // An rtk form no reader here can place may run the verifier among its words: refused as one.
     const rtk = withoutRtk(given)
     if (rtk.unknown) return true
@@ -332,7 +335,9 @@ export function runsVerifyChecks(command: string): boolean {
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
     // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word
     // is one argument, so only the action's own is read (a project folder named `gate` is none).
-    const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(word) ||
+    const spelled = withoutRtk(withoutRedirects(shellWords(unwrap(held[index]?.text ?? text).text)).words)
+    const folders = spelled.unknown ? [] : spelled.words.slice(scriptAt + 1).filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS - 1)
+    const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(folders[i] ?? word) ||
       (i === VERIFY_ACTION_POSITIONALS - 1 && (word === 'checks' || word === 'gate')))
     // Any short line without a variable/substitution/glob is not the engine's (`verify.py input.json`).
     if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks
@@ -561,9 +566,10 @@ export function actsAsAnother(
   // The run folder, and any other spelling of it the caller resolved (its real path, where a symlink leads to it).
   const authorized = new Set([authorizedDir ?? []].flat().map(normalizePath))
   const canonicalAuth = [...authorized][0]
-  const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them`
+  const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them. ${script === 'board' ? 'Use the board tool, or type' : 'Type'} the script's path plainly`
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return unread('board')
+  const held = heldStatements(command)
   // `cd` to the folder the shell is already in moves nothing, whether it works or not: seen four times in one run,
   // `cd "<project root>"; python3 …/board.py .swarm/<run> status`. TEMP_DIR as the temporary folder keeps `$TMPDIR/x` unequal.
   const staysPut = (stmt: Statement): boolean => Boolean(cwd) && !MAY_REDEFINE.test(command) && plainCd(stmt, TEMP_DIR) === cwd
@@ -616,13 +622,15 @@ export function actsAsAnother(
     if (part) return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}${hint}`
     return `${what} targets "${dir ?? '?'}", and ${allowed}`
   }
-  for (const { text, script, unread: isUnread } of statements) {
+  for (const [index, { text, script, unread: isUnread }] of statements.entries()) {
     // A substitution that never closes runs what this cannot list.
     if (isUnread && /\b(?:board|verify)\.py\b/.test(script)) return unread(/\bboard\.py\b/.test(script) ? 'board' : 'verify')
     const words = shellWords(unwrap(text).text)
     // A word this cannot read for sure may name either script, or a member.
     if (words.some(word => word.includes(UNREAD))) return unread('board')
     const call = boardCalls(text)[0]
+    // The statement with the folders its own line holds in a name spelled out: read for the run folder, nothing else.
+    const spelled = held[index]?.text ?? text
     const atCommand = executableIndex(words)
     targets: for (const target of ['board', 'verify']) {
       const file = `${target}.py`
@@ -648,15 +656,16 @@ export function actsAsAnother(
     // A board command typed plainly, run so that more may follow it (`python3 -i`), runs what this cannot read.
     if (call && launches(words, 'board.py', command) === 'other') return unread('board')
     if (call) {
-      if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir, call.typedDir) ?? '')) {
-        return ownRunDenial(`the board's ${call.action}`, call.dir, call.typedDir)
+      const { dir, typedDir } = boardCalls(spelled)[0] ?? call
+      if (canonicalAuth && !authorized.has(resolveTargetDir(dir, typedDir) ?? '')) {
+        return ownRunDenial(`the board's ${call.action}`, dir, typedDir)
       }
       if (MEMBER_READS.has(call.action)) continue
       const own = isVerifier ? VERIFIER_OWN.has(call.action) : MEMBER_OWN.has(call.action) && !VERIFIER_ONLY.has(call.action)
-      const named = withoutRedirects(shellWords(call.rest)).words.slice(1).find(word => !word.startsWith('-'))?.replace(/^@/, '').toLowerCase()
       if (!own && VERIFIER_ONLY.has(call.action)) return `the board's ${call.action} is a verifier's alone`
       if (!own) return `the board's ${call.action} is the coordinator's${isVerifier && MEMBER_OWN.has(call.action) ? ', and a verifier reports with verdict' : ''}`
-      if (named !== name) return `the board's ${call.action} names @${named ?? '?'}, and @${name} acts only as itself`
+      if (call.subarg === undefined) return `the board's ${call.action} names nobody this can read: type @${name}'s name right after ${call.action}, before any flag`
+      if (call.subarg !== name) return `the board's ${call.action} names @${call.subarg}, and @${name} acts only as itself`
     } else if (launches(words, 'board.py', command)) return unread('board')
     const verify = launches(words, 'verify.py', command)
     if (!verify) continue
@@ -664,7 +673,7 @@ export function actsAsAnother(
     const at = cleanWords.findIndex(word => VERIFY_PY.test(word))
     // Run some other way (python -c, a module, a program from its input), its words are not the ones it gets.
     if (verify === 'other' || at < 0) return unread('verify')
-    const verifyDir = cleanWords[at + 1]
+    const verifyDir = withoutRedirects(shellWords(unwrap(spelled).text)).words[at + 1]
     // The word is decoded here, where a quoted or escaped `$PWD` reads as an expanding one: refused wherever the
     // statement keeps a `$PWD` literal, which is the only way a quoted one reaches this point.
     const named = verifyDir !== undefined && (verifyDir.includes('$PWD') || verifyDir.includes('${PWD}'))
