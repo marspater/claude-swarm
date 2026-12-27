@@ -1,0 +1,389 @@
+{
+ "title": "Regex Offenders Anonymous: implement slugify and count_words",
+ "members": {
+  "coordinator": {
+   "role": "coordinator",
+   "last_read_seq": 9,
+   "id": "a6d2cab14ac922794",
+   "last_step_at": 1798393408,
+   "held": 28927,
+   "last_nudged_seq": 6
+  },
+  "slug": {
+   "role": "worker",
+   "last_read_seq": 5,
+   "generation": 0,
+   "paths": "src/textkit/slug.py",
+   "owns": "slugify in src/textkit/slug.py",
+   "goals": "slug",
+   "mapped": "src/textkit/slug.py",
+   "owners_told": {
+    "count": "00f08746",
+    "reader": "fa3a28e1"
+   },
+   "id": "a080ed45c59e22662",
+   "effort": "medium",
+   "sized": "1",
+   "model": "sonnet",
+   "isolated": "0",
+   "last_step_at": 1798393375,
+   "held": 14921,
+   "last_landed_seq": 6,
+   "on_call": "1"
+  },
+  "count": {
+   "role": "worker",
+   "last_read_seq": 6,
+   "generation": 0,
+   "paths": "src/textkit/count.py",
+   "owns": "count_words in src/textkit/count.py",
+   "depends": "slug",
+   "goals": "count",
+   "mapped": "src/textkit/count.py",
+   "owners_told": {
+    "slug": "2ffd2967",
+    "reader": "fa3a28e1"
+   },
+   "id": "a08d07b7735ae2ff3",
+   "effort": "medium",
+   "sized": "1",
+   "model": "sonnet",
+   "isolated": "0",
+   "delivered": [
+    6
+   ],
+   "last_step_at": 1798393383,
+   "held": 15078,
+   "last_landed_seq": 7,
+   "on_call": "1"
+  },
+  "reader": {
+   "role": "worker",
+   "last_read_seq": 7,
+   "generation": 0,
+   "profile": "explorer",
+   "writes": "0",
+   "depends": "slug,count",
+   "owns": "which characters each function treats as a separator",
+   "paths": "src/textkit/slug.py,src/textkit/count.py",
+   "goals": "sep",
+   "mapped": "src/textkit/slug.py,src/textkit/count.py",
+   "owners_told": {
+    "slug": "2ffd2967",
+    "count": "00f08746"
+   },
+   "id": "aaf3be9305282cc48",
+   "effort": "medium",
+   "sized": "1",
+   "model": "haiku",
+   "isolated": "0",
+   "delivered": [
+    6,
+    7
+   ],
+   "last_step_at": 1798393394,
+   "held": 11201
+  },
+  "check": {
+   "role": "verifier",
+   "last_read_seq": 9,
+   "generation": 0,
+   "id": "ab4f5a556cdeed3cf",
+   "effort": "medium",
+   "sized": "1",
+   "model": "sonnet",
+   "isolated": "0",
+   "delivered": [
+    6,
+    7,
+    8,
+    9
+   ],
+   "last_step_at": 1798393415,
+   "held": 16708
+  }
+ },
+ "limits": {
+  "budget": "500000"
+ },
+ "policy": {
+  "detached_checks": "on",
+  "gate": "off",
+  "gate_slots": "auto",
+  "wake_on_ready": "off",
+  "wake_on_turn_end": "off",
+  "wake_on_note": "off",
+  "auto_grant": "on",
+  "protected": "",
+  "accept": "preapproved",
+  "close": "preapproved",
+  "handover": "on",
+  "auto_handover": "on",
+  "milestone_compact": "off",
+  "fresh_verifier": "off",
+  "require_guarded": "off",
+  "auto_spawn": "on",
+  "rework_cap": "4",
+  "each_verifier": "off",
+  "verifier_tier": "warn",
+  "stall_steps": "40",
+  "compact_at": "",
+  "check_timeout": "",
+  "checks_notice": "",
+  "stop_on_failure": "on",
+  "coordinator": "agent"
+ },
+ "start": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+ "began": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+ "started_at": 1798393338,
+ "binding": "b3db5de1e305d422273e75335b8e009b33a4973a6c88dc31476c212e8656241e",
+ "goals": [
+  {
+   "id": "slug",
+   "label": "slugify implemented"
+  },
+  {
+   "id": "count",
+   "label": "count_words implemented"
+  },
+  {
+   "id": "sep",
+   "label": "Separator answer reported"
+  },
+  {
+   "id": "commit",
+   "label": "Verified and committed"
+  }
+ ],
+ "usage": {
+  "turns": {
+   "05a93d9adc2cded9d98edd7962240478156b3178bdd77e5dc4f9d54c4a8623fc": 6761,
+   "ff47d0352f2d529be2246896a261522981c154899eb600cac525ac90a637ebe0": 14484,
+   "e7fe6c144ae8e1450b3e73c44e697da06238f8f597da7fa5c69f13c1de5a474d": 6911,
+   "22f361567b5a40d511286b2ab3a5e1d0fba150c085b8fcfa302481ddf0061ae4": 37109,
+   "354c11f13810eac7df025c0e3f758610f674ef63134873602a0977ea83354a01": 8920,
+   "326aece97f802dd05f2cd6b07c4827bc10e350a3356c610e3d9473a9b7916e24": 5711,
+   "44d457c8b6caa38d799af9f0293b559d7d1434cc4c7adb23921c9d9e79b52278": 5543,
+   "947bc1149e66bde0e799a8f0c6e708141353125f0a3517681c877750a0e09b90": 4450,
+   "8b60467d3b10165790f4981981f097fe519e90df64930f578190fa4e80d623e1": 12951,
+   "d58370b7afd2d57f16c17ad60bcdfddf655d95a4901c2fb53d7b0749f7463068": 2335,
+   "a2e704f8f1f708994bac9398f03f63a89d0b2b48bbec1454a1a344cad435e74c": 2306,
+   "15cdad5e883f85f3c6567b885ee513a6a09ed443f97bb4f6b3c54f027fe97063": 2303,
+   "5ce211e48651ea2cec58cc6df4a0c46fd6743417db6e293c8e8c92dadcfa073e": 2174,
+   "4043fae1eb5635a228f778c4d1fa36717d10093a366044b71d0a8f4e8849e9f2": 1831,
+   "a03e628e3849330ac90da9108aa273095288b59d40d05ce947c2a33df6c08837": 2330,
+   "36f2749be0a30dceeee4fd59b234346d0c796c8617493099bcdc0b01e753e155": 2306,
+   "bc67dc6b4abb6f98adccf4fca9cf575c5031d78c88eb153d4eb07dfc4ae71128": 2433,
+   "f0d5a2f99aa577614234f33ed5bf669b2d946b6ad536b7ccea9b5a2d19991de7": 2283,
+   "b62f68183ec5ce8ea9811993d1fe80e153623a59fcb673485bfd83931d9adfa3": 1903,
+   "ccd896d3c84a9a166c5c8c71542acd3b664ae700dddd6753e8bd7370c4290a9a": 3538,
+   "bf49ee499aad60638f74e08eb501026660d113d5c480c46034e42bdc0569a7cf": 8157,
+   "8726d3a88d8d7f7764165638c28aa8512ca54ef6740256f26828fe7a2389593f": 3354,
+   "9cbad898f1dfd4d8a8e0bd1eac57942dc5eca22db40d63e0bf67d1c9585eda8a": 2638,
+   "f6eb6317463ca9bfcd139d1996652678320ea2a72f5e5442d8f8567cad90b796": 2095,
+   "3529e2608cb0c62de7a7cab54e396974a988405d7970ef154e2e0b23aa4eba47": 1782,
+   "5a684971ef741c5ecc6b4f43430c8acd6c684e7a41e85c734b3ee22dae60a496": 2510,
+   "2871c7a14c5355d3a9baa4618471ec67a569540a8663b5b9d4888a454f83795a": 1895,
+   "cc3ab0345a0fe9f7768d22940036db8613d3a745c807ab83fb8231d8201170f9": 6628,
+   "050fc7dad30362f81b2121c85b6120b11537dee9dee70046b17b37e3d90ee113": 3689,
+   "c5b2b271abfb7714fad039f94943f3001218976b44c2df57131fcf2ee769e6dd": 12824,
+   "70c67f85230f58ab1056f3711d96dd693dd5765fe4f9a07388e646e0927c8a38": 3705,
+   "4f118935659424cdb98811eff6698d855954d4dec6a91f8c21f06154d451f867": 3163,
+   "d2ddb44977e447374a57b3058413aeeda5f657139573b7d79c36d2c706103b14": 2275
+  },
+  "tokens": {
+   "lead": 22592,
+   "coordinator": 52370,
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": 21565,
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": 11255,
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": 16439,
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": 21967
+  },
+  "steps": {
+   "lead": 3,
+   "coordinator": 10,
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": 5,
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": 5,
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": 5,
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": 4
+  },
+  "detail": {
+   "lead": {
+    "user": [
+     3,
+     6,
+     7861,
+     120481,
+     2677
+    ]
+   },
+   "coordinator": {
+    "start": [
+     5,
+     10,
+     22186,
+     73812,
+     2946
+    ],
+    "spawn": [
+     3,
+     8,
+     2085,
+     69399,
+     497
+    ],
+    "check+spawn": [
+     2,
+     6,
+     4654,
+     52348,
+     422
+    ]
+   },
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": {
+    "start": [
+     5,
+     10,
+     14919,
+     55145,
+     1121
+    ]
+   },
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": {
+    "start": [
+     5,
+     10,
+     3496,
+     66752,
+     1074
+    ]
+   },
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": {
+    "start": [
+     5,
+     10,
+     11199,
+     37056,
+     1524
+    ]
+   },
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": {
+    "start": [
+     4,
+     8,
+     16706,
+     43817,
+     871
+    ]
+   }
+  },
+  "charged": {
+   "lead": {
+    "user": 22592
+   },
+   "coordinator": {
+    "start": 32523,
+    "spawn": 9530,
+    "check+spawn": 10317
+   },
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": {
+    "start": 21565
+   },
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": {
+    "start": 11255
+   },
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": {
+    "start": 16439
+   },
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": {
+    "start": 21967
+   }
+  },
+  "models": {
+   "lead": {
+    "claude-sonnet-5-6": 4
+   },
+   "coordinator": {
+    "claude-sonnet-5-6": 10
+   },
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": {
+    "claude-sonnet-5-6": 5
+   },
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": {
+    "claude-sonnet-5-6": 5
+   },
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": {
+    "claude-haiku-5-5": 5
+   },
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": {
+    "claude-sonnet-5-6": 4
+   }
+  },
+  "apart": {
+   "before": {
+    "tokens": {
+     "lead": 37109
+    },
+    "steps": {
+     "lead": 1
+    },
+    "detail": {
+     "lead": {
+      "user": [
+       1,
+       2,
+       36790,
+       0,
+       317
+      ]
+     }
+    },
+    "charged": {
+     "lead": {
+      "user": 37109
+     }
+    }
+   }
+  },
+  "turns_apart": {
+   "22f361567b5a40d511286b2ab3a5e1d0fba150c085b8fcfa302481ddf0061ae4": "before"
+  },
+  "marks": {
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": [
+    4,
+    19734
+   ],
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": [
+    3,
+    7069
+   ],
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": [
+    3,
+    12034
+   ],
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": [
+    3,
+    19692
+   ]
+  },
+  "shown": {
+   "e3b047ce58934572833e13785fb93567f81b3ca664f30a10368ea89074ea7226": [
+    4,
+    0
+   ],
+   "c75abae4f5ac58af59407dd5a4428698be4339084317187d198280d97fe4f5b5": [
+    3,
+    0
+   ],
+   "e97e77fcc3cb9ef1db3a40c3f19e11b3b5ef23f5f5052900b064c5a9a6747d1b": [
+    3,
+    0
+   ],
+   "6d45a25be2f1849c6a6ea1d15a7b5907f5f6d835cbfe44f387c877e8f6fb80bc": [
+    3,
+    0
+   ]
+  }
+ },
+ "accepted_seq": 10
+}

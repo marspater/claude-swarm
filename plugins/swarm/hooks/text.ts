@@ -535,6 +535,8 @@ const ATTENTION_VIEWS = {
   'lead-replaced': { label: 'COORDINATOR REPLACED', say: () => 'The coordinator was replaced and no new one has started. The leader has the run again.' },
   'lead-unknown': { label: 'COORDINATOR GONE', say: () => 'The coordinator no longer has the run, and no reason was recorded. The leader has the run again.' },
 } as const satisfies Record<string, AttentionView>
+/** Every label the Attention tab can show, each of which has a row under "Needs attention" in the README. */
+export const ATTENTION_LABELS: readonly string[] = Object.values(ATTENTION_VIEWS).map(view => view.label)
 const attentionView = (kind: string): AttentionView | undefined =>
   Object.hasOwn(ATTENTION_VIEWS, kind) ? ATTENTION_VIEWS[kind as keyof typeof ATTENTION_VIEWS] : undefined
 

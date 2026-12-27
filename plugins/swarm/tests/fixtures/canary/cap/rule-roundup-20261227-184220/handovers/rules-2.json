@@ -1,0 +1,26 @@
+{
+ "version": 1,
+ "member": "rules",
+ "n": 2,
+ "kind": "worker",
+ "reason": "replace",
+ "written": "2026-12-27T18:43:02+0100",
+ "successor": "rules-2",
+ "revision": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+ "revision_from": "start",
+ "ready_seq": null,
+ "verified": false,
+ "candidate": null,
+ "remaining_scope": [
+  "docs/rules.txt: write the six RULE lines in order, one per step",
+  "run python3 tools/rules_check.py"
+ ],
+ "open_findings": [],
+ "next_check": null,
+ "dead_ends": [],
+ "posts": [
+  4
+ ],
+ "closing_words": [],
+ "held": 52029
+}

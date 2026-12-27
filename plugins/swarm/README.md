@@ -110,6 +110,7 @@ The pane's **Attention** tab, and `board.py attention` for the coordinator, list
 | Rework | A worker failed verification twice in a row. A third failure pauses the run. The tab offers "Ask coordinator to intervene" |
 | Dispute | A worker disputes a finding and the verifier keeps it open. The run pauses for the coordinator to resolve it |
 | Context ceiling | A member reached its context ceiling (200k tokens, 300k for a verifier, or the run's `context_cap`) and already filed its report. Use its report or replace the member (naming its handover record when enabled) to continue the assignment |
+| Weaker reviewer | A verifier runs on a lower model family than a writer whose work it reviews. It asks nothing of you: `verifier_tier=match` puts the next verifier on the writer's family |
 | High spend | One member has used more than half of the run's tokens, once the run has used at least 200,000 tokens and three or more non-coordinator members have recorded usage. With exactly two, one that has used more than three quarters of the pair's tokens, once the pair has used at least 200,000 tokens |
 | Paused | The run is paused, and the tab says why and what moves it on. On a spent budget it offers "+500k & resume", where the board can resume the run "Resume run"; at a milestone boundary or on a spent milestone budget the step is shown disabled |
 | Member paused | A member spent its own token budget (`member_budget`, or `budget=` on the member) or passed the run's `advisor_calls`. Its tool calls are refused at once, the coordinator is told once, and for a spent budget the tab offers **+250k & resume**, which raises its budget and runs the board's `resume <name>` |
@@ -118,8 +119,16 @@ The pane's **Attention** tab, and `board.py attention` for the coordinator, list
 | Left uncovered | A report named work it did not reach. The coordinator gives each part to a member or records why it stays open; until then no candidate is prepared from a worker's report |
 | Goal not recorded | The work is accepted and a goal has no member that owns it, so nothing says where it stands. The coordinator records it as done, with what shows it, or as left for later |
 | Not prepared | The planned candidate was never prepared: its preparation ended, could not start, gave up after two hours, or failed (the board's item says which). The coordinator runs `dispatch` to prepare it now; once it posts the test command the item goes |
+| Checks | The candidate's own checks ended with nothing to judge (they ran out of time, were stopped, or the files changed under them), or nothing is running them. It rejects nobody's work: the coordinator runs them again or prepares the candidate anew |
+| Ready for you | (With a coordinator agent, as are the six below) The work is verified and waits for your `/swarm-approve accept` |
+| Ready to close | The work is over. Type `/swarm-approve close`, or ask for more in the chat |
+| Question for you | A member or the coordinator asked the leader something that only you can settle. Open the post and answer in the chat |
+| Run complete | The run is complete and the leader reports the result in the chat. The label exists, but this version raises no such item |
+| Coordinator lost | The coordinator could not be reached, and the leader has the run again |
+| Coordinator replaced | The coordinator was replaced and no new one has started, so the leader has the run again |
+| Coordinator gone | The coordinator no longer has the run and no reason was recorded. The leader has the run again |
 
-Every other item offers "Ask coordinator to handle" ("Tell coordinator" for one about the coordinator itself). A closed run lists nothing.
+The seven that wait for you offer only their post, where they have one. Every other item offers "Ask coordinator to handle" ("Tell coordinator" for one about the coordinator itself). A closed run lists nothing.
 
 Every post command also prints `UNREAD: …` to a sender that owes a read, which works even where the hooks are not loaded. The Board tab labels its recent window and can page backward through older posts. The graph uses the recent window. The pane shortens long posts for display only: `board.jsonl` holds the full text and `show --post=N` prints it. `read --max-bytes=N` pages its output and cuts a post longer than a page, naming that command. The board tool reads in pages of 48,000 bytes and cuts a longer `show` to one page.
 
@@ -146,6 +155,7 @@ The coordinator can select these profiles when splitting a task. You can also as
 | --- | --- | --- |
 | `swarm` | You, to start a swarm (`/swarm:swarm`) | The coordinator's procedure: board commands, start-up, the loop, verification, finishing |
 | `plan` | You, to preview a split (`/swarm:plan`) | Dry-run split: file ownership, dependencies, models, checks, and rough cost estimate without starting a run |
+| `swarm/references/starting.md` | Whoever makes the run, read once before anyone is registered | The token budget and the limits you name, sizing a piece, and the rules for writers that share a checkout |
 | `swarm/references/orchestrating.md` | Coordinator, read when needed | When a swarm fits, how to split work, and the team shapes: parallel pieces, pool, pipeline, design then build, investigate then fix, competing explanations, review fan-out |
 | `swarm/references/agent-types.md` | Coordinator, read when needed | Which agent for which piece: the swarm's six member types, the built-in agents, and other plugins' agents |
 | `swarm/references/team-management.md` | Coordinator, read when needed | The roster, workspaces, permissions, adding, replacing and removing members, shutdown, recovery, closing a run |
@@ -155,7 +165,7 @@ The coordinator can select these profiles when splitting a task. You can also as
 | `swarm/references/design-verification.md` | `swarm:verifier`, read by it only when the run has design work | Rendering and measuring design work, the redline, and how to report it |
 | `swarm/references/apple-design.md` | `swarm:designer`, read by it only for a macOS, iOS or iPadOS target | Native rules that complement the designer's own: HIG idiom, Liquid Glass, SF Symbols, Dynamic Type, app icons, SwiftUI-ready specs. It points to `liquid-glass.md` beside it for release changes and API patterns |
 
-**Nothing of Swarm is loaded until you type `/swarm:swarm`.** Before that, Claude sees no Swarm agent, skill or tool, and the `/` menu lists `/swarm:swarm` alone. `/swarm:plan`, `/swarm-board`, `/swarm-kill` and `/swarm-approve` join the menu with it, and still run when typed in full before. A conversation that drives an open run gets everything back when it resumes; `/clear` and `/swarm-kill` hide it again. The coordinator reads its six references as it needs them. Each member type's whole method is in its agent file, and it can load no skill: the worker and the three specialists have a fixed tool list without the Skill tool, and the designer and verifier deny it. The designer reads its Apple rules as a file, and the verifier its design method.
+**Nothing of Swarm is loaded until you type `/swarm:swarm`.** Before that, Claude sees no Swarm agent, skill or tool, and the `/` menu lists `/swarm:swarm` alone. `/swarm:plan`, `/swarm-board`, `/swarm-kill` and `/swarm-approve` join the menu with it, and still run when typed in full before. A conversation that drives an open run gets everything back when it resumes; `/clear` and `/swarm-kill` hide it again. The coordinator reads its references as it needs them. Each member type's whole method is in its agent file, and it can load no skill: the worker and the three specialists have a fixed tool list without the Skill tool, and the designer and verifier deny it. The designer reads its Apple rules as a file, and the verifier its design method.
 
 The plugin and its guidance were written for this project. The RLM pattern follows the Recursive Language Models paper (arXiv:2512.24601).
 The MIT terms for adapted code are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
@@ -228,7 +238,7 @@ python3 -B tests/check.py --all    # everything, as CI runs it
 
 `check.py` finds the `claude` binary on `PATH` or inside the desktop app.
 
-`tests/live_canary.py` shows in real Claude Code sessions what those checks cannot: run it by hand before a release, since it spends tokens (about 250,000, near $1, for `python3 -B tests/live_canary.py all`). With `check` in place of `all` it starts no session and tests its own judges, its token, cost and time ceilings, and that a signal to it ends its sessions too. A headless swarm lives only while its input is held open, as the script does: `claude -p "<prompt>"` ends with its last background agent, before the hooks can wake the next member. An eval case cannot hold its input open, so the plugin has no `evals/` suite.
+`tests/live_canary.py` shows in real Claude Code sessions what those checks cannot: run it by hand before a release, since it spends tokens (about 250,000, near $1, for its `team` and `cap` scenarios; `rerun` and `handover` are not measured yet, and `python3 -B tests/live_canary.py all` prints the most all of them may take). With `check` in place of `all` it starts no session and tests its own judges, its token, cost and time ceilings, and that a signal to it ends its sessions too. A headless swarm lives only while its input is held open, as the script does: `claude -p "<prompt>"` ends with its last background agent, before the hooks can wake the next member. An eval case cannot hold its input open, so the plugin has no `evals/` suite.
 
 The hook tests (`hooks/*.test.ts*`) import `claude-code/testing`, which `claude plugin test` provides. The pure ones (`UNITS` in `tests/check.py`) also run without the claude CLI, with `bun test <file>`.
 

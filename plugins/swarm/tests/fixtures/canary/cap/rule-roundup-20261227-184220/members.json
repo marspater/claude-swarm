@@ -1,0 +1,273 @@
+{
+ "title": "Six Damn Bees: collect the six rules",
+ "members": {
+  "coordinator": {
+   "role": "coordinator",
+   "last_read_seq": 4,
+   "id": "a9b5eb3d2ec9b3d11",
+   "last_step_at": 1798393388,
+   "held": 26049,
+   "last_nudged_seq": 4
+  },
+  "rules": {
+   "role": "worker",
+   "last_read_seq": 3,
+   "generation": 0,
+   "owns": "docs/rules.txt: the six RULE lines",
+   "paths": "docs/rules.txt",
+   "goals": "rules",
+   "id": "a507ab6951028e1ba",
+   "effort": "medium",
+   "sized": "1",
+   "model": "sonnet",
+   "isolated": "0",
+   "last_step_at": 1798393377,
+   "held": 52029,
+   "ceiling": "1",
+   "handover": 2,
+   "killed": "1",
+   "replaced_by": "rules-2"
+  },
+  "check": {
+   "role": "verifier",
+   "last_read_seq": 1,
+   "generation": 0,
+   "goals": "check"
+  },
+  "rules-2": {
+   "role": "worker",
+   "owns": "docs/rules.txt: the six RULE lines",
+   "paths": "docs/rules.txt",
+   "goals": "rules",
+   "model": "sonnet",
+   "generation": 1,
+   "last_read_seq": 6,
+   "owners_told": {
+    "rules": "1c99d343"
+   },
+   "id": "a67002fe8835488c2",
+   "effort": "medium",
+   "sized": "1",
+   "isolated": "0",
+   "last_step_at": 1798393400,
+   "held": 16802
+  }
+ },
+ "limits": {
+  "budget": "400000",
+  "fable": "none"
+ },
+ "policy": {
+  "detached_checks": "on",
+  "gate": "off",
+  "gate_slots": "auto",
+  "wake_on_ready": "off",
+  "wake_on_turn_end": "off",
+  "wake_on_note": "off",
+  "auto_grant": "on",
+  "protected": "",
+  "accept": "preapproved",
+  "close": "preapproved",
+  "handover": "on",
+  "auto_handover": "on",
+  "milestone_compact": "on",
+  "fresh_verifier": "off",
+  "require_guarded": "off",
+  "auto_spawn": "off",
+  "rework_cap": "4",
+  "each_verifier": "off",
+  "verifier_tier": "warn",
+  "stall_steps": "40",
+  "compact_at": "",
+  "check_timeout": "",
+  "checks_notice": "",
+  "stop_on_failure": "on",
+  "coordinator": "agent",
+  "context_cap": "30000"
+ },
+ "start": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+ "began": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+ "started_at": 1798393340,
+ "binding": "406654bce867fbf02ae52590dd3a5f54b42d04606846fd9ef5dbe491f5705ac4",
+ "usage": {
+  "turns": {
+   "8371a320f6b4e8c6f59e65af4c75859aea70c219d07cc4a49ff88700003c6c64": 4821,
+   "ec96f63aedb2d830bb1bafb8aa99071c4c91837567ef9bdddaba9bd89fe1e0b5": 5858,
+   "5b9d5d67ec2168c171ae3b6bfddfaa7b559fa81324724f748ba431f9b02b9127": 2636,
+   "5770835dedfc3e13f787df23471ee65144dee2ee39c30ce2075c071668b23a48": 6408,
+   "c4a1e71322287d4bb1a885fec4e17ed06ff4a49d6169d79fbc242ff0b37930d0": 41479,
+   "a530b84184f3d07b3dafd2ffb9d50eb841b25390b1208ce3cf76ec459d463ee9": 7767,
+   "eead4e81b484f5de20922db89f001d6381cbfe89440b62e4bbd150c44dd9c78e": 5359,
+   "11bebad6e6f5082edce862213ad23ac2fb89b7d250da6a90c055cfa848cb41b0": 3181,
+   "de19e824a147ff178b994225a5eb78f4abfe348cc9bd88496e2640bba69fde92": 3696,
+   "bb6b905ae63be195a3092caab4bade51ccadd85033d88a34f0c79c80c6353e6c": 3895,
+   "627a17c2172b5be61cf34ae0fb9ccf0610d18644efd09bea9ae4b5b60727d851": 12780,
+   "e8e2f5348e11a09233a21eb775c2adc7aac1dfb93d3309686f3414cf02a81573": 2308,
+   "4dbcf2d6045fda4234aa24c4c8e35d0140f577aaa4a69c3bc44fb0cd86f13d3f": 39023,
+   "e9c213c279eee58e8484c389a2ed8dde39929338690cf2d57e04c46fd689ded2": 6184,
+   "82c07f94f4c447b3e16d4dbd9be6c04f88df2426a5c4fd42802467642bccf1f2": 5845,
+   "8532d8c022a81614664510909fafba5bee55482cd5e5efc9fbb8bea4a1c9ebe5": 5236,
+   "f725959002fda839e4516b85b17d1bb025ef2dc8524920ff5d598438a844315a": 3027,
+   "42ceb9b86adb495ba67180ade574416733e6050fe4e7ec1ed641476ff194dc64": 3582,
+   "aebfec3995f1dd3093f259d9e3c09984926be2b71669dac4a78fb611625d6695": 3731,
+   "69170ff21a456169909cf70432cf2f07c15da4f29d83097a4d714c1d1cc1a190": 2510,
+   "b8c70ed10113381421c19ba87db7a8b1bd1ec1361fd61d722a7b455e2a877f6a": 2812,
+   "3318342ab18d4bfa9161329238ac688232b4c41382faa86e88ba7a3576ad7fee": 2512,
+   "11f952a974a43be5a11dc2491d1ae096d9be991711d9266275cb0a9e9d930b0f": 1979,
+   "9fa85caf315f000571840d2e8b2c5d6bcfc4b7e678c174c11c73ff892bb0f4ce": 2024,
+   "9d488195c3ed76775a3370083c6bdde7785580c5b82f7edb3d77674946711f58": 2055,
+   "f91cddf23262107c14dc1b35e291164487599a89628f5d7c8a521c36f4cbe528": 2086,
+   "172621f715dda56898dd04824f1453ea3475ea71916dfa75194b441e4b93377a": 2117,
+   "cc476b42589de7e241c2279301fce70b58d1f41054a55375e8b7c3b52d8f340c": 2082
+  },
+  "tokens": {
+   "lead": 24854,
+   "coordinator": 34343,
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": 66140,
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": 20177
+  },
+  "steps": {
+   "lead": 4,
+   "coordinator": 9,
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": 5,
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": 9
+  },
+  "detail": {
+   "lead": {
+    "user": [
+     4,
+     8,
+     6623,
+     161318,
+     2092
+    ]
+   },
+   "coordinator": {
+    "start": [
+     5,
+     10,
+     8022,
+     83240,
+     2411
+    ],
+    "unread": [
+     4,
+     10,
+     4866,
+     94201,
+     1280
+    ]
+   },
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": {
+    "start": [
+     5,
+     10,
+     52027,
+     128447,
+     1258
+    ]
+   },
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": {
+    "start": [
+     9,
+     18,
+     5220,
+     132548,
+     1684
+    ]
+   }
+  },
+  "charged": {
+   "lead": {
+    "user": 24854
+   },
+   "coordinator": {
+    "start": 18767,
+    "unread": 15576
+   },
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": {
+    "start": 66140
+   },
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": {
+    "start": 20177
+   }
+  },
+  "models": {
+   "lead": {
+    "claude-sonnet-5-6": 5
+   },
+   "coordinator": {
+    "claude-sonnet-5-6": 9
+   },
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": {
+    "claude-sonnet-5-6": 5
+   },
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": {
+    "claude-sonnet-5-6": 9
+   }
+  },
+  "apart": {
+   "before": {
+    "tokens": {
+     "lead": 41479
+    },
+    "steps": {
+     "lead": 1
+    },
+    "detail": {
+     "lead": {
+      "user": [
+       1,
+       4,
+       37159,
+       36666,
+       649
+      ]
+     }
+    },
+    "charged": {
+     "lead": {
+      "user": 41479
+     }
+    }
+   }
+  },
+  "turns_apart": {
+   "c4a1e71322287d4bb1a885fec4e17ed06ff4a49d6169d79fbc242ff0b37930d0": "before"
+  },
+  "marks": {
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": [
+    4,
+    60295
+   ],
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": [
+    1,
+    2510
+   ]
+  },
+  "shown": {
+   "40315ee3eb1a4cd6aa7982b4ec36f7a238bdc0eced3b04ae3f66cf75f5d83e7a": [
+    4,
+    0
+   ],
+   "224e15ef195e3257c511016e6712cb7511db27678630ffb263909907012b3491": [
+    9,
+    0
+   ]
+  }
+ },
+ "goals": [
+  {
+   "id": "rules",
+   "label": "Six RULE lines in docs/rules.txt"
+  },
+  {
+   "id": "check",
+   "label": "rules_check.py passes"
+  },
+  {
+   "id": "commit",
+   "label": "Committed: Collect the rules"
+  }
+ ]
+}

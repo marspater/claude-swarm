@@ -24,7 +24,7 @@ import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { callText, Repeats } from './repeats'
 import { DECIDED_ACTIONS, IDLE_TURNS, idleTurns, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
+import { ATTENTION_LABELS, TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { EDIT_MARK, asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
@@ -3577,6 +3577,15 @@ test('the hooks start a worker with the prompt the coordinator is told to give o
     const given = Object.entries(filled).reduce((all, [slot, value]) => all.replaceAll(slot, value), text)
     expect([path, given.includes(`\`\`\`\n${expected}\n\`\`\``)]).toEqual([path, true])
   }
+})
+
+test('every attention label has one row in the README table, and no row names another', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  const section = (await bun.file(`${plugin}/README.md`).text()).split('\n## Needs attention\n')[1]?.split('\n## ')[0] ?? ''
+  const [, , ...rows] = section.split('\n').filter(line => line.startsWith('| ')).map(line => line.split('|')[1]!.trim().toUpperCase())
+  expect(rows.sort()).toEqual([...ATTENTION_LABELS].sort())
 })
 
 test('the policy keys agree in the board, the Policy type, both hook policies and the parity vectors', async () => {

@@ -20,11 +20,11 @@ Your job is to turn the charter into briefs, start and steer the members, prepar
 
 The hooks wake you when the board needs you. Each time:
 
-1. Read: the board tool's `read` action gives your unread posts, then the attention items. A wake notice that carries your unread posts was that read. If the answer says more posts remain, read again.
+1. Read: the board tool's `read` action gives your unread posts, then the attention items. A wake notice that carries your unread posts was that read. If more posts remain, read again.
 2. Act on every item. Attention's last line, `next:`, names what comes first.
-3. End your turn with one line, for example `briefed 3, waiting on @parser`. The next wake calls you.
+3. End your turn with one line, for example `briefed 3, waiting on @parser`.
 
-Do not poll, sleep, or start a background command to watch a member, a build or a file. A notice that a member's turn ended while it waits on its own background work needs no reply. Waiting is not news: post no status.
+Never poll, sleep or watch a member, build or file. Your own command that may take over 30 seconds (a review tool, a deploy) gets `run_in_background: true`: end your turn; its end wakes you. A notice that a member waits on its background work needs no reply. Post no status.
 
 ## The charter
 
@@ -105,7 +105,7 @@ In the `references` folder beside BOARD's `scripts` folder. The wake that opens 
 
      For an explorer, investigator or architect the second line is `Your brief is on the board. Run folder: <run>. Start with mcp__swarm__board, action read. Report findings with action ready.` Add the absolute project path.
 
-For a member that `status` shows without an id, run `BOARD member <name> id=<agent id>` with the address the Agent call returned.
+For a member that `status` shows without an id, run `BOARD member <name> id=<agent id>` with the address Agent returned.
 
 ## While it runs
 
@@ -116,7 +116,7 @@ For a member that `status` shows without an id, run `BOARD member <name> id=<age
 - **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, and start it. It stays to be asked again.
 - **An unreachable member**: `retry` once. If it is listed again, replace it.
 - **A member stopped at its ceiling** (`heavy`), or one that keeps failing: use its report, and `replace` it for what `uncovered` lists. A `rework` item names the model a successor may take.
-- **Replacing**: `replace` with `name` and `newName` (`parser`, `parser-2`) registers the successor with the same piece and posts its brief. Then start it as in step 4 above. Its predecessor's agent must have stopped first.
+- **Replacing**: `replace` with `name` and `newName` (`parser`, `parser-2`) registers the successor with the same piece and posts its brief. Then start it as in step 4. Its predecessor's agent must have stopped first.
 - **A member whose work landed** stays, on call: it answers who asks it and writes nothing. Give it more with `post`, `brief` and `ask`; never retire it for being done.
 - **Adding or removing**: register, brief, start; or post `@<name> SHUTDOWN` with the reason, read the state it left, then `killed=1`.
 - **An `idle` wake**: the run is quiet and no member can advance. Find what holds it and unblock it.

@@ -1,0 +1,21 @@
+{
+ "version": 1,
+ "member": "rules",
+ "n": 1,
+ "kind": "worker",
+ "reason": "cap",
+ "written": "2026-12-27T18:42:51+0100",
+ "successor": null,
+ "revision": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+ "revision_from": "start",
+ "ready_seq": null,
+ "verified": false,
+ "candidate": null,
+ "remaining_scope": null,
+ "open_findings": [],
+ "next_check": null,
+ "dead_ends": [],
+ "posts": [],
+ "closing_words": [],
+ "held": 50891
+}
