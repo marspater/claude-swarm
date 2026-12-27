@@ -3029,6 +3029,8 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not unattributed(run, candidate, failing):
         return
+    if not candidate.get("base") and (base := work_base(project, load_state(run).get("start"))) != "HEAD":
+        candidate = {**candidate, "base": base}  # a shared checkout's HEAD may hold what a member committed
     verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
                                             on_start=on_start))
     for index, result in enumerate(results):

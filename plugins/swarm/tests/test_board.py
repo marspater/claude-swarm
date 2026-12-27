@@ -9270,6 +9270,20 @@ class DetachedChecks(unittest.TestCase):
             " (not the same on the start commit: it passes on the base abc123)"
         assert board.start_note({}) == ""
 
+    def test_a_failure_a_member_committed_in_the_shared_checkout_is_not_one_from_before_the_work(self):
+        """The start was read off HEAD, which held the member's own commit: its regression failed there too."""
+        d, project, git = self._git_project()
+        enroll(d, "w", "v role=verifier")
+        write(os.path.join(project, "a.py"), "broken\n")
+        git("commit", "-qam", "the work")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project, "shared", "--check", "! grep -q broken a.py || { echo FAILED t.py::test_a; exit 1; }")
+        self._check(d, "queued")
+        self._waiter(d)
+        failed = table(d)["check"]["results"][0]
+        assert failed["reason"] == "exit", failed
+        assert [p["route"] for p in board_posts(d) if p.get("route")] == ["no-owner"], board_posts(d)
+
     def test_a_check_after_one_that_names_the_project_absolutely_is_not_measured_on_the_base(self):
         """What the first one set up there would come from the user's folder, not from the base."""
         d, project, _git = self._git_project()
