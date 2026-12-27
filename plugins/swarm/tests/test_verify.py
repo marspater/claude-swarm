@@ -952,13 +952,13 @@ class VerifyRegressions(Folders):
         (proj / "file.txt").write_text("v2")
         run(*post, "ready", "w", text="done")
         assert not (board / "verification.json").exists(), "the READY's planned candidate took the check's output"
-        held = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True,
+        held = subprocess.run([*gate, "prepare", "shared", "--check", "unit:true"], capture_output=True, text=True,
                               env=NO_GIT_ENV)
         assert held.returncode != 0, "a shared candidate took the check's output as the work: " + held.stdout
         assert "junk.txt (by `%s`)" % writes in held.stderr, "the refusal names the file and its check: " + held.stderr
         assert (proj / "junk.txt").exists(), "the file was removed: it is the user's to put right"
         (proj / "junk.txt").unlink()
-        made = json.loads(run(*gate, "prepare", "shared", "--check", "true", env=NO_GIT_ENV))
+        made = json.loads(run(*gate, "prepare", "shared", "--check", "unit:true", env=NO_GIT_ENV))
         assert made.get("candidate"), "a clean folder is prepared again: %s" % made
 
     def test_a_quick_check_made_a_full_one_is_measured_again(self):
@@ -3795,10 +3795,10 @@ class BaselineDiff(Folders):
         here, there = ("Formatted 291 files (0 changed) in 1.88 seconds.\n", "Formatted 289 files (0 changed) in 1.56 seconds.\n")
         failure = "FAILED tests/test_old.py::test_a\n"
 
-        def judged(code, on_base, first=here):
+        def judged(code: int, on_base: "int | None", first: "str | None" = here) -> "tuple[bool, str]":
             ran = [("dart format", code, Path("a.log")), ("golden", 1, Path("b.log"))]
             printed = {"a.log": first, "a-base.log": there, "b.log": failure, "b-base.log": failure}
-            verdicts = {}
+            verdicts: "dict[int, tuple[bool, str]]" = {}
             verify.replay_on_base(ran, [1], verdicts, lambda command, log: (on_base if command == "dart format" else 1, False),
                                   lambda path: printed[path.name], "base")
             return verdicts[1]
@@ -4972,6 +4972,25 @@ class DetachedChecks(Folders):
         # a record whose classes do not match its commands is no candidate
         with self.assertRaisesRegex(ValueError, "check classes"):
             verify.check_checks_field(board, {**record, "classes": ["unit"]}, {})
+
+    def test_a_prepare_by_hand_whose_checks_differ_from_the_recorded_plan_is_refused(self):
+        """Seen live: a hand-made candidate of three checks was replaced by the recorded plan's four at the next READY."""
+        board, first = self._run("true", "echo a")  # no plan is recorded: any checks are taken
+        plan = ["shared", "--quick-check=echo q", "--check=unit:true"]
+        (board / verify.PLAN_FILE).write_text(json.dumps(plan))
+        table = (board / "verification.json").read_bytes()
+        for flags in (("--check", "true"), ("--check", "unit:true"), ("--no-checks",),
+                      ("--quick-check", "echo q", "--check", "unit:true", "--check", "echo a"),
+                      ("--quick-check", "echo q", "--check", "true", "--keep-standing")):
+            with self.subTest(flags):
+                refused = attempt(*self.gate, "prepare", "shared", *flags)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn("differ from the plan this run has recorded", refused.stderr)
+                self.assertIn("with --when-ready", refused.stderr)
+        self.assertEqual((board / "verification.json").read_bytes(), table, "the candidate on the table stands")
+        same = json.loads(run(*self.gate, "prepare", "shared", "--quick-check", "echo q", "--check", "unit:true"))
+        self.assertNotEqual(same["candidate"], first)
+        self.assertEqual(json.loads((board / verify.PLAN_FILE).read_text()), plan)
 
     def test_a_duplicate_completion_records_once(self):
         board, cand = self._run("sleep 1")

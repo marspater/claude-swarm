@@ -1503,8 +1503,8 @@ def landed_files_stand(candidate):
     raise ValueError("source files changed after acceptance")
 
 
-def same_plan(plan, candidate):
-    """Whether PLAN, the `prepare` arguments `--when-ready` recorded, asks for the candidate CANDIDATE was prepared as."""
+def plan_arguments(plan: "list[str]") -> "tuple[dict[str, list[str]], set[str]]":
+    """({option: its values}, the other flags) of PLAN, the `prepare` arguments `--when-ready` recorded."""
     given, flags, rest = {"--check": [], "--quick-check": [], "--base": [], "--allow": [], "--symlink": []}, set(), list(plan[1:])
     while rest:
         key, equals, value = rest.pop(0).partition("=")
@@ -1512,6 +1512,27 @@ def same_plan(plan, candidate):
             given[key].append(value if equals else rest.pop(0) if rest else "")
         else:
             flags.add(key)
+    return given, flags
+
+
+def refuse_off_plan(run: Path, checks: "tuple[list[str], list[str]]") -> None:
+    """Refuse a `prepare` by hand of CHECKS, as `planned_checks` gives them, while the run's recorded plan asks for
+    others: the next READY would prepare the plan's candidate and replace this one, its checks run for nothing."""
+    plan = planned(str(run))
+    if plan is None:
+        return
+    given, _ = plan_arguments(plan)
+    with suppress(ValueError):  # a plan whose checks cannot be read asks for no known ones
+        if planned_checks(given["--quick-check"], given["--check"]) == checks:
+            return
+    raise ValueError("these checks differ from the plan this run has recorded, and the next READY would prepare the plan's "
+                     "candidate in place of this one. Run the same command with --when-ready: that records these checks as "
+                     "the plan and prepares the candidate as soon as the team is ready")
+
+
+def same_plan(plan, candidate):
+    """Whether PLAN, the `prepare` arguments `--when-ready` recorded, asks for the candidate CANDIDATE was prepared as."""
+    given, flags = plan_arguments(plan)
     try:
         checks = planned_checks(given["--quick-check"], given["--check"])
         symlinks = validate_symlinks(Path(candidate["project"]), given["--symlink"]) if given["--symlink"] else []
@@ -5959,6 +5980,8 @@ def main():
                 atomic_write(run / PLAN_FILE, json.dumps(plan))  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:
+                if subset is None:  # no plan can hold a partial candidate, which is never accepted
+                    refuse_off_plan(run, (commands, classes))
                 prepare(run, project, args.mode, None if args.no_checks else args.check, args.base, subset,
                         args.baseline_diff, allowed, args.keep_standing, classes, symlinks)
         elif args.action == "test":
