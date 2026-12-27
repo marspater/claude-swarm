@@ -9841,7 +9841,9 @@ class DetachedChecks(unittest.TestCase):
 
     def test_final_checks_that_ended_with_no_result_keep_the_pass_and_run_again(self):
         final, times = self._counted("final")
-        d, _ = self._final_run(final="sleep 30; " + final)
+        narrow, narrow_times = self._counted("narrow")
+        d, _ = self._final_run(final="sleep 30; " + final, narrow=narrow)
+        before = narrow_times()
         cand = table(d)["candidate"]
         verdict(d, "v", "pass", candidate=cand)
         until(lambda: board.running_record(d).get("check_pgid"))
@@ -9850,9 +9852,17 @@ class DetachedChecks(unittest.TestCase):
         now = table(d)
         now["final_checks"] = [final]  # the same tier again, with nothing to wait for
         put_table(d, now)
-        run(d, "checks")
-        now = self._passed_once(d, "final")
-        assert (now["check"]["state"], now["verified_by"], times()) == ("green", "v", 1), now
+        for ran, ended in enumerate((("infrastructure", "stopped"), ("timeout", "timeout"), ("timeout", "deadline")), 1):
+            now = table(d)
+            now["check"].update(state=ended[0], reason=ended[1])
+            put_table(d, now)
+            assert "queued again" in run(d, "checks")
+            now = self._passed_once(d, "final")
+            assert now["check"]["state"] == "green", (ended, now)
+            assert now["verified_by"] == "v", (ended, now)
+            assert times() == ran, "the final command did not run"
+            assert narrow_times() == before, "the narrow checks ran in its place"
+            assert [one["command"] for one in now["first_check"]["results"]] == [narrow], (ended, now)
         assert last_post(d, agent="coordinator")["to"] == ["coordinator"]
 
     def test_a_busy_lock_that_is_not_this_runs_check_stops_nothing(self):
