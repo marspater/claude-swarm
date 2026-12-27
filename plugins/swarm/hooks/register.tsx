@@ -5827,7 +5827,7 @@ async function countRan(e: { readonly agentId?: string; readonly tool: string },
 async function refusedAgain<R extends ToolCallResult>(
   $: EngineInterface, e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown }, given: R & { readonly rule?: string },
 ): Promise<R | { deny: string }> {
-  logRefusal($, e.agentId, e.tool, given, e.tool === 'Bash' ? String(e.command ?? '') : undefined)
+  logRefusal($, e.agentId, e.tool, given, e.tool === 'Bash' && typeof e.command === 'string' ? e.command : undefined)
   const answer: R | { deny: string } = given.deny === undefined || given.rule === undefined ? given : { deny: given.deny }
   try {
     const repeats = repeatsOf(e.agentId)
