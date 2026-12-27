@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, served, swarmOf, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
+import { ends, BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, served, swarmOf, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
 
 test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
   const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
@@ -559,6 +559,34 @@ test('a coordinator turn is logged though a read after its charge fails, and a m
   await $.turn.complete({ ...done, turnId: 'u4' })
   await clock.advance(0)
   expect(['u4 charged', charges()]).toEqual(['u4 charged', sent + 2])
+})
+
+test('a turn that ends after the run closed is logged in it no more, whether it started before the close or after', async ($, on) => {
+  const state = { title: 'Demo swarm', closed: false, members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } }
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  seen.restore = OWNED
+  on('process.run', (_, e) => answer(board(e)))
+  idleHost(on)
+  const clock = mock.clock(on)
+  const logged = () => seen.commands.filter(command => command.startsWith('event coordinator-turn ')).map(command => (JSON.parse(command.slice('event coordinator-turn '.length)) as { turn: string }).turn)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+  await $.turn.start({ text: 'go', turnId: 'before' })
+  await $.turn.complete({ ...ends, turnId: 'before' })
+  await clock.advance(0)
+  expect(logged()).toEqual(['before'])
+  // No poll runs between the close and the turn's end: the roster alone says the run is closed.
+  await $.turn.start({ text: 'close it', turnId: 'spans' })
+  state.closed = true
+  await $.turn.complete({ ...ends, turnId: 'spans' })
+  await clock.advance(0)
+  expect(logged()).toEqual(['before'])
+  // The conversation goes on after the run, as it did for 22 minutes in the run this was found in.
+  await clock.advance(4000)
+  await $.turn.start({ text: 'and now something else', turnId: 'after' })
+  await $.turn.complete({ ...ends, turnId: 'after' })
+  await clock.advance(2000)
+  expect(logged()).toEqual(['before'])
 })
 
 test('each coordinator turn logs what woke it and what it did: decided, relayed or noop, by the calls that ran', async ($, on) => {
@@ -1646,7 +1674,7 @@ test('the pane names the candidate ready to accept and offers /swarm-approve onl
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const banner = async (): Promise<string | undefined> => (await ui.find({ key: 'needs-you' }))?.text
-  expect(await banner()).toBe('NEEDS YOUThe work is verified and waits for approvalCandidate c-liveNext: /swarm-approve accept')
+  expect(await banner()).toBe('NEEDS YOUThe work is verified and waits for approvalCandidate c-liveNext: /swarm-approve acceptAccept')
   await ui.press({ key: 'run-prev' })
   expect(await banner()).toBe('WAITS FOR THE USERThe work is verified and waits for approvalCandidate c-older')
   await ui.unmount()
@@ -1744,6 +1772,24 @@ test('coordinator edits inside the project are refused during an open run and al
   closed = true
   await clock.advance(2000)
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
+test('a run bound by the hooks logs the engine it runs on once, with the release and build time only where the host gives them', async ($, on) => {
+  let host: { version: string; base?: string; builtAt?: string } = { version: '2.1.280+src' }
+  const { seen } = served(on, { board: () => '', roster: () => ROSTER })
+  on('session.version', () => ({ value: host }))
+  idleHost(on)
+  const clock = mock.clock(on)
+  const logged = () => seen.commands.filter(command => command.startsWith('event host '))
+    .map(command => JSON.parse(command.slice('event host '.length)) as unknown)
+  await drives($)
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(logged()).toEqual([{ version: '2.1.280+src' }])
+  host = { version: '2.1.281', base: '2.1.281', builtAt: '2026-12-27T10:15:00Z' }
+  await drives($, '/project/.swarm/other-20261227-101500')
+  await clock.advance(2000)
+  expect(logged().at(-1)).toEqual({ version: '2.1.281', base: '2.1.281', built_at: '2026-12-27T10:15:00Z' })
 })
 
 test('coordinator edit guard resolves relative paths against session cwd rather than run checkout', async ($, on) => {
@@ -2118,15 +2164,19 @@ test('what members read and change is kept once each, and a member that begins a
   } }
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [agent('p1', 'p', 'completed'), agent('q1', 'q'), agent('b1', 'busy'), agent('r1', 'r'), agent('v1', 'v', 'running', 'verifier')] as never }))
+  let listHeld: Promise<void> | undefined
+  on('agent.list', async () => {
+    await listHeld
+    return { value: [agent('p1', 'p', 'completed'), agent('q1', 'q'), agent('b1', 'busy'), agent('r1', 'r'), agent('v1', 'v', 'running', 'verifier')] as never }
+  })
   on('tool.call', (_, e) => {
     const call = e as { tool: string; offset?: number; limit?: number }
     const startLine = call.offset ?? 1
     return { result: call.tool === 'Read' ? { type: 'text', file: { startLine, numLines: Math.min(call.limit ?? 1200, 2000 - startLine + 1), totalLines: 2000 } } : {} } as never
   })
-  mock.clock(on)
+  const clock = mock.clock(on)
   await drives($)
-  const read = async (agentId: string, offset?: number, limit?: number) => (await toolCall($, { tool: 'Read', agentId, file_path: '/project/src/big.ts', ...offset ? { offset } : {}, ...limit ? { limit } : {} })).context ?? []
+  const read = async (agentId: string, offset?: number, limit?: number, file = 'big.ts') => (await toolCall($, { tool: 'Read', agentId, file_path: `/project/src/${file}`, ...offset ? { offset } : {}, ...limit ? { limit } : {} })).context ?? []
   const touches = () => seen.commands.filter(command => command.startsWith('event touched ')).map(command => JSON.parse(command.slice('event touched '.length)) as Record<string, string>)
   // Half of the file makes nobody its reader; the second half does, and nothing is said while nobody at rest holds it.
   expect(await read('p1')).toEqual([])
@@ -2150,6 +2200,16 @@ test('what members read and change is kept once each, and a member that begins a
   await toolCall($, { tool: 'mcp__swarm__board', agentId: 'q1', action: 'post', text: '@p why?', ask: true })
   await toolCall($, { tool: 'Edit', agentId: 'q1', file_path: '/project/src/q.ts', old_string: 'c', new_string: 'd' })
   expect(touches().filter(one => one.how === 'edit')).toHaveLength(2)
+  // An agent list that never answers holds the read for five seconds, and the read stands without the line.
+  await read('p1', 1, 2000, 'large.ts')
+  listHeld = gate().wait()
+  let context: readonly string[] | undefined
+  const reading = read('q1', undefined, undefined, 'large.ts').then(told => { context = told })
+  await clock.advance(4000)
+  expect(context).toBeUndefined()
+  await clock.advance(1000)
+  expect(context).toEqual([])
+  await reading
 })
 
 test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {

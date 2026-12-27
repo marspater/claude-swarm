@@ -3,12 +3,10 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Swarm } from '../types'
-import { COORDINATOR } from './lease'
 import { coordinatorRow, holderOf, meterText, meterWidth, phaseOf, type ContextRoom, type CoordinatorState, type RunStage } from './lead'
 import { progressBar, semanticIcon, type BarTone } from './palette'
-import { AGENT_AT_REST } from './roster'
-import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, readyCount, runPhase, uncoveredText, userWaits, type RunTone } from './status'
-import { compact, counted } from './text'
+import { PAUSE_KEY, budgetSplit, checkDetail, goalCount, headLines, runPhase, runWaitsFor, teamText, uncoveredText, userWaits, type Standing, type RunTone, type WaitKind } from './status'
+import { compact } from './text'
 import { STEP_ROW, disclosure, imageSlot, pillButton, type AnyRenderEvent } from './view'
 
 type Drawing = ReturnType<typeof imageSlot>
@@ -34,20 +32,22 @@ export interface WaitBannerProps {
   readonly pause?: string
   /** The button that moves a paused run on, where one does. */
   readonly pauseStep?: Drawing | false
+  /** The buttons of what the person approves, by the kind of wait each ends; none where this conversation does not drive the run. */
+  readonly approvals: { readonly [Kind in WaitKind]?: Drawing }
   readonly onOpenPost: (seq: number) => Promise<void>
 }
 /**
  * What waits on the person, above everything else on the pane: the first thing large, any other in a line of its own. A
  * run that is over and waits for nothing but its close is told by the header's own first lines.
  */
-export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, pauseStep, onOpenPost }: WaitBannerProps): Drawing {
+export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDriven, pause, pauseStep, approvals, onOpenPost }: WaitBannerProps): Drawing {
   const waits = userWaits(shown)
   const [first, ...others] = waits.filter(wait => wait.kind !== 'close')
   if (!first) return null
   const rest = [...others, ...waits.filter(wait => wait.kind === 'close')]
   const { Box, Text } = $.ui.resolve(e)
   const isPause = first.key.startsWith(PAUSE_KEY)
-  const step = isPause && isDriven && pauseStep
+  const steps = [isPause && isDriven && pauseStep, ...waits.map(wait => approvals[wait.kind])].filter(Boolean)
   const heading = isDriven ? 'NEEDS YOU' : 'WAITS FOR THE USER'
   return (
     <Box key="needs-you" flexDirection="column" gap="xs" borderStyle="round" borderColor="warning" paddingX="sm" paddingY="xs" marginBottom="sm" minWidth={0}>
@@ -59,7 +59,7 @@ export function WaitBanner($: EngineInterface, e: AnyRenderEvent, { shown, isDri
       {first.detail !== '' && <Text wrap="wrap">{first.detail}</Text>}
       {isDriven && <Text weight="medium" color="warning" wrap="wrap">{(isPause && pause) || `Next: ${first.step}`}</Text>}
       {rest.map(wait => <Text key={`also-${wait.key}`} size="caption" wrap="wrap">{[`Also: ${wait.what}`, isDriven && wait.step].filter(Boolean).join(' · ')}</Text>)}
-      {step && <Box {...STEP_ROW}>{step}</Box>}
+      {steps.length > 0 && <Box {...STEP_ROW}>{steps}</Box>}
       {first.seq > 0 && <Box {...STEP_ROW}>{pillButton($, e, { key: 'needs-you-post', label: `Open post #${first.seq}`, onPress: () => onOpenPost(first.seq) })}</Box>}
     </Box>
   )
@@ -71,14 +71,19 @@ interface FactsProps {
   readonly shown: Swarm
   readonly now: number
   readonly columns: number
+  readonly isDriven: boolean
+  /** Where each member standing by is with its work. */
+  readonly standings?: ReadonlyMap<string, Standing>
   readonly lead?: HeaderLead
   readonly checks: string
   readonly milestone: Drawing
   readonly budgetTone: BarTone
+  /** What the board estimates the team to spend in all, while a budget is set. */
+  readonly estimate?: number
 }
 
 /** The run's figures, a name and a value each, on two edges: what the header's own line has no room for. */
-function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, lead, checks, milestone, budgetTone }: FactsProps): Drawing {
+function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, isDriven, lead, checks, milestone, budgetTone, standings, estimate }: FactsProps): Drawing {
   const { Box, Text } = $.ui.resolve(e)
   const isTerminal = e.surface === 'terminal'
   const width = meterWidth(Math.min(columns, COORDINATOR_WORDS_COLUMNS - 1))
@@ -88,17 +93,13 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
   const uncovered = uncoveredText(shown.goals)
   const shares = budgetShares(shown)
   const phase = runPhase(shown, now)
-  const inStatus = (holds: (status: string) => boolean): number => shown.members.filter(one => one.role !== COORDINATOR && holds(one.status)).length
   const row = lead && lead.stage !== 'closed' ? coordinatorRow(phaseOf(lead.state, lead.room), lead.stage) : undefined
-  const team = [
-    readyCount(shown),
-    phase.on !== 'members' && `${inStatus(status => status === 'working')} working`,
-    `${inStatus(status => AGENT_AT_REST.has(status))} waiting`,
-    counted(shown.total ?? shown.posts.length, 'post'),
-  ].filter(Boolean).join(' · ')
+  // A coordinator at rest waits for more than news, where the board says what comes next.
+  const waitsFor = lead && phaseOf(lead.state, lead.room) === 'waiting' && lead.stage === 'open' ? runWaitsFor(shown, isDriven) : ''
   const envelope = shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''
   const share = isTerminal ? ` · ${percent}% spent` : ''
-  const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${share}` : compact(total)
+  const planned = estimate === undefined ? '' : ` · estimate ${compact(estimate)}`
+  const spent = shown.budget ? `${compact(total)} of ${compact(shown.budget)}${envelope}${share}${planned}` : compact(total)
   const facts: readonly (readonly [name: string, value: Drawing | undefined | false])[] = [
     ['Goals', count && (
       <Box flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
@@ -119,7 +120,7 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
     ['Coordinator', row && lead && (
       <Box key="run-holder" minWidth={0}>
         <Text size="caption" color={lead.state.kind === 'returned' ? 'warning' : undefined} wrap="wrap">
-          {row.detail}
+          {waitsFor ? `waiting for ${waitsFor}` : row.detail}
           {/* The size of its context against the size a fresh one takes over at, beside whoever holds the role. */}
           {holderOf(lead.state, lead.room) === 'coordinator' && lead.room.held !== undefined && <Text dimColor>{` · ${meterText(lead.room, COORDINATOR_WORDS_COLUMNS)}`}</Text>}
         </Text>
@@ -128,7 +129,7 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
     // While a step runs its command stands here, whole: the line above names the step and never the command.
     ['Checks', (checkDetail(shown) !== '' || (checks !== '' && phase.on !== 'checks')) && <Text size="caption" tabular wrap="wrap">{checkDetail(shown) || checks}</Text>],
     ['Milestone', milestone],
-    ['Team', <Text key="run-team" size="caption" tabular wrap="wrap">{team}</Text>],
+    ['Team', <Text key="run-team" size="caption" tabular wrap="wrap">{teamText(shown, standings ?? new Map())}</Text>],
   ]
   return (
     <Box key="run-facts" flexDirection="column" gap="xs" minWidth={0}>
@@ -143,7 +144,6 @@ function RunFacts($: EngineInterface, e: AnyRenderEvent, { shown, now, columns, 
 }
 
 export interface RunHeaderProps extends FactsProps {
-  readonly isDriven: boolean
   /** The title, two lines of it at most beside the hive; TITLESTEP opens the rest. */
   readonly title: string
   readonly titleStep: Drawing | false
@@ -153,6 +153,10 @@ export interface RunHeaderProps extends FactsProps {
   /** The budget's bar, as wide as the pane. */
   readonly budgetBar: Drawing | false
   readonly pause?: string
+  /** The button that closes a run which waits for nothing else. */
+  readonly closeStep?: Drawing | false
+  /** The buttons that raise a budget the estimate has passed, before it is spent. */
+  readonly raises?: readonly Drawing[] | false
   readonly isOpen: boolean
   readonly onToggle: () => void
 }
@@ -192,7 +196,14 @@ export function RunHeader($: EngineInterface, e: AnyRenderEvent, props: RunHeade
         {props.hive}
       </Box>
       {said.slice(beside)}
+      {next && props.closeStep && <Box {...STEP_ROW}>{props.closeStep}</Box>}
       {props.budgetBar}
+      {props.raises && props.estimate !== undefined && (
+        <Box key="run-short" {...STEP_ROW}>
+          <Text size="caption" color="warning" wrap="wrap">{`The team is estimated at ${compact(props.estimate)}, over the ${compact(shown.budgetEnvelope ?? shown.budget)} the run may spend`}</Text>
+          {props.raises}
+        </Box>
+      )}
       {disclosure($, e, { key: 'run-details', label: 'Details', isOpen: props.isOpen, onPress: props.onToggle })}
       {props.isOpen && RunFacts($, e, props)}
     </Box>

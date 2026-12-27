@@ -20,7 +20,7 @@ function told(on: On): Told {
   return seen
 }
 
-interface Run { title: string; closed?: boolean; paused?: string; paused_by?: string; started_at: number; limits: Record<string, string>; usage: { tokens: Record<string, number> }; policy: Record<string, string>; members: Record<string, Record<string, unknown>> }
+interface Run { title: string; estimate?: unknown; closed?: boolean; paused?: string; paused_by?: string; started_at: number; limits: Record<string, string>; usage: { tokens: Record<string, number> }; policy: Record<string, string>; members: Record<string, Record<string, unknown>> }
 /** A run an agent coordinates, with one worker, whose attention report the test sets field by field. */
 function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: () => Promise<void> } = {}) {
   const state: Run = {
@@ -38,6 +38,10 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: 
   const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
   const board = { isDown: false }
   on('process.run', (_, e) => {
+    const [action, ...args] = e.argv.slice(3)
+    // As the board raises: an increment onto the budget as saved then, or the envelope's own figure.
+    const raise = action === 'limit' ? /^(budget|budget_envelope)=(\+?)(\d+)$/.exec(args.at(-1) ?? '') : null
+    if (raise) state.limits[raise[1]!] = String(Number(raise[3]) + (raise[2] ? Number(state.limits[raise[1]!]) : 0))
     if (e.argv[3] !== 'attention') return engine.answer(engine.board(e))
     return board.isDown ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : engine.answer(JSON.stringify(report))
   })
@@ -254,7 +258,7 @@ test('the header tells an ended run and its next step, and its Details the figur
   // The figures open on a press, and close on another.
   expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
   await pane.press({ key: 'run-details' })
-  for (const [name, value] of [['Goals', '1 of 22 parts not covered'], ['Tokens', '2.9M of 5.0Mleader 800k · coordinator 400k · team 1.7M'], ['Coordinator', `context 58k · restarts at ${compact(RESTART_AT)}`], ['Team', '0 working · 1 waiting · 2 posts']] as const) {
+  for (const [name, value] of [['Goals', '1 of 22 parts not covered'], ['Tokens', '2.9M of 5.0Mleader 800k · coordinator 400k · team 1.7M'], ['Coordinator', `context 58k · restarts at ${compact(RESTART_AT)}`], ['Team', '1 waiting · 2 posts']] as const) {
     expect([name, await textAt(pane, `fact-${name}`)]).toEqual([name, expect.stringContaining(value)])
   }
   expect((await pane.find({ key: 'run-details' }))?.props.label).toBe('Details: open')
@@ -268,6 +272,49 @@ test('the header tells an ended run and its next step, and its Details the figur
   // More asked for: the run is at work again, and nothing is to close.
   await run.next(() => { run.agents[1]!.status = 'running' })
   expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 1 of 2 goals/), undefined, undefined])
+  await pane.unmount()
+})
+
+// A run at its post 41 (2026-12-27): the header said "7 waiting" of five whose work was over and two whose work the
+// verifier had, and that its coordinator waited "for news on the board".
+test('the Team line tells who works, who waits for the verdict and who is done, and the coordinator\'s what the run waits for', async ($, on) => {
+  const run = ledRun(on)
+  const auditors = ['core', 'surface', 'core-2', 'surface-2', 'core-3']
+  const hint = { type: 'worker', model: 'sonnet', effort: 'high', depends: [], owns: '', ready: true, blocked_on: [], asked: 0, unreachable: false }
+  const piece = (id: string, state: string, owners: readonly string[], parts: readonly object[] = []) => ({ id, label: id, state, owners, seq: 0, why: '', parts })
+  const own = (name: string, state: string) => piece(name, state, [name])
+  const { coordinator } = run.state.members
+  run.state.members = {
+    coordinator: coordinator!, verifier: { role: 'verifier', id: 'v-1', last_read_seq: 41 },
+    ...Object.fromEntries(['deps', 'codeql'].map(name => [name, { role: 'worker', id: `${name}-1`, last_read_seq: 41 }])),
+    ...Object.fromEntries(auditors.map(name => [name, { role: 'worker', profile: 'investigator', writes: '0', id: `${name}-1`, last_read_seq: 41 }])),
+  }
+  run.agents.splice(0, run.agents.length, agent('co-1', 'coordinator', 'completed', 'coordinator'), agent('v-1', 'verifier', 'running', 'verifier'),
+    ...['deps', 'codeql', ...auditors].map(name => agent(`${name}-1`, name, 'completed')))
+  run.list.push(...Array.from({ length: 39 }, (_, at): Draft => ({ agent: 'verifier', to: [], text: `note ${at}` })))
+  run.report.members = { verifier: { ...hint, type: 'verifier', ready: false }, ...Object.fromEntries(['deps', 'codeql', ...auditors].map(name => [name, hint])) }
+  // @codeql is tied to no goal: its report alone says where it stands.
+  run.report.goals = { registered: true, left: {}, items: [
+    piece('deps', 'reported', ['deps'], [own('deps', 'reported')]), piece('audit', 'done', auditors, auditors.map(name => own(name, 'done'))),
+    piece('suite', 'work', ['verifier'], [own('verifier', 'work')]), piece('codeql', 'todo', [])] }
+  await opened($, run)
+  await $.turn.start({ text: '', turnId: 'co-first', agentId: 'co-1' } as never)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'co-first', reason: 'answer', agentId: 'co-1' } as never)
+  await run.next(() => undefined)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'run-details' })
+  const facts = async (): Promise<(string | undefined)[]> => [await textAt(pane, 'fact-Team'), await textAt(pane, 'run-holder')]
+  expect(await facts()).toEqual(['Team1 working · 2 waiting for the verdict · 5 done · 41 posts', expect.stringContaining('waiting for the verdict of @verifier')])
+  // Asked again, one that was done waits; the verdict given, the two wait for the landing.
+  const asks = { kind: 'question', member: 'core', seq: 41, text: '@core has not answered @coordinator' }
+  await run.next(() => { run.report.items = [asks]; run.agents[1]!.status = 'completed'; Object.assign(run.report, { goals: { registered: true, left: {}, items: ['deps', 'codeql'].map(name => own(name, 'verified')) } }) })
+  expect((await facts())[0]).toContain('2 waiting for the landing')
+  await pane.press({ key: 'tab-members' })
+  // What it waits for changes neither the ink nor the icon of a report that was taken.
+  expect((await pane.find({ type: 'Text', text: /^reported ready · waits for the landing$/ }))?.props.color).toBe('success')
+  await pane.press({ key: 'tab-board' })
+  await run.next(() => { run.agents[1]!.status = 'running'; run.state.closed = true })
+  expect(await textAt(pane, 'run-holder')).not.toContain('waiting for')
   await pane.unmount()
 })
 
@@ -298,18 +345,98 @@ test('a run with nothing to land ends as finished, though the board holds it pau
   await pane.unmount()
 })
 
-test('the banner of a spent budget holds the button that lifts it, and that of an approval owed holds none', async ($, on) => {
+/** What the pane offers to approve with a press, by the buttons' words. */
+const buttonsOf = async (pane: Mounted): Promise<{ readonly accept: string | undefined; readonly close: string | undefined }> =>
+  ({ accept: await textAt(pane, 'approve-accept'), close: await textAt(pane, 'approve-close') })
+
+for (const policy of ['user', 'coordinator', 'preapproved'] as const) {
+  test(`Accept and Close run are offered under accept=${policy} and close=${policy} only where the policy leaves it to the user, and only while it waits`, async ($, on) => {
+    const isUsers = policy === 'user'
+    const run = ledRun(on)
+    run.report.policy = { ...run.state.policy, accept: policy, close: policy }
+    await opened($, run)
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: undefined })
+    await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1' })
+    expect(await buttonsOf(pane)).toEqual({ accept: isUsers ? 'Accept' : undefined, close: undefined })
+    await run.next(() => { run.report.ready_to_accept = null; run.report.landed = landing() })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: isUsers ? 'Close run' : undefined })
+    // Beside another wait the close is a line of the banner's, and its button is there.
+    await run.next(() => { run.list.push({ agent: 'wiring', to: ['lead'], text: '@lead which glossary?', ask: true }) })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: isUsers ? 'Close run' : undefined })
+    // At work again there is nothing to close.
+    await run.next(() => { run.list.pop(); run.agents[1]!.status = 'running' })
+    expect(await buttonsOf(pane)).toEqual({ accept: undefined, close: undefined })
+    await pane.unmount()
+  })
+}
+
+test('a press of Accept or Close run gives the board what /swarm-approve gives it, once, for the candidate on the button', async ($, on) => {
+  const run = ledRun(on)
+  run.report.policy = { ...run.state.policy, accept: 'user', close: 'user' }
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const approved = (): string[] => run.seen.commands.filter(command => command.startsWith('approve'))
+  await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1' })
+  await Promise.all([pane.press({ key: 'approve-accept' }), pane.press({ key: 'approve-accept' })])
+  expect(approved()).toEqual(['approve accept c1'])
+  await run.next(() => { run.report.ready_to_accept = null; run.report.landed = landing() })
+  await pane.press({ key: 'approve-close' })
+  expect(approved()).toEqual(['approve accept c1', 'approve close'])
+  // The board's answer is told as the command tells it.
+  expect(run.seen.toasts).toEqual(expect.arrayContaining(['Swarm: the acceptance was approved.', 'Swarm: the run was closed.']))
+  await pane.unmount()
+})
+
+test('the banner of a spent budget holds the button that lifts it, and that of an approval owed the one that gives it', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1'; run.report.policy = { ...run.state.policy, accept: 'user' } })
   expect(await textAt(pane, 'needs-you')).toContain('/swarm-approve accept')
-  // An approval is typed on purpose: no press stands for one.
-  expect((await pane.find({ key: 'needs-you' }))?.children?.some(child => JSON.stringify(child).includes('"Button"'))).toBe(false)
+  expect(await buttonsOf(pane)).toEqual({ accept: 'Accept', close: undefined })
   await run.next(() => { run.report.ready_to_accept = null; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget', limits: { budget: '2900000' } }) })
   expect((await pane.find({ key: 'needs-you-resume' }))?.text).toBe('+500k & resume')
   await pane.press({ key: 'needs-you-resume' })
   expect(run.seen.commands.filter(command => /^(limit|resume)\b/.test(command))).toEqual(['limit --raise budget=+500000', 'resume --budget'])
+  await pane.unmount()
+})
+
+test('an estimate over the unspent budget offers its raises at once, and a press raises the limit with no turn taken', async ($, on) => {
+  const run = ledRun(on)
+  let sent = 0
+  on('session.send', () => { sent += 1; return { isDelivered: true } })
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'run-details' })
+  const raises = async (): Promise<(string | undefined)[]> => [await textAt(pane, 'run-raise-250000'), await textAt(pane, 'run-raise-500000')]
+  const tokens = (): Promise<string | undefined> => textAt(pane, 'fact-Tokens')
+  // No estimate, or one no board writes: nothing is said of it.
+  for (const estimate of [undefined, '7000000', -1, 0, 1.5, null]) {
+    await run.next(() => { run.state.estimate = estimate })
+    expect([estimate, (await tokens())?.includes('estimate'), await raises()]).toEqual([estimate, false, [undefined, undefined]])
+  }
+  await run.next(() => { run.state.estimate = 4_900_000 })
+  expect([(await tokens())?.includes('2.9M of 5.0M · estimate 4.9M'), await raises()]).toEqual([true, [undefined, undefined]])
+  await run.next(() => { run.state.estimate = 5_400_000 })
+  expect(await raises()).toEqual(['+250k', '+500k'])
+  expect(await textAt(pane, 'run-short')).toContain('estimated at 5.4M, over the 5.0M the run may spend')
+  await pane.press({ key: 'run-details' })
+  expect([await tokens(), await raises()]).toEqual([undefined, ['+250k', '+500k']])
+  await pane.press({ key: 'run-details' })
+  const told = (): number => run.seen.prompts.length + sent
+  const [before, steps] = [told(), () => run.seen.commands.filter(command => /^(limit|resume|pause)\b/.test(command))]
+  await pane.press({ key: 'run-raise-500000' })
+  await run.clock.advance(POLL_MS)
+  expect([run.state.limits.budget, steps()]).toEqual(['5500000', ['limit --raise budget=+500000']])
+  expect([told() - before, await raises()]).toEqual([0, [undefined, undefined]])
+  // An envelope is what such a run pauses at: it is the figure raised.
+  await run.next(() => { run.state.limits.budget_envelope = '6000000'; run.state.estimate = 6_200_000 })
+  await pane.press({ key: 'run-raise-250000' })
+  expect(steps().at(-1)).toBe('limit --raise budget_envelope=6250000')
+  // A run already paused for its budget has the raise that resumes it, and one only looked at has none.
+  await run.next(() => { run.state.estimate = 9_000_000; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget' }) })
+  expect(await raises()).toEqual([undefined, undefined])
   await pane.unmount()
 })
 

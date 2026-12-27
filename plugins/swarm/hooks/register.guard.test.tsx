@@ -1864,6 +1864,21 @@ test('guard: every git command that makes a commit is refused, and aliases are f
   ]) expect(await deny(command), command).toBeUndefined()
 })
 
+// Seen 2026-12-27: a coordinator's accept and commit, refused for `"$PWD"` alone, were told of checks it never ran.
+test('a verify.py command refused for a folder in a variable names the variable, and runs once the folder is typed', async ($, on) => {
+  await ledRun($, on)
+  const line = (project: string, action = 'accept c1'): string => `R='${OWNED}'; S='/p/verify.py'; python3 "$S" "$R" ${project} ${action} && python3 "$S" "$R" ${project} commit c1 -m 'fix: resolve the bugs\n\n- keep an overflow (as before) from marking it' && git status --short | head; git log --oneline origin/main..HEAD`
+  const deny = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'c1' })).deny
+  for (const project of ['"$PWD"', '$PWD', '"${PWD}"']) {
+    const why = await deny(line(project))
+    expect(why, project).toContain("is in a variable this guard cannot read ($PWD): type the folder's path plainly")
+    expect(why, project).not.toContain('checks')
+  }
+  expect(await deny(line('/project'))).toBeUndefined()
+  // An action that is `checks`, or may be, is still told whose it is.
+  for (const action of ['checks c1', '$ACT c1', '"$(cat a)" c1']) expect(await deny(line('"$PWD"', action)), action).toContain('verify.py checks is run by the board alone')
+})
+
 test('guard: a member\'s board and verify commands are read through cd, env, python flags, quoting, shells and eval, and refused when hidden', async ($, on) => {
   const state = { title: 'Guard swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
@@ -4120,6 +4135,28 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(await brought('b4')).toContain('the coordinator is told')
 })
 
+// Seen live: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
+// command in the background was refused as a watcher.
+test('a CI watch that ends by itself runs in the coordinator\'s background and wakes it once, and every other watcher is refused', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  await ledRun($, on)
+  const deny = async (command: string) => (await asked($, { tool: 'Bash', command, run_in_background: true, agentId: 'c1' })).deny
+  for (const command of ['gh pr checks 685 --watch', 'sleep 20; gh pr checks 685 --watch', 'sleep 20 && gh pr checks "$PR" -R o/r --watch --interval 30 | tail -5', 'gh run watch 123 --exit-status']) {
+    expect([command, await deny(command)]).toEqual([command, undefined])
+  }
+  for (const command of [
+    'sleep 20', 'sleep 20; gh pr checks 685', 'sleep 600; gh pr checks 685 --watch', 'gh pr checks 685 --watch; sleep 20', 'watch gh pr checks 685',
+    'while ! gh pr checks 685 --watch; do sleep 5; done', 'until gh run watch 1; do :; done', `gh pr checks 685 --watch; ${COORDINATED} status`,
+    'gh pr checks $(sleep 9) --watch', 'gh pr checks 685 --watch; tail -f log', 'npm run watch', 'gh pr checks 685; npm run x --watch',
+  ]) expect([command, await deny(command)]).toEqual([command, expect.stringContaining('Do not run background watcher')])
+  // Its end is the host's own resume of the coordinator, which goes through.
+  const woken = await $.agent.spawn({
+    tool_use_id: '', prompt: '<task-notification>\n<task-id>w1</task-id>\n<status>completed</status>\n</task-notification>', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'c1' },
+  } as never)
+  expect(woken.deny).toBeUndefined()
+})
+
 test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
   const { seen } = await ledRun($, on)
   for (const command of ['post coordinator --no-ask go', 'read coordinator', 'post lead --no-ask go', 'member lexer killed=1', 'started coordinator a1 c1', 'revoke c1 rollover', 'limit budget=1']) {
@@ -4583,6 +4620,56 @@ for (const [name, land] of LANDINGS) {
   })
 }
 
+/** A run whose coordinator lands c-1 in a turn that goes on, the landing seen by a poll. */
+const landsMidTurn = async ($: Parameters<typeof toolCall>[0], on: On): Promise<Led> => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await startsTurn($, 'c1-lands')()
+  led.agents[0]!.status = 'running'
+  await led.clock.advance(2000)
+  led.report.landed = { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: false }
+  led.list.push(LANDED)
+  await led.clock.advance(4000)
+  return led
+}
+
+test('a landing waits two minutes for the coordinator\'s turn and no longer, and its notice says the turn still runs', async ($, on) => {
+  const led = await landsMidTurn($, on)
+  for (let i = 0; i < 55; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+  expect(led.seen.prompts[0]).toContain('The coordinator\'s turn is still running')
+  expect(led.seen.prompts[0]).toContain('Send the coordinator nothing.')
+  // The turn's end brings no second notice.
+  await turnOf($, 'lead-1')
+  await endsTurn($, 'c1-lands')
+  led.agents[0]!.status = 'completed'
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toHaveLength(1)
+})
+
+for (const [how, closes] of [
+  ['the next poll finds', async () => {}],
+  // A charge to the closed run lets it go before a poll reads it.
+  ['a turn\'s charge finds', async ($: Parameters<typeof toolCall>[0]) => { await turnOf($, 'user-1') }],
+] as const) {
+  test(`a landing still held when ${how} the run closed is told once all the same`, async ($, on) => {
+    const led = await landsMidTurn($, on)
+    expect(led.seen.prompts).toEqual([])
+    led.state.closed = true
+    led.report.closed_by = 'user'
+    await closes($)
+    for (let i = 0; i < 4; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+    expect(led.seen.prompts[0]).toContain('The run is closed since')
+    expect(led.seen.prompts[0]).not.toContain('/swarm-approve close')
+    await turnOf($, 'lead-1')
+    for (let i = 0; i < 6; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+  })
+}
+
 test('a landing notice carries the commit, the open goals and what waits on the user, so the leader reads nothing', async ($, on) => {
   const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
   await restRole($, led)
@@ -4737,6 +4824,36 @@ test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, o
   await led.clock.advance(2000)
   expect(await report('posted #2')).toBe(false)
 })
+
+/** What each caller that asks the host for its agents does when the list never answers: what it does when the list cannot be read. */
+const LIST_CALLERS: readonly (readonly [caller: string, act: ($: Parameters<typeof toolCall>[0]) => Promise<unknown>, expected: unknown])[] = [
+  ['the resume of a member', $ => $.agent.spawn({ tool_use_id: 't', prompt: 'Go on.', description: '@parser: go on', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'a1' } } as never),
+  { deny: expect.stringContaining('the member was not started') }],
+  ['a call of an agent the roster does not name', $ => toolCall($, { tool: 'Read', agentId: 'x9', file_path: '/project/src/a.ts' }), { result: {} }],
+  ['a member\'s board call', $ => asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' }), { deny: expect.stringContaining('The board tool failed (the agent list gave no answer in 5000 ms)') }],
+  ['the hand-back of a member to a busy coordinator', $ => $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker', provider: { kind: 'engine' }, status: 'completed', text: 'posted #2' } as never), { text: 'posted #2' }],
+  ['the end of a member\'s turn', async $ => { await turnOf($, 'a1-last', 'a1'); return { isOver: true } }, { isOver: true }],
+]
+for (const [caller, act, expected] of LIST_CALLERS) {
+  test(`${caller} waits five seconds and no longer for an agent list that never answers`, async ($, on) => {
+    on('agent.report', (_, e) => ({ text: e.text }))
+    const led = await reportingRun($, on)
+    await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+    led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+    await led.post()
+    await led.clock.advance(2000)
+    led.reach.listHeld = gate().wait()
+    let answer: unknown = 'waits'
+    const acting = act($).then(value => { answer = value })
+    for (let i = 0; i < 4; i++) await led.clock.advance(1000)
+    expect(answer).toBe('waits')
+    // One caller may ask twice, each time under the limit.
+    for (let i = 0; i < 8 && answer === 'waits'; i++) await led.clock.advance(1000)
+    expect(answer).toMatchObject(expected as never)
+    await acting
+  })
+}
 
 // Seen 2026-12-25: a verifier woken by a note it could only read handed back "nothing to do now" to a busy coordinator,
 // which answered it with a turn of its own (22k).

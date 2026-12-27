@@ -761,18 +761,18 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
     { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
   ]
-  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : reach.fileOf?.(path) })
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : reach.fileOf?.(path), hold: path => path.endsWith('/verification.json') ? reach.recordHeld : undefined })
   const ran: string[] = []
   const stopped: string[] = []
   const isRefusing = { started: false }
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
-  // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles.
+  // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles, as `recordHeld` holds the candidate's record.
   // `fileOf`: what a file of another run holds. `isStopLost`: a stopped agent runs on.
   // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; recordHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.

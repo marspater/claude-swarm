@@ -347,6 +347,34 @@ export function runsVerifyChecks(command: string): boolean {
   })
 }
 
+// A variable's name where it is used. Matches "$PWD" → "PWD" and "${A_1}/x" → "A_1"; rejects "$1" and "$(pwd)".
+// https://regex101.com/?flavor=javascript&regex=%5C%24%5C%7B%3F%28%5BA-Za-z_%5D%5Cw%2A%29&flags=g&testString=%24PWD%0A%24%7BA_1%7D%2Fx%0A%241%0A%24%28pwd%29
+const VARIABLE_USED = /\$\{?([A-Za-z_]\w*)/g
+/** COMMAND with each use of the variables NAMES spelled `checks`, the word that is refused wherever it is the action. */
+const spelledChecks = (command: string, names: readonly string[]): string => names.reduce((line, name) =>
+  // The uses of the name, here PWD. Matches "$PWD", "${PWD}" and either in double quotes; rejects "$PWDX" and "PWD".
+  // https://regex101.com/?flavor=javascript&regex=%22%3F%5C%24%28%3F%3APWD%5Cb%7C%5C%7BPWD%5C%7D%29%22%3F&flags=gm&testString=%24PWD%0A%24%7BPWD%7D%0A%22%24PWD%22%0A%24PWDX%0APWD
+  line.replace(new RegExp(`"?\\$(?:${name}\\b|\\{${name}\\})"?`, 'g'), 'checks'), command)
+// The most variables a refusal is worked out for: the command is read once more for each.
+const UNREAD_NAMED = 4
+
+/**
+ * Why a command that `runsVerifyChecks` refuses is refused: the variable that hides its run or project folder, where that
+ * alone is the reason, else that the action is, or may be, `checks`. Only the words: the command is refused either way.
+ */
+export function verifyChecksDenial(command: string): string {
+  if (isOverlong(command)) return VERIFY_CHECKS_DENIAL
+  try {
+    // One the line itself sets is read by its value.
+    const names = [...new Set([...command.matchAll(VARIABLE_USED)].map(([, name = '']) => name))].filter(name => !command.includes(`${name}=`))
+    if (!names.length || names.length > UNREAD_NAMED || runsVerifyChecks(spelledChecks(command, names))) return VERIFY_CHECKS_DENIAL
+    const hiding = names.filter(name => runsVerifyChecks(spelledChecks(command, names.filter(other => other !== name))))
+    return `Nothing ran: the run or project folder of verify.py is in a variable this guard cannot read (${hiding.map(name => `$${name}`).join(', ')}): type the folder's path plainly.`
+  } catch {
+    return VERIFY_CHECKS_DENIAL
+  }
+}
+
 /** The programs a statement of WORDS may run and where its command word stands, read past its wrappers and past the
  * head of a function's body (`f(){ pgrep`, `function f { pgrep`): the name after `function` and every head word. */
 function programsOf(words: readonly string[], expand: (word: string) => readonly string[]): { readonly at: number; readonly names: readonly string[] } {

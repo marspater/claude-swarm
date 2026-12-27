@@ -143,9 +143,9 @@ test('the poll leaves a heartbeat with what it decides on, and says once why a w
 test('a poll whose call the host never answers is logged and freed, and the next one still wakes, alone', async ($, on) => {
   const run = await atWorker($, on)
   const hung = gate()
-  run.reach.listHeld = hung.wait()
+  run.reach.recordHeld = hung.wait()
   await wait(run, 4)
-  delete run.reach.listHeld
+  delete run.reach.recordHeld
   await wait(run, 56)
   expect(run.events('poll-stuck')).toHaveLength(1)
   await run.endsIn('k3', RESTS[0][1])
@@ -156,6 +156,21 @@ test('a poll whose call the host never answers is logged and freed, and the next
   await wait(run, 10)
   expect(sentTo(run)).toEqual(['k3'])
 })
+
+for (const [rest, status, isHeld] of [[...RESTS[0], true], [...RESTS[1], false]] as const) {
+  test(`a quiet run whose coordinator rests while ${rest} is ${isHeld ? 'left alone for ten minutes' : 'woken at once'}`, async ($, on) => {
+    const run = await restingRun($, on, { windows: { role: 'worker', id: 'w1', last_read_seq: 2 } }, [
+      { agent: 'windows', to: ['coordinator'], text: 'READY', ask: false, kind: 'ready', uncovered: [] },
+    ], { members: { windows: { ...HINT, ready: true } }, unread: {}, quiet: { key: '2::', waiting_on: [] } }, 2)
+    Object.assign(run.agents.find(one => one.id === 'c2')!, status)
+    await turnOf($, 'w1-last', 'w1')
+    await wait(run, 540)
+    expect(run.events('idle').length > 0).toBe(!isHeld)
+    // A command that never ends holds it back no longer than ten minutes.
+    await wait(run, 90)
+    expect(run.events('idle').length).toBeGreaterThan(0)
+  })
+}
 
 test('a member that goes from an Agent call to its own command alone is seen to be at rest, though nothing else changed', async ($, on) => {
   const run = await atWorker($, on)

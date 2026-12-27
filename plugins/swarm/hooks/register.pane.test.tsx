@@ -157,7 +157,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     expect((await ui.find({ type: 'Text', text: /Demo swarm/ }))?.text).toBe('Demo swarm')
     expect((await ui.find({ key: 'run-line' }))?.text).toBe('1 working · <1m')
     await ui.press({ key: 'run-details' })
-    expect(await ui.find({ type: 'Text', text: /^1 waiting · 3 posts$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^1 working · 1 waiting · 1 not started · 1 retired · 3 posts$/ })).toBeDefined()
     await ui.press({ key: 'run-details' })
     // the half-written fourth line is left for the next poll
     expect(await ui.find({ type: 'Markdown', text: /line 4 fails/ })).toBeDefined()
@@ -545,6 +545,39 @@ test('a draw only the window\'s move asked for is the tree as built, counted as 
   board = `${long}\n${JSON.stringify({ seq: 2, agent: 'verifier', to: ['parser'], text: '@parser posted under the wheel', ask: false, time: '2026-11-16T14:04:22+0100' })}`
   await clock.advance(2000)
   expect(await ui.find({ text: /posted under the wheel/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the render line says of each draw which row was asked for, how large the tree was and whether it was kept, and a move of Swarm\'s own is logged', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const drawn = () => seen.commands.filter(command => command.startsWith('event render '))
+    .flatMap(command => (JSON.parse(command.slice('event render '.length)) as { draws?: [number, number, number, number][] }).draws ?? [])
+  const scrolled = () => seen.commands.filter(command => command.startsWith('event scroll '))
+    .map(command => JSON.parse(command.slice('event scroll '.length)) as Record<string, unknown>)
+  await ui.redraw(PANE.props)
+  await ui.redraw(at(7))
+  // A second drawn later writes the line of the draws before it.
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const kept = drawn().filter(([, , , isKept]) => isKept)
+  expect(kept.map(([, offset]) => offset)).toEqual([7])
+  const built = drawn().filter(([, offset, , isKept]) => !offset && !isKept).at(-1)
+  // The kept tree is the one built last, so it is as large.
+  expect(built?.[2]).toBeGreaterThan(10)
+  expect(kept[0]?.[2]).toBe(built?.[2])
+  expect(kept[0]?.[0]).toBeGreaterThan(0)
+  // No press yet: nothing of Swarm's moved the window.
+  expect(scrolled()).toEqual([])
+  await ui.press({ key: 'tab-members' })
+  await clock.advance(10)
+  // The test kit moves no window and refuses the call, so the line also says it was refused.
+  expect(scrolled()).toMatchObject([{ site: 'tab', to: 'start', refused: expect.any(String) }])
   await ui.unmount()
 })
 
@@ -2090,7 +2123,11 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   on('tool.call', () => ({ result: {} }))
   let status = 'running'
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] as never }))
+  let listHeld: Promise<void> | undefined
+  on('agent.list', async () => {
+    await listHeld
+    return { value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] as never }
+  })
   // the desktop app draws no main view
   on('ui.view', () => ({ value: { deny: 'no main view here' } }))
   const use = (tool: string, input: Record<string, unknown> = {}, isError?: true) => ({ tool_use_id: tool, tool, input, ...(isError && { isError }) })
@@ -2144,6 +2181,14 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   status = 'running'
   await clock.advance(2000)
   expect(reads).toBe(1)
+  // an agent list that never answers holds the conversation back for five seconds, not for good
+  listHeld = gate().wait()
+  await clock.advance(2000)
+  listHeld = undefined
+  await clock.advance(4000)
+  expect(reads).toBe(1)
+  await clock.advance(4000)
+  expect(reads).toBeGreaterThan(1)
   // back to the cards, and nothing is read behind them
   await ui.press({ key: 'talk-back' })
   expect(await ui.find({ type: 'Text', text: /Active · \d/ })).toBeDefined()
@@ -4237,7 +4282,7 @@ test('hardening: runtime file edit guards, shared git commit guard, coordinator 
   expect((await toolCall($, { tool: 'Bash', command: 'sleep 10 && echo hi', run_in_background: true })).deny).toContain('background watcher')
   const bgOk = await toolCall($, { tool: 'Bash', command: 'bun test', run_in_background: true })
   expect(bgOk.deny).toBeUndefined()
-  expect(bgOk.context?.join('\n')).toContain('wake the coordinator')
+  expect(bgOk.context?.join('\n')).toContain('wakes you once')
 
   // READY with unquoted '?' is NOT delayed 10 minutes (delivered after 10s MENTION_GRACE_MS)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'coord-turn', reason: 'answer' })
