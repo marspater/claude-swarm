@@ -131,7 +131,8 @@ def placeholder_authors(base: str, head: str) -> "list[str]":
     found = []
     for line in git("log", "--format=%h%x09%ae%x09%an <%ae>", "%s..%s" % (base, head)).splitlines():
         commit, email, author = line.split("\t", 2)
-        if email.lower() in ("t@t", "x@x") or email.lower().endswith(("example.com", ".invalid")):
+        domain = email.lower().rpartition("@")[2]
+        if email.lower() in ("t@t", "x@x") or domain == "example.com" or domain.endswith((".example.com", ".invalid")):
             found.append("%s is by %s" % (commit, author))
     return found
 
@@ -1065,7 +1066,8 @@ def author_cases() -> "list[str]":
                     "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "one")
                 return git("rev-parse", "HEAD").strip()
             for name, email, is_named in (("Test", "test@example.com", True), ("t", "t@t", True), ("x", "x@x", True),
-                                          ("t", "t@example.invalid", True), ("Ann", "ann@users.noreply.github.com", False)):
+                                          ("t", "t@example.invalid", True), ("t", "t@mail.Example.com", True),
+                                          ("Ann", "ann@notexample.com", False), ("Ann", "ann@users.noreply.github.com", False)):
                 base = commit("Test", "test@example.com")
                 commit(name, email)
                 head = commit("Ann", "ann@users.noreply.github.com")
