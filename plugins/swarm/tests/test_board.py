@@ -9767,6 +9767,25 @@ class DetachedChecks(unittest.TestCase):
             # Once on the start in the run; on a candidate once, and again in the engine's rerun of a failure no change explains.
             assert times() == ran, text
 
+    def test_a_final_check_that_was_a_quick_one_and_failed_at_the_start_is_compared_like_any_other(self):
+        """Its entry from the first plan marked the failure `failing-before`, which was then never compared."""
+        for change, state, reason in (("two", "green", "waived"), ("three", "code-failure", "exit")):
+            final = "echo FAILED a.py::test_old; ! grep -q three a.py || echo FAILED a.py::test_new; exit 1"
+            project = engine.folder(self)
+            git = engine.repository(project, {"a.py": "one\n", ".gitignore": ".swarm/\n"})
+            d = run(os.path.join(project, ".swarm", "final"), "init", "Final").strip()
+            self.addCleanup(self._settle, d)
+            enroll(d, "w id=a1 isolated=1 paths=a.py", "v role=verifier id=a2")
+            for plan in (["--quick-check=" + final], ["--check=true", "--final-check=" + final]):
+                code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *plan)
+                assert code == 0, (out, err)
+            run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-work", ["a.py"], change), stdin="done")
+            self._passed_once(d)
+            verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+            now = self._passed_once(d, "final")
+            assert now["check"]["state"] == state, now["check"]
+            assert now["check"]["results"][0]["reason"] == reason, now["check"]
+
     def test_a_rerun_of_the_final_checks_runs_the_one_that_failed_and_names_it(self):
         """The place of a result is one among the final checks, never among those every candidate runs."""
         first, firsts = self._counted("first")

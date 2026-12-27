@@ -4919,7 +4919,8 @@ def detached_checks(run, project, identifier, token):
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
-    settle(results, placed(results, verdicts), started_failing(run, candidate, project))
+    # A final check's failure is compared with the start itself, which says more than an old entry of the same command.
+    settle(results, placed(results, verdicts), {} if is_final else started_failing(run, candidate, project))
     if is_final and not candidate.get("baseline"):
         final_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     elif not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
