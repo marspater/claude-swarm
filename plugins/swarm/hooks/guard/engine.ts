@@ -653,10 +653,10 @@ export function actsAsAnother(
       }
       if (MEMBER_READS.has(call.action)) continue
       const own = isVerifier ? VERIFIER_OWN.has(call.action) : MEMBER_OWN.has(call.action) && !VERIFIER_ONLY.has(call.action)
-      const named = withoutRedirects(shellWords(call.rest)).words.slice(1).find(word => !word.startsWith('-'))?.replace(/^@/, '').toLowerCase()
       if (!own && VERIFIER_ONLY.has(call.action)) return `the board's ${call.action} is a verifier's alone`
       if (!own) return `the board's ${call.action} is the coordinator's${isVerifier && MEMBER_OWN.has(call.action) ? ', and a verifier reports with verdict' : ''}`
-      if (named !== name) return `the board's ${call.action} names @${named ?? '?'}, and @${name} acts only as itself`
+      if (call.subarg === undefined) return `the board's ${call.action} names nobody this can read: type @${name}'s name right after ${call.action}, before any flag`
+      if (call.subarg !== name) return `the board's ${call.action} names @${call.subarg}, and @${name} acts only as itself`
     } else if (launches(words, 'board.py', command)) return unread('board')
     const verify = launches(words, 'verify.py', command)
     if (!verify) continue

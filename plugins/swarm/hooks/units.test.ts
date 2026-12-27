@@ -471,6 +471,25 @@ test('F16: board calls are recognised quoted, wrapped, flagged and run directly,
   expect(COORDINATOR_READ.test('read --all coordinators')).toBe(false)
 })
 
+test('a board call typed flags first names the member the board reads, and one a flag may bring its own name into names nobody', () => {
+  const run = '/project/.swarm/demo-20261116-101010'
+  const worker = { role: 'worker', last_read_seq: 0 }
+  const typed = (call: string) => `python3 /p/board.py ${run} ${call}`
+  const named = (call: string) => boardCalls(typed(call))[0]?.subarg
+  for (const call of ['ready --no-ask parser', "ready --uncovered='[]' parser", `ready --uncovered='["the retry path"]' "@Parser" HEAD`, 'post --no-ask parser hello',
+    'post --re=3 --no-ask >out parser "to @lexer"', 'read --headers parser', 'show --json parser', 'ready --no-ask < report.txt parser']) {
+    expect([call, named(call), actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, 'parser', undefined])
+  }
+  for (const call of ["ready --uncovered='[]' lexer", 'post --no-ask lexer @parser']) expect([call, actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, expect.stringContaining('names @lexer')])
+  // `$N` may hold "3 lexer": the name typed after it would be the text of @lexer's post.
+  for (const call of ['post --re=$N --no-ask parser hi', 'post --re=`n` --no-ask parser hi', 'post --no-ask $M hi', 'post --why parser hi', 'ready --no-ask']) {
+    expect([call, named(call), actsAsAnother(typed(call), 'parser', worker)]).toEqual([call, undefined, expect.stringMatching(/names nobody|checked only when/)])
+  }
+  // the leader, whose name was read off the first word alone
+  expect(leaderMayRun(boardCalls(typed('post --no-ask lead hello'))[0]!)).toBe(true)
+  expect(leaderMayRun(boardCalls(typed('post --no-ask coordinator hello'))[0]!)).toBe(false)
+})
+
 test('a grouped command in process substitution stays inside its parameter word', () => {
   const word = '${source:-<( { printf ok; } )}'
   expect(shellWords(`echo ${word} tail`)).toEqual(['echo', word, 'tail'])

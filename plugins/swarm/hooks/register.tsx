@@ -3,7 +3,7 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
 import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
+import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -355,6 +355,8 @@ let ownedRoster: { dir: string; closed: boolean; policy?: Partial<Policy>; membe
 // Agents of the owned run that its roster file, as stamped, names nowhere: its next change, or a start this
 // conversation records, has them looked for again.
 let rosterMiss: { dir: string; stamp: string; ids: Set<string> } | undefined
+// The roster file as the member guard last read it, by its size and time: `freshRoster`.
+let rosterSeen: { dir: string; stamp: string } | undefined
 // The run this conversation drove until it closed: its members are still refused by name.
 let closedRun = ''
 // What /swarm-kill ended: its run, and the agents of the members it retired, whose hand-backs are dropped. While
@@ -852,7 +854,7 @@ async function takeRole($: EngineInterface, dir: string, agentId: string, teamma
   if (teammateId) learnTeammate($, agentId, teammateId)
   strangers.delete(agentId)
   agentRuns.set(agentId, dir)
-  rosterMiss = undefined
+  rosterMiss = rosterSeen = undefined
   forgetRoleWakes()
   newHolder = address
   await syncOwnedState($, dir)
@@ -1198,7 +1200,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       }
       if (iso === '1') isolatedAgents.add(again.agentId)
       else if (iso === '0') sharedAgents.add(again.agentId)
-      rosterMiss = undefined
+      rosterMiss = rosterSeen = undefined
     }
     if (again.agentId) {
       agentRuns.set(again.agentId, owned)
@@ -1387,7 +1389,7 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
       agentRuns.set(started.agentId, owned)
       startsSeen.add(started.agentId)
       if (started.model) agentModels.set(started.agentId, started.model)
-      rosterMiss = undefined
+      rosterMiss = rosterSeen = undefined
       if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
       if (hasIsolation) {
         if (isIsolated) isolatedAgents.add(started.agentId)
@@ -2169,7 +2171,7 @@ function resetMonitoring(): void {
   memberPaused = new Set()
   headNoted = ''
   ownedRoster = undefined
-  rosterMiss = undefined
+  rosterMiss = rosterSeen = undefined
   moods.clear()
   generation++
   rosterRev = 0
@@ -2280,6 +2282,20 @@ async function restore($: EngineInterface, cwd: string): Promise<void> {
   }
 }
 
+
+/**
+ * Reads DIR's roster again if its file changed since a member's write was last checked: the poll is up to 2 s behind, and
+ * a member retired by another process meanwhile would finish one more write. False when the file could not be read. The
+ * stamp is taken before the read, so a change between the two is read next time; a stat that throws is the caller's.
+ */
+async function freshRoster($: EngineInterface, dir: string, owner: number): Promise<boolean> {
+  const { size, mtimeMs } = await $.fs.stat(`${dir}/members.json`)
+  const stamp = `${size}:${mtimeMs}`
+  if (rosterSeen?.dir === dir && rosterSeen.stamp === stamp) return true
+  if (!await syncOwnedState($, dir, undefined, undefined, owner)) return false
+  rosterSeen = { dir, stamp }
+  return true
+}
 
 /**
  * Publishes `dir`'s roster as the owned run's guard state: the roster, the pause, the retired and paused members.
@@ -2935,6 +2951,49 @@ async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType
   return {}
 }
 
+// Git's own folder anywhere in a path, in any letter case. Matches ".git", ".git/hooks/pre-commit", "lib/x/.git/config"; rejects ".gitignore" and "a.git/x".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%5C.git%28%3F%3A%5C%2F%7C%24%29&flags=gmi&testString=.git%0A.git%2Fhooks%2Fpre-commit%0Alib%2Fx%2F.git%2Fconfig%0A.gitignore%0Aa.git%2Fx
+const GIT_SEGMENT = /(?:^|\/)\.git(?:\/|$)/i
+// Where a linked worktree's or a submodule's `.git` file leads, the worktree's own part taken off: "gitdir: /app/.git/worktrees/w1"
+// → "/app/.git", "gitdir: ../.git/modules/m" → "../.git/modules/m"; rejects "ref: refs/heads/main".
+// https://regex101.com/?flavor=javascript&regex=%5Egitdir%3A%5Cs*%28%5CS.*%3F%29%28%3F%3A%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%29%3F%24&flags=gm&testString=gitdir%3A%20%2Fapp%2F.git%2Fworktrees%2Fw1%0Agitdir%3A%20..%2F.git%2Fmodules%2Fm%0Aref%3A%20refs%2Fheads%2Fmain
+const GIT_LINK = /^gitdir:\s*(\S.*?)(?:\/worktrees\/[^/]+)?$/
+
+/** Whether a write to TARGET reaches FOLDER: into it, or over it with a command that takes a whole tree. */
+const reaches = (target: string, folder: string, isTree: boolean): boolean => pathCovers(folder, target) || (isTree && (target === '/' || pathCovers(target, folder)))
+
+/** Whether REAL_TARGET, outside the checkout at REAL_ROOT, lies in the Git folder that checkout uses: a linked worktree's is its main checkout's. */
+async function inLinkedGit($: EngineInterface, realRoot: string, realTarget: string, isTree: boolean): Promise<boolean> {
+  const root = await resolveGitRoot($, realRoot) ?? realRoot
+  const link = GIT_LINK.exec((await $.fs.read(`${root}/${GIT_FOLDER}`).catch(() => '')).trim())?.[1]
+  const linked = link?.startsWith('/') === false ? `${root}/${link}` : link
+  const folders = await Promise.all([`${root}/${GIT_FOLDER}`, ...(linked ? [linked] : [])].map(folder => resolveRealPath($, normalizePath(folder))))
+  return folders.some(folder => reaches(realTarget, folder, isTree))
+}
+
+/** What no member writes under the home folder: the person's own Claude, SSH, Git and shell settings. A denylist: the rest of what lies outside the repository passes. */
+const HOME_SETTINGS: readonly string[] = ['.claude', '.ssh', '.config', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
+/** Whether REAL_TARGET is one of HOME_SETTINGS, by the name in the home folder or by where a link of that name leads. */
+async function inHomeSettings($: EngineInterface, realTarget: string, isTree: boolean): Promise<boolean> {
+  const home = await $.env.get('HOME').catch(() => undefined)
+  // With no home folder to compare with, a path that holds one of the names anywhere is taken for it, but for a
+  // project's worktrees: a member's own may lie where `locateTarget` does not find it.
+  if (!home?.startsWith('/')) return realTarget.toLowerCase().replace(`/${WORKTREES_DIR}/`, '/').split('/').some(part => HOME_SETTINGS.includes(part))
+  const realHome = await resolveRealPath($, normalizePath(home))
+  const named = HOME_SETTINGS.map(name => `${realHome === '/' ? '' : realHome}/${name}`)
+  const led = await Promise.all(named.map(path => resolveRealPath($, path)))
+  return [...named, ...led].some(path => reaches(realTarget, path, isTree))
+}
+
+/** What is refused of a write to REAL_TARGET, outside the repository at REAL_ROOT, or nothing. */
+async function outsideRefusal($: EngineInterface, who: Writer, realRoot: string, realTarget: string, isTree: boolean): Promise<{ deny?: string }> {
+  if (await inLinkedGit($, realRoot, realTarget, isTree)) return { deny: gitFolderDenial(who, realTarget) }
+  if (!await inHomeSettings($, realTarget, isTree)) return {}
+  return { deny: `@${who.name} cannot write "${realTarget}": the person's own settings (${HOME_SETTINGS.map(name => `~/${name}`).join(', ')}) are not a member's to change. Say in your report what should change there.` }
+}
+const gitFolderDenial = (who: Writer, path: string): string =>
+  `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) changes only through git commands.`
+
 /**
  * What the roster says of one file a member writes: a refusal, or nothing. TARGET is an Edit, Write or NotebookEdit
  * path, or with `viaBash` one target `bashWriteTargets` read off a Bash command: that one may lie in a cache or
@@ -2954,7 +3013,9 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
   const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
   const found = await locateTarget($, place, who.isIsolated)
-  if (!found) return {}
+  // The project's own `.claude/worktrees` is found in the repository, a home folder that is the project included.
+  if (!found) return outsideRefusal($, who, realRoot, realTarget, isTree)
+  if (GIT_SEGMENT.test(found.rel)) return { deny: gitFolderDenial(who, found.rel) }
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
@@ -6421,8 +6482,7 @@ async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, ca
         !RUN.test(c.dir) || await resolveRunDir($, c.dir) !== dir) continue
       // One post, the whole board, or one member's posts: only what was printed counts as seen.
       const one = /--post=(\d+)/.exec(c.rest)
-      // The member named, if any: a flag or a redirection (`show 2>&1`) names none.
-      const who = c.subarg?.startsWith('-') ? undefined : c.subarg
+      const who = c.subarg
       if (one) shownPosts.posts.add(Number(one[1]))
       else if (who === undefined) shownPosts.through = Math.max(shownPosts.through, snapshot?.posts.at(-1)?.seq ?? 0)
       else for (const post of snapshot?.posts ?? []) if (post.agent === who || post.to.includes(who)) shownPosts.posts.add(post.seq)
@@ -7208,7 +7268,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   })()
   // The same record a board command typed in Bash makes, so everything that follows one follows this too.
   // Its run folder is an argument, never shell text: quoted whole, so a name holding a glob keeps its own characters.
-  const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
+  const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: namedIn(action, args.slice(1)), rest: args.join(' '), piped: false }
   const increments = action === 'limit' ? incrementsAsked(options) : []
   if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS, rule: 'limit' }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
@@ -7702,6 +7762,12 @@ export const register: Register = on => {
           }
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
             await syncOwnedState($, activeDir, undefined, undefined, owner).catch(() => undefined)
+          }
+          // Before a member's write, the roster as it is on disk now. A stat or a read that fails refuses the member; any
+          // other agent is no concern of the roster's.
+          if (isMemberGuard && memberId !== undefined && activeDir && (e.tool !== 'Bash' || mayWriteBash(command)) &&
+              !await freshRoster($, activeDir, owner).catch(() => false) && (memberOfAgent(memberId) || await looksLikeMember($, memberId))) {
+            return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
           }
           // A member whose run cannot be resolved, or whose roster cannot be read, cannot have its name, paths, claims
           // and own board commands checked, so nothing passes: a module load that placed no member (a reload, a restart,

@@ -77,7 +77,7 @@ export const CHECK_PLAN = '["shared", "--check=true"]'
 export const isPlanFile = (path: string): boolean => path.endsWith('/verification-plan.json')
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
-export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean) }) {
+export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean); stat?: (path: string) => object | undefined }) {
   const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -96,6 +96,11 @@ export function owning(on: On, files: { board: () => string; roster: () => strin
     // A read the test holds answers once it lets go, with the file as it is then.
     await files.hold?.(e.path)
     return { value: files.read?.(e.path) ?? runFile(e.path) }
+  })
+  // A file `stat` says nothing of cannot be read, but for the roster's, which is there and unchanged.
+  on('fs.stat', (_, e) => {
+    const found = files.stat?.(e.path) ?? (e.path.endsWith('/members.json') ? { size: 1, mtimeMs: 1 } : undefined)
+    return found ? { value: found as never } : { deny: 'unavailable' }
   })
   on('session.end', async (_, e) => {
     await files.end?.()

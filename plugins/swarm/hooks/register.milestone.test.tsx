@@ -1719,13 +1719,13 @@ test('coordinator edits inside the project are refused during an open run and al
   let closed = false
   const refusals: Record<string, unknown>[] = []
   const { answer, board } = owning(on, {
+    stat: path => path === '/tmp/dangling' ? { kind: 'file', size: 0, mtimeMs: 1, isLink: true } : undefined,
     board: () => '',
     roster: () => JSON.stringify({ title: 'T', closed, members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
     // A link that is there but cannot be read: where it leads is unknown, and it may lead into the project.
     exists: path => path === '/tmp/project-link',
   })
   // A link that leads nowhere yet: the host answers with no landing place, and a write through it would make the file.
-  on('fs.stat', (_, e) => e.path === '/tmp/dangling' ? { value: { kind: 'file', size: 0, mtimeMs: 1, isLink: true } as never } : { deny: 'none' })
   on('process.run', (_, e) => {
     if (e.argv[3] === 'event' && e.argv[4] === 'refused') refusals.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
     return answer(board(e))
@@ -2039,9 +2039,8 @@ test('member Bash write guard: a write through a folder reaches the files claime
 
 test('isolated member relative Bash writes resolve against its worktree and symlinked /tmp writes into repo are denied', async ($, on) => {
   const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', isolated: '1', paths: 'src/bob', last_read_seq: 1 } })
-  served(on, { board: () => '', roster: () => JSON.stringify(state) })
+  served(on, { stat: path => path === '/tmp/project-link' ? { realPath: '/project' } : undefined, board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('bob-1', 'bob'))
-  on('fs.stat', (_, e) => e.path === '/tmp/project-link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   const clock = mock.clock(on)
   await settle(clock, $)
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/bob/b.ts' })).deny).toBeUndefined()
@@ -2052,9 +2051,8 @@ test('isolated member relative Bash writes resolve against its worktree and syml
 
 test('member Bash write guard: a $TMPDIR target is resolved, so a link under it into the checkout is refused', async ($, on) => {
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
-  served(on, { board: () => '', roster: () => JSON.stringify(state) })
+  served(on, { stat: path => path === '/tmp/T/link' ? { realPath: '/project' } : undefined, board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'))
-  on('fs.stat', (_, e) => e.path === '/tmp/T/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   mock.env(on, { TMPDIR: '/tmp/T' })
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -2075,7 +2073,6 @@ test('member write guard: a claim the engine granted as one file covers nothing 
   } }
   served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'), agent('q1', 'q'))
-  on('fs.stat', () => ({ deny: 'unavailable' }))
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string, agentId = 'p1') => (await toolCall($, { tool: 'Bash', agentId, command })).deny
@@ -2102,7 +2099,6 @@ test('member write guard: a member on call edits nothing, not even what it handl
   } }
   served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'), agent('q1', 'q'), agent('r1', 'r'))
-  on('fs.stat', () => ({ deny: 'unavailable' }))
   const clock = mock.clock(on)
   await settle(clock, $)
   const edit = async (agentId: string) => (await toolCall($, { tool: 'Edit', agentId, file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny
@@ -2123,7 +2119,6 @@ test('what members read and change is kept once each, and a member that begins a
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({ value: [agent('p1', 'p', 'completed'), agent('q1', 'q'), agent('b1', 'busy'), agent('r1', 'r'), agent('v1', 'v', 'running', 'verifier')] as never }))
-  on('fs.stat', () => ({ deny: 'unavailable' }))
   on('tool.call', (_, e) => {
     const call = e as { tool: string; offset?: number; limit?: number }
     const startLine = call.offset ?? 1
@@ -2163,14 +2158,13 @@ test('member Bash write guard: a copy into a folder that exists writes the file 
     p: { role: 'worker', id: 'p1', last_read_seq: 1, paths: 'src/a.ts,src/mine' },
     q: { role: 'worker', id: 'q1', last_read_seq: 1, paths: 'src/peer' },
   } }
-  served(on, { board: () => '', roster: () => JSON.stringify(state) })
+  served(on, { stat: path => {
+    if (path === '/project/src/mine/link') return { kind: 'dir', realPath: '/project/src/peer' }
+    if (path === '/project/src' && srcKind) return { kind: srcKind, realPath: '/project/src' }
+    return undefined
+  }, board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'))
   let srcKind: string | undefined = 'dir'
-  on('fs.stat', (_, e) => {
-    if (e.path === '/project/src/mine/link') return { value: { kind: 'dir', realPath: '/project/src/peer' } as never }
-    if (e.path === '/project/src' && srcKind) return { value: { kind: srcKind, realPath: '/project/src' } as never }
-    return { deny: 'unavailable' }
-  })
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
@@ -2426,11 +2420,11 @@ test('a verifier is stopped at 300k whatever context_cap says, told its verdict 
     },
   }
   const { answer, board } = owning(on, {
+    stat: () => ({ size: 1, mtimeMs: 1 }),
     board: () => posts({ agent: 'coordinator', to: ['v'], text: '@v BRIEF' }),
     roster: () => JSON.stringify(state),
   })
   idleHost(on, agent('u1', 'u', 'running', 'verifier'), agent('v1', 'v', 'running', 'verifier'))
-  on('fs.stat', () => ({ value: { size: 1, mtimeMs: 1 } as never }))
   const written: string[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))

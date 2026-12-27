@@ -156,11 +156,11 @@ test('spend guards: a read-only member past the context ceiling may only report,
     '/project/.swarm/tasks/linked.ts': '/project/src/linked.ts',
     '/data/runs/tasks/linked.ts': '/project/src/linked.ts',
   }
-  on('fs.stat', (_, e) => {
-    if (e.path === '/project/src/a.ts') return { value: { size: 1, mtimeMs: 1 } as never }
-    return symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' }
-  })
   const { seen, answer, board } = owning(on, {
+    stat: path => {
+      if (path === '/project/src/a.ts') return { size: 1, mtimeMs: 1 }
+      return symlinks[path] ? { realPath: symlinks[path] } : undefined
+    },
     board: () => posts({ agent: 'coordinator', to: ['scout', 'builder'], text: '@scout @builder BRIEF' },
       ...(ready ? [{ agent: 'scout', to: ['coordinator'], text: ready, kind: 'ready' }] : []),
       ...(urgent ? [{ agent: 'builder', to: ['coordinator'], text: urgent }] : [])),
@@ -1059,11 +1059,11 @@ test('spend guards: a read that would take a member past its stop is refused bef
     '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
   }
   const { answer, board } = owning(on, {
+    stat: path => path in sizes ? { size: sizes[path], realPath: path, mtimeMs: 1 } : undefined,
     board: () => posts({ agent: 'coordinator', to: ['scout'], text: '@scout BRIEF' }),
     roster: () => JSON.stringify(state),
     read: path => path === '/project/long.log' ? `${'x'.repeat(39)}\n`.repeat(4 * 1024 * 1024 / 40) : path === '/project/a.ts' ? `${'x'.repeat(124)}\n`.repeat(1000) : undefined,
   })
-  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], realPath: e.path, mtimeMs: 1 } as never } : { deny: 'unavailable' })
   on('process.run', (_, e) => answer(board(e)))
   const agents = [agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder')]
   on('agent.list', () => ({ value: agents as never }))
@@ -1155,10 +1155,10 @@ test('CR3-7: tailed board does not filter out unaddressed specialist with depend
   let attentionFailed = true
   let statSize = 5_000_000
   const { seen, answer, board } = owning(on, {
+    stat: () => ({ size: statSize, mtimeMs: 1 }),
     board: () => tailedBoard,
     roster: () => JSON.stringify(state),
   })
-  on('fs.stat', () => ({ value: { size: statSize, mtimeMs: 1 } as never }))
   on('process.run', (_, e) => {
     if (e.argv[3] === 'tail') return answer(tailedBoard)
     if (e.argv[3] === 'attention') {
@@ -1863,6 +1863,7 @@ test('F01: symlink traversal via relative .. and nested symlinks cannot escape p
     bob: { role: 'worker', id: 'bob-1', paths: 'protected/', last_read_seq: 1 },
   })
   served(on, {
+    stat: path => realMap[path] ? { realPath: realMap[path] } : undefined,
     board: () => posts({ agent: 'coordinator', to: ['alice', 'bob'], text: '@alice @bob BRIEF' }),
     roster: () => JSON.stringify(state),
   })
@@ -1877,7 +1878,6 @@ test('F01: symlink traversal via relative .. and nested symlinks cannot escape p
     '/project/protected': '/project/protected',
     '/project/protected/sub': '/project/protected/sub',
   }
-  on('fs.stat', (_, e) => realMap[e.path] ? { value: { realPath: realMap[e.path] } as never } : { deny: 'unavailable' })
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)

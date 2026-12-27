@@ -1970,10 +1970,9 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   } }
   let rosterReads = 0
   let stamp = 1
-  const { answer, board } = owning(on, { board: () => '', roster: () => { rosterReads++; return JSON.stringify(state) } })
+  const { answer, board } = owning(on, { stat: path => path.endsWith('/members.json') ? { size: JSON.stringify(state).length, mtimeMs: stamp } : undefined, board: () => '', roster: () => { rosterReads++; return JSON.stringify(state) } })
   // the board places the agent in the owned run, though the roster has no member for it
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? OWNED : board(e)))
-  on('fs.stat', (_, e) => e.path.endsWith('/members.json') ? { value: { size: JSON.stringify(state).length, mtimeMs: stamp } as never } : { deny: 'none' })
   on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -2205,9 +2204,8 @@ test('review: a roster that could not be read is read again on the next call, so
   } }
   let isBroken = false
   let rosterReads = 0
-  const { answer, board } = owning(on, { board: () => '', roster: () => { rosterReads++; if (isBroken) throw new Error('EIO'); return JSON.stringify(state) } })
+  const { answer, board } = owning(on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined, board: () => '', roster: () => { rosterReads++; if (isBroken) throw new Error('EIO'); return JSON.stringify(state) } })
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? OWNED : board(e)))
-  on('fs.stat', (_, e) => e.path.endsWith('/members.json') ? { value: { size: 10, mtimeMs: 1 } as never } : { deny: 'none' })
   on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'ghost-1', description: 'a helper', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -2217,7 +2215,7 @@ test('review: a roster that could not be read is read again on the next call, so
   state.members.alice.id = 'ghost-1'
   isBroken = true
   let before = rosterReads
-  expect((await toolCall($, { tool: 'Bash', command: 'git status', agentId: 'ghost-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'ls src', agentId: 'ghost-1' })).deny).toBeUndefined()
   expect(rosterReads).toBeGreaterThan(before)  // it was tried, and failed
   // readable again under the same stamp: it is read once more, the agent is now @alice, and its commit is refused
   isBroken = false
@@ -2308,10 +2306,9 @@ test('the run row knows its ends as the pane opens: a step that leads nowhere is
 })
 
 test('the run row places the live run through a symlinked project folder, and steps nowhere from a run it cannot place', async ($, on) => {
-  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER, cwd: () => '/link' })
+  const { seen } = served(on, { stat: path => path === '/link' ? { realPath: '/project' } : undefined, board: () => BOARD, roster: () => ROSTER, cwd: () => '/link' })
   idleHost(on)
   // /link is a link to the project: the run the board names by its real path is the project's own
-  on('fs.stat', (_, e) => e.path === '/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   let listed = [{ name: 'older-20261101-090000', kind: 'dir' }, { name: OWNED.split('/').at(-1)!, kind: 'dir' }]
   on('fs.list', () => ({ value: listed as never }))
   const clock = mock.clock(on)
@@ -2607,10 +2604,9 @@ test('a run of the same name under another .swarm is not the project run, and on
   const FOREIGN = `/tmp/y/.swarm/${NAME}`
   const ALIAS = `/alias/.swarm/${NAME}`
   // the project holds a run of that name: its roster reads under /project/.swarm as any other
-  const { seen } = served(on, { board: () => '', roster: () => '{}' })
+  const { seen } = served(on, { stat: path => path === '/alias' ? { realPath: '/project' } : undefined, board: () => '', roster: () => '{}' })
   on('agent.list', () => ({ value: [] }))
   // /alias is a link to the project; nothing else is one
-  on('fs.stat', (_, e) => e.path === '/alias' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   on('tool.call', (_, e) => {
     const command = e.tool === 'Bash' ? String(e.command) : ''
     const made = [FOREIGN, ALIAS].find(dir => command.includes(dir.slice(0, dir.indexOf('/.swarm/'))))
@@ -3781,6 +3777,7 @@ test('the board-init exception excuses the one init invocation, never a neighbou
 
 test('a removal is checked against the name it removes, never the file a link points to', async ($, on) => {
   const { answer, board } = owning(on, {
+    stat: path => path === '/project/link' ? { realPath: '/tmp/external.txt', kind: 'file' } : undefined,
     board: () => '',
     roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
   })
@@ -3789,7 +3786,6 @@ test('a removal is checked against the name it removes, never the file a link po
   mock.env(on, { TMPDIR: '/tmp/T' })
   on('tool.call', () => ({ result: {} }))
   // `/project/link` is a link to a file outside the checkout, as the host reads it.
-  on('fs.stat', (_, e) => e.path === '/project/link' ? { value: { realPath: '/tmp/external.txt', kind: 'file' } as never } : { deny: 'none' })
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command })).deny ?? ''
@@ -4693,9 +4689,8 @@ test('a member whose brief holds its part of a document reads that part, never t
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1, sliced: ['/project/AUDIT.md'] },
     bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
   } }
-  served(on, { board: () => '', roster: () => JSON.stringify(roster) })
+  served(on, { stat: path => ({ realPath: path === '/link.md' ? '/project/AUDIT.md' : path, kind: 'file', size: 10 }), board: () => '', roster: () => JSON.stringify(roster) })
   idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
-  on('fs.stat', (_, e) => ({ value: { realPath: e.path === '/link.md' ? '/project/AUDIT.md' : e.path, kind: 'file', size: 10 } as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   const read = async (agentId: string, input: object) => (await toolCall($, { tool: 'Read', agentId, ...input } as never)).deny ?? ''
@@ -5066,4 +5061,98 @@ test('three coordinating turns in a row that do nothing pause the run for the us
   expect(loopGuards(led.seen.commands)).toEqual([expect.objectContaining({ guard: 'idle-turns', turns: 3, owed: 1 })])
   await turnOf($, 'c1-d', 'c1')
   expect(paused()).toHaveLength(1)
+})
+
+test('a member retired on disk since the last poll is refused its next write, and one whose roster cannot be checked too', async ($, on) => {
+  const state = { title: 'Guard swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } as Record<string, unknown>,
+  } }
+  let stamp = 1
+  let isGone = false
+  let rosterReads = 0
+  served(on, {
+    board: () => '',
+    roster: () => { rosterReads++; return JSON.stringify(state) },
+    stat: path => {
+      if (!path.endsWith('/members.json')) return undefined
+      if (isGone) throw new Error('EIO')
+      return { size: 10, mtimeMs: stamp }
+    },
+  })
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), { id: 'x1', description: 'a plain helper', type: 'general-purpose', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const file = '/project/src/alice/a.ts'
+  // No clock moves from here on: the poll reads nothing, so what is refused is refused by the guard's own look.
+  const write = async (tool: 'Edit' | 'Write' | 'NotebookEdit', agentId = 'alice-1') =>
+    (await toolCall($, { tool, agentId, file_path: file, notebook_path: file, old_string: 'a', new_string: 'b', content: '', new_source: '' } as never)).deny
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command })).deny
+  expect(await write('Edit')).toBeUndefined()
+  const known = rosterReads
+  expect([await write('Edit'), await bash(`echo x > ${file}`), rosterReads]).toEqual([undefined, undefined, known])
+  isGone = true
+  expect(await write('Edit')).toContain("could not read the run's roster")
+  expect(await bash(`echo x > ${file}`)).toContain("could not read the run's roster")
+  // what writes nothing is not held to the file, and an agent the run does not know is no concern of its roster's
+  expect([await bash('ls src'), await write('Edit', 'x1')]).toEqual([undefined, undefined])
+  isGone = false
+  for (const attempt of [() => write('Edit'), () => write('Write'), () => write('NotebookEdit'), () => bash(`echo x > ${file}`), () => bash('git commit -m x')]) {
+    // Each one is the first call after a change on disk: @alice is back, seen, then retired.
+    delete state.members.alice.killed
+    stamp++
+    await settle(clock, $)
+    state.members.alice.killed = '1'
+    stamp++
+    expect(await attempt()).toContain('has been retired')
+  }
+})
+
+test('a member writes neither the person\'s own settings nor Git\'s own folder, and anything else outside the repository', async ($, on) => {
+  // /home/me/.zshrc is a link into a folder of dotfiles, as many keep it; /tmp/ssh leads into the settings.
+  const links: Record<string, string> = { '/home/me/.zshrc': '/home/me/dotfiles/zshrc', '/tmp/ssh': '/home/me/.ssh' }
+  let root = '/project'
+  let home: string | undefined = '/home/me'
+  served(on, {
+    board: () => '',
+    roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', isolated: '0', last_read_seq: 1 } } }),
+    stat: path => links[path] ? { realPath: links[path], kind: 'file' } : undefined,
+    root: () => root,
+    read: path => path === '/work/tree/.git' ? 'gitdir: /main/app/.git/worktrees/tree\n' : undefined,
+  })
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? home : undefined }))
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const edit = async (path: string) => (await toolCall($, { tool: 'Write', agentId: 'alice-1', file_path: path, content: '' })).deny ?? ''
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command })).deny ?? ''
+  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile'].map(name => `/home/me/${name}`)
+  for (const path of [...settings, '/home/me/dotfiles/zshrc', '/tmp/ssh/authorized_keys']) {
+    expect([path, await edit(path)]).toEqual([path, expect.stringContaining("the person's own settings")])
+    expect([path, await bash(`echo x >> ${path}`)]).toEqual([path, expect.stringContaining("the person's own settings")])
+  }
+  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me']) expect([command, await bash(command)]).toEqual([command, expect.stringContaining("the person's own settings")])
+  for (const path of ['/tmp/out.txt', '/home/me/notes.md', '/home/me/.zshrc.bak', '/home/me/other/.git/config', '/home/me/other/.config/x']) {
+    expect([path, await edit(path), await bash(`echo x > ${path}`)]).toEqual([path, '', ''])
+  }
+  for (const path of ['/project/.git/hooks/pre-commit', '/project/.GIT/config', '/project/lib/sub/.git/config']) {
+    expect([path, await edit(path)]).toEqual([path, expect.stringContaining("Git's own folder")])
+    expect([path, await bash(`echo x > ${path}`)]).toEqual([path, expect.stringContaining("Git's own folder")])
+  }
+  expect([await edit('/project/.gitignore'), await edit('/project/src/a.ts')]).toEqual(['', ''])
+  // With no home folder to compare with, the names alone are read.
+  home = undefined
+  expect(await edit('/home/me/.ssh/config')).toContain("the person's own settings")
+  expect(await edit('/tmp/out.txt')).toBe('')
+  // From a linked worktree elsewhere, the main checkout's Git folder is its own; the main checkout's files are not.
+  home = '/home/me'
+  root = '/work/tree'
+  expect(await edit('/main/app/.git/hooks/pre-commit')).toContain("Git's own folder")
+  expect(await bash('echo x > /main/app/.git/config')).toContain("Git's own folder")
+  expect(await edit('/main/other/.git/config')).toBe('')
+  // A project that is the home folder itself keeps its own files, its worktrees among them, to the rules of the repository.
+  root = '/home/me'
+  expect(await edit('/home/me/.claude/worktrees/x/a')).not.toContain("the person's own settings")
 })
