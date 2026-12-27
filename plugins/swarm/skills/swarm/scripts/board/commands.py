@@ -127,7 +127,7 @@ from .handover import (
 )
 from .history import print_ledger, record_run
 from .journal import (
-    ROSTER_FILE, STAMP,
+    ROSTER_FILE, STAMP, BoardBusy, BoardLock, ask_lock,
     BIND_KEY, COMMIT, COORDINATOR, LATE_NOTICE, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
     saved_runs, wait_for_gate,
@@ -547,7 +547,11 @@ def prune(root, args):
                 with held:
                     # A board command at work in the folder finishes first: moved under it, its next write would fail.
                     # Taken after the .swarm folder's lock, as `adopt` takes the two.
-                    fcntl.flock(held, fcntl.LOCK_EX)
+                    try:
+                        ask_lock(held)
+                    except BoardBusy as error:
+                        print("kept %s: %s" % (run, error))
+                        continue
                     os.rename(source, target)
             print("%sarchive %s" % (would, run))
             moved.add(run)
@@ -738,8 +742,8 @@ def project_of(d: str) -> str:
 def close_by_policy(d):
     """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
     d = os.path.abspath(d)
-    with open(os.path.join(d, LOCK_FILE), "a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with BoardLock(open(os.path.join(d, LOCK_FILE), "a")) as lock:
+        lock.take()
         state, posts = load(d)
         if state.get("closed") or has_pending_milestones(state) or policy_of(state)["close"] != "preapproved":
             return False
@@ -1238,25 +1242,28 @@ def main(argv):
         return
 
     try:
-        lock = open(os.path.join(d, LOCK_FILE), "a")
-        lock_mode = fcntl.LOCK_EX
+        lock = BoardLock(open(os.path.join(d, LOCK_FILE), "a"))
+        is_shared = False
     except OSError:
         if cmd not in READ_COMMANDS:
             raise
         try:
-            lock = open(os.path.join(d, LOCK_FILE), "rb")
+            lock = BoardLock(open(os.path.join(d, LOCK_FILE), "rb"), shared=True)
         except FileNotFoundError:  # an old read-only copy may lack a lock file
-            lock = open(os.path.join(d, ROSTER_FILE), "rb")
-        lock_mode = fcntl.LOCK_SH
-    with lock, lock_flag(lock_mode == fcntl.LOCK_SH), (
+            lock = BoardLock(open(os.path.join(d, ROSTER_FILE), "rb"), shared=True)
+        is_shared = True
+    with lock, lock_flag(is_shared), (
             member_logged(d, args) if cmd == "member" else contextlib.nullcontext({})) as member_log:
-        fcntl.flock(lock, lock_mode)  # released when the process exits
+        try:
+            lock.take()  # released when the command ends
+        except BoardBusy as error:
+            sys.exit(str(error))
         if cmd == "account":
             return account(d, args)
-        state, posts = load(d, repair=lock_mode == fcntl.LOCK_EX)
-        if lock_mode == fcntl.LOCK_EX and cmd not in NO_RECOVERY:
+        state, posts = load(d, repair=not is_shared)
+        if not is_shared and cmd not in NO_RECOVERY:
             recover_checks(d, state, posts)  # the next board command after a restart: the pane asks every 2 s
-        if lock_mode == fcntl.LOCK_EX and cmd not in (READ_COMMANDS | {"account", "event", "tail", "checks"}):
+        if not is_shared and cmd not in (READ_COMMANDS | {"account", "event", "tail", "checks"}):
             try:
                 with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as vf:
                     vc = json.load(vf)
@@ -1503,7 +1510,7 @@ def main(argv):
             nonlocal state, posts, members
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.release()
             named = CANDIDATE_ID.fullmatch(str(cand))
             try:
                 if not named:  # `accept --help` exits 0, which is no landing
@@ -1604,8 +1611,9 @@ def main(argv):
 
         def relocked():
             """The board as it stands once the lock, let go while git worked, is held again: the caller checks anew
-            whatever it had checked, since any member's command may have run meanwhile."""
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            whatever it had checked, since any member's command may have run meanwhile. Waited for without a limit: what
+            was done outside the lock (a commit accepted, a candidate prepared) is on the board only once it is back."""
+            lock.take(patient=True)
             return load(d)
 
         def run_plan(author, waiter=False):
@@ -1675,7 +1683,7 @@ def main(argv):
                     if superseded_checks(d, table_of(d)):
                         stop_checks(d, "superseded")
                     return None
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.release()
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
             done = subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, project, "prepare", *plan_args, "--keep-standing"],
@@ -1869,7 +1877,7 @@ def main(argv):
                         post_message(COORDINATOR, "@coordinator The planned candidate is still not prepared: %s. Run "
                                      "`dispatch` once it is free" % why, [COORDINATOR], save_roster=True, notice="dispatch-stuck")
                         return
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.release()
                     acquired = wait_for_gate(d, gate, deadline)
                     state, posts = relocked()
                     if not acquired:
@@ -2121,12 +2129,12 @@ def main(argv):
                         except BlockingIOError:
                             return
                         continue
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.release()
                     def late(token=check["token"]):
                         try:
                             tell_late(token)
                         finally:
-                            fcntl.flock(lock, fcntl.LOCK_UN)
+                            lock.release()
                     run_verify_checks(d, table, check["token"], waiter.fileno(), late)
                     state, posts = relocked()
                     members = state["members"]
@@ -2242,7 +2250,7 @@ def main(argv):
                         except BlockingIOError:
                             return
                     token = gate_rec["token"]
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.release()
                     with contextlib.suppress(OSError):
                         subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, project, "gate", name,
                                         "--token=" + token], pass_fds=(waiter.fileno(),),
@@ -2301,7 +2309,7 @@ def main(argv):
                   held=held, trigger=trigger, why=why[:300])
             return new
 
-        if lock_mode == fcntl.LOCK_EX and cmd not in NO_RECOVERY and not state.get("closed"):
+        if not is_shared and cmd not in NO_RECOVERY and not state.get("closed"):
             for name in [name for name, member in members.items() if "rotating" in member and not member.get("killed")]:
                 with contextlib.redirect_stdout(sys.stderr):  # what this command prints may be read as JSON
                     successor_verifier(name)
@@ -3079,7 +3087,7 @@ def main(argv):
                 sys.exit("handover records are off for this run: limit handover=on")
             if target == COORDINATOR and not is_role:
                 sys.exit("handover takes a member name, not coordinator")
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.release()
             raw_in = sys.stdin.read().strip()
             state, posts = relocked()
             members = state["members"]
@@ -3277,7 +3285,7 @@ def main(argv):
                     sys.exit("the leader's post takes --ask or --no-ask, --re and --brief=coordinator. Nothing was posted")
                 text = " ".join(args[1:]).strip()
                 if not text:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.release()
                     text = sys.stdin.read().strip()
                     state, posts = relocked()
                     members = state["members"]
@@ -3307,7 +3315,7 @@ def main(argv):
             text = " ".join(args[1:]).strip()
             if not text:
                 sender_id = members[sender].get("id")
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.release()
                 text = sys.stdin.read().strip()
                 if not text:
                     sys.exit("a verdict is a JSON object on stdin" if cmd == "verdict" else "empty post")
@@ -3876,7 +3884,7 @@ def main(argv):
                     run_began = state.get("start")
                     # Git may take long (a large repository, hooks): every other board command runs meanwhile, and
                     # what was checked above is checked again once the lock is back.
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.release()
                     if revision == "HEAD":
                         repo, revision = checkout_head("HEAD is not what you are reporting", ", or give the full commit ID")
                         if verify.git(home, "rev-parse", "--git-dir", optional=True) is None:
@@ -3959,7 +3967,7 @@ def main(argv):
                         state["start"] = first
                         start = start or first  # saved with the post below
                 else:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    lock.release()
                     report = sys.stdin.read().strip("\r\n")
                     if not report.strip():
                         sys.exit("READY needs a report on stdin")
@@ -4109,7 +4117,7 @@ def main(argv):
             except OSError:
                 sys.exit("another sync for @%s is still running: wait for it, then sync again" % name)
             agent = member.get("id")
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.release()
             here = os.getcwd()
             head = verify.git(here, "rev-parse", "--verify", HEAD_COMMIT, optional=True)
             if head is None:
@@ -4201,7 +4209,7 @@ def main(argv):
             name = known(args[0])
             if state.get("closed") or members[name].get("killed") or kind_of(members[name]) not in READ_ONLY:
                 sys.exit("diff is for an active explorer, investigator or architect of an open run: any other member runs git itself")
-            fcntl.flock(lock, fcntl.LOCK_UN)  # it reads the repository alone, and a large one takes a while
+            lock.release()  # it reads the repository alone, and a large one takes a while
             try:
                 print("\n".join(write_diff(d, name, args[1], claims(members[name]))))
             except (OSError, ValueError) as error:
@@ -4214,7 +4222,7 @@ def main(argv):
             text = " ".join(args[1:]).strip()
             if not text:
                 member_id = members[name].get("id")
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.release()
                 text = sys.stdin.read().strip()
                 state, posts = relocked()
                 members = state["members"]

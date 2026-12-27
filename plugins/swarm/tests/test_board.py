@@ -34,7 +34,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import candidate, commands, history, metrics, roster, triage, waiters  # noqa: E402
+from board import candidate, commands, history, journal, metrics, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
@@ -2330,6 +2330,60 @@ class BoardRegressions(unittest.TestCase):
             assert os.path.isdir(d)
         done, _ = pruning.communicate(timeout=20)
         assert pruning.returncode == 0 and "archive " + os.path.basename(d) in done and not os.path.exists(d)
+
+    def test_a_held_board_lock_is_waited_for_a_limited_time_and_its_holder_named(self):
+        d = self.init_run()
+        lock = os.path.join(d, ".lock")
+        # A second process, which lets go by itself: without the limit the command waits for it and then goes through.
+        program = ("import sys, time; sys.path.insert(0, %r); from board.journal import BoardLock\n"
+                   "with BoardLock(open(sys.argv[1], 'a')) as lock:\n"
+                   "    lock.take(); print('held', flush=True); time.sleep(8)\n" % engine.SCRIPTS)
+        with subprocess.Popen([sys.executable, "-B", "-c", program, lock, "slow"], stdout=subprocess.PIPE, text=True) as holder:
+            assert holder.stdout is not None
+            assert holder.stdout.readline() == "held\n"
+            with open(lock + ".holder", encoding="utf-8") as f:
+                held = json.load(f)
+            assert sorted(held) == ["command", "pid", "started"], held
+            assert (held["pid"], held["command"]) == (holder.pid, "-c .lock slow"), held
+            assert abs(time.time() - held["started"]) < 60, held
+            with engine.patched("BOARD_WAIT", 0.3):
+                for args in (("read", "coordinator"), ("member", "w", "paths=src")):
+                    code, _, err = engine.board(d, *args)
+                    assert code, args
+                    assert err.startswith("The board is busy: process %d (-c .lock slow) has held its lock %s " % (holder.pid, lock)), err
+                with self.assertRaisesRegex(ValueError, "^The board is busy: "):  # verify.py makes a note of it: the commit landed
+                    board.close_by_policy(d)
+                assert os.path.isfile(lock + ".holder"), "a refused command leaves the holder's record"
+                for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
+                    write(lock + ".holder", text)
+                    err = engine.board(d, "read", "coordinator")[2]
+                    assert err.startswith("The board is busy: a process that left no record of itself has held"), err
+        assert not os.path.exists(lock + ".holder"), "removed as the lock is let go"
+        assert "w" not in saved(d)["members"]
+        run(d, "member", "w", "paths=src")
+        assert not os.path.exists(lock + ".holder")
+        self.assertEqual(journal.BOARD_WAIT, 30)
+
+    def test_prune_leaves_a_run_whose_lock_is_held(self):
+        d = self.init_run()
+        run(d, "close")
+        self.init_run("shown")  # the pane's run is kept whatever holds it
+        with open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            said = run(self.swarm, "prune", "--days=0")
+        assert "kept %s: The board is busy: " % os.path.basename(d) in said, said
+        assert os.path.isdir(d)
+
+    def test_a_command_that_let_the_lock_go_waits_for_it_as_long_as_it_takes(self):
+        d = self.init_run()
+        with open(os.path.join(d, ".lock"), "a") as held, journal.BoardLock(open(os.path.join(d, ".lock"), "a")) as lock:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with engine.patched("BOARD_WAIT", 0):
+                timer = threading.Timer(0.4, fcntl.flock, (held, fcntl.LOCK_UN))
+                timer.start()
+                lock.take(patient=True)
+                timer.join()
+            assert os.path.isfile(os.path.join(d, ".lock.holder"))
 
     def test_f13_prune_dry_run_matches_prune_and_takes_any_path(self):
         project = os.path.join(self.root, "-proj")

@@ -7,6 +7,9 @@ import os
 import re
 import sys
 import time
+from typing import IO
+
+from .text import shown
 
 ROSTER_FILE = "members.json"
 STAMP = "%Y-%m-%dT%H:%M:%S%z"  # how the board writes a time
@@ -161,6 +164,67 @@ def is_post(post):
                                  and all(full(commit) for commit in post["except"])):
         del post["except"]
     return True
+
+
+BOARD_WAIT, BOARD_POLL = 30, 0.05  # seconds a command asks for the board's lock before it gives up, and between two tries
+
+
+class BoardBusy(ValueError):
+    """The board's lock was not free in time. The words name who holds it."""
+
+
+def ask_lock(file: IO, shared: bool = False, patient: bool = False) -> None:
+    """Lock FILE, a run's open lock file. Another process is waited for BOARD_WAIT seconds, or for good when PATIENT."""
+    deadline = time.monotonic() + BOARD_WAIT
+    while True:
+        try:
+            return fcntl.flock(file, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not patient and time.monotonic() >= deadline:
+                break
+        time.sleep(BOARD_POLL)
+    try:
+        with open(file.name + ".holder", encoding="utf-8") as f:
+            holder = json.load(f)
+        who = "process %d (%s)" % (holder["pid"], shown(holder["command"]))
+    except (OSError, ValueError, KeyError, TypeError):  # none yet, cut short, or of a holder that writes none
+        who = "a process that left no record of itself"
+    raise BoardBusy("The board is busy: %s has held its lock %s for over %d seconds. Try again; if that process hangs, it has to be ended first"
+                    % (who, file.name, BOARD_WAIT))
+
+
+class BoardLock:
+    """A run's lock on its open lock FILE, let go when the block ends. Who holds it is in `<the lock file>.holder`
+    meanwhile, for the refusal alone: the lock itself says whether it is held. verify.py's `board_lock` writes and reads
+    the same record. A SHARED one, a reader's that can write nothing here, leaves none."""
+
+    def __init__(self, file: IO, shared: bool = False) -> None:
+        self._file, self._shared, self._recorded = file, shared, False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+        self._file.close()
+
+    def take(self, patient: bool = False) -> None:
+        ask_lock(self._file, self._shared, patient)
+        if self._shared:
+            return
+        # Folders by their name alone, so the action is still in the part that is kept.
+        command = " ".join(os.path.basename(word) if word.startswith("/") else word for word in sys.argv)[:200]
+        with contextlib.suppress(OSError):  # a folder it cannot write in costs the name, never the command
+            with open(self._file.name + ".holder", "w", encoding="utf-8") as f:
+                f.write(json.dumps({"pid": os.getpid(), "command": command, "started": time.time()}) + "\n")
+        self._recorded = True
+
+    def release(self) -> None:
+        if self._recorded:  # while the lock is still held: past it, the record is the next holder's
+            self._recorded = False
+            with contextlib.suppress(OSError):
+                os.unlink(self._file.name + ".holder")
+        fcntl.flock(self._file, fcntl.LOCK_UN)
 
 
 SHARED_LOCK = "SWARM_BOARD_SHARED_LOCK"  # set while this process holds the board's lock shared, with other readers
