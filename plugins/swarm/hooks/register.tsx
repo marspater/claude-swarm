@@ -357,8 +357,8 @@ let ownedRoster: { dir: string; closed: boolean; policy?: Partial<Policy>; membe
 // Agents of the owned run that its roster file, as stamped, names nowhere: its next change, or a start this
 // conversation records, has them looked for again.
 let rosterMiss: { dir: string; stamp: string; ids: Set<string> } | undefined
-// The roster file as the member guard last read it, by its size and time: `freshRoster`.
-let rosterSeen: { dir: string; stamp: string } | undefined
+// The roster file as the member guard last read it, by its text: `freshRoster`.
+let rosterSeen: { dir: string; text: string } | undefined
 // The run this conversation drove until it closed: its members are still refused by name.
 let closedRun = ''
 // What /swarm-kill ended: its run, and the agents of the members it retired, whose hand-backs are dropped. While
@@ -2303,16 +2303,16 @@ async function restore($: EngineInterface, cwd: string): Promise<void> {
 
 
 /**
- * Reads DIR's roster again if its file changed since a member's write was last checked: the poll is up to 2 s behind, and
- * a member retired by another process meanwhile would finish one more write. False when the file could not be read. The
- * stamp is taken before the read, so a change between the two is read next time; a stat that throws is the caller's.
+ * Publishes DIR's roster again if its file changed since a member's call was last checked: the poll is up to 2 s behind,
+ * and a member retired by another process meanwhile would finish one more write. By its text, since a file replaced within
+ * one tick of the clock keeps its size, its time and the host's `version`. False when it could not be published; a read
+ * that throws is the caller's. A change between the two reads is seen next time.
  */
 async function freshRoster($: EngineInterface, dir: string, owner: number): Promise<boolean> {
-  const { size, mtimeMs } = await $.fs.stat(`${dir}/members.json`)
-  const stamp = `${size}:${mtimeMs}`
-  if (rosterSeen?.dir === dir && rosterSeen.stamp === stamp) return true
+  const text = await $.fs.read(`${dir}/members.json`)
+  if (rosterSeen?.dir === dir && rosterSeen.text === text) return true
   if (!await syncOwnedState($, dir, undefined, undefined, owner)) return false
-  rosterSeen = { dir, stamp }
+  rosterSeen = { dir, text }
   return true
 }
 
@@ -3032,7 +3032,8 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   // The project's folder, which a shell `cd` does not move: the claims are named from it.
   const normRoot = who.root ? normalizePath(who.root) : normCwd
   const realRoot = normRoot === normCwd ? realCwd : await resolveRealPath($, normRoot)
-  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName))
+  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName), true)
+  if (!realTarget) return { deny: `@${who.name} cannot write "${target.raw}": it is, or lies under, a link that leads nowhere the guard can see, so where the write would land is unknown. Write to the file itself.` }
   // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
   if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
   const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
@@ -3062,6 +3063,13 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
   const main = UNDER_WORKTREE.exec(root)?.[1] ?? root
   const worktree = `${main}/${WORKTREES_DIR}/agent-${agent}`
   return inRepository ? `${worktree}/${inRepository}` : worktree
+}
+
+/** Whether a call is a Bash of the member's own safe board commands, by the roster of DIR as last read. */
+function reportsAsItself(tool: string, command: string, agentId: string, dir: string): boolean {
+  if (tool !== 'Bash' || ownedRoster?.dir !== dir) return false
+  const [name, member] = Object.entries(ownedRoster.members).find(([, one]) => one.id === agentId) ?? []
+  return name !== undefined && member !== undefined && isSafeMemberBoardBash(command, name, member)
 }
 
 const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.'
@@ -7822,10 +7830,11 @@ export const register: Register = on => {
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
             await syncOwnedState($, activeDir, undefined, undefined, owner).catch(() => undefined)
           }
-          // Before a member's write, the roster as it is on disk now. A stat or a read that fails refuses the member; any
-          // other agent is no concern of the roster's.
-          if (isMemberGuard && memberId !== undefined && activeDir && (e.tool !== 'Bash' || mayWriteBash(command)) &&
-              !await freshRoster($, activeDir, owner).catch(() => false) && (memberOfAgent(memberId) || await looksLikeMember($, memberId))) {
+          // Before a member's edit or Bash call, the roster as it is on disk now: any command may write, whatever its text
+          // shows (`bash -c '…'`, a script, curl). A read that fails refuses the member all but a board command of its own,
+          // so it can report; any other agent is no concern of the roster's.
+          if (isMemberGuard && memberId !== undefined && activeDir &&
+              !await freshRoster($, activeDir, owner).catch(() => false) && !reportsAsItself(e.tool, command, memberId, activeDir) && (memberOfAgent(memberId) || await looksLikeMember($, memberId))) {
             return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
           }
           // A member whose run cannot be resolved, or whose roster cannot be read, cannot have its name, paths, claims

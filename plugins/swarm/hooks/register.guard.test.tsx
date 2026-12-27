@@ -1986,12 +1986,13 @@ test('guard: an agent of the run that its roster names nowhere is looked for aga
   expect(await bash('git status')).toBeUndefined()
   const after = rosterReads
   for (let i = 0; i < 5; i++) expect(await bash('git status')).toBeUndefined()
-  expect(rosterReads).toBe(after)
+  // One look at the file a call, and no second one for the agent it does not name.
+  expect(rosterReads).toBe(after + 5)
   // the roster changes: the agent is now @alice's successor, and is guarded from that call on
   state.members.alice.id = 'ghost-1'
   stamp = 2
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
-  expect(rosterReads).toBe(after + 1)
+  expect(rosterReads).toBe(after + 7)
   // a known member is never let past by the cache
   expect(await bash('git commit -m x')).toContain('Shared-checkout writers')
 })
@@ -2219,7 +2220,7 @@ test('review: a roster that could not be read is read again on the next call, so
   state.members.alice.id = 'ghost-1'
   isBroken = true
   let before = rosterReads
-  expect((await toolCall($, { tool: 'Bash', command: 'ls src', agentId: 'ghost-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'ls src', agentId: 'ghost-1' })).deny).toContain("could not read the run's roster")
   expect(rosterReads).toBeGreaterThan(before)  // it was tried, and failed
   // readable again under the same stamp: it is read once more, the agent is now @alice, and its commit is refused
   isBroken = false
@@ -5163,7 +5164,8 @@ test('a member retired on disk since the last poll is refused its next write', a
   const { alice, clock, write, bash, reads } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: stamp } : undefined })
   expect(await write(file)).toBe('')
   const known = reads()
-  expect([await write(file), await bash(`echo x > ${file}`), reads()]).toEqual(['', '', known])
+  // One look at the file a call, and no second to publish what did not change.
+  expect([await write(file), await bash(`echo x > ${file}`), reads()]).toEqual(['', '', known + 2])
   for (const attempt of [() => write(file, 'Edit'), () => write(file), () => write(file, 'NotebookEdit'), () => bash(`echo x > ${file}`), () => bash('git commit -m x')]) {
     // Back on the roster and seen to write again, then retired with no poll in between: no clock moves.
     delete alice.killed
@@ -5176,17 +5178,36 @@ test('a member retired on disk since the last poll is refused its next write', a
   }
 })
 
+for (const command of ["bash -c 'echo x > /project/src/a.ts'", "sh -c 'rm /project/src/a.ts'", "eval 'echo x > /project/src/a.ts'", 'python3 /tmp/script.py', 'curl -o /project/src/a.ts http://x', 'npm install', 'ls src']) {
+  test(`a member retired on disk is refused ${command}, in a roster file of the same size and time`, async ($, on) => {
+    const { alice, bash } = await aliceAlone($, on, { stat: path => path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined })
+    expect(await bash('ls src')).toBe('')
+    alice.killed = '1'
+    expect(await bash(command)).toContain('has been retired')
+  })
+}
+
+test('a link that leads nowhere yet is no place a member may write, and one it removes is', async ($, on) => {
+  // As the host answers such a link: there, and with no place it lands.
+  const { write, bash } = await aliceAlone($, on, { stat: path => path === '/project/link' ? { kind: 'other', size: 0, mtimeMs: 1, isLink: true, realPath: undefined } : undefined })
+  const refused = expect.stringContaining('leads nowhere')
+  expect([await write('/project/link'), await bash('echo x > /project/link'), await write('/project/link/a.ts')]).toEqual([refused, refused, refused])
+  expect([await bash('rm /project/link'), await write('/project/new.ts')]).toEqual(['', ''])
+})
+
 test('a member writes nothing while its roster file cannot be looked at, and an agent of no run is not held to it', async ($, on) => {
   let isGone = false
-  const { write, bash } = await aliceAlone($, on, { stat: path => {
-    if (isGone) throw new Error('EIO')
-    return path.endsWith('/members.json') ? { size: 10, mtimeMs: 1 } : undefined
+  const { write, bash } = await aliceAlone($, on, { read: path => {
+    if (isGone && path.endsWith('/members.json')) throw new Error('EIO')
+    return undefined
   } })
   expect(await write('/project/a.ts')).toBe('')
   isGone = true
   expect(await write('/project/a.ts')).toContain("could not read the run's roster")
   expect(await bash('echo x > /project/a.ts')).toContain("could not read the run's roster")
-  expect([await bash('ls src'), await write('/project/a.ts', 'Edit', 'x1')]).toEqual(['', ''])
+  // Any command may write, so none is let through unchecked.
+  expect(await bash('ls src')).toContain("could not read the run's roster")
+  expect(await write('/project/a.ts', 'Edit', 'x1')).toBe('')
 })
 
 test("a member does not write the person's own settings, and writes anything else outside the repository", async ($, on) => {
