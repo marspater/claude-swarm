@@ -1,6 +1,6 @@
 # Swarm architecture
 
-How the plugin works as of 0.11.0. Written to be assessed: each claim names the symbol that proves it, and the last sections list the rules that must hold and the known weak spots.
+How the plugin works as of 0.12.0. Written to be assessed: each claim names the symbol that proves it, and the last sections list the rules that must hold and the known weak spots.
 
 Paths are relative to `plugins/swarm/`. `board.py`, the `board/` package it starts, `verify.py` and `common.py` are in `skills/swarm/scripts/`.
 
@@ -14,7 +14,7 @@ A coordinator runs a team of named agents through one shared message board. In a
 flowchart TB
   user([User])
   subgraph models["Models"]
-    coord["Coordinator<br/>the user's conversation"]
+    coord["Coordinator<br/>an agent the conversation leads,<br/>or the conversation itself"]
     writers["worker, designer<br/>write files"]
     readers["explorer, investigator, architect<br/>read only"]
     ver["verifier<br/>judges a candidate"]
@@ -71,14 +71,14 @@ stateDiagram-v2
   Landed --> [*]
 ```
 
-1. **Set up.** `init` creates the run and records its policy. The coordinator registers members, posts briefs, records a verification plan (`verify.py prepare … --when-ready`) and starts the agents.
+1. **Set up.** `init` creates the run and records its policy. The coordinator registers members, posts briefs, records a verification plan (`verify.py prepare … --when-ready`) and starts the agents. The plan comes first: the hooks refuse to start the first writer while `verification-plan.json` is not recorded (the `agent.spawn` handler in `hooks/register.tsx`), because the start checks need the folder as nobody has changed it.
 2. **Work.** A member reads the board, works inside its claimed paths and reports with `ready`. The report's `uncovered` field says what it did not reach, and the engine refuses a writer's report without it.
-3. **Candidate.** When every worker's READY counts (`readiness`), `run_plan` prepares one candidate from all of them: the shared checkout as it stands, or the exact commits merged in a separate checkout (isolated).
-4. **Checks.** With `detached_checks=on` they run outside any model turn. A code failure in one owner's files goes straight to that owner. A timeout or a machine problem rejects nobody.
+3. **Candidate.** When every worker's READY counts (`readiness`), `run_plan` prepares one candidate from all of them: the shared checkout as it stands, or the exact commits merged in a separate checkout (isolated). A READY that can change no candidate prepares none: one from a member that writes nothing, that nobody waits for and that owes no finding (`observers` in `verify.py`, `only_watches`), unless the team has only such members or a writer left a part uncovered. Neither does a READY the accepted candidate still covers (`still_accepted`). A `prepare` by hand with other checks than the recorded plan is refused (`refuse_off_plan`).
+4. **Checks.** With `detached_checks=on` they run outside any model turn. A code failure in one owner's files goes straight to that owner. A timeout or a machine problem rejects nobody. A pass is reused for the next candidate of the same files (`reused_results`) only for a check classed `unit:`, `hygiene:` or `compile:`, and only after the same checks in the same order; a bare or `integration:` check always runs. New files the checks left in a shared checkout are moved to `check-output/` (`clear_output`), not deleted.
 5. **Verdict.** The verifier reviews and answers `pass`, `fail` or `blocked`. It gives one `fail` per owner and stays registered through its verdicts and landings.
 6. **Landing.** `accept` rechecks readiness and the source fingerprint. Isolated runs fast-forward the user's checkout to the tested commit. Shared runs then need `verify.py commit`, once in each repository a folder that is none itself holds (`commit --in=<folder>`).
 
-A worker's third `fail` in a row with the first defect still open pauses the run (`skills/swarm/references/rework.md`).
+A worker's third `fail` in a row with the first defect still open pauses the run (`REWORK_PAUSE` in `board/triage.py`, `skills/swarm/references/rework.md`). So does its fourth since its last pass whatever the defects (`rework_cap`).
 
 ## Handover: one path
 
@@ -107,7 +107,7 @@ flowchart TB
 
 A verifier is handed over on a cold wake, or, warm too, before another candidate once it holds 200,000 (`CONTEXT_STOP`).
 
-**The successor gets** the original and shared briefs, open findings, dead ends and unread posts. An automatic handover passes on what was left of a member's own budget; a typed `replace` keeps the full figure and counts from zero.
+**The successor gets** open findings, dead ends, unread posts and the briefs its predecessor had not yet reported on, quoted. Briefs already settled by a report are named by number, for the rules they set, and not quoted. A verifier's successor is told which candidate is on the table. An automatic handover passes on what was left of a member's own budget; a typed `replace` keeps the full figure and counts from zero.
 
 **It starts from** (`predecessor_work`): the head of its predecessor's worktree. A READY commit that still counts wins when that worktree was left on an older or a side branch. It may fix forward from its predecessor's rejected commit. It is not given a commit that holds another retired member's rejected work, nor one made under `paths=` it no longer covers.
 
@@ -142,7 +142,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 
 A wake is decided where its cause is seen, not only on the two-second poll. When the host's notice of a member's turn end arrives, the hooks work out at once what is owed. A member whose own command still runs is listed `waiting` and is not read as working. One that ended with work addressed to it and no report is asked once by the hooks, a verifier included; the coordinator hears only if it stays silent. A member's background command that finishes wakes that member. A wake sent for any reason carries the unread posts.
 
-The poll leaves a record in `events.jsonl`: `heartbeat` every five minutes (`HEARTBEAT_MS`), `held` when an owed wake is not sent (once per change of reason), and `poll-stuck` when a poll in flight for about 30 seconds is freed.
+The poll leaves a record in `events.jsonl`: `heartbeat` every five minutes (`HEARTBEAT_MS`), `held` when an owed wake is not sent (once per change of reason), and `poll-stuck` when a poll in flight for about 30 seconds is freed. A board command is logged with all its arguments, each cut at 160 characters; `plan` holds the recorded check plan uncut, and a refused shell command leaves its rule and program names, not its text.
 
 ## Who handled what
 
@@ -181,12 +181,14 @@ The hooks append one line to `touched.jsonl` for each file a member reads whole 
 | `auto_handover` | on | the engine replaces members by itself |
 | `context_cap` | unset | a writer's context limit in place of the default, or `off` for none; it can only lower a read-only member's, and `off` leaves that one its 200k. On the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
+| `rework_cap` | 4 | the fails a piece may get since its last pass before the run pauses: `2` to `9` |
+| `each_verifier` | off | a candidate passes only when each verifier at work gave a pass of its own |
 | `fresh_verifier` | off | a verifier that fails or blocks a candidate is retired and succeeded |
 | `require_guarded` | off | a pass of a full candidate needs `unguarded: []`, every new test confirmed to reach the change |
 | `auto_spawn` | off | the hooks start a plain worker that can act, instead of waking the coordinator to |
 | `stall_steps` | 40 | the model steps a member may take with no post and no edit before it is asked; as many again hold it for the coordinator |
 | `verifier_tier` | warn | a verifier on a lower model family than a writer it reviews is named in attention; `match` also registers its next slot on that family |
-| `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`) |
+| `coordinator` | agent | who runs the board: an agent the conversation leads, or the conversation itself (`session`). `init` writes `agent` (`NEW_RUN_COORDINATOR`); a roster without the key reads `session` |
 
 `accept`, `close` and `coordinator` cannot change after `init`. A limit (`budget=`, `max_workers=`) is no policy: `init` refuses one, and `limit` sets it. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
 
@@ -202,7 +204,7 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `verification-plan.json` | the recorded `--when-ready` plan | `verify.py` |
 | `candidate-sources.json` | the files the candidate's fingerprint read, each with its digest | `verify.py` |
 | `checks/` | what each check attempt printed, one log an attempt | `verify.py` |
-| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR` | `verify.py` |
+| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR`, and in `<attempt>-from-checkout` the new files it left in a shared checkout | `verify.py` |
 | `events.jsonl` | debug log, source of `stats` | both, plus the hooks through `board.py event` |
 | `handovers/` | handover records, named to a successor by path | `write_handover`; `close_record` adds a coordinator's closing words |
 | `handbacks/` | members' closing words | hooks |
@@ -250,12 +252,14 @@ python3 -B tests/check.py --all
 
 ## Known weak spots
 
-- **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session.
+- **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session. Neither has anything 0.12.0 added: the plan before the first writer, the READY that prepares no candidate, the reuse of a pass, the moved check output and the pane's kept tree.
+- **A class is a claim.** A reused pass rests on the lead's `unit:`, `hygiene:` or `compile:`, on the source digest and on the order of the checks. Nothing fingerprints the toolchain, the dependencies or a service, so a classed check that reads one can be reused stale.
 - **Thin measurements.** The handover figures come from one run with 15 cold steps. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
-- **Large files.** `board/commands.py` is about 4,500 lines, some 3,800 of them `main`, and `hooks/register.tsx` about 9,900. `replace_member` is a closure inside `main`, so it can only be tested through commands.
+- **Large files.** `board/commands.py` is about 5,000 lines, some 4,200 of them `main`, and `hooks/register.tsx` about 10,600. `replace_member` is a closure inside `main`, so it can only be tested through commands.
 - **Two languages.** Wake, policy and context rules exist in both Python and TypeScript. Only a parity vector shows when they drift.
 - **Verifier past its stop.** One that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held.
 - **A 2-second gap.** Hooks learn of a retirement at the next poll, so a retired member can finish a call it already began.
+- **One kept pane tree.** While the pane's window scrolls the hooks return the tree as last built (`paneKept`), one for all surfaces. With the pane open on two, a whole draw on one voids the redraw the other still waits for.
 - **Missing `lsof`.** Without it, a successor starts without the check for processes left in its predecessor's worktree; the coordinator gets a note.
 
 ## Reading order for an assessment

@@ -1,12 +1,13 @@
 // What the pane draws, and why: one line a second into the run's events.jsonl (`render`), so a recording can be read
 // against the number of draws instead of guessed at. Kept out of `register.tsx` so both it and `view.tsx` (whose
 // pills are most presses) feed one bucket; it holds no host atom.
-export const RENDER_CAUSES = ['poll', 'press', 'clock', 'other'] as const
+// `scroll` is a draw the host asked for as the pane's window moved a row, answered with the tree as last built.
+export const RENDER_CAUSES = ['poll', 'press', 'clock', 'scroll', 'other'] as const
 export type RenderCause = (typeof RENDER_CAUSES)[number]
 // One table of names for what asked for a draw: `causes` says whether a poll, a press or a clock asked, which cannot
 // tell a settle's fallback from a diff landing. A draw names the site that asked for it, so a burst on a recording is
 // read against that site rather than guessed at.
-export const INVALIDATE_SITES = ['settle', 'age', 'talk', 'browse', 'edges', 'diff', 'export', 'band', 'open', 'close', 'pages', 'history', 'routes', 'theme', 'title', 'details', 'goals', 'status'] as const
+export const INVALIDATE_SITES = ['settle', 'age', 'talk', 'browse', 'edges', 'diff', 'export', 'band', 'open', 'close', 'pages', 'history', 'routes', 'theme', 'title', 'details', 'goals', 'status', 'scroll'] as const
 export type InvalidateSite = (typeof INVALIDATE_SITES)[number]
 export type RenderTally = {
   readonly renders: number
@@ -33,6 +34,11 @@ export function notePressToDraw(ms: number): void {
 /** The cause of the draws that follow: a poll that found something, a press, a clock tick. */
 export function noteRenderCause(next: RenderCause): void {
   cause = next
+}
+
+/** Whether the draw now asked for is one nothing of Swarm asked for: no poll, press or clock noted it, and no site named it. */
+export function isUnasked(): boolean {
+  return cause === 'other' && why === undefined
 }
 
 /** The pane drawn again, under the name of the site that asked: the next render line carries it. */

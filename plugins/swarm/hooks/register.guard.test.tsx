@@ -1304,13 +1304,13 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
-  for (const columns of [30, 36, 50, 140]) {
+  // The hive's size by the pane's width: 1x, 2x, 2x and 3x of its 44x22 art.
+  for (const [columns, width, height] of [[30, 44, 22], [36, 88, 44], [50, 88, 44], [140, 132, 66]] as const) {
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     // at most two lines of the title, cut at a word, beside a hive that gives way in a narrow pane; the whole title a press away
     const heading = async () => (await ui.find({ type: 'Text', text: /^Normalize every input path/ }))?.text
     const hive = (await ui.findAll({ type: 'Svg' })).find(svg => /Swarm hive/.test(String(svg.props.alt)))
-    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
+    expect([hive?.props.width, hive?.props.height]).toEqual([width, height])
     if (columns === 140) {
       expect(await heading()).toBe(title)
       expect(await ui.find({ type: 'Button', key: 'title-more' })).toBeUndefined()
@@ -3350,6 +3350,52 @@ test('an agent returned after the run was killed is stopped and never registered
   expect(stopped).toEqual(['late-agent'])
   expect(seen.commands.some(command => command.startsWith('started '))).toBe(false)
   expect((await toolCall($, { tool: 'Read', file_path: '/project/src/file', agentId: 'late-agent' })).deny).toContain('retired')
+})
+
+// Seen in a run: the plan was recorded three minutes after a writer had started, and every start check was skipped.
+test('the first member that may write waits for a recorded check plan, and one that only reads does not', async ($, on) => {
+  const unreadable = undefined
+  let plan: string | undefined = unreadable
+  const started: string[] = []
+  const members: Record<string, { role: string; id?: string; writes?: string; profile?: string; model?: string }> = {
+    coordinator: { role: 'coordinator' }, w: { role: 'worker' }, x: { role: 'worker' }, filer: { role: 'worker', writes: '0' },
+    scout: { role: 'worker', profile: 'explorer', writes: '0' },
+  }
+  const { answer, board } = owning(on, {
+    board: () => '', roster: () => JSON.stringify({ members }),
+    read: path => {
+      if (!path.endsWith('/verification-plan.json')) return undefined
+      if (plan === undefined) throw new Error('ENOENT')
+      return plan
+    },
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'started') members[e.argv[4]!]!.id = e.argv[5]!
+    return answer(e.argv[3] === 'locate' ? OWNED : board(e))
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', (_, e) => {
+    started.push(e.tool_use_id)
+    return { model: e.model ?? 'sonnet', agentId: e.tool_use_id }
+  })
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const spawn = (name: string, type = 'worker') => $.agent.spawn({ tool_use_id: name, description: `@${name}: work`,
+    prompt: 'Read your brief.', subagentType: `swarm:${type}`, provider: { plugin: 'swarm', tier: 'core' },
+    parentModel: 'sonnet', background: true, fork: false })
+  await spawn('filer')
+  await spawn('scout', 'explorer')
+  expect(started).toEqual(['filer', 'scout'])
+  for (const none of [unreadable, '', '[]', '["shared"'] as const) {
+    plan = none
+    expect((await spawn('w')).deny).toContain('no recorded check plan')
+  }
+  expect(started).toEqual(['filer', 'scout'])
+  plan = '["shared", "--no-checks"]'
+  expect((await spawn('w')).agentId).toBe('w')
+  // The folder has changed hands by now: a plan asked for here would come too late for the start checks.
+  plan = unreadable
+  expect((await spawn('x')).agentId).toBe('x')
 })
 
 test('two first starts can join the same run while an assignment check waits', async ($, on) => {

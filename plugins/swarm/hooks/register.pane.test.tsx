@@ -2,7 +2,7 @@ import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { CHECK_PLAN, isPlanFile, BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -491,6 +491,83 @@ test('a draw the settle asked for names the settle, and naming it draws no more'
   expect(lines.some(tally => tally.why === 'settle')).toBe(true)
   // Naming the site adds no draw: no second of this recording holds the rate the 50 ms floor runs at.
   for (const tally of lines) expect(tally.renders).toBeLessThanOrEqual(10)
+  await ui.unmount()
+})
+
+test('a draw only the window\'s move asked for is the tree as built, counted as the scroll\'s, and a whole draw follows the rest', async ($, on) => {
+  const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
+  let board = long
+  const { seen } = served(on, { board: () => board, roster: () => ROSTER })
+  idleHost(on)
+  let asked = 0
+  on('ui.invalidate', (_, e) => {
+    if (e.event === 'ui.render') asked++
+    return { value: undefined }
+  })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const scrolls = () => seen.commands.filter(command => command.startsWith('event render')).reduce((sum, command) => {
+    const tally: unknown = JSON.parse(command.replace(/^event render /, ''))
+    if (!isTally(tally)) throw new Error(`a render event carries no tally: ${command}`)
+    return sum + (tally.causes.scroll ?? 0)
+  }, 0)
+  // A second drawn later closes the window the draws before it were counted into.
+  const counted = async () => {
+    await clock.advance(1200)
+    await ui.redraw(PANE.props)
+    return scrolls()
+  }
+  // The first draw is a whole one whatever a poll noted before it; the wheel then moves the window three rows.
+  await ui.redraw(PANE.props)
+  const built = JSON.stringify(await ui.drawn())
+  const before = asked
+  for (const offset of [1, 2, 3]) await ui.redraw(at(offset))
+  expect(JSON.stringify(await ui.drawn())).toBe(built)
+  // No whole draw is asked for while the window moves, and one once it rested.
+  expect(asked).toBe(before)
+  await clock.advance(150)
+  expect(asked).toBe(before + 1)
+  expect(await counted()).toBe(3)
+  // The rest let the kept tree go: the next move of the window is drawn whole, and only the one after it is the scroll's.
+  await ui.redraw(PANE.props)
+  await ui.redraw(at(4))
+  await ui.redraw(at(5))
+  // A press right after a move is heard and drawn: the handlers of a kept tree are those of the draw that built it.
+  await ui.press({ key: 'more-1' })
+  expect(await ui.find({ key: 'more-1' })).toMatchObject({ props: { label: '▴ Show less' } })
+  expect(await counted()).toBe(5)
+  // A poll that reads a new post after a move draws it, with no draw asked for by hand and no press before it.
+  await ui.redraw(at(6))
+  await ui.redraw(at(7))
+  board = `${long}\n${JSON.stringify({ seq: 2, agent: 'verifier', to: ['parser'], text: '@parser posted under the wheel', ask: false, time: '2026-11-16T14:04:22+0100' })}`
+  await clock.advance(2000)
+  expect(await ui.find({ text: /posted under the wheel/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
+  const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
+  served(on, { board: () => long, roster: () => ROSTER })
+  idleHost(on)
+  let asked = 0
+  on('ui.invalidate', (_, e) => {
+    if (e.event === 'ui.render') asked++
+    return { value: undefined }
+  })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.redraw(PANE.props)
+  const before = asked
+  await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset: 1 } })
+  await ui.press({ key: 'more-1' })
+  expect(await ui.find({ key: 'more-1' })).toMatchObject({ props: { label: '▴ Show less' } })
+  await clock.advance(150)
+  expect(asked).toBe(before)
   await ui.unmount()
 })
 
@@ -1625,7 +1702,7 @@ test('concurrent starts reserve a member once and a recorded agent is resumed ra
   const addresses: string[] = []
   projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('fs.read', () => ({ value: JSON.stringify({ title: 'Demo', members: { coordinator: {}, parser } }) }))
+  on('fs.read', (_, e) => ({ value: isPlanFile(e.path) ? CHECK_PLAN : JSON.stringify({ title: 'Demo', members: { coordinator: {}, parser } }) }))
   on('process.run', (_, e) => {
     if (e.argv[3] === 'started' && e.argv[5]) {
       parser.id = e.argv[5]
@@ -3294,6 +3371,7 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   })
   on('fs.read', (_, e) => {
     if (run1Deleted && e.path.startsWith(run1)) return { deny: 'ENOENT' }
+    if (isPlanFile(e.path)) return { value: CHECK_PLAN }
     if (e.path.startsWith(run1)) return { value: JSON.stringify(state1) }
     if (e.path.startsWith(run2)) return { value: JSON.stringify(state2) }
     return { value: '' }
@@ -3758,7 +3836,7 @@ test('wave 3 fixes: multi-word kind filter, non-round budget pause dedup, specia
   on('ui.close', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => { prompts.push(e.text); return { text: e.text } })
   on('turn.complete', () => ({ text: '' }))
-  on('fs.read', (_, e) => ({ value: e.path.endsWith('members.json') ? JSON.stringify(state) : board }))
+  on('fs.read', (_, e) => ({ value: isPlanFile(e.path) ? CHECK_PLAN : e.path.endsWith('members.json') ? JSON.stringify(state) : board }))
   on('agent.list', () => ({ value: [agent('s1', 'scout: explore', 'running', 'explorer')] as never }))
   on('agent.spawn', (_, e) => ({ model: e.model ?? 'sonnet', agentId: 'spawned' }))
   const usage = (fresh: number) => ({ model: 'm', input_tokens: fresh, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })

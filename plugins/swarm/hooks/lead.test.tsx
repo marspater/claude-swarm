@@ -43,7 +43,7 @@ const leaderCard = (over: Partial<LeaderCardProps> = {}, e = DESKTOP) => LeaderC
 const RUN = { dir: '/r', title: 'T', isClosed: false, attention: [], posts: [], tokens: {}, budget: 0, members: [] } as unknown as Swarm
 /** The coordinator's line in the header's Details. */
 const holderLine = (lead: Partial<HeaderLead>, e = DESKTOP, columns = 60): Drawn | undefined => allOf(RunHeader($, e, {
-  shown: RUN, now: NOW, columns, isDriven: true, checks: '', milestone: null, budgetTone: 'accent', title: 'T', titleStep: false, hive: null, budgetBar: false,
+  shown: RUN, now: NOW, columns, isDriven: true, checks: '', milestone: null, budgetTone: 'accent', title: 'T', titleStep: false, hive: null, isLineBeside: false, budgetBar: false,
   isOpen: true, onToggle: () => undefined, lead: { state: COMMON.state, room: COMMON.room, stage: 'open', ...lead },
 })).find(one => one.props?.key === 'run-holder')
 // The widths the pane's own tests mount, and each side of every step in its layout.
