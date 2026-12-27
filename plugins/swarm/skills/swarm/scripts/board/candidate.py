@@ -9,10 +9,10 @@ import time
 from common import atomic_write
 
 from .commits import changed_files
-from .journal import COORDINATOR, VERIFICATION_FILE, loaded_posts, lock_held
+from .journal import COORDINATOR, VERIFICATION_FILE, event, loaded_posts, lock_held
 from .goals import unsettled
 from .posts import is_team_ready, readiness
-from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned, policy_of, successor
+from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, may_have_written, planned, policy_of, successor
 from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
@@ -284,6 +284,21 @@ def note_turn_files(d: str, at_ns: int) -> None:
         atomic_write(os.path.join(d, TURN_FILES), json.dumps({"at_ns": at_ns, "names": names}))
 
 
+def end_open_turn(d: str, name: str, member: dict) -> None:
+    """MEMBER, called NAME, is being retired: log the end of a turn of its still open, with the files there now, as the
+    hooks do for one that ends by itself. No later line would, and each file written after it would pass for its own.
+    One at rest keeps the end it has. A log that cannot be read says nothing, so nothing is logged."""
+    if not may_have_written(member):
+        return
+    import verify  # late
+    with contextlib.suppress(OSError, ValueError):
+        stepped, ended = verify.turns_in(verify.Path(d))
+        if name in stepped and name not in ended:
+            at_ns = time.time_ns()
+            event(d, "turn-over", member=name, at_ns=at_ns)
+            note_turn_files(d, at_ns)
+
+
 def check_of(table):
     """The `check` of the candidate on the table while it is unaccepted, else None."""
     if not table or table.get("accepted") or not isinstance(table.get("check"), dict):
@@ -331,7 +346,7 @@ def final_owed(table: dict) -> bool:
 
 def final_note(table: dict) -> str:
     """What the verifier of candidate TABLE is told of its final checks still to run, or ""."""
-    return (" Its final checks run once, by the engine, after your pass: %s. Run none of them yourself." % ", ".join(
+    return (" The engine runs its final checks after your pass: %s. Run none of them yourself." % ", ".join(
         "`%s`" % command for command in finals_of(table)[0])) if final_owed(table) else ""
 
 
@@ -394,8 +409,9 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
         held = held | {owed["for"]}
     if by_checks or d is None or state.get("closed") or not detached(state):
         return held
-    # As `prepare --when-ready` records them: a quick check is a check of the candidate too.
-    if not any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()):
+    import verify  # late
+    given = verify.plan_arguments(planned(d) or [])[0]
+    if not (given["--check"] or given["--quick-check"]):  # a quick check is a check of the candidate too
         return held
     members, posts, table = state["members"], loaded_posts(d), table_of(d)
     ready = readiness(members, posts)
@@ -427,6 +443,14 @@ def running_record(d):
     except (OSError, ValueError):
         return {}
     return running if isinstance(running, dict) else {}
+
+
+def drop_running_record(d: str, token: "str | None") -> None:
+    """Remove the running record when it is of the checks TOKEN names: another candidate's is all that says which command
+    a crash left running."""
+    if running_record(d).get("token") == token:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, CHECKS_RUNNING))
 
 
 def superseded_checks(d, table):
@@ -523,11 +547,12 @@ def changes_by_worker(d, table, posts):
 TEST_FILE = re.compile(r"(?:^|/)(?:[Tt]ests?|__tests__|[Ss]pecs?)/|(?:^|/)test_[^/]*$|[._-](?:tests?|spec)\.[^/.]+$|(?:Tests?|Spec)\.[^/.]+$")
 
 
-def changed_tests(d, table):
-    """The test files candidate TABLE changes, sorted; none where Git cannot say (no repository)."""
+def changed_tests(d: str, state: dict, table: dict) -> "list[str]":
+    """The test files candidate TABLE of run D changes, sorted; none where Git cannot say (no repository)."""
     import verify  # late: verify.py imports this module
     try:
-        return [path for path in verify.changed_names(os.path.dirname(os.path.dirname(os.path.abspath(d))), table) if TEST_FILE.search(path)]
+        project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+        return [path for path in verify.changed_names(project, table, state.get("start")) if TEST_FILE.search(path)]
     except ValueError:
         return []
 

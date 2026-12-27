@@ -1438,11 +1438,11 @@ def allowances(given):
     return list(dict.fromkeys(lines))
 
 
-def check_hygiene(run, homes, base, commit, recorded, allowed=()):
+def check_hygiene(run, homes, commit, recorded, allowed=()):
     """Raise when the candidate's change has a hygiene defect that neither its workers declared in their READY reports
-    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, what the fingerprint leaves out,
-    what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
-    root = homes[0][0]
+    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, the commit its change is read
+    against, what the fingerprint leaves out, what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
+    root, base = homes[0][:2]
     state, posts = read_board(run)
     reports = {seq for seq, _ in recorded.values()}
     if commit:
@@ -1454,9 +1454,9 @@ def check_hygiene(run, homes, base, commit, recorded, allowed=()):
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
     sources = [*(post for post in posts if post["seq"] in reports), {"declares": list(allowed)}]
     removed, paths = {}, set()
-    issues = [issue for home, skip, prefix in homes
-              for issue in hygiene_issues(home, base, commit, sources, skip, removed, paths, prefix)]
-    deleted = [prefix + name for home, skip, prefix in homes for name in deleted_tests(home, base, commit, skip)]
+    issues = [issue for home, since, skip, prefix in homes
+              for issue in hygiene_issues(home, since, commit, sources, skip, removed, paths, prefix)]
+    deleted = [prefix + name for home, since, skip, prefix in homes for name in deleted_tests(home, since, commit, skip)]
     paths.update(deleted)  # a binary one is in no line count
     issues += deletion_issues(deleted, run.parent.parent, state["members"], {
         post.get("subject", post["agent"]): post for post in posts if post["seq"] in reports}, allowed)
@@ -1878,7 +1878,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     work = integration / project.relative_to(root)
     if not work.is_dir():
         raise ValueError("the requested project directory is missing in the candidate")
-    check_hygiene(run, [(integration, [run_data], "")], base, commit, recorded, allowed)
+    check_hygiene(run, [(integration, base, [run_data], "")], commit, recorded, allowed)
     return commit, work
 
 
@@ -1913,18 +1913,39 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
     return candidate
 
 
+def work_base(root: Path, start: object) -> str:
+    """The commit the run's work in the checkout ROOT is read against: START, where it began or last landed, or where
+    HEAD parted from it. HEAD itself for a run that recorded none, or on a branch that has nothing of it."""
+    found = git(root, "merge-base", start, "HEAD", optional=True) if isinstance(start, str) and start else None
+    return found.decode().strip() if found else "HEAD"
+
+
+def held_heads(project: Path) -> "dict[str, str]":
+    """{folder: its HEAD} of the repositories PROJECT holds, one with no commit yet left out."""
+    heads = {folder: git(project / folder, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
+             for folder in held_repositories(project)}
+    return {folder: head.decode().strip() for folder, head in heads.items() if head}
+
+
 def shared_hygiene(run, project, recorded, allowed):
-    """Check a shared candidate's files against the checkout's HEAD, when there is one: in a project folder that is no
-    repository, those of each repository it holds against that one's."""
-    # A shared candidate is the checkout's own files, compared with its HEAD. Outside every repository, or in one
-    # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
+    """Check a shared candidate's files against the commit the run's work starts from (`work_base`), when there is one:
+    in a project folder that is no repository, those of each repository it holds against that one's."""
+    # Never against HEAD: a member may commit in the shared checkout, and its commit would hide what it did (found in
+    # review: a committed deletion of a test file passed). Outside every repository, or in one with no commit yet,
+    # there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    homes = [(found[0], not_source(found), "")] if found is not None else [
-        (project / folder, held_skip(project / folder), folder + "/") for folder in held_repositories(project)]
-    homes = [home for home in homes if git(home[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)]
+    state, _ = read_board(run)
+    if found is not None:
+        head = git(found[0], "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
+        homes = [(found[0], work_base(found[0], state.get("start")), not_source(found), "")] if head else []
+    else:
+        starts = state.get("start_in")
+        starts = starts if isinstance(starts, dict) else {}
+        homes = [(project / folder, work_base(project / folder, starts.get(folder)), held_skip(project / folder), folder + "/")
+                 for folder in held_heads(project)]
     if homes:
-        check_hygiene(run, homes, "HEAD", None, recorded, allowed)
+        check_hygiene(run, homes, None, recorded, allowed)
 
 
 def read_previous(run):
@@ -2163,7 +2184,7 @@ def unlink_candidate(candidate: dict) -> None:
 
 def plan_symlinks(plan: "list[str] | None") -> "list[str]":
     """The --symlink names of a recorded plan, as `prepare --when-ready` validated them."""
-    return [value for key, _, value in (argument.partition("=") for argument in (plan or [])[1:]) if key == "--symlink"]
+    return plan_arguments(plan or [])[0]["--symlink"]
 
 
 def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] | None") -> "tuple[str, ...]":
@@ -2188,12 +2209,14 @@ def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] 
 def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, ...]") -> None:
     """Symlink validated ignored top-level folders from PROJECT into isolated checkout WORK."""
     for name in symlinks:
+        target = link_at(work, name)
+        if target is None:  # read back from a run's records, which may hold a path
+            raise ValueError(f"--symlink {name!r} is not one folder name in {work}")
         if git(work, "ls-files", "--", name):
             raise ValueError(f"--symlink {name!r} is tracked in the candidate's commit")
-        target = work / name
         if os.path.lexists(target):
             raise ValueError(f"--symlink {name!r} already exists in the candidate checkout")
-        os.symlink(str(project / name), str(target))
+        os.symlink(str(project / name), target)  # NOSONAR pythonsecurity:S2083: `link_at` lets in one folder name only
 
 
 def refuse_unsettled(state, posts):
@@ -2780,14 +2803,15 @@ def unjudgeable_verdicts(ran):
     return verdicts
 
 
-def changed_names(project, candidate):
+def changed_names(project, candidate, start=None):
     """The files the candidate changes against its base, sorted. An isolated candidate's commits say them; a shared one
-    holds the project's folder, which says them as it differs from its own commit."""
+    holds the project's folder, which says them as it differs from its own commit, or given START, from where the run's
+    work began (`work_base`), so what a member committed there is among them."""
     worktree, commit = candidate.get("worktree"), candidate.get("commit")
     if worktree and commit:
         names = git(worktree, "diff", "--no-renames", "--name-only", "-z", candidate["base"], commit).split(b"\0")
     else:
-        names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or "HEAD").split(b"\0")
+        names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or work_base(project, start)).split(b"\0")
                  + git(project, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
     return sorted({os.fsdecode(name) for name in names if name})
 
@@ -2919,8 +2943,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     if inputs:
         why = "the candidate changes %s, so the base runs with other dependencies" % ", ".join(inputs)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
-    if any(names_project(ran[index][0], project) for index in asked):
-        why = ("the check names %s by an absolute path, so the base would run the candidate's own files: give it a "
+    if any(names_project(command, project) for command, _, _ in ran[:asked[-1] + 1]):
+        why = ("the check, or one before it, names %s by an absolute path, so the base would run the candidate's own files: give it a "
                "path relative to the folder it runs in" % project)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
     short = base[:12]
@@ -2936,7 +2960,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             if symlinks:
                 apply_symlinks(project, work, symlinks)
             here = Path(candidate.get("worktree") or project)  # a shared candidate's checkout is the project's folder
-            roots = [str(here), str(here.resolve()), str(baseline), str(baseline.resolve()), str(candidate_output),
+            roots = [str(here), str(here.resolve()), str(baseline),  # NOSONAR pythonsecurity:S6549: resolved for its name alone, which is taken out of the logs compared
+                     str(baseline.resolve()), str(candidate_output),
                      output_dir]
 
             def printed(path):
@@ -3004,6 +3029,8 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not unattributed(run, candidate, failing):
         return
+    if not candidate.get("base") and (base := work_base(project, load_state(run).get("start"))) != "HEAD":
+        candidate = {**candidate, "base": base}  # a shared checkout's HEAD may hold what a member committed
     verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
                                             on_start=on_start))
     for index, result in enumerate(results):
@@ -3020,25 +3047,42 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
 FINAL_START_FILE = "final-start.json"  # how each final check that failed on a candidate ended on the run's first commit
 
 
+def final_start(run: Path, needed: "list[str]") -> "dict[str, dict[str, Any]]":
+    """How the final checks NEEDED ended on the run's first commit, as FINAL_START_FILE keeps it, when it holds each of
+    them in this order with its log in the run's own `checks` folder; else {}: a check whose log is read instead leaves
+    no file for one that runs after it, so it is all of them or none."""
+    logs = os.path.realpath(run / "checks") + os.sep
+    try:
+        measured = json.loads((run / FINAL_START_FILE).read_text(encoding="utf-8"))
+        kept = [os.path.realpath(measured[command]["log"]) for command in needed]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    whole = list(measured)[:len(needed)] == needed and all(log.startswith(logs) and os.path.isfile(log) for log in kept)
+    return measured if whole else {}
+
+
 def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", results: "list[dict[str, Any]]", timeout: float,
                    deadline: float, output_dir: "Path | None", on_start=None) -> None:
     """Waive each failed final check of RESULTS that fails the same way on the commit the run began from (`began`), with
     that commit's log and `start_same`, or say why it is not the same (`start_why`).
 
     Nobody tried it there before the work, so a suite that was red already would void every pass. Whatever file it
-    names, it is measured: a red suite may name one that a worker changed. Each command runs there once in a run
-    (FINAL_START_FILE), alone, and every later failure of it is compared with that log."""
+    names, it is measured: a red suite may name one that a worker changed. The final checks before it run there first,
+    as they did here: alone, it could fail for want of a file one of them makes. That run is made once
+    (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
     if not failed or not began:
         return
-    try:
-        measured = json.loads((run / FINAL_START_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        measured = {}
-    for result in failed:
-        same, why = same_on_base(run, project, {**candidate, "base": began}, ran_of([result]), timeout, deadline, output_dir,
-                                 on_start=on_start, measured=measured)[0]
+    ran = ran_of(results)
+    needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
+    measured = final_start(run, needed)
+    verdicts = placed(results, same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline, output_dir,
+                                            on_start=on_start, measured=measured))
+    for index, result in enumerate(results):
+        if result["reason"] not in ("exit", "signal"):
+            continue
+        same, why = verdicts.get(index, (False, "a check before it ended with no exit code, so the start was not set up alike"))
         if same:
             result.update(reason="waived", start_log=str(base_log_of(Path(result["log"]))), start_same=True)
         else:
@@ -3202,7 +3246,7 @@ def start_check(project: Path, command: str, log: Path, output_dir: str, root: "
                 deadline: "float | None" = None, busy: bool = False) -> "dict[str, Any]":
     """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG, "digest": its failure's, as
     `failure_digest` gives it with ROOT, PROJECT's checkout, taken out}, or {"skipped": why} when the folder is already
-    edited or the check is no quick one; "changed" names files it left changed. DEADLINE (`time.monotonic`), when
+    edited or the check is no quick one; "changed" names files it left changed, "tracked" those Git tracks. DEADLINE (`time.monotonic`), when
     given, bounds the read of the folder before the check and cuts TIMEOUT to what is left of it after that read
     (FULL_SPENT once none is); the read after the check gets what is left, at least LATE_READ_FLOOR, and one that runs
     out of it is FOLDER_UNREAD. BUSY: a member may be editing the folder now, so nothing it holds is this check's
@@ -3219,7 +3263,7 @@ def start_check(project: Path, command: str, log: Path, output_dir: str, root: "
         return {"skipped": FULL_SPENT}
     if edited:
         return {"skipped": "the folder already differs from its commit in %s"
-                % ", ".join(shown(os.fsdecode(name)) for name in edited[:5]), "edited": True}
+                % ", ".join(shown(os.fsdecode(name)) for _, name in edited[:5]), "edited": True}
     if deadline is not None:  # the read above came out of the span: the check gets what is left, never all of it
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
@@ -3229,17 +3273,22 @@ def start_check(project: Path, command: str, log: Path, output_dir: str, root: "
         entry["digest"] = failure_digest(log, [str(root), str(Path(root).resolve()), str(output_dir)])
     late = None if deadline is None else max(LATE_READ_FLOOR, deadline - time.monotonic())
     try:
-        left = [shown(os.fsdecode(name)) for name in changes_besides(project, links, late)[:8]]
+        wrote = changes_besides(project, links, late)
+        left = [shown(os.fsdecode(name)) for _, name in wrote[:8]]
+        tracked = [shown(os.fsdecode(name)) for code, name in wrote if code != b"??"][:8]
     except GitTimeout:  # never read as clean: the check ran, and may have written
-        left = [FOLDER_UNREAD % late]
+        left, tracked = [FOLDER_UNREAD % late], []
     if left:  # said, never undone: the files are the user's
         entry["changed"] = left
+    if tracked:
+        entry["tracked"] = tracked
     return entry
 
 
-def changes_besides(project: Path, links: "set[bytes] | tuple[bytes, ...]", timeout: "float | None") -> "list[bytes]":
-    """What PROJECT's folder differs from its commit in, LINKS left out (`pending_changes`, within TIMEOUT)."""
-    return [name for name in pending_changes(project, timeout=timeout) if name not in links]
+def changes_besides(project: Path, links: "set[bytes] | tuple[bytes, ...]", timeout: "float | None") -> "list[tuple[bytes, bytes]]":
+    """What PROJECT's folder differs from its commit in, LINKS left out: (XY, path) pairs (`pending_changes`, within
+    TIMEOUT)."""
+    return [(code, name) for code, name in pending_changes(project, codes=True, timeout=timeout) if name not in links]
 
 
 def start_apart(run: Path, project: Path, head: str, commands: "list[str]", measure: "Callable[..., dict[str, Any]]",
@@ -3623,7 +3672,8 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
             "which reads the folder anew and names the files it holds, then put right those the check left"
             % (" and ".join("`%s`" % command for command in unknown), LEFT_READ_TIMEOUT))
     if left:
-        advice = ("remove a file it added, restore one it changed (git checkout -- FILE) or have Git ignore the path"
+        advice = ("remove a file it added, restore one it changed (git checkout -- FILE; one Git tracks is the user's to put back "
+                  "where you may not) or have Git ignore the path"
                   if not any(claimed_now(every, path) for path in left)
                   else "remove a file it added or have Git ignore the path, and leave a file a member claims to that "
                        "member: it is that member's work, never the check's")
@@ -3738,7 +3788,7 @@ def folder_entry(previous: "dict[str, Any]", entry: "dict[str, Any]", base_log: 
     if previous.get("changed") and entry.get("edited"):
         return previous
     if base_log is not None and "skipped" in entry:
-        return {**previous, **({"changed": entry["changed"]} if entry.get("changed") else {})}
+        return {**previous, **{key: entry[key] for key in ("changed", "tracked") if entry.get(key)}}
     return entry
 
 
@@ -3801,6 +3851,20 @@ def forget_folder_entries(path: Path, apart: "list[str] | tuple[str, ...]") -> N
         atomic_write(path, json.dumps(record, indent=2))
 
 
+def note_rewrites(probe: "dict[str, Any]", commands: "list[str]", isolated: bool) -> None:
+    """Try each of COMMANDS, not measured since the project folder is edited, in a checkout of the starting commit, and
+    name in its entry's "rewrites" what no candidate could take from it: the tracked files it changed, or for an
+    ISOLATED plan every file. Its exit is no measurement: that checkout lacks what is installed in the folder.
+    shortcut: a check that fails there for that before it writes is recorded as today, and its candidate ends dirty."""
+    def tried(command: str, folder: Path, root: Path, links: "set[bytes] | tuple[bytes, ...]") -> "dict[str, Any]":
+        log = start_log(probe["logs"], probe["record"]["head"], command, "apart")
+        return probe_entry(probe, command, folder, root, links, log.with_name(log.stem + "-tried.log"))
+
+    for command, entry in start_apart(probe["run"], probe["project"], probe["record"]["head"], commands, tried).items():
+        if entry.get("changed" if isolated else "tracked"):
+            probe["record"]["checks"][command]["rewrites"] = entry["changed" if isolated else "tracked"]
+
+
 def clear_start_output(probe: "dict[str, Any]", start: "TreeStart", into: Path) -> None:
     """Move the new files PROBE's checks wrote in the project folder since START to INTO, as each candidate's are
     (`clear_output`): an entry then names them as "moved", and as "changed" only what is still there, which refuses
@@ -3846,7 +3910,8 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     One run per commit, command and context, but for the quick checks of a plan with a full check to measure: they run
     again first, into this plan's output folder, as a candidate runs them before its full checks.
     What an earlier measurement left in the folder is judged here, for every run in the checkout (`read_leftovers`).
-    With CLEARS, a shared plan's, the new files these checks wrote there are moved out (`clear_start_output`)."""
+    With CLEARS, a shared plan's, the new files these checks wrote there are moved out (`clear_start_output`).
+    One skipped for an edited folder is tried in a checkout of the commit, for what it writes alone (`note_rewrites`)."""
     head, why = start_commit(project, onto)
     path = run / START_FILE
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
@@ -3883,6 +3948,7 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
                 measure(command, project, root)
         if before:
             clear_start_output(probe, before, moved_to(run / "check-output" / ("start-%s" % head[:12])))
+        note_rewrites(probe, [c for c in todo if c not in apart and record["checks"][c].get("edited")], isolated=not clears)
         measured = start_apart(run, project, head, [c for c in todo if c in apart], measure, symlinks)
         record["apart"].update({command: {**entry, "where": "apart"} for command, entry in measured.items()})
     write_leftovers(project, run, leftovers)
@@ -4858,7 +4924,8 @@ def detached_checks(run, project, identifier, token):
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
-    settle(results, placed(results, verdicts), started_failing(run, candidate, project))
+    # A final check's failure is compared with the start itself, which says more than an old entry of the same command.
+    settle(results, placed(results, verdicts), {} if is_final else started_failing(run, candidate, project))
     if is_final and not candidate.get("baseline"):
         final_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     elif not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
@@ -5677,9 +5744,12 @@ def note_landing(run, candidate, revision, within=None, base=""):
     try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
-        if within is None:  # a project that is no repository has no commit of its own to start from
+        if within is None:
             state["start"] = revision
-            save(run, state)
+        else:  # a project that is no repository has no commit of its own to start from
+            state["start_in"] = {**(state.get("start_in") or {}), **{
+                folder: made["commit"] for folder, made in candidate["landed_in"].items()}}
+        save(run, state)
         land_milestone(run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
         print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
@@ -5891,7 +5961,7 @@ def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> N
         # A writer that claims no path handled what landed under nobody else's claim. A project Git cannot read lists
         # nothing: who handled a file is worth no refused acceptance.
         try:
-            own = [] if claims(member) else [path for path in changed_names(project, candidate)
+            own = [] if claims(member) else [path for path in changed_names(project, candidate, state.get("start"))
                                              if not any(path_covers(claim, path) for claim in claimed)]
         except ValueError:
             own = []
@@ -6016,6 +6086,8 @@ def _accept_locked(run, project, identifier):
         candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
     if landed:
         state["start"] = landed
+    elif candidate["mode"] == "shared":
+        state["start_in"] = held_heads(project)
     save(run, state)
     candidate["accepted"] = True
     if guidance is None:  # no commit follows: an isolated candidate, or a project with no repository
@@ -6314,15 +6386,21 @@ def main():
                     inside = [command for command in wrote if command not in apart]
                     named = " and ".join("`%s`" % command for command in wrote)
                     if inside:
+                        tracked = list(dict.fromkeys(name for command in inside for name in record["checks"][command].get("tracked", ())))
+                        # A coordinator nobody attends cannot restore a tracked file (the guard refuses `git checkout`).
+                        advice = (
+                            "A check that changes files Git tracks cannot be planned: run this command again without it, "
+                            "and tell the user that it was left out and that %s %s theirs to put back (git checkout -- "
+                            "FILE): until then a shared candidate is refused, since it would hold that change as the "
+                            "work. A new file it left is to be removed too" % (", ".join(tracked), "is" if len(tracked) == 1 else "are")
+                            if tracked else
+                            "Remove the new files it left, have it write under a path Git ignores (list the path in "
+                            ".git/info/exclude if the project's .gitignore is not yours to change) and run this command "
+                            "again. One that would only write again cannot be planned: run this command again without it, "
+                            "and tell the user it was left out")
                         raise ValueError(
-                            "the plan is not recorded: %s wrote into the project folder%s (see START CHECK above). %s. Put "
-                            "the folder back first: remove a new file it left, restore a tracked file it changed (git "
-                            "checkout -- FILE). Then, when it only leaves new files, have it write under a path Git "
-                            "ignores (list the path in .git/info/exclude if the project's .gitignore is not yours to "
-                            "change) and run this command again. A check that changes tracked files, or that would only "
-                            "write again, cannot be planned: run this command again without it, and tell the user it was "
-                            "left out" % (named, ", or a checkout of the starting commit" if inside != wrote else "",
-                                          standing))
+                            "the plan is not recorded: %s wrote into the project folder%s (see START CHECK above). %s. %s"
+                            % (named, ", or a checkout of the starting commit" if inside != wrote else "", standing, advice))
                     raise ValueError(
                         "the plan is not recorded: %s wrote files Git does not ignore in a checkout of the starting "
                         "commit (see START CHECK above; the project folder is untouched), and each candidate's or "
@@ -6331,6 +6409,16 @@ def main():
                         "again; a check that changes tracked files cannot be planned: run this command again "
                         "without it, and tell the user it was left out"
                         % (named, standing))
+                rewriting = {command: record["checks"][command]["rewrites"] for command in start_cmds
+                             if record["checks"][command].get("rewrites")}
+                if rewriting:
+                    raise ValueError(
+                        "the plan is not recorded: %s, so each candidate's checks would end dirty for it. It was tried in a "
+                        "checkout of the starting commit, since the project folder is edited, and the folder is untouched. "
+                        "%s: run this command again without it, and tell the user it was left out" % (" and ".join(
+                            "`%s` changes files %s (%s)" % (command, "Git tracks" if args.mode == "shared" else "Git does not ignore",
+                                                            ", ".join(names)) for command, names in rewriting.items()),
+                            "The earlier plan still stands" if planned(str(run)) is not None else "No plan is recorded"))
                 atomic_write(run / PLAN_FILE, json.dumps(asked.plan))  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:

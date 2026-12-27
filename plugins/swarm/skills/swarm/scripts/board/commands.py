@@ -108,11 +108,11 @@ from .budget import (
     showed, spent, stalled, usage_key, usage_keys, used_by,
 )
 from .candidate import (
-    BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
+    BUSY, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
     came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, passed_candidate, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
-    red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
+    drop_running_record, end_open_turn, red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -162,7 +162,7 @@ from .text import (
 )
 from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause, checks_wait
 from .waiters import (
-    VERIFY_SCRIPT, check_event, checks_late, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
+    CANDIDATE_ID, VERIFY_SCRIPT, check_event, checks_late, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, start_final, stop_checks, stop_gate, stop_gates,
     unpublished_gate,
 )
@@ -703,6 +703,7 @@ def init(d, title, policy=None, envelope=0):
             state["mode_drift"] = drift
         elif not project_is_repo(d):  # the same of each one it holds, which `accept` holds the run's own bits against
             state["mode_drift_in"] = {}
+            state["start_in"] = verify.held_heads(verify.Path(os.path.dirname(parent)))  # as `start`, of each it holds
             held = verify.held_repositories(os.path.dirname(parent))
             if held:
                 verify.note_outside(verify.Path(d), verify.Path(os.path.dirname(parent)), held)
@@ -930,6 +931,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
     record_takeover(d, state, new, new_paths, over, old if was_on_call else "")  # past every refusal
     stop_gate(d, state, old, "killed", persist=False)
+    end_open_turn(d, old, members[old])
     if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
         print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
     done = finished_ready(members, posts, old)
@@ -1059,7 +1061,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
               "shows none)" % (new, kind_of(entry), new))
     try:
-        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
+        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in a run folder
             landed = json.load(f).get("accepted")
     except (OSError, ValueError, AttributeError):
         landed = False
@@ -1397,6 +1399,7 @@ def main(argv):
                         member[key] = ",".join(dict.fromkeys(
                             new if dep == old else dep for dep in member[key].split(",") if dep))
             stop_gate(d, state, old, "killed", persist=False)
+            end_open_turn(d, old, members[old])
             # What tests the candidate it starts on went to OLD by name, and dispatch counts that as sent. As in `replace`,
             # the plan runs again and sends NEW its command: owed in the save that registers it, and served by the waiter.
             # A candidate prepared by hand has the coordinator's own requests, which go along in the brief.
@@ -1493,8 +1496,11 @@ def main(argv):
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
             fcntl.flock(lock, fcntl.LOCK_UN)
+            named = CANDIDATE_ID.fullmatch(str(cand))
             try:
-                done = subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, project, "accept", cand],
+                if not named:  # `accept --help` exits 0, which is no landing
+                    raise OSError("its record names an id `prepare` never makes")
+                done = subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, run_dir, project, "accept", named.group()],  # NOSONAR pythonsecurity:S6350: this package's own script, an id CANDIDATE_ID matched
                                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
             except OSError as error:  # the pass is saved: the coordinator hears of it below, as of any refusal
                 done = subprocess.CompletedProcess([], 1, "", str(error))
@@ -2257,8 +2263,7 @@ def main(argv):
                 if running.get("token") == token and foreign_group(running.get("check_pgid")):
                     # Each command runs in a session of its own: one verify.py died running would go on in the checkout.
                     signal_group(running["check_pgid"], signal.SIGKILL)
-                with contextlib.suppress(OSError):
-                    os.remove(os.path.join(d, CHECKS_RUNNING))
+                drop_running_record(d, token)
                 end_check(d, table, "crashed")
 
         def unmerged(repo, deps, revision):
@@ -2532,6 +2537,7 @@ def main(argv):
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
+                end_open_turn(d, name, previous)
                 table = table_of(d) or {}
                 # another verifier's pass settles its goals too (`verify.pass_record`)
                 given = table.get("verifiers") or {}
@@ -3372,7 +3378,7 @@ def main(argv):
                 sys.exit("a pass names the candidate `verify.py test` passed for you. Wait for the candidate; report anything "
                          "else as blocked or as a note. A pass a later fail or blocked verdict withdrew is restored only by "
                          "running the test again, or, for detached checks, by posting the pass again.")
-            if passed and (unsaid := [field for field in COVERAGE if given[field] is None]) and (tests := changed_tests(d, passed)):
+            if passed and (unsaid := [field for field in COVERAGE if given[field] is None]) and (tests := changed_tests(d, state, passed)):
                 # Seen live: a pass whose note said "test diff only skimmed" was accepted as any other, and the tests were
                 # the evidence. Three of its five fixes had a test that never reached them. The fields say it where the
                 # acceptor and the closeout read it.

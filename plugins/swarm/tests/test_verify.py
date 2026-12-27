@@ -86,10 +86,10 @@ def team(proj, title):
     return board, post, gate
 
 
-def passed(post, gate, check):
-    """@w reports ready, and @v passes the shared candidate whose check is CHECK: its id."""
+def passed(post, gate, check, *flags):
+    """@w reports ready, and @v passes the shared candidate prepared with CHECK and FLAGS: its id."""
     run(*post, "ready", "w", text="done")
-    cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
+    cand = json.loads(run(*gate, "prepare", "shared", "--check", check, *flags))["candidate"]
     run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
     return cand
 
@@ -819,7 +819,11 @@ class VerifyRegressions(Folders):
         subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True, env=NO_GIT_ENV)
         locked = attempt(*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready")
         assert locked.returncode != 0, locked.stdout
-        assert "A check that changes tracked files" in locked.stderr, locked.stderr
+        # Nobody unattended can undo that (the guard refuses `git checkout`): what they can do leads.
+        first = locked.stderr.partition("The earlier plan still stands. ")[2]
+        assert first.startswith("A check that changes files Git tracks cannot be planned: run this command again without it, "
+                                "and tell the user that it was left out and that lock.txt is theirs to put back"), locked.stderr
+        assert "list the path in .git/info/exclude" not in locked.stderr, "no path to ignore helps here: " + locked.stderr
         assert "The earlier plan still stands" in locked.stderr, locked.stderr
         assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:true"]
         subprocess.run(["git", "-C", str(proj), "checkout", "--", "lock.txt"], check=True, env=NO_GIT_ENV)
@@ -845,6 +849,34 @@ class VerifyRegressions(Folders):
         verify.removed_by_change(results, {needs}, {"base": record["head"], "mode": "shared", "path": str(proj)})
         assert results[0]["reason"] == "cannot-run", "%s names no file of the project: %s" % (needs, results[0])
         assert results[1]["reason"] == "cannot-run", "other was not runnable at the start: %s" % results[1]
+
+    def test_a_check_not_measured_in_an_edited_folder_is_tried_for_tracked_changes_in_a_checkout_of_the_start(self):
+        """Such a plan was recorded, and each of its candidates ended dirty: an edit of the user's hid what the check does."""
+        for name, edit in (("tracked", "seed.txt"), ("untracked", "mine.txt")):
+            with self.subTest(name):
+                proj = self._folder()
+                g = engine.repository(proj, {"seed.txt": "one\n"})
+                board, post, gate = started(proj, "Edited")
+                run(*post, "member", "w")
+                (proj / edit).write_text("the user's\n")
+                plan = lambda *checks: attempt(*gate, "prepare", "shared", *checks, "--when-ready")
+                for flag in ("--check=unit:echo two >> seed.txt", "--quick-check=echo two >> seed.txt"):
+                    refused = plan(flag)
+                    assert "START CHECK not run: `echo two >> seed.txt`: the folder already differs from its commit in %s" % edit in refused.stdout, refused
+                    assert refused.returncode != 0, refused
+                    assert "`echo two >> seed.txt` changes files Git tracks (seed.txt)" in refused.stderr, refused
+                    assert "run this command again without it, and tell the user it was left out" in refused.stderr, refused
+                    assert not (board / "verification-plan.json").exists(), refused
+                    assert (proj / edit).read_text() == "the user's\n"
+                assert g("worktree", "list").count("\n") <= 1, "the checkout made for it is still there"
+                # New files are moved out of a shared candidate's checkout, and one that fails there may miss a tool.
+                recorded = plan("--check=unit:echo built > junk.txt", "--check=unit:false", "--quick-check=true")
+                assert recorded.returncode == 0, recorded
+                assert not (proj / "junk.txt").exists()
+                assert not verify.started_failing(board, {"mode": "shared", "base": None}, proj), "no base for a comparison"
+                (proj / "seed.txt").write_text("one\n")
+                (proj / "mine.txt").unlink(missing_ok=True)
+                assert "START CHECK passes: `true`" in plan("--quick-check=true").stdout, "a clean folder is measured itself"
 
     def test_a_probe_is_skipped_while_a_started_writer_may_be_editing(self):
         proj, _ = self._repo()
@@ -1082,7 +1114,8 @@ class VerifyRegressions(Folders):
         # a shared plan's candidates run in the folder, and what they write there is moved out: so is the start's
         said = run(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
         into = next((board / "check-output").glob("start-*-from-checkout"))
-        assert "wrote new files in the folder: report.txt" in said and str(into) in said, said
+        assert "wrote new files in the folder: report.txt" in said, said
+        assert str(into) in said, said
         assert (into / "report.txt").read_text() == "done\n", "nothing is lost"
         assert not (proj / "report.txt").exists(), "a commit would take the file"
         assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:" + report]
@@ -1090,7 +1123,8 @@ class VerifyRegressions(Folders):
         # not while a member may have written the file: it stays, and the plan is refused as before
         verify.event(board, "step", actor="w")
         refused = attempt(*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready")
-        assert refused.returncode != 0 and "wrote into the project folder" in refused.stderr, refused.stdout + refused.stderr
+        assert refused.returncode, refused.stdout + refused.stderr
+        assert "wrote into the project folder" in refused.stderr, refused.stdout + refused.stderr
         assert (proj / "report.txt").exists()
 
     def test_a_full_check_that_fails_at_once_on_the_starting_commit_is_named_before_any_work(self):
@@ -3141,7 +3175,7 @@ class DiffHygiene(Folders):
             allowed = verify.allowances(list(flags[1::2]) or None)
             recorded = verify.inputs(board, mode)
             if mode == "isolated":
-                verify.check_hygiene(board, [(proj, [verify.repository(proj)[1]], "")], base, commit[0], recorded, allowed)
+                verify.check_hygiene(board, [(proj, base, [verify.repository(proj)[1]], "")], commit[0], recorded, allowed)
             else:
                 verify.shared_hygiene(board, proj, recorded, allowed)
         except ValueError as error:
@@ -3542,6 +3576,51 @@ class DiffHygiene(Folders):
         declared = attempt(*prepare)
         assert declared.returncode == 0, declared
         assert g("status", "--porcelain")  # nothing here was committed
+
+    def test_work_a_member_committed_in_the_shared_checkout_is_held_to_the_diff_guards(self):
+        """They compared the checkout with its HEAD, so a commit hid a deleted test and a whole rewrite from them; what
+        landed already, and what another branch holds, is no work of this candidate."""
+        files = {**{"tests/test_%s.py" % name: name + "\n" for name in "abc"}, "long.txt": "".join("line %d\n" % at for at in range(25))}
+        for held in (False, True):
+            with self.subTest(held=held):
+                proj = self._folder()
+                home, lead = (proj / "app", "app/") if held else (proj, "")
+                home.mkdir(exist_ok=True)
+                g = engine.repository(home, files)
+                _, post, gate = started(proj, "Committed")
+                run(*post, "member", "w", "paths=" + (lead.rstrip("/") or "tests,long.txt"))
+                run(*post, "member", "v", "role=verifier")
+                (home / "tests" / "test_b.py").unlink()
+                (home / "long.txt").write_text("rewritten\n")
+                g("commit", "-qam", "the work")
+                run(*post, "ready", "w", text="done")
+                prepare = (*gate, "prepare", "shared", "--check=true")
+                refused = attempt(*prepare)
+                assert "@w %stests/test_b.py is a test file the candidate deletes" % lead in refused.stderr, refused
+                assert "%slong.txt lost 25 of its 25 lines" % lead in refused.stderr, refused
+                (home / "tests" / "test_a.py").unlink()  # uncommitted beside it: both are named
+                assert "tests/test_a.py is a test file" in attempt(*prepare).stderr
+                run(*post, "ready", "w", text="done")
+                cand = json.loads(run(*prepare, *("--allow=%s:%s%s" % (kind, lead, name) for kind, name in (
+                    ("deleted", "tests/test_a.py"), ("deleted", "tests/test_b.py"), ("rewrite", "long.txt")))))["candidate"]
+                line = passing(run(*gate, "test", cand, "v").splitlines()[-1])
+                if not held:  # both are named to the verifier too, whose pass says what it read of them
+                    _, _, unsaid = engine.board(str(post[2]), "verdict", "v", stdin=line)
+                    assert "changes test files (tests/test_a.py, tests/test_b.py)" in unsaid, unsaid
+                run(*post, "verdict", "v", text=json.dumps({**json.loads(line), "unread": [], "unguarded": []}))
+                run(*gate, "accept", cand)
+                run(*gate, "commit", cand, *(["--in=app"] if held else []), "-m", "land")
+                (home / "new.py").write_text("x = 2\n")
+                run(*post, "ready", "w", text="more")
+                again = attempt(*prepare)
+                assert again.returncode == 0, again  # what landed is not judged twice
+                # A checkout moved to a commit the run's start is no part of is judged by where the two parted.
+                g("checkout", "-q", "--orphan", "apart")
+                (home / "tests" / "test_c.py").unlink()
+                g("commit", "-qam", "apart")
+                run(*post, "ready", "w", text="on another branch")
+                apart = attempt(*prepare)
+                assert apart.returncode == 0, apart
 
     def test_the_owner_of_a_deleted_test_file_is_found_from_a_project_below_its_repository(self):
         root = self._folder()
@@ -3954,6 +4033,19 @@ class BaselineDiff(Folders):
         assert not verify.names_project("python3 check.py --strict", project)
         assert not verify.names_project("python3 %s2/check.py" % project, project)
         assert not verify.names_project("python3 %sApp/check.py" % project, project)
+
+    def test_a_recorded_symlink_name_that_is_a_path_links_nothing(self):
+        """The names are read back from the plan and the candidate's record, which `validate_symlinks` never sees again."""
+        proj = self._folder()
+        engine.repository(proj, {"a.py": "a\n"})
+        work = proj / "work"
+        work.mkdir()
+        for name in ("../escaped", "deps/../../escaped", str(proj / "escaped"), "..", ""):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "not one folder name"):
+                    verify.apply_symlinks(proj, work, [name])
+        self.assertFalse(os.path.lexists(proj / "escaped"))
+        self.assertEqual(list(work.iterdir()), [])
 
     def test_stale_baseline_dir_does_not_block_baseline_diff_retry(self):
         proj = self._folder()
@@ -4741,7 +4833,7 @@ class LandingDataLoss(Folders):
             raise Read()
 
         with mock.patch.object(verify, "load", spy), self.assertRaises(Read):
-            verify.check_hygiene(board, [(proj, [], "")], "HEAD", None, {})
+            verify.check_hygiene(board, [(proj, "HEAD", [], "")], None, {})
         assert seen == ["held"], seen
 
     def test_a_commit_refuses_a_file_the_index_still_holds_as_a_link(self):
@@ -5220,20 +5312,30 @@ class DetachedChecks(Folders):
         board, _ = self._run("true")
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
         record = self._final(board, narrow, final, ends=False)
-        self.assertEqual((record["checks"], record["final_checks"], record["final_classes"]), ([narrow], [final], ["unit"]))
-        self.assertEqual((record["check"]["state"], narrows(), finals()), ("green", 1, 0))
+        self.assertEqual(record["checks"], [narrow])
+        self.assertEqual(record["final_checks"], [final])
+        self.assertEqual(record["final_classes"], ["unit"])
+        self.assertEqual(record["check"]["state"], "green")
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 0)
         record = self._final(board, narrow, final)
-        self.assertEqual((record["check"]["tier"], record["check"]["state"], narrows(), finals()), ("final", "green", 1, 1))
+        self.assertEqual(record["check"]["tier"], "final")
+        self.assertEqual(record["check"]["state"], "green")
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 1)
         self.assertEqual([one["command"] for one in record["check"]["results"]], [final])
         # the same files again: the narrow pass is handed on, through the final record that took its place, the final one never
         record = self._final(board, narrow, final)
-        self.assertEqual((narrows(), finals()), (1, 2), record["check"])
+        self.assertEqual(narrows(), 1, record["check"])
+        self.assertEqual(finals(), 2, record["check"])
         self.assertTrue(all("reused" not in one for one in record["check"]["results"]))
         kept = [one["checked"]["results"] for one in record["superseded"] if "checked" in one]
         self.assertEqual({one["command"] for results in kept for one in results if one["command"] in (narrow, final)}, {narrow})
         # nor as a check of every candidate, when a later plan makes it one
         _, check = self._again(board, "unit:" + narrow, "unit:" + final)
-        self.assertEqual((check["state"], narrows(), finals()), ("green", 1, 3), check)
+        self.assertEqual(check["state"], "green", check)
+        self.assertEqual(narrows(), 1)
+        self.assertEqual(finals(), 3)
 
     def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
         board, _ = self._run("true")
@@ -5934,8 +6036,30 @@ class DetachedChecks(Folders):
         board, post = self._scripted("retired", "echo work > new.py", "BOARD member w killed=1")
         verify.event(board, "step", actor="w")
         run(*post, "checks", "--owed")
-        self.assertIn("@w may have written there", self._check(board)["changed"]["why"])
+        self.assertIn("new.py was there before a writer's last turn had ended", self._check(board)["changed"]["why"])
         self.assertTrue(self._left_alone(board))
+
+    def test_what_the_checks_write_after_a_writer_is_retired_is_their_output(self):
+        """A writer killed or replaced in the middle of a turn never logs that turn's end: each later file read as its own."""
+        for name, retire in (("dropped", "BOARD member w killed=1"), ("replaced", "BOARD replace w w2")):
+            with self.subTest(name):
+                board, post = self._scripted(name, "STEP", retire, "sleep 0.1", "echo built > junk.txt")
+                run(*post, "member", "w", "id=id-w")
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                # superseded and never dirty: its writer is gone, and the next candidate finds a clean checkout
+                self.assertEqual((check["reason"], (check.get("moved") or {}).get("paths")), ("superseded", ["junk.txt"]), check)
+                self.assertFalse((self.proj / "junk.txt").exists())
+                ends = [e for e in map(json.loads, filter(None, (board / "events.jsonl").read_text().splitlines())) if e["kind"] == "turn-over"]
+                self.assertEqual([e["member"] for e in ends], ["w"], "one end, of the turn that was open")
+
+    def test_retiring_a_writer_at_rest_ends_no_turn_of_its(self):
+        """Its last turn's end stands: a later one would make what the checks wrote until then read as its own."""
+        board, post = self._scripted("rested", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", "echo built > junk.txt",
+                                     "BOARD member w killed=1")
+        run(*post, "member", "w", "id=id-w")
+        run(*post, "checks", "--owed")
+        self.assertEqual(self._check(board)["moved"]["paths"], ["junk.txt"], self._check(board))
 
     def test_a_writer_retired_before_the_checks_started_wrote_none_of_it(self):
         board, _ = self._run(self.WRITES, name="before")
