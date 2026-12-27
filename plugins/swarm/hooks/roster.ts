@@ -257,7 +257,7 @@ export function isPlan(text: string): boolean {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'final_due' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
     /** A member registered in this post's author's place that can take a turn, and that the post reached: who carries
@@ -324,8 +324,10 @@ function readyWake({ post, consult, ceiling, policy, successor }: PostOccasion):
 }
 
 // A full PASS of an isolated candidate under a preapproved accept lands without a turn, so it wakes nobody; a shared
-// one leaves its commit owed, and the coordinator's turn is what commits it (board.py outcome_wake).
+// one leaves its commit owed, and the coordinator's turn is what commits it (board.py outcome_wake). One whose final
+// checks start with it can be accepted only once they end, and the post of that end is the wake.
 function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string | null {
+  if (post.outcome === 'pass' && post.final_due === true) return null
   if (post.outcome === 'pass' && occasion.policy.accept === 'preapproved' && post.partial !== true
     && post.mode === 'isolated') return null
   if (post.outcome === 'fail' && failOwned(post, occasion.plan, occasion.rejects_ready)) return null
@@ -1148,7 +1150,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone' | 'requests'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'final_due' | 'milestone' | 'requests'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -1162,7 +1164,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone, requests } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, final_due, milestone, requests } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -1230,6 +1232,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   }
   if (typeof notice === 'string' && notice) kept.notice = clean(notice)
   if (owes_prepare === true) kept.owes_prepare = true
+  if (final_due === true) kept.final_due = true
   if (typeof requests === 'string' && requests) kept.requests = clean(requests)
   if (milestone && typeof milestone === 'object' && typeof (milestone as { name?: unknown }).name === 'string' && ((milestone as { stage?: unknown }).stage === 'accepted' || (milestone as { stage?: unknown }).stage === 'started')) {
     kept.milestone = milestone as Post['milestone']

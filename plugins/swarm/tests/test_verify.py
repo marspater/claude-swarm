@@ -5168,6 +5168,79 @@ class DetachedChecks(Folders):
         self._again(board, "unit:" + quick, "unit:" + suite)
         self.assertEqual((quicks(), suites()), (3, 3))
 
+    def _final(self, board, narrow, final, ends=True):
+        """A candidate of these files with a NARROW and a FINAL check, the final one run on it only if it ENDS: its record."""
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", "unit:" + narrow, "--final-check", "unit:" + final))["candidate"]
+        self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
+        if ends:
+            record = json.loads((board / "verification.json").read_text())
+            (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+            self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        return json.loads((board / "verification.json").read_text())
+
+    def test_a_final_check_is_run_for_its_own_tier_alone_and_reused_by_no_other_candidate(self):
+        (narrow, narrows), (final, finals) = self._counting("narrow"), self._counting("final")
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        record = self._final(board, narrow, final, ends=False)
+        self.assertEqual((record["checks"], record["final_checks"], record["final_classes"]), ([narrow], [final], ["unit"]))
+        self.assertEqual((record["check"]["state"], narrows(), finals()), ("green", 1, 0))
+        record = self._final(board, narrow, final)
+        self.assertEqual((record["check"]["tier"], record["check"]["state"], narrows(), finals()), ("final", "green", 1, 1))
+        self.assertEqual([one["command"] for one in record["check"]["results"]], [final])
+        # the same files again: the narrow pass is handed on, through the final record that took its place, the final one never
+        record = self._final(board, narrow, final)
+        self.assertEqual((narrows(), finals()), (1, 2), record["check"])
+        self.assertTrue(all("reused" not in one for one in record["check"]["results"]))
+        kept = [one["checked"]["results"] for one in record["superseded"] if "checked" in one]
+        self.assertEqual({one["command"] for results in kept for one in results if one["command"] in (narrow, final)}, {narrow})
+        # nor as a check of every candidate, when a later plan makes it one
+        _, check = self._again(board, "unit:" + narrow, "unit:" + final)
+        self.assertEqual((check["state"], narrows(), finals()), ("green", 1, 3), check)
+
+    def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        record = self._final(board, "true", "echo all", ends=False)
+        for check, why in ((record["check"], "final checks have not passed"),
+                           ({**record["check"], "tier": "final", "digest": "0" * 64}, "final checks have not passed"),
+                           ({**record["check"], "tier": "final", "state": "running"}, "are running, not green")):
+            with self.subTest(why):
+                (board / "verification.json").write_text(json.dumps({**record, "check": check, "verified_by": "v", "verifier_active": True}))
+                refused = attempt(*self.gate, "accept", record["candidate"])
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(why, refused.stderr)
+
+    def test_final_checks_are_refused_where_the_engine_could_not_run_them_once(self):
+        board, _ = self._run("true")
+        for flags, why in (
+                (("shared", "--final-check", "x"), "at least one --check"),
+                (("shared", "--no-checks", "--final-check", "x"), "at least one --check"),
+                (("shared", "--check", "unit:x", "--final-check", "x"), "as a final check: give it once"),
+                (("shared", "--check", "a", "--final-check", "unit: "), "nonempty command"),
+                (("isolated", "--check", "a", "--members", "w", "--final-check", "x"), "a partial one is never accepted"),
+                (("shared", "--check", "a", "--final-check", "x"), "detached_checks=on")):
+            with self.subTest(flags):
+                refused = attempt(*self.gate, "prepare", *flags)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(why, refused.stderr)
+        refused = attempt(*self.gate, "prepare", "shared", "--when-ready", "--check", "a", "--final-check", "x")
+        self.assertIn("detached_checks=on", refused.stderr)
+        self.assertFalse((board / verify.PLAN_FILE).exists(), "a plan the run cannot keep is not recorded")
+        # the plan is another when its final checks are, and one prepared by hand must have the plan's
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        record = {"mode": "shared", "checks": ["a"], "classes": ["integration"], "final_checks": ["x"], "final_classes": ["unit"]}
+        plan = ["shared", "--check=a", "--final-check=unit:x"]
+        self.assertTrue(verify.same_plan(plan, record))
+        self.assertFalse(verify.same_plan(plan, {**record, "final_classes": ["compile"]}))
+        self.assertFalse(verify.same_plan(plan[:2], record))
+        (board / verify.PLAN_FILE).write_text(json.dumps(plan))
+        self.assertIn("differ from the plan", attempt(*self.gate, "prepare", "shared", "--check", "a").stderr)
+        run(*self.gate, "prepare", "shared", "--check", "a", "--final-check", "unit:x")
+        # a record whose final classes do not match its commands is no candidate
+        with self.assertRaisesRegex(ValueError, "final checks do not match"):
+            verify.check_checks_field(board, {**record, "final_classes": []}, {})
+
     def test_only_a_pass_of_a_run_that_said_something_of_the_files_is_reused(self):
         for name, ends, state in (("red", 1, "code-failure"), ("missing", 127, "infrastructure")):
             with self.subTest(name):

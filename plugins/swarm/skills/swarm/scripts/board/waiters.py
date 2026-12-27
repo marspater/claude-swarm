@@ -11,11 +11,12 @@ import uuid
 from common import SCRIPTS
 
 from .candidate import (
-    CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX, JSON_EXT, LIVE_CHECK, UNPOSTED,
+    CHECKS_RUNNING, CHECKS_WAITER, FAILING, FINAL_TIER, GATE_FLAG, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX, JSON_EXT, LIVE_CHECK, UNPOSTED,
     check_of, checks_running, failing_class, gate_file, gate_running_record, gate_waiter_running, running_record,
-    table_of, waiter_running, write_table,
+    final_due, table_of, tier_field, waiter_running, write_table,
 )
 from .journal import COORDINATOR, event, lock_held
+from .roster import policy_of
 from .store import save
 
 BOARD_SCRIPT = os.path.join(SCRIPTS, "board.py")  # the entry point: the guards know the engine by this name
@@ -52,7 +53,8 @@ def new_check(table, tries=1, reason=None):
     """The queued check of the candidate TABLE. What failed in the run before it stays on record (`failed_before`): the
     files are the same, so a pass now says the check comes and goes, not that it is right. The engine's own rerun
     (REASON "rerun") keeps the results that passed (`kept`, by place) and runs only the others, and before them each that
-    wrote in the output folder (`output`): the rerun has a new one, and a check still to run may read what it left."""
+    wrote in the output folder (`output`): the rerun has a new one, and a check still to run may read what it left. It is
+    of the tier the last one was: `start_final` alone goes from the first to the final."""
     last = table.get("check") or {}
     results = last.get("results") or []
     failed = [*(last.get("failed_before") or []),
@@ -60,7 +62,7 @@ def new_check(table, tries=1, reason=None):
     last_bad = max((at for at, one in enumerate(results) if one.get("reason") is not None), default=-1)
     kept = [one if one.get("reason") is None and not (one.get("output") and at < last_bad) else None
             for at, one in enumerate(results)] if reason == "rerun" else []
-    return {**({"failed_before": failed} if failed else {}), **({"kept": kept} if any(kept) else {}), "state": "queued", "token": uuid.uuid4().hex, "digest": table.get("digest"), "exact": table.get("exact"),
+    return {**tier_field(last), **({"failed_before": failed} if failed else {}), **({"kept": kept} if any(kept) else {}), "state": "queued", "token": uuid.uuid4().hex, "digest": table.get("digest"), "exact": table.get("exact"),
             "queued": time.time(), "started": None, "finished": None, "tries": tries, "reason": reason, "results": []}
 
 
@@ -69,7 +71,7 @@ def check_event(d, candidate, check):
     timed = isinstance(started, (int, float)) and isinstance(finished, (int, float))
     event(d, "check", candidate=candidate, state=check.get("state"), token=check.get("token"),
           seconds=round(finished - started, 3) if timed else None, reason=check.get("reason"), tries=check.get("tries"),
-          **{"class": failing_class(check)})
+          **tier_field(check), **{"class": failing_class(check)})
 
 
 def end_check(d, table, reason):
@@ -116,6 +118,16 @@ def queue_checks(d, table):
         print("candidate %s was prepared; its checks run detached" % table.get("candidate"))
     else:
         print("candidate %s was prepared, but its checks could not be started: run checks to try again" % table.get("candidate"))
+
+
+def start_final(d: str, table: dict) -> bool:
+    """Queue the final checks of the candidate TABLE, which has just passed, and start their waiter. The record of its
+    first checks stays beside theirs (`first_check`). Whether they started (`owe_checks`)."""
+    table["first_check"] = table.pop("check", None)
+    table["check"] = {**new_check(table), "tier": FINAL_TIER}
+    write_table(d, table)
+    check_event(d, table.get("candidate"), table["check"])
+    return owe_checks(d, table)
 
 
 def group_alive(pgid):
@@ -208,9 +220,13 @@ def wait_recovered_group(pid, pgid, inner, pid_alive, seconds):
 
 def recover_checks(d, state, posts):
     """After a restart: a check queued or running with no waiter is queued again and its waiter started; one that ended
-    with no post of its outcome gets a waiter that posts it. Never ends one."""
+    with no post of its outcome gets a waiter that posts it; the final checks of a candidate that passed, by now, are
+    started if no verdict did (`final_due`). Never ends one."""
     table = None if state.get("closed") else table_of(d)
     check = check_of(table)
+    if table and final_due(d, posts, table, policy_of(state), state.get("members") or {}):
+        start_final(d, table)
+        check = None
     if check and not checks_running(d):
         recover_check(d, table, check, posts)
     if state.get("closed"):
@@ -334,12 +350,17 @@ def end_group(d, running, waiter_file=CHECKS_WAITER):
 
 
 def stop_checks(d, reason):
-    """Under the board lock: end the checks of the candidate on the table, their processes first, then their state."""
+    """Under the board lock: end the checks of the candidate on the table, their processes first, then their state.
+    Whether there were any to end."""
     check = check_of(table_of(d))
     if not check:
-        return
+        return False
     running = running_record(d)
-    stopped = checks_running(d) and running.get("token") == check.get("token") and end_group(d, running)
+    ours = running.get("token") == check.get("token")
+    stopped = ours and checks_running(d) and end_group(d, running)
+    if ours and not stopped and check.get("state") in LIVE_CHECK:
+        # A waiter that is gone can leave the command it ran: each runs in a session of its own.
+        stop_recovered_group(running, record_written(os.path.join(d, CHECKS_RUNNING)))
     table = table_of(d)  # read again: verify.py may have written while it was stopped
     check = check_of(table)
     if check and check.get("state") in LIVE_CHECK:
@@ -349,6 +370,7 @@ def stop_checks(d, reason):
         os.remove(os.path.join(d, CHECKS_RUNNING))
     if stopped:
         print("stopped the checks of candidate %s" % (table or {}).get("candidate"))
+    return stopped
 
 
 def stop_gate(d, state, name, reason, persist=True):

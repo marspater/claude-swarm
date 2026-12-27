@@ -3,7 +3,7 @@
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
        board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
        board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
-       board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure; checks --owed is the waiter that runs them, which nobody types
+       board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure, or its final checks that nobody started; checks --stop ends the ones queued or running, with every process they started, and keeps the candidate; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own; the kind touched goes to touched.jsonl, the index of files read and changed)
        board.py DIR goals [ID=LABEL ...] [ID.PART=LABEL ...] [done=ID:EVIDENCE] [open=ID:REASON]  register what the user asked for, a label of at most 48 characters each, a goal's own subtasks as its parts, and print where each stands (an empty label drops one). member NAME goals=ID[,ID.PART] ties the members whose work settles it, and the board derives its state; done= records an outward action no member owns, with what shows it; open= says why one is left open (open=ID: takes that back)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
@@ -111,7 +111,7 @@ from .candidate import (
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
     came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
-    stale_candidate_refusal, tree_note,
+    stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -162,7 +162,7 @@ from .text import (
 from .triage import LEFTOVER_HOW, attention, attention_text, rework_pause, checks_wait
 from .waiters import (
     VERIFY_SCRIPT, check_event, checks_late, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
-    recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, stop_checks, stop_gate, stop_gates,
+    recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, start_final, stop_checks, stop_gate, stop_gates,
     unpublished_gate,
 )
 from .wakes import WAKE_ATTEMPTS, WAKE_LEASE_SECONDS, ignored, unwoken_of
@@ -914,7 +914,7 @@ def main(argv):
             return
         event(d, args[0], **{key: value for key, value in fields.items() if key not in {"time", "kind"}})
         return
-    if cmd not in UNLOGGED and cmd != "member" and not (cmd == "checks" and args):  # the checks waiter's: nobody typed it
+    if cmd not in UNLOGGED and cmd != "member" and not (cmd == "checks" and args and args != ["--stop"]):  # the waiter's: nobody typed it
         # Every other command, as it was typed: the order things happened in is what a run's post-mortem needs first.
         # Written before the board's lock is taken: what was asked and when, not the order the board applied it in.
         # `member`'s is written as it ends, under the lock, as it alone knows whether it widened a claim (member_logged).
@@ -1428,7 +1428,8 @@ def main(argv):
                     if not waiting:
                         print("candidate %s was prepared; its checks are %s" % (table.get("candidate"), table["check"].get("state")))
                         return "done"
-                    mark = {"candidate": table.get("candidate"), "token": table["check"].get("token"), "state": "green"}
+                    mark = {"candidate": table.get("candidate"), "token": table["check"].get("token"), "state": "green",
+                            **tier_field(table["check"])}
                     post = green_post(table, mark, recipients=waiting, told=author == COORDINATOR)
                     posts.append(post)
                     print("candidate %s was prepared; its green checks were posted to %s" % (
@@ -1601,7 +1602,9 @@ def main(argv):
                     write_table(d, table)
                     check_event(d, table.get("candidate"), check)
                     return
-            mark = {"candidate": table.get("candidate"), "token": check.get("token"), "state": check.get("state")}
+            mark = {"candidate": table.get("candidate"), "token": check.get("token"), "state": check.get("state"), **tier_field(check)}
+            if mark["state"] == "green" and mark.get("tier") and ready_to_accept(d, posts, table, policy_of(state), members):
+                return final_passed(table, mark)
             if mark["state"] == "green":
                 post = green_post(table, mark)
             elif mark["state"] == "code-failure" and rerun_no_owner(d, table, posts):
@@ -1610,6 +1613,9 @@ def main(argv):
                 check_event(d, mark["candidate"], table["check"])
                 return
             elif mark["state"] == "code-failure":
+                if mark.get("tier"):  # the pass was of the narrow checks, and the work does not hold against these
+                    void_pass(d, members)
+                    table = table_of(d)
                 post = route_post(table, mark)
             else:
                 lines = "\n".join(map(result_line, check.get("results") or []))
@@ -1626,6 +1632,26 @@ def main(argv):
             if mark["state"] == "green":  # the candidate is this verifier's now: the roster says so for `deliver`
                 save(d, state)
 
+        def ready_transition(table, verifier):
+            """Candidate TABLE, passed by VERIFIER and by every check, goes on as the run's accept policy says."""
+            eff_accept = accept_policy(state)
+            event(d, "transition", what="ready-to-accept", candidate=table["candidate"], verifier=verifier, accept=eff_accept)
+            if eff_accept == "preapproved" and not table.get("partial"):
+                land(table["candidate"], by="engine")
+
+        def final_passed(table, mark):
+            """The final checks of candidate TABLE passed and its verdict stands: no second one is asked for."""
+            cand, verifier, eff_accept = mark["candidate"], table["verified_by"], accept_policy(state)
+            lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
+            # Under preapproved the landing posts what is left to do: this one is then the record alone.
+            to = [] if eff_accept == "preapproved" else [COORDINATOR]
+            run_dir = os.path.abspath(d)
+            step = {"coordinator": " Run: verify.py %s %s accept %s" % (run_dir, os.path.dirname(os.path.dirname(run_dir)), cand),
+                    "user": " It waits for the user's /swarm-approve accept."}.get(eff_accept, "")
+            posts.append(post_message(COORDINATOR, "%sThe final checks of candidate %s passed, and the pass of @%s stands.%s\n%s" % (
+                "@coordinator " if to else "", cand, verifier.lstrip("@"), step, lines), to, told=False, check=mark))
+            ready_transition(table, verifier)
+
         def green_post(table, mark, recipients=None, told=False):
             """The one CANDIDATE post of green checks: every verifier, and the coordinator when one of them has no agent
             to wake (or there is none), since it starts them."""
@@ -1640,9 +1666,9 @@ def main(argv):
                           "unless you can name a cause outside the work." % "\n".join(
                               result_line(one) + failure_note(one) for one in unsteady)) + flaky_note(table["check"])
             return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
-                                "passed: run nothing. Review the diff and the READY reports, then post your verdict." % (
+                                "passed: run nothing. Review the diff and the READY reports, then post your verdict.%s" % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
-                                    table.get("digest"), lines), to, told=told, requests=mark["candidate"], check=mark)
+                                    table.get("digest"), lines, final_note(table)), to, told=told, requests=mark["candidate"], check=mark)
 
         def failure_note(entry):
             log_path = entry.get("log")
@@ -1745,8 +1771,8 @@ def main(argv):
             event(d, "checks-late", candidate=name, token=token, minutes=minutes, limit=check["notice_after"], step=step.get("command"))
             leader = LEAD if led_by_agent(state) else COORDINATOR
             post_message(COORDINATOR, "@%s The checks of candidate %s have run for %d min, past the %d s after which you are "
-                         "told. %s Nothing is asked of you: the run goes on when they end. `limit checks_notice=SECONDS` moves "
-                         "this notice." % (leader, name, minutes, check["notice_after"], doing),
+                         "told. %s Nothing is asked of you: the run goes on when they end. `checks --stop` ends them now, "
+                         "and `limit checks_notice=SECONDS` moves this notice." % (leader, name, minutes, check["notice_after"], doing),
                          [leader], told=False, notice=LATE_NOTICE, candidate=name)
 
         def serve_checks():
@@ -2521,20 +2547,31 @@ def main(argv):
             if changes.get("killed"):
                 run_plan(COORDINATOR)  # so may a retirement, of the last worker that was not ready
 
-        elif cmd == "checks":  # the coordinator's rerun; with --owed or --gate=NAME, the waiter's own
+        elif cmd == "checks":  # the coordinator's rerun, and its --stop; with --owed or --gate=NAME, the waiter's own
             if len(args) == 1 and args[0].startswith(GATE_FLAG):
                 target = args[0][len(GATE_FLAG):].lstrip("@").lower()
                 if not target or target not in members or target == COORDINATOR:
                     return
                 return serve_gate(target)
-            if args and args != ["--owed"]:
-                sys.exit("checks takes no argument but --owed or --gate=NAME")
-            if args:
+            if args == ["--owed"]:
                 return serve_checks()
+            if args and args != ["--stop"]:
+                sys.exit("checks takes --stop, which ends the checks running now, or no argument, which runs them again")
             if state.get("closed"):
                 sys.exit(RUN_CLOSED)
             table = table_of(d)
             check = check_of(table)
+            if args:
+                if not check or check.get("state") not in LIVE_CHECK:
+                    sys.exit("nothing to stop: no checks of this run's candidate are queued or running")
+                stop_checks(d, "stopped")
+                print("Run checks to run them again, or record another plan with prepare --when-ready")
+                return
+            if final_due(d, posts, table, policy_of(state), members):  # its verdict was posted and they never started
+                if not start_final(d, table):
+                    sys.exit("the final checks of %s could not be started. Run checks again to retry" % table.get("candidate"))
+                print("final checks of %s queued" % table.get("candidate"))
+                return
             now = check.get("state") if check else "not queued for any candidate"
             # A candidate prepared by hand has no check yet, and a red one whose cause the coordinator settled itself
             # (an environment fault reads as code-failure) is the same candidate still. Seen 2026-12-07: both were
@@ -2546,7 +2583,7 @@ def main(argv):
                 and bool(table.get("checks")) and not table.get("no_checks") \
                 and not table.get("attempt") and not table.get("verified_by") and detached_for(table, state)
             if now not in (*RERUNNABLE, "code-failure") and not unqueued:
-                sys.exit("nothing to rerun: checks are %s" % now)
+                sys.exit("nothing to rerun: checks are %s%s" % (now, ". checks --stop ends them" if now in LIVE_CHECK else ""))
             # A candidate a READY has left behind (withdrawn by a NOT PASSED, revised, or reported anew) is one whose
             # checks end `superseded` without running, and nobody is told: said here instead of queued for nothing.
             import verify  # late: verify.py imports this module
@@ -2807,7 +2844,8 @@ def main(argv):
                     and not any(m.get("id") for m in team.values())):
                 print("  note: no check plan is recorded, so each READY that completes the team will wake you to prepare its "
                       "candidate by hand. Record the checks now, before anyone starts: verify.py <run> <project> prepare "
-                      "<shared|isolated> --when-ready --quick-check '<cmd>' --check=<class>:'<cmd>'. The board then "
+                      "<shared|isolated> --when-ready --quick-check '<cmd>' --check=<class>:'<cmd>' --final-check=<class>:'<cmd>' "
+                      "(the last one run once, on the candidate that passed). The board then "
                       "prepares each candidate, runs its checks and hands it to the verifier with no turn of yours")
             for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
                 if not isinstance(ms, dict):
@@ -3541,6 +3579,9 @@ def main(argv):
                 if owed:
                     text += "\n\nNot the run's pass yet: %s." % verify.owed_note(owed)
                     recipients += [name for name in owed if name not in recipients]
+                elif final_due(d, posts + [{"seq": len(posts) + 1, "agent": sender, **verdict}], passed, policy_of(state), members):
+                    verdict["final_due"] = True  # a field: the wake waits for their end, whatever the text says
+                    text += "\n\nIts final checks start now, and it can be accepted once they pass."
             grant_added = []
             grant_refused = None
             if needs:
@@ -3595,11 +3636,10 @@ def main(argv):
             if owed:
                 event(d, "transition", what="pass-owed", candidate=passed["candidate"], verifier=sender)  # `stats` counts it
             elif passed:
-                eff_accept = accept_policy(state)
-                event(d, "transition", what="ready-to-accept", candidate=passed["candidate"],
-                      verifier=sender, accept=eff_accept)
-                if eff_accept == "preapproved" and not passed.get("partial"):
-                    land(passed["candidate"], by="engine")
+                if not final_owed(passed):
+                    ready_transition(passed, sender)
+                elif verdict.get("final_due"):
+                    start_final(d, passed)
             if rotates:
                 successor_verifier(sender)
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
@@ -4909,7 +4949,8 @@ def main(argv):
                 elif passed:
                     import verify  # late: verify.py imports this module
                     owed = verify.owed_passes(members, posts, candidate, policy_of(state))
-                    verdict_line = "passed, verified by @%s%s" % (candidate["verified_by"], "; " + verify.owed_note(owed) if owed else "")
+                    verdict_line = "passed, verified by @%s%s" % (candidate["verified_by"], "; " + verify.owed_note(owed) if owed else
+                                                                      "; its final checks have not passed" if final_owed(candidate) else "")
                 lines.append("Candidate %s (%s%s), %s: %s." % (
                     candidate.get("candidate"), candidate.get("mode"),
                     ", partial: " + ", ".join("@" + n for n in candidate.get("members", [])) if candidate.get("partial") else "",
