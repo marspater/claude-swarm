@@ -3,7 +3,7 @@
 
     python3 -B tests/live_canary.py all         both scenarios, side by side
     python3 -B tests/live_canary.py team|cap    one of them
-    python3 -B tests/live_canary.py check       no session: the judges and the ceilings, on made-up runs
+    python3 -B tests/live_canary.py check       no session: the judges, ceilings and signals, on made-up runs
 
 `team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
@@ -25,9 +25,11 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -39,6 +41,7 @@ PROVEN, REFUTED, NOT_TRIGGERED = "PROVEN", "REFUTED", "NOT TRIGGERED"
 CAP = 30000
 POLL_S = 3
 LOOKUPS = ("Read", "Grep", "Glob")
+END_S = 20  # what a session and its commands get to end by themselves before they are killed
 SETTLE_S = 10  # from the last claim proven, or the run's end, to the verdict: what a late command logs still counts
 # A session answers no permission question, so what members run is allowed here, and anything else is refused to them.
 SHELL = ("python3", "git", "ls", "cat", "cd", "grep", "rg", "sed", "find", "echo", "head", "wc")
@@ -165,10 +168,15 @@ def judge_moved_output(run: Run) -> Verdict:
         before = [i for i in (*steps, *run.at("turn-over", member=name)) if i < ran[0]]
         if before and max(before) in steps:
             return NOT_TRIGGERED, "@%s was still at work when the check ended" % name
-    moved = list(run.folder.glob("check-output/%s-attempt*-from-checkout/%s" % (candidate, REPORT)))
+    # A moved file keeps its path, in whatever folder of the checkout the check wrote it.
+    moved = [path.relative_to(into) for into in run.folder.glob("check-output/%s-attempt*-from-checkout" % candidate)
+             for path in into.rglob(REPORT)]
     checks = [run.events[i] for i in run.at("check", candidate=candidate)]
-    state = " ".join(filter(None, (checks[-1]["state"], checks[-1].get("reason")))) if checks else "unknown"
-    left = (run.project / REPORT).exists()
+    if checks:
+        state = " ".join(filter(None, (checks[-1]["state"], checks[-1].get("reason"))))
+    else:  # checks that did not run detached log their results alone
+        state = "green" if all(run.events[i].get("exit") == 0 for i in run.at("check-result", candidate=candidate)) else "red"
+    left = any((run.project / path).exists() for path in (Path(REPORT), *moved))
     said = "candidate %s ended %s, %s moved, %s in the checkout" % (
         candidate, state, "file" if moved else "nothing", "still" if left else "not")
     return (PROVEN if moved and not left and state == "green" else REFUTED), said
@@ -182,17 +190,23 @@ def judge_start_output(run: Run) -> Verdict:
         return REFUTED, "the start check left %s" % entry["changed"]
     if not entry.get("moved"):
         return NOT_TRIGGERED, "the start check wrote nothing: %s" % (entry.get("skipped") or "not measured")
-    planned = (run.folder / "verification-plan.json").is_file()
-    return (PROVEN if planned else REFUTED), "%s moved, plan %s" % (entry["moved"]["paths"], "recorded" if planned else "refused")
+    plan = run.folder / "verification-plan.json"
+    planned = plan.is_file() and any(arg.endswith(REPORT_CHECK) for arg in json.loads(plan.read_text(encoding="utf-8")))
+    return (PROVEN if planned else REFUTED), "%s moved, %s" % (
+        entry["moved"]["paths"], "plan recorded" if planned else "and no plan with that check")
 
 
 def judge_quiet_ready(run: Run) -> Verdict:
     """A READY from a member that writes nothing, made with a candidate on the table, is followed by no `prepare` before
-    another step that may ask for one. Each READY prepares, or does not, in its own command: there is nothing to wait for."""
+    another step that may ask for one. Each READY prepares, or does not, in its own command: there is nothing to wait for.
+    One that a verdict rejected, or that was given a part a writer left, owes the candidate its answer: that may prepare."""
+    given = {item.get("to") for member in run.state["members"].values() for item in (member.get("leftover") or {}).get("items", ())}
     readers = [name for name, member in run.state["members"].items()
                if member.get("role") == "worker" and member.get("writes") == "0"]
     for post in run.posts:
-        if post.get("kind") != "ready" or post["agent"] not in readers:
+        if post.get("kind") != "ready" or post["agent"] not in readers or post["agent"] in given:
+            continue
+        if any(post["agent"] in (one.get("rejects") or ()) and one["seq"] < post["seq"] for one in run.posts):
             continue
         at = run.at("post", seq=post["seq"])
         prepared = [i for i in run.at("check", state="queued") if at and i < at[0]]
@@ -224,6 +238,8 @@ def judge_cap_stop(run: Run) -> Verdict:
     name, at = found
     # A step's `tools` are the calls that ran since the step before it, and never a refused one.
     ran = [run.events[i].get("tools") or {} for i in run.at("step", actor=name) if (run.events[i].get("held") or 0) >= CAP]
+    if not ran:
+        return NOT_TRIGGERED, "@%s has a record of its cap and no step that held %d" % (name, CAP)
     later = sorted({tool for tools in ran[1:] for tool in tools if tool in (*LOOKUPS, "Edit", "Write")})
     said = "@%s at %s held" % (name, run.events[at].get("held"))
     if later:
@@ -244,22 +260,27 @@ def judge_successor(run: Run) -> Verdict:
     record = run.folder / "handovers" / ("%s-%s.json" % (found[0], run.events[written[0]]["n"] if written else "none"))
     if not record.is_file():
         return REFUTED, "@%s replaced @%s with no record" % (successor, found[0])
-    if not run.at("step", actor=successor):
-        return NOT_TRIGGERED, "@%s was registered and never ran" % successor
+    if not any(step > written[0] for step in run.at("step", actor=successor)):
+        return NOT_TRIGGERED, "@%s took no step after it was registered" % successor
     return PROVEN, "handovers/%s names @%s, which took steps" % (record.name, successor)
 
 
 def judge_no_second_order(run: Run) -> Verdict:
-    """What a replaced writer left went to its successor: nobody is asked to `confirm` it as well."""
-    for i in run.at("command", command="replace"):
-        old = run.events[i]["args"][0]
-        if old not in run.writers():
+    """What a replaced writer left went to its successor: a `confirm` of it settles nothing. One typed all the same is let
+    through as moot (`confirm-moot`); one with no such line in the log was refused, or settled something."""
+    clean = []
+    for old in run.writers():
+        at = [i for i in run.at("command", command="replace") if run.events[i]["args"][0] == old]
+        if not at or not run.state["members"][old].get("replaced_by"):
             continue
-        named = (old, *(str(post["seq"]) for post in run.posts if post["agent"] == old))  # confirm takes either first
-        after = [event for event in run.events[i:] if event["kind"] == "command" and event.get("command") == "confirm"
-                 and event["args"][0] in named]
-        return (REFUTED, "confirm %s" % " ".join(after[0]["args"])) if after else (PROVEN, "@%s replaced, with no confirm" % old)
-    return NOT_TRIGGERED, "no writer was replaced"
+        named = {old, *(str(post["seq"]) for post in run.posts if post["agent"] == old)}  # its number may stand alone
+        typed = [i for i in run.at("command", command="confirm") if i > at[-1] and named & set(run.events[i]["args"][:2])]
+        moot = [i for i in run.at("confirm-moot", member=old) if i > at[-1]]
+        if len(typed) > len(moot):
+            return REFUTED, "%d of %d were not moot: confirm %s" % (
+                len(typed) - len(moot), len(typed), " ".join(run.events[typed[-1]]["args"]))
+        clean.append("@%s replaced, with %s" % (old, "%d moot confirm(s)" % len(moot) if moot else "no confirm"))
+    return (PROVEN, "; ".join(clean)) if clean else (NOT_TRIGGERED, "no writer was replaced")
 
 
 class Scenario(NamedTuple):
@@ -312,22 +333,30 @@ def lines_of(path: Path) -> "list[dict[str, Any]]":
 
 
 def read_run(project: Path) -> "Run | None":
-    """The run in PROJECT, once it has a roster."""
+    """The run in PROJECT, once it has a roster; one that cannot be read is an empty one, which every judge reports."""
     roster = next(project.glob(".swarm/*/members.json"), None)
     if roster is None:
         return None
     folder = roster.parent
     events = [event for event in lines_of(folder / "events.jsonl") if isinstance(event.get("kind"), str)]
-    return Run(folder, project, json.loads(roster.read_text(encoding="utf-8")), lines_of(folder / "board.jsonl"), events)
+    try:
+        state = json.loads(roster.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    return Run(folder, project, state if isinstance(state, dict) else {}, lines_of(folder / "board.jsonl"), events)
 
 
-def stats_of(project: Path) -> "dict[str, Any]":
-    """What `stats --json` says of the run in PROJECT; {} before there is one."""
+def stats_of(project: Path, board: Path = BOARD) -> "dict[str, Any]":
+    """What `stats --json` says of the run in PROJECT; {} before there is one. With no answer its `tokens` is None: the
+    cost and time ceilings still hold, and the report says so."""
     if not (project / ".swarm").is_dir():
         return {}
-    done = subprocess.run([sys.executable, "-B", str(BOARD), str(project / ".swarm"), "stats", "--runs=1", "--json"],
-                          capture_output=True, text=True, timeout=60, check=True)
-    return next(iter(json.loads(done.stdout)["runs"]), {})
+    try:
+        done = subprocess.run([sys.executable, "-B", str(board), str(project / ".swarm"), "stats", "--runs=1", "--json"],
+                              capture_output=True, text=True, timeout=60, check=True)
+        return next(iter(json.loads(done.stdout)["runs"]), {})
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {"tokens": None}
 
 
 def make_fixture(project: Path) -> None:
@@ -341,7 +370,15 @@ def make_fixture(project: Path) -> None:
 
 
 def verdicts(scenario: Scenario, run: "Run | None") -> "dict[str, Verdict]":
-    return {claim: judge(run) if run else (NOT_TRIGGERED, "no run was made") for claim, judge in scenario.claims.items()}
+    return {claim: judged(judge, run) if run else (NOT_TRIGGERED, "no run was made") for claim, judge in scenario.claims.items()}
+
+
+def judged(judge: Any, run: Run) -> Verdict:
+    """JUDGE's verdict on RUN. A log it cannot read proves nothing and refutes nothing, and never ends the canary."""
+    try:
+        return judge(run)
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError) as error:
+        return NOT_TRIGGERED, "the run's files are not as they should be: %r" % error
 
 
 def results_of(stream: Path) -> "list[dict[str, Any]]":
@@ -365,13 +402,36 @@ def ended(scenario: Scenario, child: "subprocess.Popen[bytes]", project: Path, s
         return "cost ceiling"
     if is_over:
         return "the session ended by itself, exit %d" % child.returncode
-    if stats.get("tokens", 0) >= scenario.tokens:
+    if (stats.get("tokens") or 0) >= scenario.tokens:
         return "token ceiling"
     if run and all(result == PROVEN for result, _ in verdicts(scenario, run).values()):
         return "every claim proven"
     if run and (run.state.get("closed") or run.state.get("paused")):
         return "run closed" if run.state.get("closed") else "run paused: %s" % run.state["paused"]
     return "time limit" if time.monotonic() > deadline else ""
+
+
+STOP = threading.Event()  # set by a signal: every session is then ended before the canary is
+
+
+def end(child: "subprocess.Popen[bytes]", grace: float = END_S) -> None:
+    """End CHILD and all it started in its process group, its background agents' commands included, and reap it."""
+    def tell(number: int) -> bool:
+        """Whether anything of the group was there to take signal NUMBER."""
+        try:
+            os.killpg(child.pid, number)
+        except (ProcessLookupError, PermissionError):  # macOS says the second of a group whose last process is dead
+            return False
+        return True
+    tell(signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and (child.poll() is None or tell(0)):
+        time.sleep(0.1)
+    tell(signal.SIGKILL)
+    child.wait()
+    if child.stdin:
+        with contextlib.suppress(OSError):  # what a broken pipe never took is still in its buffer
+            child.stdin.close()
 
 
 def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, Any]":
@@ -386,25 +446,21 @@ def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, A
     stream = home / (name + ".stream.jsonl")
     began, why = time.monotonic(), ""
     with open(stream, "wb") as out, open(home / (name + ".stderr"), "wb") as err:
-        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                 start_new_session=True)
         try:
             assert child.stdin is not None
-            child.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": scenario.prompt}}).encode() + b"\n")
-            child.stdin.flush()  # and never closed: closing it ends the session with its last background agent
+            with contextlib.suppress(BrokenPipeError):  # it ended before it read this, and `ended` says how
+                child.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": scenario.prompt}}).encode() + b"\n")
+                child.stdin.flush()  # and not closed before the end: that ends the session with its last background agent
             while not why:
-                time.sleep(POLL_S)
-                why = ended(scenario, child, project, stream, began + 60 * scenario.minutes)
+                why = "stopped by a signal" if STOP.wait(POLL_S) else ended(scenario, child, project, stream, began + 60 * scenario.minutes)
             if why not in CEILINGS:
-                time.sleep(SETTLE_S)
+                STOP.wait(SETTLE_S)
         finally:
-            child.terminate()
-            try:
-                child.wait(20)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+            end(child)
     results, stats = results_of(stream), stats_of(project)
-    return {"why": why, "seconds": time.monotonic() - began, "tokens": stats.get("tokens", 0),
+    return {"why": why, "seconds": time.monotonic() - began, "tokens": stats.get("tokens", 0),  # None: the board did not say
             "usd": cost_of(results),
             "denied": sum(len(entry.get("permission_denials") or ()) for entry in results),
             "verdicts": verdicts(scenario, read_run(project))}
@@ -413,7 +469,7 @@ def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, A
 def self_check() -> None:
     """The judges give each of their three words on a made-up log, before a token is spent on a real one."""
     def said(judge: Any, events: "list[dict[str, Any]]", posts: Any = (), **members: Any) -> str:
-        return judge(Run(Path(os.devnull), Path(os.devnull), {"members": members}, list(posts), events))[0]
+        return judged(judge, Run(Path(os.devnull), Path(os.devnull), {"members": members}, list(posts), events))[0]
     writer, reader = {"role": "worker"}, {"role": "worker", "writes": "0"}
     step, spawn = {"kind": "step", "actor": "w", "held": CAP}, {"kind": "auto-spawn", "member": "w"}
     prepare = {"kind": "command", "tool": "verify", "command": "prepare"}
@@ -423,6 +479,10 @@ def self_check() -> None:
     result = {"kind": "check-result", "command": REPORT_CHECK, "exit": 0, "candidate": "c"}
     over = {"kind": "turn-over", "member": "w"}
     replaced = {"kind": "command", "command": "replace", "args": ["w", "w-2"]}
+    second, confirm = {**replaced, "args": ["x", "x-2"]}, {**replaced, "command": "confirm", "args": ["w", "4"]}
+    moot, gone = {"kind": "confirm-moot", "member": "w", "seq": 4}, {**writer, "replaced_by": "w-2"}
+    rejected = [{"agent": "v", "seq": 3, "rejects": ["r"]}, *posts]
+    refusal = {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
             (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
@@ -432,16 +492,136 @@ def self_check() -> None:
             (PROVEN, said(judge_quiet_ready, [prepare, queued, ready], posts, r=reader)),
             (REFUTED, said(judge_quiet_ready, [prepare, queued, ready, prepare], posts, r=reader)),
             (NOT_TRIGGERED, said(judge_quiet_ready, [ready, prepare, queued], posts, r=reader)),
-            (PROVEN, said(judge_cap_stop, [step, mark, {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}], w=writer)),
+            (PROVEN, said(judge_cap_stop, [step, mark, refusal], w=writer)),
             (REFUTED, said(judge_cap_stop, [step], w=writer)),
             (REFUTED, said(judge_cap_stop, [mark, step, {**step, "tools": {"Edit": {"calls": 1}}}], w=writer)),
             (NOT_TRIGGERED, said(judge_cap_stop, [step, mark], w=writer)),
             (REFUTED, said(judge_successor, [mark], w={**writer, "replaced_by": "w-2"})),
             (NOT_TRIGGERED, said(judge_successor, [mark], w=writer)),
-            (PROVEN, said(judge_no_second_order, [replaced], w=writer)),
-            (REFUTED, said(judge_no_second_order, [replaced, {**replaced, "command": "confirm", "args": ["w", "4"]}], w=writer))):
+            (PROVEN, said(judge_no_second_order, [replaced], w=gone)),
+            (REFUTED, said(judge_no_second_order, [replaced, confirm], w=gone)),
+            (PROVEN, said(judge_no_second_order, [replaced, confirm, moot], w=gone)),
+            (REFUTED, said(judge_no_second_order, [replaced, confirm, moot, confirm], w=gone)),
+            (REFUTED, said(judge_no_second_order, [replaced, second, {**confirm, "args": ["x", "5"]}], w=gone, x=gone)),
+            (NOT_TRIGGERED, said(judge_quiet_ready, [queued, ready, prepare], rejected, r=reader)),
+            (NOT_TRIGGERED, said(judge_quiet_ready, [queued, ready, prepare], posts, r=reader,
+                                 w={**writer, "leftover": {"seq": 2, "items": [{"status": "assigned", "to": "r"}]}})),
+            (NOT_TRIGGERED, said(judge_cap_stop, [{**step, "held": CAP - 1}, mark, refusal], w=writer)),
+            (NOT_TRIGGERED, said(judge_auto_spawn, [{"kind": "auto-spawn", "started": True}], w=writer)),
+            (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone))):
         if want != got:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
+
+
+def file_check() -> None:
+    """The judges that read files of the run, and what the canary makes of files it cannot read, on a made-up folder."""
+    moved = {"moved": {"paths": [REPORT]}}
+    plan, other = json.dumps(["shared", "--check=unit:" + REPORT_CHECK]), json.dumps(["shared", "--check=unit:true"])
+    result = {"kind": "check-result", "command": REPORT_CHECK, "exit": 0, "candidate": "c"}
+    green, into = {"kind": "check", "candidate": "c", "state": "green"}, "check-output/c-attempt01-from-checkout/"
+    mark = {"kind": "handover", "member": "w", "reason": "replace", "successor": "w-2", "written": True, "n": 1}
+    cap, step = {**mark, "reason": "cap"}, {"kind": "step", "actor": "w-2"}
+    start, record = "start-checks.json", "handovers/w-1.json"
+
+    def started(entry: Any) -> str:
+        return json.dumps({"checks": {REPORT_CHECK: entry}})
+    cases: "list[tuple[str, Any, list[dict[str, Any]], dict[str, str]]]" = [
+        (NOT_TRIGGERED, judge_start_output, [], {}),
+        (NOT_TRIGGERED, judge_start_output, [], {start: started({"skipped": "no time"}), "verification-plan.json": plan}),
+        (NOT_TRIGGERED, judge_start_output, [], {start: "{broken", "verification-plan.json": plan}),
+        (REFUTED, judge_start_output, [], {start: started({**moved, "changed": ["a"]}), "verification-plan.json": plan}),
+        (REFUTED, judge_start_output, [], {start: started(moved)}),
+        (REFUTED, judge_start_output, [], {start: started(moved), "verification-plan.json": other}),
+        (PROVEN, judge_start_output, [], {start: started(moved), "verification-plan.json": plan}),
+        (PROVEN, judge_moved_output, [result, green], {into + REPORT: ""}),
+        (PROVEN, judge_moved_output, [result, green], {into + "deep/" + REPORT: ""}),
+        (REFUTED, judge_moved_output, [result, green], {into + "deep/" + REPORT: "", "../project/deep/" + REPORT: ""}),
+        (PROVEN, judge_moved_output, [result], {into + REPORT: ""}),
+        (REFUTED, judge_moved_output, [result, {**result, "command": "true", "exit": 1}], {into + REPORT: ""}),
+        (PROVEN, judge_successor, [cap, mark, step], {record: "{}"}),
+        (NOT_TRIGGERED, judge_successor, [step, cap, mark], {record: "{}"})]
+    with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as home:
+        for number, (want, judge, events, files) in enumerate(cases):
+            folder = Path(home) / str(number) / "run"
+            folder.mkdir(parents=True)
+            for name, text in files.items():
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text(text, encoding="utf-8")
+            run = Run(folder, folder.parent / "project", {"members": {"w": {"role": "worker", "replaced_by": "w-2"}}}, [], events)
+            got = judged(judge, run)
+            if got[0] != want:
+                raise SystemExit("live_canary: %s owes %s on %s, and says %s" % (judge.__name__, want, sorted(files), got))
+        # A roster and a board nobody can read are reported, and end nothing.
+        broken = Path(home) / "broken"
+        (broken / ".swarm/r").mkdir(parents=True)
+        (broken / ".swarm/r/members.json").write_text("{broken", encoding="utf-8")
+        run = read_run(broken)
+        if run is None or judged(judge_successor, run)[0] != NOT_TRIGGERED:
+            raise SystemExit("live_canary: an unreadable roster is not reported")
+        if stats_of(broken, Path(home) / "absent.py") != {"tokens": None}:
+            raise SystemExit("live_canary: a board that does not answer is not reported")
+
+
+def is_running(pid: int) -> bool:
+    """Whether process PID is there after a moment: one whose parent is gone is reaped by the system."""
+    for _ in range(20):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def signal_check() -> None:
+    """A signal to the canary ends its sessions and what they started, and then the canary."""
+    code = "import sys; sys.path.insert(0, sys.argv[1]); import live_canary; sys.exit(live_canary.live(sys.argv[2], ['team', 'cap']))"
+    with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as folder:
+        def one(number: int) -> None:
+            home = Path(folder).resolve() / str(int(number))
+            home.mkdir()
+            fake, pids = home / "fake.sh", [home / (name + kind) for name in ("team", "cap") for kind in (".kid", ".pid")]
+            here = shlex.quote(str(home)) + '/"$(basename "$PWD")"'
+            fake.write_text("#!/bin/sh\nsleep 60 &\necho $! > %s.kid\necho $$ > %s.pid\nwait\n" % (here, here), encoding="utf-8")
+            fake.chmod(0o755)
+            canary = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(__file__).resolve().parent), str(fake)],
+                                      env={**os.environ, "TMPDIR": str(home)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 30
+                while not all(path.is_file() and path.read_text().strip() for path in pids):
+                    if time.monotonic() > deadline or canary.poll() is not None:
+                        raise SystemExit("live_canary: the canary to be stopped started no session")
+                    time.sleep(0.1)
+                canary.send_signal(number)
+                try:
+                    gave = canary.wait(30)
+                except subprocess.TimeoutExpired:
+                    raise SystemExit("live_canary: signal %d does not end the canary" % number) from None
+                left = [path.name for path in pids if is_running(int(path.read_text()))]
+                if left or gave != 128 + number:
+                    raise SystemExit("live_canary: after signal %d it exits %d and leaves %s" % (number, gave, left))
+            finally:
+                canary.kill()
+                canary.wait()
+                for path in pids:
+                    with contextlib.suppress(OSError, ValueError):
+                        os.kill(int(path.read_text()), signal.SIGKILL)
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(one, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)))
+
+
+def end_check() -> None:
+    """A session that ignores the polite signal is ended all the same, and its input closed."""
+    child = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, start_new_session=True)
+    assert child.stdin is not None and child.stdout is not None
+    with child.stdout:
+        command = int(child.stdout.readline())
+        end(child, 0.5)
+    left = is_running(command)
+    if child.returncode != -signal.SIGKILL or left or not child.stdin.closed:
+        raise SystemExit("live_canary: a session that ignores SIGTERM ended %s, its command left: %s, its input closed: %s" % (
+            child.returncode, left, child.stdin.closed))
 
 
 def ceiling_check() -> None:
@@ -456,16 +636,21 @@ def ceiling_check() -> None:
         "cost": (said % '{"type":"result","total_cost_usd":0.5}' + "; " + waits, 501, 0.5, 1, "cost ceiling"),
         "host-cost": (said % '{"type":"result","subtype":"error_max_budget_usd"}' + "; exit 1", 501, 1, 1, "cost ceiling"),
         "time": (spent + "; " + waits, 501, 1, 0, "time limit"),
-        "gone": ("exit 3", 501, 1, 1, "the session ended by itself, exit 3")}
+        "gone": ("exit 3", 501, 1, 1, "the session ended by itself, exit 3"),
+        "deaf": ("exit 4", 501, 1, 1, "the session ended by itself, exit 4")}  # before it read its prompt
     with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as folder:
         home = Path(folder).resolve()
 
         def one(name: str) -> "dict[str, Any]":
             script, tokens, usd, minutes, _ = fakes[name]
             fake = home / (name + ".sh")
-            fake.write_text("#!/bin/sh\nread -r prompt\necho $$ > ../%s.pid\n%s\n" % (name, script), encoding="utf-8")
+            # The command it leaves behind stands for a background agent's.
+            fake.write_text("#!/bin/sh\n%ssleep 60 &\necho $! > ../%s.kid\necho $$ > ../%s.pid\n%s\n" % (
+                "" if name == "deaf" else "read -r prompt\n", name, name, script), encoding="utf-8")
             fake.chmod(0o755)
-            return play(str(fake), name, Scenario("", tokens, usd, minutes, {"never": never}), home)
+            # More than a pipe holds: the write to one that never reads fails, where a short one would go unnoticed.
+            prompt = "x" * 200000 if name == "deaf" else ""
+            return play(str(fake), name, Scenario(prompt, tokens, usd, minutes, {"never": never}), home)
         with ThreadPoolExecutor(len(fakes)) as pool:
             played = dict(zip(fakes, pool.map(one, fakes)))
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -473,9 +658,8 @@ def ceiling_check() -> None:
         for name, (_, _, _, _, why) in fakes.items():
             if "\n%s: %s after " % (name, why) not in out.getvalue():
                 raise SystemExit("live_canary: %s owes %r, and the report says:\n%s" % (name, why, out.getvalue()))
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(int((home / (name + ".pid")).read_text()), 0)
-                raise SystemExit("live_canary: the session of %s was reported stopped and still runs" % name)
+            if any(is_running(int((home / (name + kind)).read_text())) for kind in (".pid", ".kid")):
+                raise SystemExit("live_canary: the session of %s, or a command it started, was reported stopped and still runs" % name)
         if code != 2:
             raise SystemExit("live_canary: a run stopped at a ceiling exits %d, not 2" % code)
 
@@ -485,12 +669,12 @@ def report(played: "dict[str, dict[str, Any]]") -> int:
     words = []
     for name, got in played.items():
         print("\n%s: %s after %d s, %s tokens, $%.2f, %d permission(s) denied" % (
-            name, got["why"], got["seconds"], format(got["tokens"], ","), got["usd"], got["denied"]))
+            name, got["why"], got["seconds"], "unknown" if got["tokens"] is None else format(got["tokens"], ","), got["usd"], got["denied"]))
         for claim, (word, evidence) in got["verdicts"].items():
             words.append(word)
             print("  %-13s  %-28s  %s" % (word, claim, evidence))
     print("\nTotal: %s tokens, $%.2f (as of each session's last finished turn)" % (
-        format(sum(got["tokens"] for got in played.values()), ","), sum(got["usd"] for got in played.values())))
+        format(sum(got["tokens"] or 0 for got in played.values()), ","), sum(got["usd"] for got in played.values())))
     return 1 if REFUTED in words else 2 if NOT_TRIGGERED in words else 0
 
 
@@ -498,20 +682,36 @@ def main(args: "list[str]") -> int:
     if len(args) != 1 or args[0] not in ("all", "check", *SCENARIOS):
         sys.exit((__doc__ or "").strip())
     self_check()
+    file_check()
     ceiling_check()
+    end_check()
+    signal_check()
     if args[0] == "check":
-        print("the judges and the ceilings hold; no session was started")
+        print("the judges, the ceilings and the signals hold; no session was started")
         return 0
     claude = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
     if not claude:
         sys.exit("live_canary: no `claude` on the PATH")
-    names = list(SCENARIOS) if args[0] == "all" else args
+    return live(claude, list(SCENARIOS) if args[0] == "all" else args)
+
+
+def live(claude: str, names: "list[str]") -> int:
+    """Play the scenarios NAMES side by side and report them. A signal ends their sessions first, then this."""
+    took: "list[int]" = []
+
+    def stop(number: int, _frame: Any) -> None:
+        took.append(number)
+        STOP.set()
+    # Ctrl-C too: the sessions are in groups of their own and get none, and the pool would wait for them to finish.
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, stop)
     home = Path(tempfile.mkdtemp(prefix="swarm-canary-")).resolve()
     print("At most %s tokens and $%g. Kept in %s" % (
         format(sum(SCENARIOS[name].tokens for name in names), ","), sum(SCENARIOS[name].usd for name in names), home), flush=True)
     with ThreadPoolExecutor(len(names)) as pool:
         played = dict(zip(names, pool.map(lambda name: play(claude, name, SCENARIOS[name], home), names)))
-    return report(played)
+    code = report(played)
+    return 128 + took[0] if took else code
 
 
 if __name__ == "__main__":

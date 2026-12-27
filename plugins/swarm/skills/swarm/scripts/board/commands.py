@@ -4265,6 +4265,7 @@ def main(argv):
             is_own_list = is_writer(member) and bool(settling)
             is_its_report = any(p["agent"] == name and str(p["seq"]) == args[1] for p in posts)
             if settling and member.get("replaced_by") and is_its_report:  # `replace` gave the successor the piece, what its reports left with it
+                event(d, "confirm-moot", member=name, seq=int(args[1]))  # the log keeps no exit code: this tells it from a refused one
                 print("nothing to settle: @%s has @%s's whole piece since `replace`, what #%s left uncovered included. Brief "
                       "@%s on it; to give a part to another member, brief that one too" % (
                           successor(name, members), name, args[1], successor(name, members)))
