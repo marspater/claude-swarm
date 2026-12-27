@@ -3375,7 +3375,7 @@ def main(argv):
                 sys.exit("a pass names the candidate `verify.py test` passed for you. Wait for the candidate; report anything "
                          "else as blocked or as a note. A pass a later fail or blocked verdict withdrew is restored only by "
                          "running the test again, or, for detached checks, by posting the pass again.")
-            if passed and (unsaid := [field for field in COVERAGE if given[field] is None]) and (tests := changed_tests(d, passed)):
+            if passed and (unsaid := [field for field in COVERAGE if given[field] is None]) and (tests := changed_tests(d, state, passed)):
                 # Seen live: a pass whose note said "test diff only skimmed" was accepted as any other, and the tests were
                 # the evidence. Three of its five fixes had a test that never reached them. The fields say it where the
                 # acceptor and the closeout read it.

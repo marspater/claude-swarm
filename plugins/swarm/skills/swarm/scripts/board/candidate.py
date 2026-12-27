@@ -547,11 +547,12 @@ def changes_by_worker(d, table, posts):
 TEST_FILE = re.compile(r"(?:^|/)(?:[Tt]ests?|__tests__|[Ss]pecs?)/|(?:^|/)test_[^/]*$|[._-](?:tests?|spec)\.[^/.]+$|(?:Tests?|Spec)\.[^/.]+$")
 
 
-def changed_tests(d, table):
-    """The test files candidate TABLE changes, sorted; none where Git cannot say (no repository)."""
+def changed_tests(d: str, state: dict, table: dict) -> "list[str]":
+    """The test files candidate TABLE of run D changes, sorted; none where Git cannot say (no repository)."""
     import verify  # late: verify.py imports this module
     try:
-        return [path for path in verify.changed_names(os.path.dirname(os.path.dirname(os.path.abspath(d))), table) if TEST_FILE.search(path)]
+        project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+        return [path for path in verify.changed_names(project, table, state.get("start")) if TEST_FILE.search(path)]
     except ValueError:
         return []
 

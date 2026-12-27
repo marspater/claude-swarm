@@ -3578,7 +3578,7 @@ class DiffHygiene(Folders):
     def test_work_a_member_committed_in_the_shared_checkout_is_held_to_the_diff_guards(self):
         """They compared the checkout with its HEAD, so a commit hid a deleted test and a whole rewrite from them; what
         landed already, and what another branch holds, is no work of this candidate."""
-        files = {"tests/test_a.py": "a\n", "tests/test_b.py": "b\n", "long.txt": "".join("line %d\n" % at for at in range(25))}
+        files = {**{"tests/test_%s.py" % name: name + "\n" for name in "abc"}, "long.txt": "".join("line %d\n" % at for at in range(25))}
         for held in (False, True):
             with self.subTest(held=held):
                 proj = self._folder()
@@ -3598,9 +3598,14 @@ class DiffHygiene(Folders):
                 assert "%slong.txt lost 25 of its 25 lines" % lead in refused.stderr, refused
                 (home / "tests" / "test_a.py").unlink()  # uncommitted beside it: both are named
                 assert "tests/test_a.py is a test file" in attempt(*prepare).stderr
-                g("checkout", "--", "tests/test_a.py")
-                (home / "new.py").write_text("x = 1\n")
-                cand = passed(post, gate, "true", "--allow=deleted:%stests/test_b.py" % lead, "--allow=rewrite:%slong.txt" % lead)
+                run(*post, "ready", "w", text="done")
+                cand = json.loads(run(*prepare, *("--allow=%s:%s%s" % (kind, lead, name) for kind, name in (
+                    ("deleted", "tests/test_a.py"), ("deleted", "tests/test_b.py"), ("rewrite", "long.txt")))))["candidate"]
+                line = passing(run(*gate, "test", cand, "v").splitlines()[-1])
+                if not held:  # both are named to the verifier too, whose pass says what it read of them
+                    _, _, unsaid = engine.board(str(post[2]), "verdict", "v", stdin=line)
+                    assert "changes test files (tests/test_a.py, tests/test_b.py)" in unsaid, unsaid
+                run(*post, "verdict", "v", text=json.dumps({**json.loads(line), "unread": [], "unguarded": []}))
                 run(*gate, "accept", cand)
                 run(*gate, "commit", cand, *(["--in=app"] if held else []), "-m", "land")
                 (home / "new.py").write_text("x = 2\n")
@@ -3609,8 +3614,11 @@ class DiffHygiene(Folders):
                 assert again.returncode == 0, again  # what landed is not judged twice
                 # A checkout moved to a commit the run's start is no part of is judged by where the two parted.
                 g("checkout", "-q", "--orphan", "apart")
+                (home / "tests" / "test_c.py").unlink()
                 g("commit", "-qam", "apart")
-                assert attempt(*prepare).returncode == 0
+                run(*post, "ready", "w", text="on another branch")
+                apart = attempt(*prepare)
+                assert apart.returncode == 0, apart
 
     def test_the_owner_of_a_deleted_test_file_is_found_from_a_project_below_its_repository(self):
         root = self._folder()

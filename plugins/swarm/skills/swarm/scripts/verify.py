@@ -2801,14 +2801,15 @@ def unjudgeable_verdicts(ran):
     return verdicts
 
 
-def changed_names(project, candidate):
+def changed_names(project, candidate, start=None):
     """The files the candidate changes against its base, sorted. An isolated candidate's commits say them; a shared one
-    holds the project's folder, which says them as it differs from its own commit."""
+    holds the project's folder, which says them as it differs from its own commit, or given START, from where the run's
+    work began (`work_base`), so what a member committed there is among them."""
     worktree, commit = candidate.get("worktree"), candidate.get("commit")
     if worktree and commit:
         names = git(worktree, "diff", "--no-renames", "--name-only", "-z", candidate["base"], commit).split(b"\0")
     else:
-        names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or "HEAD").split(b"\0")
+        names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or work_base(project, start)).split(b"\0")
                  + git(project, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
     return sorted({os.fsdecode(name) for name in names if name})
 
@@ -5937,7 +5938,7 @@ def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> N
         # A writer that claims no path handled what landed under nobody else's claim. A project Git cannot read lists
         # nothing: who handled a file is worth no refused acceptance.
         try:
-            own = [] if claims(member) else [path for path in changed_names(project, candidate)
+            own = [] if claims(member) else [path for path in changed_names(project, candidate, state.get("start"))
                                              if not any(path_covers(claim, path) for claim in claimed)]
         except ValueError:
             own = []
