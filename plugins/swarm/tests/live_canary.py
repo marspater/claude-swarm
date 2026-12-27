@@ -399,7 +399,8 @@ def judge_background_wake(run: Run) -> Verdict:
 
     def logged(event: "dict[str, Any]") -> float:
         return datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp()  # whole seconds, cut
-    steps = [run.events[i] for i in run.at("step", actor="coordinator") if run.events[i].get("wake") != "advisor"]
+    places = [i for i in run.at("step", actor="coordinator") if run.events[i].get("wake") != "advisor"]
+    steps = [run.events[i] for i in places]
     if not any(logged(step) < ended - 1 for step in steps):
         return NOT_TRIGGERED, "the command ended before the coordinator took a step: it was not its own"
     left = [at for at in (run.events[i]["at_ns"] / 1e9 for i in run.at("turn-over", member="coordinator")) if began <= at < ended]
@@ -409,11 +410,14 @@ def judge_background_wake(run: Run) -> Verdict:
     if not after:
         silent = logged(run.events[-1]) - ended
         return (REFUTED if silent > WAKE_S else NOT_TRIGGERED), "no turn of the coordinator's in the %d s logged after the command" % max(silent, 0)
-    late, turns = logged(after[0]) - ended, [run.events[i] for i in run.at("coordinator-turn", actor="coordinator", wake="wake")]
+    # A turn counts by its first step, the first since a turn's end: its own end may be logged long after.
+    ends = [*run.at("turn-over", member="coordinator"), *run.at("coordinator-turn", actor="coordinator")]
+    begins = [run.events[i] for before, i in zip([-1, *places], places) if before < 0 or any(before < at < i for at in ends)]
+    late = logged(after[0]) - ended
     # Nobody is registered before that wake: from the first step of a member on, the host may have others to make.
     others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
     until = min((at for at in others if at >= ended), default=float("inf"))
-    woken = sum(1 for turn in turns if int(ended) <= logged(turn) <= until)
+    woken = sum(1 for step in begins if step.get("wake") == "wake" and int(ended) <= logged(step) <= until)
     if after[0].get("wake") != "wake" or late > WAKE_S or woken > 1:
         return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (max(late, 0), after[0].get("wake"), woken)
     return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it within %d s" % (left[0] - began, ended - began, max(late, 0) + 1)
@@ -809,6 +813,9 @@ def file_check() -> None:
         (PROVEN, judge_background_wake, [first, off, woke], long),
         (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long),
         (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake="wake")], long),
+        (PROVEN, judge_background_wake, [first, off, woke, at(46, "step", wake="wake"), turn], long),
+        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), at(65, "step", actor="w"),
+                                          at(90, "coordinator-turn", wake="wake")], long),
         (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long),
         (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long),
         (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long),
