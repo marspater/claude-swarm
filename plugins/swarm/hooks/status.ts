@@ -136,12 +136,13 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
 
 /**
  * What the leader relays of CANDIDATE's landing in one step: the COMMIT, the goals left over and what waits on the
- * person, off SHOWN's fields. Labels and reasons are agents' words, so they stand in a fence.
+ * person, off SHOWN's fields, with the members HELD for a decision of theirs. Labels and reasons are agents' words, so
+ * they stand in a fence.
  */
-export function landingText(shown: Swarm, candidate: string, commit?: string | null): string {
+export function landingText(shown: Swarm, candidate: string, commit?: string | null, held: readonly string[] = []): string {
   const { goals } = shown
   const left = goals?.registered ? goals.items.filter(goal => !SETTLED.has(goal.state)) : []
-  const waits = userWaits(shown).filter(wait => wait.kind !== 'close').map(wait => `${wait.what} (${wait.step})`)
+  const waits = [...userWaits(shown).filter(wait => wait.kind !== 'close').map(wait => `${wait.what} (${wait.step})`), ...held.map(name => `@${name} is held for a decision`)]
   return [
     `Candidate ${candidate} landed${commit ? ` as commit ${commit}` : ''}. Report it to the user now, from this notice alone: it holds what the board records, so read nothing first. A push shows only as a goal.`,
     goalText(goals) && `${goalText(goals)}.`,

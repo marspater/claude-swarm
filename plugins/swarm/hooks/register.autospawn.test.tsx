@@ -167,6 +167,34 @@ test('auto_spawn on: a start the host never answers is the coordinator\'s after 
   expect(recorded(led)).toEqual([])
 })
 
+test('auto_spawn on: a late agent that answers with no id is stopped only once the start that replaced it is recorded, and that one is spared', async ($, on) => {
+  let led!: Led
+  let asked = 0
+  const late = gate()
+  const second = gate()
+  on('agent.spawn', async (_, e) => {
+    const isFirst = ++asked === 1
+    if (isFirst) await late.wait()
+    led.agents.push({ id: isFirst ? 'late' : 'again', description: '@ui: its piece', type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
+    if (!isFirst) await second.wait()
+    return { model: e.model ?? '' }
+  })
+  led = await owedRun($, on, { auto_spawn: 'on' })
+  await poll(led, 35)
+  const again = $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@ui: the pane', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: NEWEST, background: true, fork: false } as never)
+  await poll(led, 1)
+  expect(asked).toBe(2)
+  late.open()
+  await poll(led, 3)
+  expect(led.stopped).toEqual([])
+  led.state.members.ui!.id = 'again'
+  second.open()
+  await again
+  await poll(led, 2)
+  expect(led.stopped).toEqual(['late'])
+})
+
 test('auto_spawn on: a member that was starting when the conversation was cleared is stopped and not recorded; the run it drives on starts another', async ($, on) => {
   let led!: Led
   const held = gate()
