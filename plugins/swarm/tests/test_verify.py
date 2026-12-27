@@ -105,24 +105,34 @@ def verified(d, proj, mode):
 class Folders(unittest.TestCase):
     """The temporary folders and repositories a test works in, removed when it ends."""
 
-    @contextlib.contextmanager
-    def _board_held_past_the_limit(self, board, name):
-        """The board's lock held by another process from the end of verify's NAME on, for longer than a command asks for it."""
+    def _hold_board(self, board):
+        """Have another process hold the board's lock for 1.5 seconds from now."""
         program = ("import sys, time; sys.path.insert(0, %r); import verify\n"
                    "with verify.board_lock(verify.Path(sys.argv[1])):\n"
                    "    print('held', flush=True); time.sleep(1.5)\n" % str(SCRIPTS))
-        work, holders = getattr(verify, name), []
+        holder = subprocess.Popen([sys.executable, "-B", "-c", program, str(board)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.communicate)
+        assert holder.stdout
+        self.assertEqual(holder.stdout.readline(), "held\n")
 
-        def then_held(*args, **kwargs):
-            done = work(*args, **kwargs)
-            holders.append(subprocess.Popen([sys.executable, "-B", "-c", program, str(board)], stdout=subprocess.PIPE, text=True))
-            self.addCleanup(holders[-1].communicate)
-            self.assertEqual(holders[-1].stdout.readline(), "held\n")
-            return done
-        with mock.patch.object(verify, name, then_held), mock.patch.object(verify, "BOARD_WAIT", 0.2), \
-                contextlib.redirect_stdout(io.StringIO()):
-            yield
-        self.assertEqual(len(holders), 1, "the board was held once, after the work")
+    @contextlib.contextmanager
+    def _board_held_past_the_limit(self, board, name=None):
+        """The board's lock held by another process for longer than a typed command asks for it: from the end of verify's
+        NAME on, or from now."""
+        with mock.patch.object(verify, "BOARD_WAIT", 0.2), contextlib.redirect_stdout(io.StringIO()):
+            if name is None:
+                self._hold_board(board)
+                yield
+                return
+            work, held = getattr(verify, name), []
+
+            def then_held(*args, **kwargs):
+                done = work(*args, **kwargs)
+                held.append(self._hold_board(board))
+                return done
+            with mock.patch.object(verify, name, then_held):
+                yield
+        self.assertEqual(len(held), 1, "the board was held once, after the work")
 
     def _folder(self):
         return Path(engine.folder(self)).resolve()
@@ -5571,6 +5581,13 @@ class DetachedChecks(Folders):
         check = self._check(board)
         self.assertEqual((check["state"], [one["exit"] for one in check["results"]]), ("green", [0]))
 
+    def test_checks_a_waiter_started_wait_for_the_board_past_the_limit(self):
+        board, cand = self._run("true")
+        token = self._queue(board)
+        with self._board_held_past_the_limit(board):
+            self.assertEqual(verify.checks_action(board, self.proj, cand, token), 0)
+        self.assertEqual(self._check(board)["state"], "green")
+
     def test_a_board_held_past_the_limit_loses_no_verifiers_test_and_no_prepared_candidate(self):
         board, cand = self._run("true")
         with self._board_held_past_the_limit(board, "run_checks"):
@@ -6544,6 +6561,13 @@ class GateChecks(Folders):
             self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
         gate = self._gate_state(board, "w1")
         self.assertEqual((gate["state"], [one["exit"] for one in gate["results"]]), ("green", [0]))
+
+    def test_a_gate_a_waiter_started_waits_for_the_board_past_the_limit(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "x = 1\n"))
+        with self._board_held_past_the_limit(board):
+            self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
+        self.assertEqual(self._gate_state(board, "w1")["state"], "green")
 
     def test_gate_resolves_a_base_ref_to_its_commit(self):
         proj, board = self._project()

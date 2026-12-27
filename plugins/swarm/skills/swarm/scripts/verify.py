@@ -578,7 +578,8 @@ def board_busy(lock: Path, record: Path) -> str:
 @contextmanager
 def board_lock(run: Path, patient: bool = False) -> "Iterator[None]":
     """The board's lock, waited for BOARD_WAIT seconds at most, or for good when PATIENT: a take that puts on record what
-    was done since the lock was let go, or goes on from a record already marked running, would lose that by giving up.
+    was done since the lock was let go would lose that by giving up, and so would one of `checks` or `gate`, which only
+    the board's waiter starts: nobody reads their refusal, and the waiter ends what they were to run as crashed.
     Who holds it is in `<the lock file>.holder` meanwhile, for the refusal alone: the lock itself says whether it is
     held. `board/commands.py` writes and reads the same record, and takes the lock again by the same rule."""
     path = run / ".lock"
@@ -5177,7 +5178,7 @@ def checks_action(run, project, identifier, token):
     process that sent it records the checks)."""
     previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        with board_lock(run):
+        with board_lock(run, patient=True):
             # Named before the wait for the lock, which can last an hour: a kill or close meanwhile stops this
             # process, and one that came first leaves the checks no longer queued.
             checks_in(run, project, identifier, token, "queued")
@@ -5385,7 +5386,7 @@ def gate_turn(run, name, token):
     as long as the gates before it run, each within its own time limit, and ends as Stale when the run closes or a newer
     READY takes its place."""
     while True:
-        with board_lock(run):
+        with board_lock(run, patient=True):
             found = gate_in(run, name, token, "queued")
             # NAME's waiter runs one gate at a time: a mark still here is one a killed gate left, and would hold a slot.
             with suppress(OSError):
