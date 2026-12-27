@@ -70,6 +70,12 @@ def git_env() -> "Dict[str, str]":
             if not key.startswith("GIT_") or key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
 
 
+# Both test modules import this one, so no Git call of theirs, one that passes no env= included, reaches the repository a
+# hook, an alias or `rebase --exec` runs them from. `check.py` does the same for the runs it starts.
+for _inherited in set(os.environ) - set(git_env()):
+    del os.environ[_inherited]
+
+
 @functools.lru_cache(maxsize=None)
 def _empty_repository() -> str:
     """The `.git` of a repository on main with the tests' author and no commit, made once in a process: a copy

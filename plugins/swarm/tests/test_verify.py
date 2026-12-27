@@ -304,7 +304,7 @@ class VerifyScenario(Folders):
         gate("test", mutating["candidate"], "verifier", ok=False)
         gate("accept", mutating["candidate"], ok=False)
 
-        post("member", "investigator", "profile=investigator", "writes=0")
+        post("member", "investigator", "profile=investigator", "writes=0", "paths=any.txt")
         finding = post("ready", "investigator", text="The combined behavior is understood.").split()[1].lstrip("#")
         gate("prepare", "shared", "--check", check, ok=False)
         post("confirm", "investigator", finding)
@@ -466,6 +466,56 @@ class VerifyScenario(Folders):
 
 class VerifyRegressions(Folders):
     """Focused regression tests for verify.py fixes."""
+
+    def test_a_held_board_lock_is_waited_for_a_limited_time_and_its_holder_named(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Busy")
+        record = Path(board) / ".lock.holder"
+        # A second process, which lets go at the end of the block or by itself: without the limit the command waits for it and then goes through.
+        program = ("import select, sys; sys.path.insert(0, %r); import verify\n"
+                   "with verify.board_lock(verify.Path(sys.argv[1])):\n"
+                   "    print('held', flush=True); select.select([sys.stdin], [], [], 20)\n" % str(SCRIPTS))
+        with subprocess.Popen([sys.executable, "-B", "-c", program, str(board), "slow"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as holder:
+            assert holder.stdout is not None
+            assert holder.stdout.readline() == "held\n"
+            held = json.loads(record.read_text())
+            assert sorted(held) == ["command", "pid", "started"], held
+            assert held["pid"] == holder.pid, held
+            assert held["command"].endswith(" slow"), held
+            assert abs(time.time() - held["started"]) < 60, held
+            with mock.patch.object(verify, "BOARD_WAIT", 0.3):
+                with self.assertRaises(ValueError) as refused, verify.board_lock(Path(board)):
+                    pass
+                assert str(refused.exception).startswith("The board is busy: "), refused.exception
+                assert "process %d (%s)" % (holder.pid, held["command"]) in str(refused.exception), refused.exception
+                assert str(Path(board) / ".lock") in str(refused.exception), refused.exception
+                assert record.is_file(), "a refused command leaves the holder's record"
+                with mock.patch.object(sys, "argv", [engine.VERIFY, *map(str, gate[2:]), "accept", "none"]):
+                    with self.assertRaisesRegex(SystemExit, "^The board is busy: process %d " % holder.pid):
+                        verify.main()
+                for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
+                    record.write_text(text)
+                    with self.assertRaisesRegex(ValueError, "^The board is busy: a process that left no record"), verify.board_lock(Path(board)):
+                        pass
+        assert not record.exists(), "removed as the lock is let go"
+        with verify.board_lock(Path(board)):
+            assert json.loads(record.read_text())["pid"] == os.getpid()
+        assert not record.exists()
+        self.assertEqual(verify.BOARD_WAIT, 30)
+
+    def test_no_test_reaches_the_repository_an_inherited_git_dir_names(self):
+        outside, outside_git = self._repo()
+        before = outside_git("config", "--local", "--list")
+        for module in ("test_verify", "test_board"):
+            inside = self._folder()
+            program = ("import subprocess, sys, %s\n"
+                       "for args in (['init', '-q'], ['config', 'user.name', 'leaked']):\n"
+                       "    subprocess.run(['git', '-C', sys.argv[1], *args], check=True)\n" % module)
+            subprocess.run([sys.executable, "-B", "-c", program, str(inside)], check=True, capture_output=True,
+                           cwd=Path(__file__).parent, env={**NO_GIT_ENV, "GIT_DIR": str(outside / ".git")})
+            assert outside_git("config", "--local", "--list") == before, module
+            assert (inside / ".git").is_dir(), module
 
     def test_git_strips_inherited_env_vars(self):
         p1, p2 = self._folder(), self._folder()
@@ -1236,8 +1286,8 @@ class VerifyRegressions(Folders):
     def test_a_read_only_member_nothing_waits_for_cannot_void_the_candidate(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Observers")
-        run(*post, "member", "cause", "profile=investigator", "writes=0")
-        run(*post, "member", "sweep", "profile=investigator", "writes=0")
+        run(*post, "member", "cause", "profile=investigator", "writes=0", "paths=any.txt")
+        run(*post, "member", "sweep", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "w", "depends=cause")
         run(*post, "member", "v", "role=verifier")
         for name in ("cause", "sweep"):
@@ -1276,7 +1326,7 @@ class VerifyRegressions(Folders):
     def test_a_worker_outside_a_partial_candidate_keeps_no_observer_in_it(self):
         proj, g = self._repo()
         board, post, gate = started(proj, "Partial")
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "b")
         run(*post, "member", "c", "depends=scout")
         run(*post, "ready", "scout", text="found it")
@@ -1296,7 +1346,7 @@ class VerifyRegressions(Folders):
     def test_an_accepted_candidate_that_left_an_observer_out_is_not_prepared_again(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Accepted")
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "w")
         run(*post, "member", "v", "role=verifier")
         run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
@@ -4078,6 +4128,104 @@ class BaselineDiff(Folders):
         assert list(board.glob("baseline-*")) == [board / f"baseline-{cand}"]
 
 
+class RevertProbe(Folders):
+    """`prepare --revert-probe` says when the tests a candidate adds pass without its change."""
+
+    GUARDS, WEAK = "grep -qx v2 value.txt\n", "test -f value.txt\n"
+    COMMAND = "sh tests/value_test.sh"
+
+    def _run(self, test, mode="shared", command=COMMAND, folder="", commits=False, checks=(COMMAND,), detached=False):
+        """(the candidate's record once its checks ran, what they printed) for a worker that turned value.txt from v1 into
+        v2 and added TEST, in the project FOLDER of a repository, by a commit in the shared checkout when it COMMITS."""
+        root = self._folder()
+        g = engine.repository(root, {os.path.join(folder, "value.txt"): "v1\n"})
+        proj = root / folder
+        board, post, gate = team(proj, "Probe")
+        if mode == "isolated":
+            g("switch", "-q", "-c", "work")
+        (proj / "value.txt").write_text("v2\n")
+        if test:
+            (proj / "tests").mkdir()
+            (proj / "tests" / "value_test.sh").write_text(test)
+        if mode == "isolated" or commits:
+            g("add", os.path.join(folder, "value.txt"), os.path.join(folder, "tests"))
+            g("commit", "-q", "-m", "work")
+        revision = [g("rev-parse", "HEAD")] if mode == "isolated" else []
+        if mode == "isolated":
+            g("switch", "-q", "main")
+        run(*post, "ready", "w", *revision, text="done")
+        cand = json.loads(run(*gate, "prepare", mode, *(arg for one in checks for arg in ("--check", one)),
+                              "--revert-probe", command))["candidate"]
+        if detached:
+            token = DetachedChecks._queue(Path(board))
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert verify.detached_checks(Path(board), proj, cand, token) == 0
+            printed = ""
+        else:
+            printed = run(*gate, "test", cand, "v")
+        assert "baseline-" not in g("worktree", "list"), "the throwaway checkout is removed"
+        return json.loads((Path(board) / "verification.json").read_text()), printed
+
+    def test_a_new_test_that_passes_without_the_change_is_recorded_and_said(self):
+        options: typing.Any
+        for options in ({}, {"mode": "isolated"}, {"folder": "app"}):
+            record, printed = self._run(self.WEAK, **options)
+            probe = record["revert_probe"]
+            assert probe["passes"] is True, (options, probe)
+            assert probe["command"] == self.COMMAND, probe
+            assert probe["tests"] == {"paths": [os.path.join(options.get("folder", ""), "tests/value_test.sh")], "count": 1}, probe
+            assert Path(probe["log"]).is_file(), probe
+            assert "do not guard the change" in printed, printed
+            assert printed.splitlines()[-1].startswith("VERIFIED "), printed
+        record, _ = self._run(self.WEAK, detached=True)
+        assert record["check"]["state"] == "green", record["check"]
+        assert record["revert_probe"]["passes"] is True, record["revert_probe"]
+
+    def test_a_new_test_that_fails_without_the_change_records_nothing(self):
+        options: typing.Any
+        # The last: the change is in the shared checkout's HEAD already, and the run's start is still without it.
+        for options in ({}, {"mode": "isolated"}, {"folder": "app"}, {"detached": True}, {"commits": True}):
+            record, printed = self._run(self.GUARDS, **options)
+            assert record["revert_probe"] == {"command": self.COMMAND}, (options, record["revert_probe"])
+            assert "Revert probe" not in printed, printed
+
+    def test_a_probe_that_says_nothing_says_why(self):
+        record, printed = self._run(self.GUARDS, command="no-such-runner tests")
+        assert "it could not run there" in record["revert_probe"]["skipped"], record["revert_probe"]
+        assert "Revert probe not judged" in printed, printed
+        record, _ = self._run("", checks=("true",), command="true")
+        assert record["revert_probe"]["skipped"] == "the candidate adds or changes no test file", record["revert_probe"]
+
+    def test_the_test_files_are_never_written_through_a_link_out_of_the_checkout(self):
+        source, checkout, outside = self._folder(), self._folder(), self._folder()
+        (source / "tests").mkdir()
+        (source / "tests" / "a.sh").write_text("new")
+        (outside / "a.sh").write_text("the user's")
+        (checkout / "tests").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "leaves the checkout"):
+            verify.lay_tests_over(source, checkout, ["tests/a.sh"])
+        assert (outside / "a.sh").read_text() == "the user's"
+        (checkout / "test_gone.py").write_text("old")
+        verify.lay_tests_over(source, checkout, ["test_gone.py"])
+        assert not (checkout / "test_gone.py").exists()
+
+    def test_the_plan_keeps_the_probe_and_refuses_one_that_cannot_tell(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Probe")
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        plan = json.loads((Path(board) / "verification-plan.json").read_text())
+        assert plan == ["shared", "--check=true", "--revert-probe=sh t.sh"], plan
+        candidate = {"mode": "shared", "checks": ["true"], "classes": ["integration"]}
+        assert not verify.same_plan(plan, candidate)
+        assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
+        for flags, why in ((("--check", "true", "--revert-probe", "sh %s/t.sh" % proj), "absolute path"),
+                           (("--check", "true", "--revert-probe", " "), "it needs one and a --check"),
+                           (("--no-checks", "--revert-probe", "sh t.sh"), "it needs one and a --check")):
+            refused = attempt(*gate, "prepare", "shared", *flags)
+            assert refused.returncode, flags
+            assert why in refused.stderr, refused.stderr
+
+
 class AnalysisGaps(Folders):
     """Cases the diff analysis and the check runner once got wrong."""
 
@@ -4978,7 +5126,7 @@ class LandingDataLoss(Folders):
         run(*post, "ready", "w", work, text="done")
         made = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
         # A read-only member that nothing waits for changes nothing the candidate holds: it stands.
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "ready", "scout", text="found it")
         run(*post, "confirm", "scout", str(len((board / "board.jsonl").read_text().splitlines())))
         kept = json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--keep-standing"))
@@ -7662,7 +7810,7 @@ class M4VerifyTests(Folders):
         proj, d, git = self._git_project("detached_checks=off")
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
         b("member", "w1")
-        b("member", "audit", "profile=investigator", "writes=0")
+        b("member", "audit", "profile=investigator", "writes=0", "paths=any.txt")
         b("ready", "w1", text="done")
         # The investigator still reads: nobody waits for it and it owes no finding, so the fix is checked now.
         assert list(verify.inputs(Path(d), "shared")) == ["w1"]
@@ -7676,8 +7824,8 @@ class M4VerifyTests(Folders):
     def test_a_run_of_observers_alone_waits_for_their_reports(self):
         proj, d, git = self._git_project("detached_checks=off")
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
-        b("member", "a1", "profile=investigator", "writes=0")
-        b("member", "a2", "profile=investigator", "writes=0")
+        b("member", "a1", "profile=investigator", "writes=0", "paths=any.txt")
+        b("member", "a2", "profile=investigator", "writes=0", "paths=any.txt")
         b("ready", "a1", text="found one")
         with self.assertRaisesRegex(ValueError, "waiting for READY from @a"):
             verify.inputs(Path(d), "shared")
