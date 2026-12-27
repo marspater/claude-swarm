@@ -2897,14 +2897,15 @@ def names_project(command, project):
     return False
 
 
-def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None):
+def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None):
     """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
     may hold the old failure and a new one, so only identical failure output is waived, and a check with unstable or
     no output stays failed. Once a check ends with another code on the base, or fails there with other output, the two
     runs are no longer set up alike, and nothing after it is waived; one that passes on both is alike whatever it printed. A check that names PROJECT by an absolute path is judged false outright: the replay
-    would run the candidate's own files and compare it with itself."""
+    would run the candidate's own files and compare it with itself. MEASURED, {command: how it ended on this base}, is
+    read before a check is run there and gets each one that was."""
     ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
     verdicts = unjudgeable_verdicts(ran)
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
@@ -2942,7 +2943,18 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
                 return None if path.stat().st_size > COMPARED_BYTES else normalized_failure(path.read_bytes().decode(errors="replace"), roots)
 
             def run_base(command, base_log):
-                return run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start)
+                known = (measured or {}).get(command)
+                if known and Path(known["log"]).is_file():
+                    roots.extend(known["roots"])  # the checkout that log names was another one
+                    if known["log"] != str(base_log):
+                        base_log.write_bytes(Path(known["log"]).read_bytes())
+                    return known["exit"], known["overran"]
+                had_all = deadline - time.monotonic() >= timeout
+                on_base, overran = run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start)
+                if measured is not None and (on_base is not None or overran or had_all):  # else cut short: it says nothing
+                    measured[command] = {"exit": on_base, "overran": overran, "log": str(base_log),
+                                         "roots": [str(baseline), str(baseline.resolve()), output_dir]}
+                return on_base, overran
             replay_on_base(ran, asked, verdicts, run_base, printed, short)
         except (OSError, ValueError) as error:  # no such folder on the base, a worktree Git could not make: no comparison
             for index in asked:
@@ -3003,6 +3015,36 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
             result["start_same"] = True
         elif why:
             result["start_why"] = why
+
+
+FINAL_START_FILE = "final-start.json"  # how each final check that failed on a candidate ended on the run's first commit
+
+
+def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", results: "list[dict[str, Any]]", timeout: float,
+                   deadline: float, output_dir: "Path | None", on_start=None) -> None:
+    """Waive each failed final check of RESULTS that fails the same way on the commit the run began from (`began`), with
+    that commit's log and `start_same`, or say why it is not the same (`start_why`).
+
+    Nobody tried it there before the work, so a suite that was red already would void every pass. Whatever file it
+    names, it is measured: a red suite may name one that a worker changed. Each command runs there once in a run
+    (FINAL_START_FILE), alone, and every later failure of it is compared with that log."""
+    failed = [result for result in results if result["reason"] in ("exit", "signal")]
+    began = load_state(run).get("began")
+    if not failed or not began:
+        return
+    try:
+        measured = json.loads((run / FINAL_START_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        measured = {}
+    for result in failed:
+        same, why = same_on_base(run, project, {**candidate, "base": began}, ran_of([result]), timeout, deadline, output_dir,
+                                 on_start=on_start, measured=measured)[0]
+        if same:
+            result.update(reason="waived", start_log=str(base_log_of(Path(result["log"]))), start_same=True)
+        else:
+            result["start_why"] = why
+    if measured:
+        atomic_write(run / FINAL_START_FILE, json.dumps(measured, indent=1) + "\n")
 
 
 COMMIT_PEEL = "^{commit}"  # a ref read as the commit it names
@@ -4768,8 +4810,9 @@ def detached_checks(run, project, identifier, token):
         limits, attempt_timeout = check_limits(run, commands)
         deadline = began_at + attempt_timeout
         policy, known = policy_of(load_state(run)), known_checks(str(run))
+        is_final = candidate["check"].get("tier") == FINAL_TIER
         # A failure the base may waive ends nothing: the rest can still pass the candidate.
-        stop = policy["stop_on_failure"] == "on" and not candidate.get("baseline")
+        stop = policy["stop_on_failure"] == "on" and not candidate.get("baseline") and not is_final
         order = cheap_first(commands, tested["classes"], known) if stop else list(range(len(commands)))
         if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
             return conclude(run, candidate, "infrastructure", "superseded", [])
@@ -4816,7 +4859,9 @@ def detached_checks(run, project, identifier, token):
     verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, placed(results, verdicts), started_failing(run, candidate, project))
-    if not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
+    if is_final and not candidate.get("baseline"):
+        final_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
+    elif not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
         # A failure no worker's change explains is run once on the start commit, so the board can say it was already
         # failing rather than route it as new. Seen live: a start probe that gave up at 45 s, then a 135k-token
         # coordinator turn spent learning what this run would have said.
@@ -4839,6 +4884,8 @@ def detached_checks(run, project, identifier, token):
                     changed = tree_changes(run, candidate, str(error))
         for result in results if moved else ():
             result["output"] = True  # which of them wrote the files is not known, and a rerun does not find them
+        if is_final:  # named in the run's summary
+            candidate["waived"] = [result["command"] for result in results if result["reason"] == "waived"]
         cause = "dirty" if changed else None
         if not changed and superseded(run, candidate):
             cause = "superseded"

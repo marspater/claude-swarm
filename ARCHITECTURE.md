@@ -82,7 +82,7 @@ A worker's third `fail` in a row with the first defect still open pauses the run
 
 ## Handover: one path
 
-`replace_member` in `board/commands.py` is the only way a member changes hands. The `replace` command calls it, and so does `hand_over`, the automatic path.
+`replace_member`, at module level in `board/commands.py`, is the only way a member changes hands. The `replace` command calls it, and so does `hand_over`, the automatic path.
 
 ```mermaid
 flowchart TB
@@ -224,7 +224,7 @@ Check these first when assessing a change.
 | Rule | Where to look |
 |---|---|
 | Decisions read recorded fields, never the wording of a post | `readiness`, `wakes_coordinator`, `handover_due` |
-| Only `replace_member` changes who holds a piece | `replace_member`, `hand_over` |
+| Only `replace_member` changes who holds a piece, and every refusal comes before its first write | `replace_member`, `hand_over`; `test_replace_member_refuses_before_it_writes`, `test_replace_member_saves_nothing_before_the_brief` |
 | The coordinator starts the members. The hooks start a coordinator's successor, and under `auto_spawn=on` a plain worker the board leaves to them | the two `$.agent.spawn(` calls in `hooks/register.tsx`, in `succeed` and `launchWorker`; `hooks_start` in `board/roster.py` |
 | A member or a coordinator that goes round in a circle is stopped on counts and digests, never on words | `hooks/repeats.ts`, `stalled` in `board/budget.py`, `pauseIdle` |
 | Guards refuse when they cannot read a command | `hooks/guard/`, `fallbackBashDenial` |
@@ -257,7 +257,7 @@ python3 -B tests/check.py --all
   - In unattended sessions (`tests/live_canary.py`: run it by hand before a release, since it spends tokens): `auto_spawn=on` starting a plain worker, the READY that prepares no candidate, and a writer's stop at `context_cap` with its successor's record.
 - **A class is a claim.** A reused pass rests on the lead's `unit:`, `hygiene:` or `compile:`, on the source digest and on the order of the checks. Nothing fingerprints the toolchain, the dependencies or a service, so a classed check that reads one can be reused stale.
 - **Thin measurements.** The earlier handover figures come from one run with 15 cold steps. Two automatic handovers have been measured since, both on a cold wake in one run: a writer that held 103,537 tokens and a verifier that held 138,305. Neither has a figure for catching up alone. The writer's successor spent 276,562 tokens in 18 steps up to its READY, its whole follow-up: no step names an edit tool, and a step did not yet carry the `edited` mark that shows an edit made through Bash. The verifier's spent 137,396 in 8 up to its verdict, its whole first verification: with detached checks on a verifier runs no `test` that would mark where judging began. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
-- **Large files.** `board/commands.py` is about 5,000 lines, some 4,200 of them `main`, and `hooks/register.tsx` about 10,600. `replace_member` is a closure inside `main`, so it can only be tested through commands.
+- **Large files.** `board/commands.py` is about 5,000 lines, some 4,000 of them `main`, and `hooks/register.tsx` about 10,600. `replace_member` stands outside `main` and takes `main`'s `post_message`, `run_plan` and `tell_match` as arguments, so a test calls it directly; `hand_over` and `run_plan` are still closures, tested through commands.
 - **Two languages.** Wake, policy and context rules exist in both Python and TypeScript. Only a parity vector shows when they drift.
 - **Verifier past its stop.** Only under `auto_handover=off`: one that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held. By default (`on`) a successor takes that candidate.
 - **A 2-second gap.** Hooks learn of a retirement at the next poll, so a retired member can finish a call it already began.

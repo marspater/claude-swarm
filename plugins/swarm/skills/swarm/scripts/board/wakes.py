@@ -57,7 +57,9 @@ def post_wake(occasion, policy):
         # A check the start commit fails belongs to no worker: nobody is given a turn for it. One the board routed to
         # its owner is that owner's wake only while the owner can take it, and the coordinator's otherwise — the rule
         # the verdict side reads (`fail_owned`), which is why a paused, held or exhausted owner wakes the coordinator.
-        if route == "failing-before" or (route == "one-owner" and occasion.get("rejects_ready")):
+        # Final checks that end green although one fails as the start commit does wait on this turn: only it lands them.
+        is_landable = post["check"].get("state") == "green"
+        if (route == "failing-before" and not is_landable) or (route == "one-owner" and occasion.get("rejects_ready")):
             return None
         return "route" if route else "check"
     if post.get("ask") is True:
