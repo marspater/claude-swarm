@@ -878,6 +878,18 @@ class VerifyRegressions(Folders):
                 (proj / "mine.txt").unlink(missing_ok=True)
                 assert "START CHECK passes: `true`" in plan("--quick-check=true").stdout, "a clean folder is measured itself"
 
+    def test_a_check_that_names_the_project_absolutely_is_not_tried_apart(self):
+        """From a checkout of the start its path still leads to the user's own folder, and it wrote there."""
+        proj, _ = self._repo()
+        _, post, gate = started(proj, "Absolute")
+        run(*post, "member", "w")
+        (proj / "mine.txt").write_text("the user's\n")
+        for form in (proj, proj.resolve()):
+            with self.subTest(str(form)):
+                planned = attempt(*gate, "prepare", "shared", "--check", "unit:echo over > %s/mine.txt" % form, "--when-ready")
+                assert (proj / "mine.txt").read_text() == "the user's\n", planned
+                assert "START CHECK not run: `echo over" in planned.stdout, planned
+
     def test_a_probe_is_skipped_while_a_started_writer_may_be_editing(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Edit")
