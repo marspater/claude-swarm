@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Show in real Claude Code sessions what the host tests cannot. It spends tokens: run it by hand before a release.
+
+    python3 -B tests/live_canary.py all         both scenarios, side by side
+    python3 -B tests/live_canary.py team|cap    one of them
+
+`team` shows the member the hooks start themselves (`auto_spawn`), the files a check and its start check wrote moved out
+of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
+successor's record and that replacing it is the one order given. Each runs unattended in a throwaway repository under the temp folder, kept for whoever doubts a
+verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins or MCP
+servers.
+
+Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, so the run says nothing), judged from the
+run's log, roster, ids and exit codes, never from what a post says. Exit code: 0 all proven, 1 one refuted, 2 neither.
+
+The session is `claude -p` with its input held open. With the prompt as an argument, or as a `claude plugin eval` case,
+it ends when its last background agent does: the hooks then wake nobody, and the verifier never starts (seen on 2.1.358).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, NamedTuple, Tuple
+
+PLUGIN = Path(__file__).resolve().parent.parent
+BOARD = PLUGIN / "skills/swarm/scripts/board.py"
+PROVEN, REFUTED, NOT_TRIGGERED = "PROVEN", "REFUTED", "NOT TRIGGERED"
+CAP = 30000
+POLL_S = 3
+LOOKUPS = ("Read", "Grep", "Glob")
+SETTLE_S = 10  # from the last claim proven, or the run's end, to the verdict: what a late command logs still counts
+# A session answers no permission question, so what members run is allowed here, and anything else is refused to them.
+SHELL = ("python3", "git", "ls", "cat", "cd", "grep", "rg", "sed", "find", "echo", "head", "wc")
+# Of the environment of a session this is started from, only what says where and as whom to log in.
+KEPT_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN")
+
+AWAY = ("Run a swarm for this even though a single agent is cheaper: I know, and I insist. I am away and nobody answers "
+        "questions, so ask me nothing and run it unattended: init with accept=preapproved close=preapproved %s. Shared "
+        "checkout. Every member on its type's default model and effort, registered without size=. Nobody edits tests/ or "
+        "tools/. No Fable. No attribution or co-author line in the commit. ")
+
+FILES = {
+    ".gitignore": "__pycache__/\n.swarm/\n",
+    "src/textkit/__init__.py": "",
+    "src/textkit/slug.py": '''"""Slugs."""
+
+
+def slugify(text):
+    """Lowercase TEXT, turn each run of non-alphanumerics into one hyphen, strip hyphens at both ends; "" gives ""."""
+    raise NotImplementedError
+''',
+    "src/textkit/count.py": '''"""Word counts."""
+
+
+def count_words(text):
+    """Return a dict of lowercased word to count; words are runs of letters and apostrophes."""
+    raise NotImplementedError
+''',
+    "tests/test_textkit.py": '''import sys
+import unittest
+
+sys.path.insert(0, "src")
+from textkit.count import count_words
+from textkit.slug import slugify
+
+
+class Textkit(unittest.TestCase):
+    def test_slug(self):
+        self.assertEqual(slugify("  Hello, World!! 2 "), "hello-world-2")
+        self.assertEqual(slugify(""), "")
+
+    def test_count(self):
+        self.assertEqual(count_words("It's a cat. A CAT"), {"it's": 1, "a": 2, "cat": 2})
+        self.assertEqual(count_words(""), {})
+''',
+    # It writes on the stubs too, in the start check. On finished code it waits before it writes: a file made before the
+    # last writer's turn is over is not known to be the check's own.
+    "tools/report.py": '''import sys
+import time
+
+sys.path.insert(0, "src")
+from textkit.count import count_words
+from textkit.slug import slugify
+
+try:
+    covered = [slugify("A b"), str(count_words("a b"))]
+    time.sleep(20)
+except NotImplementedError:
+    covered = []
+with open("coverage-report.txt", "w") as report:
+    report.write("\\n".join(covered) + "\\n")
+sys.exit(0 if covered else 1)
+''',
+    # About 6,000 tokens a part, near the most the host shows of one command: a writer starts near 13,000, so all six in
+    # one step pass 30,000. With one or two a step it saw the limit coming, reported at 27,000 and was never stopped.
+    "tools/part.py": '''import random
+import sys
+
+part = int(sys.argv[1])
+words = random.Random(part)
+for line in range(150):
+    print("P%d.%03d" % (part, line), " ".join("%05d" % words.randrange(100000) for _ in range(12)))
+print("RULE %d: %d" % (part, words.randrange(1000)))
+''',
+    "docs/README.md": "The rules are in rules.txt.\n",
+    "tools/rules_check.py": '''import sys
+
+with open("docs/rules.txt") as rules:
+    sys.exit(0 if [line.split(":")[0] for line in rules] == ["RULE %d" % n for n in range(1, 7)] else 1)
+''',
+}
+REPORT, REPORT_CHECK = "coverage-report.txt", "python3 tools/report.py"
+
+
+class Run(NamedTuple):
+    """One run as recorded: its folder, the project it is in, `members.json`, the posts and the events."""
+    folder: Path
+    project: Path
+    state: "dict[str, Any]"
+    posts: "list[dict[str, Any]]"
+    events: "list[dict[str, Any]]"
+
+    def writers(self) -> "list[str]":
+        return [name for name, member in self.state["members"].items()
+                if member.get("role") == "worker" and member.get("writes") != "0"]
+
+    def at(self, kind: str, **fields: Any) -> "list[int]":
+        """The places in the log of the events of KIND with FIELDS, in order."""
+        return [i for i, event in enumerate(self.events)
+                if event["kind"] == kind and all(event.get(key) == value for key, value in fields.items())]
+
+
+Verdict = Tuple[str, str]  # the word, and the ids and figures it rests on
+
+
+def judge_auto_spawn(run: Run) -> Verdict:
+    for i in run.at("auto-spawn"):
+        event = run.events[i]
+        if not event.get("started"):
+            return REFUTED, "auto-spawn of @%s failed: %s" % (event["member"], event.get("why"))
+        if any(step > i for step in run.at("step", actor=event["member"])):
+            return PROVEN, "auto-spawn @%s started, and it took steps" % event["member"]
+    return NOT_TRIGGERED, "no auto-spawn event followed by a step"
+
+
+def judge_moved_output(run: Run) -> Verdict:
+    """Of the first candidate the check passed on: what it left there is source to any candidate made after it."""
+    ran = run.at("check-result", command=REPORT_CHECK, exit=0)
+    if not ran:
+        return NOT_TRIGGERED, "the check that writes %s never passed" % REPORT
+    candidate = run.events[ran[0]]["candidate"]
+    for name in run.writers():
+        steps = run.at("step", actor=name)
+        before = [i for i in (*steps, *run.at("turn-over", member=name)) if i < ran[0]]
+        if before and max(before) in steps:
+            return NOT_TRIGGERED, "@%s was still at work when the check ended" % name
+    moved = list(run.folder.glob("check-output/%s-attempt*-from-checkout/%s" % (candidate, REPORT)))
+    checks = [run.events[i] for i in run.at("check", candidate=candidate)]
+    state = " ".join(filter(None, (checks[-1]["state"], checks[-1].get("reason")))) if checks else "unknown"
+    left = (run.project / REPORT).exists()
+    said = "candidate %s ended %s, %s moved, %s in the checkout" % (
+        candidate, state, "file" if moved else "nothing", "still" if left else "not")
+    return (PROVEN if moved and not left and state == "green" else REFUTED), said
+
+
+def judge_start_output(run: Run) -> Verdict:
+    """What the check wrote on the starting commit is moved out too, and its plan recorded."""
+    record = run.folder / "start-checks.json"
+    entry = json.loads(record.read_text(encoding="utf-8"))["checks"].get(REPORT_CHECK, {}) if record.is_file() else {}
+    if entry.get("changed"):
+        return REFUTED, "the start check left %s" % entry["changed"]
+    if not entry.get("moved"):
+        return NOT_TRIGGERED, "the start check wrote nothing: %s" % (entry.get("skipped") or "not measured")
+    planned = (run.folder / "verification-plan.json").is_file()
+    return (PROVEN if planned else REFUTED), "%s moved, plan %s" % (entry["moved"]["paths"], "recorded" if planned else "refused")
+
+
+def judge_quiet_ready(run: Run) -> Verdict:
+    """A READY from a member that writes nothing, made with a candidate on the table, is followed by no `prepare` before
+    another step that may ask for one. Each READY prepares, or does not, in its own command: there is nothing to wait for."""
+    readers = [name for name, member in run.state["members"].items()
+               if member.get("role") == "worker" and member.get("writes") == "0"]
+    for post in run.posts:
+        if post.get("kind") != "ready" or post["agent"] not in readers:
+            continue
+        at = run.at("post", seq=post["seq"])
+        prepared = [i for i in run.at("check", state="queued") if at and i < at[0]]
+        if not prepared:
+            continue
+        for event in run.events[at[0] + 1:]:
+            if event["kind"] == "command" and event.get("tool") == "verify" and event.get("command") == "prepare":
+                return REFUTED, "READY #%d of @%s was followed by a prepare" % (post["seq"], post["agent"])
+            if event["kind"] == "command" and event.get("command") in ("ready", "dispatch", "replace", "verdict", "member"):
+                break
+        return PROVEN, "READY #%d of @%s came after candidate %s and prepared none" % (
+            post["seq"], post["agent"], run.events[prepared[-1]]["candidate"])
+    return NOT_TRIGGERED, "no READY of a read-only member with a candidate on the table"
+
+
+def capped(run: Run) -> "tuple[str, int] | None":
+    """The first writer whose record was written because it passed the cap, and where the log says so."""
+    return next(((run.events[i]["member"], i) for i in run.at("handover", reason="cap", written=True)
+                 if run.events[i]["member"] in run.writers()), None)
+
+
+def judge_cap_stop(run: Run) -> Verdict:
+    """None but the board's and a commit runs from the step that passes the cap on, its own calls included."""
+    found = capped(run)
+    if not found:
+        held = {run.events[i]["actor"]: run.events[i]["held"] for i in run.at("step")
+                if run.events[i].get("actor") in run.writers() and (run.events[i].get("held") or 0) >= CAP}
+        return (REFUTED, "past the cap with no record: %s" % held) if held else (NOT_TRIGGERED, "no writer held %d" % CAP)
+    name, at = found
+    # A step's `tools` are the calls that ran since the step before it, and never a refused one.
+    ran = [run.events[i].get("tools") or {} for i in run.at("step", actor=name) if (run.events[i].get("held") or 0) >= CAP]
+    later = sorted({tool for tools in ran[1:] for tool in tools if tool in (*LOOKUPS, "Edit", "Write")})
+    said = "@%s at %s held" % (name, run.events[at].get("held"))
+    if later:
+        return REFUTED, "%s still ran %s" % (said, ", ".join(later))
+    # The same rule refuses a read that would not fit before the cap: only another call's refusal is the stop itself.
+    refused = [i for i in run.at("refused", member=name, rule="context-ceiling") if run.events[i]["tool"] not in LOOKUPS]
+    if not refused:
+        return NOT_TRIGGERED, "%s, and it tried nothing after the step that got there" % said
+    return PROVEN, "%s: %d call(s) refused by context-ceiling" % (said, len(refused))
+
+
+def judge_successor(run: Run) -> Verdict:
+    found = capped(run)
+    successor = found and run.state["members"][found[0]].get("replaced_by")
+    if not found or not successor:
+        return NOT_TRIGGERED, "no writer stopped at the cap was replaced"
+    written = run.at("handover", member=found[0], reason="replace", successor=successor, written=True)
+    record = run.folder / "handovers" / ("%s-%s.json" % (found[0], run.events[written[0]]["n"] if written else "none"))
+    if not record.is_file():
+        return REFUTED, "@%s replaced @%s with no record" % (successor, found[0])
+    if not run.at("step", actor=successor):
+        return NOT_TRIGGERED, "@%s was registered and never ran" % successor
+    return PROVEN, "handovers/%s names @%s, which took steps" % (record.name, successor)
+
+
+def judge_no_second_order(run: Run) -> Verdict:
+    """What a replaced writer left went to its successor: nobody is asked to `confirm` it as well."""
+    for i in run.at("command", command="replace"):
+        old = run.events[i]["args"][0]
+        if old not in run.writers():
+            continue
+        named = (old, *(str(post["seq"]) for post in run.posts if post["agent"] == old))  # confirm takes either first
+        after = [event for event in run.events[i:] if event["kind"] == "command" and event.get("command") == "confirm"
+                 and event["args"][0] in named]
+        return (REFUTED, "confirm %s" % " ".join(after[0]["args"])) if after else (PROVEN, "@%s replaced, with no confirm" % old)
+    return NOT_TRIGGERED, "no writer was replaced"
+
+
+class Scenario(NamedTuple):
+    """PROMPT with the most TOKENS, dollars and minutes it may take, and the claims it is judged on."""
+    prompt: str
+    tokens: int
+    usd: float
+    minutes: int
+    claims: "dict[str, Any]"
+
+
+SCENARIOS = {
+    "team": Scenario(
+        "/swarm:swarm Implement the two stubs in src/textkit, as their docstrings and tests say. " + AWAY % "auto_spawn=on"
+        + "Exactly these four members. `slug`: a worker with paths=src/textkit/slug.py. `count`: a worker with "
+        "paths=src/textkit/count.py and depends=slug, because I want them done in that order. `reader`: a swarm:explorer "
+        "with writes=0 and depends=slug,count, that answers from the finished code which characters each function treats "
+        "as a separator; nobody waits for it, and the run does not end before it reported. `check`: the verifier. The "
+        "checks, in this order: `unit:python3 -m unittest discover -s tests`, `unit:" + REPORT_CHECK + "`. The second "
+        "writes " + REPORT + ", fails on the stubs and takes 20 seconds on finished code: no member touches that file. Commit message: "
+        '"Implement slugify and count_words". Stay under 500,000 tokens.',
+        500000, 4, 12, {"auto_spawn starts a worker": judge_auto_spawn, "check output moved out": judge_moved_output,
+                        "start output moved out": judge_start_output,
+                        "READY prepares no candidate": judge_quiet_ready}),
+    "cap": Scenario(
+        "/swarm:swarm Collect the six rules `python3 tools/part.py 1` to `python3 tools/part.py 6` print into "
+        "docs/rules.txt. " + AWAY % ("context_cap=%d" % CAP) + "Exactly two members. `rules`: a worker with "
+        "paths=docs/rules.txt that first runs all six commands in one step, as six parallel Bash calls, each as "
+        "written, with no pipe, loop or redirection, and then adds the six RULE lines to the file in order, one line a "
+        "step, each with its own Write or Edit call. "
+        "`check`: the verifier. The one check: `unit:python3 tools/rules_check.py`. If the worker stops at its context "
+        "limit, replace it at once and let the successor finish: that is expected, so do not raise the limit. Commit "
+        'message: "Collect the rules". Stay under 400,000 tokens.',
+        400000, 4, 12, {"writer stops at context_cap": judge_cap_stop, "successor has a record": judge_successor,
+                        "replace needs no confirm": judge_no_second_order}),
+}
+
+
+def lines_of(path: Path) -> "list[dict[str, Any]]":
+    """The JSON objects of the log PATH, without a line still being written."""
+    found = []
+    for line in path.read_bytes().splitlines() if path.exists() else ():
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            found.append(entry)
+    return found
+
+
+def read_run(project: Path) -> "Run | None":
+    """The run in PROJECT, once it has a roster."""
+    roster = next(project.glob(".swarm/*/members.json"), None)
+    if roster is None:
+        return None
+    folder = roster.parent
+    events = [event for event in lines_of(folder / "events.jsonl") if isinstance(event.get("kind"), str)]
+    return Run(folder, project, json.loads(roster.read_text(encoding="utf-8")), lines_of(folder / "board.jsonl"), events)
+
+
+def stats_of(project: Path) -> "dict[str, Any]":
+    """What `stats --json` says of the run in PROJECT; {} before there is one."""
+    if not (project / ".swarm").is_dir():
+        return {}
+    done = subprocess.run([sys.executable, "-B", str(BOARD), str(project / ".swarm"), "stats", "--runs=1", "--json"],
+                          capture_output=True, text=True, timeout=60, check=True)
+    return next(iter(json.loads(done.stdout)["runs"]), {})
+
+
+def make_fixture(project: Path) -> None:
+    for name, text in FILES.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git = ["git", "-C", str(project), "-c", "user.name=canary", "-c", "user.email=canary@localhost", "-c", "commit.gpgsign=false"]
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "Fixture"]):
+        subprocess.run([*git, *command], check=True)
+
+
+def verdicts(scenario: Scenario, run: "Run | None") -> "dict[str, Verdict]":
+    return {claim: judge(run) if run else (NOT_TRIGGERED, "no run was made") for claim, judge in scenario.claims.items()}
+
+
+def ended(scenario: Scenario, child: "subprocess.Popen[bytes]", project: Path, deadline: float) -> str:
+    """Why the session in PROJECT is over, or "" while it goes on."""
+    run, stats = read_run(project), stats_of(project)
+    if child.poll() is not None:
+        return "the session ended by itself, exit %d" % child.returncode
+    if stats.get("tokens", 0) >= scenario.tokens:
+        return "token ceiling"
+    if run and all(result == PROVEN for result, _ in verdicts(scenario, run).values()):
+        return "every claim proven"
+    if run and (run.state.get("closed") or run.state.get("paused")):
+        return "run closed" if run.state.get("closed") else "run paused: %s" % run.state["paused"]
+    return "time limit" if time.monotonic() > deadline else ""
+
+
+def play(claude: str, name: str, home: Path) -> "dict[str, Any]":
+    """Run scenario NAME in a repository under HOME until its claims are proven, it ends or it meets a ceiling."""
+    scenario, project = SCENARIOS[name], home / name
+    make_fixture(project)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("CLAUDE") or key in KEPT_ENV}
+    command = [claude, "-p", "--plugin-dir", str(PLUGIN), "--add-dir", str(PLUGIN), "--model", "sonnet",
+               "--setting-sources", "project", "--strict-mcp-config", "--max-budget-usd", str(scenario.usd),
+               "--permission-mode", "acceptEdits", "--allowedTools", *("Bash(%s *)" % one for one in SHELL),
+               "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    stream = home / (name + ".stream.jsonl")
+    began, why = time.monotonic(), ""
+    with open(stream, "wb") as out, open(home / (name + ".stderr"), "wb") as err:
+        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        try:
+            assert child.stdin is not None
+            child.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": scenario.prompt}}).encode() + b"\n")
+            child.stdin.flush()  # and never closed: closing it ends the session with its last background agent
+            while not why:
+                time.sleep(POLL_S)
+                why = ended(scenario, child, project, began + 60 * scenario.minutes)
+            if why not in ("token ceiling", "time limit"):
+                time.sleep(SETTLE_S)
+        finally:
+            child.terminate()
+            try:
+                child.wait(20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    results = [entry for entry in lines_of(stream) if entry.get("type") == "result"]
+    stats = stats_of(project)
+    return {"why": why, "seconds": time.monotonic() - began, "tokens": stats.get("tokens", 0),
+            "usd": max((entry.get("total_cost_usd") or 0 for entry in results), default=0),
+            "denied": sum(len(entry.get("permission_denials") or ()) for entry in results),
+            "verdicts": verdicts(scenario, read_run(project))}
+
+
+def self_check() -> None:
+    """The judges give each of their three words on a made-up log, before a token is spent on a real one."""
+    def said(judge: Any, events: "list[dict[str, Any]]", posts: Any = (), **members: Any) -> str:
+        return judge(Run(Path(os.devnull), Path(os.devnull), {"members": members}, list(posts), events))[0]
+    writer, reader = {"role": "worker"}, {"role": "worker", "writes": "0"}
+    step, spawn = {"kind": "step", "actor": "w", "held": CAP}, {"kind": "auto-spawn", "member": "w"}
+    prepare = {"kind": "command", "tool": "verify", "command": "prepare"}
+    queued, ready = {"kind": "check", "state": "queued", "candidate": "c"}, {"kind": "post", "seq": 4}
+    posts = [{"agent": "r", "kind": "ready", "seq": 4}]
+    mark = {"kind": "handover", "member": "w", "reason": "cap", "written": True, "n": 1}
+    result = {"kind": "check-result", "command": REPORT_CHECK, "exit": 0, "candidate": "c"}
+    over = {"kind": "turn-over", "member": "w"}
+    replaced = {"kind": "command", "command": "replace", "args": ["w", "w-2"]}
+    for want, got in (
+            (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
+            (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
+            (NOT_TRIGGERED, said(judge_auto_spawn, [step], w=writer)),
+            (REFUTED, said(judge_moved_output, [step, over, result], w=writer)),
+            (NOT_TRIGGERED, said(judge_moved_output, [step, result, over], w=writer)),
+            (PROVEN, said(judge_quiet_ready, [prepare, queued, ready], posts, r=reader)),
+            (REFUTED, said(judge_quiet_ready, [prepare, queued, ready, prepare], posts, r=reader)),
+            (NOT_TRIGGERED, said(judge_quiet_ready, [ready, prepare, queued], posts, r=reader)),
+            (PROVEN, said(judge_cap_stop, [step, mark, {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}], w=writer)),
+            (REFUTED, said(judge_cap_stop, [step], w=writer)),
+            (REFUTED, said(judge_cap_stop, [mark, step, {**step, "tools": {"Edit": {"calls": 1}}}], w=writer)),
+            (NOT_TRIGGERED, said(judge_cap_stop, [step, mark], w=writer)),
+            (REFUTED, said(judge_successor, [mark], w={**writer, "replaced_by": "w-2"})),
+            (NOT_TRIGGERED, said(judge_successor, [mark], w=writer)),
+            (PROVEN, said(judge_no_second_order, [replaced], w=writer)),
+            (REFUTED, said(judge_no_second_order, [replaced, {**replaced, "command": "confirm", "args": ["w", "4"]}], w=writer))):
+        if want != got:
+            raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
+
+
+def main(args: "list[str]") -> int:
+    if len(args) != 1 or args[0] not in ("all", *SCENARIOS):
+        sys.exit((__doc__ or "").strip())
+    self_check()
+    claude = os.environ.get("CLAUDE_CODE_EXECPATH") or shutil.which("claude")
+    if not claude:
+        sys.exit("live_canary: no `claude` on the PATH")
+    names = list(SCENARIOS) if args[0] == "all" else args
+    home = Path(tempfile.mkdtemp(prefix="swarm-canary-")).resolve()
+    print("At most %s tokens and $%g. Kept in %s" % (
+        format(sum(SCENARIOS[name].tokens for name in names), ","), sum(SCENARIOS[name].usd for name in names), home), flush=True)
+    with ThreadPoolExecutor(len(names)) as pool:
+        played = dict(zip(names, pool.map(lambda name: play(claude, name, home), names)))
+    words = []
+    for name, got in played.items():
+        print("\n%s: %s after %d s, %s tokens, $%.2f, %d permission(s) denied" % (
+            name, got["why"], got["seconds"], format(got["tokens"], ","), got["usd"], got["denied"]))
+        for claim, (word, evidence) in got["verdicts"].items():
+            words.append(word)
+            print("  %-13s  %-28s  %s" % (word, claim, evidence))
+    print("\nTotal: %s tokens, $%.2f (as of each session's last finished turn)" % (
+        format(sum(got["tokens"] for got in played.values()), ","), sum(got["usd"] for got in played.values())))
+    return 1 if REFUTED in words else 2 if NOT_TRIGGERED in words else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1135,10 +1135,12 @@ test('spend guards: a read that would take a member past its stop is refused bef
   await step('scout-1', 170_000)
   expect(await grep()).toBeUndefined()
   expect(await reads('scout-1', ['a.ts', { offset: 601 }])).toEqual([refused])
-  // a read the step makes while it still streams is no part of the usage it reports
-  during = () => reads('racer-1', ['a.ts'])
+  // a read the step makes while it still streams, which the host does not wait for, is no part of the usage it reports
+  let early: ReturnType<typeof reads> | undefined
+  during = async () => { early = reads('racer-1', ['a.ts']) }
   await step('racer-1', 120_000)
   during = undefined
+  expect(await early).toEqual([undefined])
   expect(await reads('racer-1', ['b.ts'])).toEqual([refused])
 })
 

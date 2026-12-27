@@ -204,7 +204,7 @@ Everything lives in `<project>/.swarm/<run>/`, so a run survives a restart.
 | `verification-plan.json` | the recorded `--when-ready` plan | `verify.py` |
 | `candidate-sources.json` | the files the candidate's fingerprint read, each with its digest | `verify.py` |
 | `checks/` | what each check attempt printed, one log an attempt | `verify.py` |
-| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR`, and in `<attempt>-from-checkout` the new files it left in a shared checkout | `verify.py` |
+| `check-output/` | the files a check attempt wrote through `$SWARM_VERIFY_OUTPUT_DIR`, and in `<attempt>-from-checkout` the new files it left in a shared checkout, a start check's in `start-<commit>-from-checkout` | `verify.py` |
 | `events.jsonl` | debug log, source of `stats` | both, plus the hooks through `board.py event` |
 | `handovers/` | handover records, named to a successor by path | `write_handover`; `close_record` adds a coordinator's closing words |
 | `handbacks/` | members' closing words | hooks |
@@ -252,9 +252,9 @@ python3 -B tests/check.py --all
 
 ## Known weak spots
 
-- **Not proven live.** The verifier stop at 200,000 and 300,000 tokens, the moved check output (one unattended run refuted it, through a defect) and the pane's kept tree still count as unproven. What a real session has shown, all on 0.12.0 on 2026-12-27:
-  - In a run on another project (`pr80-seven-issues`): automatic handover on a cold wake, of a writer and of a verifier, each with its record; the coordinator's restart at about 122,000 held; one reused pass; the plan recorded before the first brief.
-  - In unattended sessions (`tests/live_canary.py`, on a branch not merged yet): `auto_spawn=on` starting a plain worker, the READY that prepares no candidate, and a writer's stop at `context_cap` with its successor's record.
+- **Not proven live.** The verifier stop at 200,000 and 300,000 tokens, the `heavy` and `ready` handover triggers and the pane's kept tree have run only in tests. The moved check output was refuted once, by a race fixed in 468540d; the unattended runs since then moved it, but the race did not come up in them, so that fix rests on its regression test. What real sessions have shown, all on 2026-12-27:
+  - In a run on another project (`pr80-seven-issues`, 0.12.0): automatic handover on a cold wake, of a writer and of a verifier, each with its record; the coordinator's restart at about 122,000 held; one reused pass; the plan recorded before the first brief.
+  - In unattended sessions (`tests/live_canary.py`: run it by hand before a release, since it spends tokens): `auto_spawn=on` starting a plain worker, the READY that prepares no candidate, and a writer's stop at `context_cap` with its successor's record.
 - **A class is a claim.** A reused pass rests on the lead's `unit:`, `hygiene:` or `compile:`, on the source digest and on the order of the checks. Nothing fingerprints the toolchain, the dependencies or a service, so a classed check that reads one can be reused stale.
 - **Thin measurements.** The earlier handover figures come from one run with 15 cold steps. Two automatic handovers have been measured since, both on a cold wake in one run: a writer that held 103,537 tokens and a verifier that held 138,305. Neither has a figure for catching up alone. The writer's successor spent 276,562 tokens in 18 steps up to its READY, its whole follow-up: no step names an edit tool, and an edit made through Bash is in no field of the log. The verifier's spent 137,396 in 8 up to its verdict, its whole first verification: with detached checks on a verifier runs no `test` that would mark where judging began. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
 - **Large files.** `board/commands.py` is about 5,000 lines, some 4,200 of them `main`, and `hooks/register.tsx` about 10,600. `replace_member` is a closure inside `main`, so it can only be tested through commands.

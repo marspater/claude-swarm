@@ -2502,6 +2502,47 @@ test('contextCeiling treats writes=0 non-specialist workers as read-only without
   expect(deny).not.toContain('You work in the shared checkout: do not commit')
 })
 
+test('a call the host starts while its step still streams is judged on what that step holds', async ($, on) => {
+  const state = {
+    title: 'Crossing',
+    policy: { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', handover: 'on', context_cap: '30000' },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w1', held: 13_000, last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['w'], text: '@w BRIEF' }), roster: () => JSON.stringify(state) })
+  idleHost(on, agent('w1', 'w'))
+  on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }) : board(e)))
+  let input = 13_000, isHung = false
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text' as const, index: 0, text: 'x' }
+    if (isHung) await new Promise(() => undefined)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
+  })
+  const clock = mock.clock(on)
+  await drives($)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+  const write = () => toolCall($, { tool: 'Bash', command: 'ls', agentId: 'w1' })
+  /** The step's one call, started at its first chunk as the host does, and what became of it. */
+  const during = async (index: number) => {
+    let call: ReturnType<typeof write> | undefined
+    for await (const _ of $.turn.step({ turnId: 'w-turn', index, model: 'm', messageCount: 1, agentId: 'w1' })) call ??= write()
+    return (await call)?.deny
+  }
+  expect(await during(0)).toBeUndefined()
+  input = 50_000
+  expect(await during(1)).toContain('past the ceiling of 30k')
+  // A response that hangs holds no call for good: it is judged on the step before.
+  isHung = true
+  const steps = $.turn.step({ turnId: 'w-turn', index: 2, model: 'm', messageCount: 1, agentId: 'w1' })
+  await steps.next()
+  const call = write()
+  await clock.advance(5000)
+  expect((await call).deny).toContain('past the ceiling of 30k')
+})
+
 test('forensic #7: idle wake fires when attention quiet transitions from null to quiet without file edits', async ($, on) => {
   const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
   const state = {

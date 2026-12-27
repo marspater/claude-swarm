@@ -4265,6 +4265,11 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   expect(await charge('t1', 'c1')).toEqual(['coordinator'])
   expect(await charge('t2')).toEqual(['lead'])
   expect((await charge('t3', 'a1'))[0]).toHaveLength(64)
+  // Its first step is reported before the board has its role: no writer the run does not know, at work for good.
+  const { id } = state.members.coordinator!
+  delete state.members.coordinator!.id
+  expect(await charge('t0', 'c1')).toEqual(['coordinator'])
+  state.members.coordinator!.id = id!
   // One that lost the role spent as the coordinator too, never as somebody the roster does not know.
   Object.assign(state.members.coordinator!, { id: 'c2', former: ['c1'] })
   expect(await charge('t4', 'c1')).toEqual(['coordinator'])
