@@ -7,6 +7,7 @@
     python3 tests/check.py --only py|ts    one side of the selection
     python3 tests/check.py --strict        do not retry parallel failures sequentially (or CHECK_STRICT=1)
     python3 tests/check.py --list          print what would run, and run nothing
+    python3 tests/check.py --authors A B   fail on a commit of A..B under an author the tests write, and run nothing else
     python3 tests/check.py --record-types  write today's Python type errors to tests/pyright-baseline.json, and run nothing
 
 Python tests run in chunks (the tests of one class, about 10 s by the times the last run recorded), several chunks at
@@ -120,6 +121,17 @@ def config_changed(before: "list[str]") -> str:
         return ""
     return ("%s changed in this repository's own git config during this run, by a test or by something else: put it right "
             "before you commit" % ", ".join(keys))
+
+
+def placeholder_authors(base: str, head: str) -> "list[str]":
+    """The commits of BASE..HEAD whose author is one the tests write: a test that set its identity in a shared config gave it
+    to every session's commits."""
+    found = []
+    for line in git("log", "--format=%h%x09%ae%x09%an <%ae>", "%s..%s" % (base, head)).splitlines():
+        commit, email, author = line.split("\t", 2)
+        if email.lower() in ("t@t", "x@x") or email.lower().endswith(("example.com", ".invalid")):
+            found.append("%s is by %s" % (commit, author))
+    return found
 
 
 def changed(base):
@@ -983,7 +995,7 @@ def selector():
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
-    wrong += config_cases() + cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
+    wrong += config_cases() + author_cases() + cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
     return not wrong, "\n".join(wrong), time.time() - started
 
 
@@ -1015,6 +1027,31 @@ def config_cases() -> list:
         forget_git()
         if "GIT_DIR" in os.environ:
             wrong.append("forget_git() left GIT_DIR")
+    return wrong
+
+
+def author_cases() -> "list[str]":
+    """A commit under a test's author is named, wherever it stands between the two ends; a person's is not, nor one outside."""
+    held, wrong = ROOT, []
+    with tempfile.TemporaryDirectory() as repo:
+        globals()["ROOT"] = repo
+        try:
+            git("init", "-q")
+
+            def commit(name: str, email: str) -> str:
+                git("-c", "user.name=" + name, "-c", "user.email=" + email, "-c", "commit.gpgsign=false",
+                    "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "one")
+                return git("rev-parse", "HEAD").strip()
+            for name, email, is_named in (("Test", "test@example.com", True), ("t", "t@t", True), ("x", "x@x", True),
+                                          ("t", "t@example.invalid", True), ("Ann", "ann@users.noreply.github.com", False)):
+                base = commit("Test", "test@example.com")
+                commit(name, email)
+                head = commit("Ann", "ann@users.noreply.github.com")
+                found = placeholder_authors(base, head)
+                if len(found) != is_named or (is_named and "%s <%s>" % (name, email) not in found[0]):
+                    wrong.append("placeholder_authors() said %r of a commit by %s" % (found, email))
+        finally:
+            globals()["ROOT"] = held
     return wrong
 
 
@@ -1238,6 +1275,10 @@ def main(argv):
     forget_git()
     if argv == ["--record-types"]:
         return record_types()
+    if argv[:1] == ["--authors"] and len(argv) == 3:
+        found = placeholder_authors(argv[1], argv[2])
+        print("\n".join([*found, "Give these commits their real author before the merge."] if found else ["no commit under a test's author"]))
+        return 1 if found else 0
     flags = {"--all", "--list", "--strict"}
     strict = "--strict" in argv or os.environ.get("CHECK_STRICT") == "1"
     base = argv[argv.index("--base") + 1] if "--base" in argv and argv.index("--base") + 1 < len(argv) else None
