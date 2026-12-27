@@ -133,6 +133,7 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
 ## Parallel Work & Shipping
 
+- **Git identity**: Never run `git config user.name` or `user.email` here, a throwaway `git worktree` included: worktrees share one config, so it renames the author of every session's commits. For a probe use `git -c user.name=Test -c user.email=test@example.com …`, or a clone.
 - **Parallel plugin work**: The coordinator owns shared contracts (`types/index.d.ts`, `tests/parity.json`, cross-cutting rules). Workers edit in separate Git worktrees. Use one orchestrator per task.
 - **Shipping a release**:
   1. Run `python3 -B tests/check.py --all` (and `SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py` for engine/lock changes) and confirm CI parity.
