@@ -4091,6 +4091,104 @@ class BaselineDiff(Folders):
         assert list(board.glob("baseline-*")) == [board / f"baseline-{cand}"]
 
 
+class RevertProbe(Folders):
+    """`prepare --revert-probe` says when the tests a candidate adds pass without its change."""
+
+    GUARDS, WEAK = "grep -qx v2 value.txt\n", "test -f value.txt\n"
+    COMMAND = "sh tests/value_test.sh"
+
+    def _run(self, test, mode="shared", command=COMMAND, folder="", commits=False, checks=(COMMAND,), detached=False):
+        """(the candidate's record once its checks ran, what they printed) for a worker that turned value.txt from v1 into
+        v2 and added TEST, in the project FOLDER of a repository, by a commit in the shared checkout when it COMMITS."""
+        root = self._folder()
+        g = engine.repository(root, {os.path.join(folder, "value.txt"): "v1\n"})
+        proj = root / folder
+        board, post, gate = team(proj, "Probe")
+        if mode == "isolated":
+            g("switch", "-q", "-c", "work")
+        (proj / "value.txt").write_text("v2\n")
+        if test:
+            (proj / "tests").mkdir()
+            (proj / "tests" / "value_test.sh").write_text(test)
+        if mode == "isolated" or commits:
+            g("add", os.path.join(folder, "value.txt"), os.path.join(folder, "tests"))
+            g("commit", "-q", "-m", "work")
+        revision = [g("rev-parse", "HEAD")] if mode == "isolated" else []
+        if mode == "isolated":
+            g("switch", "-q", "main")
+        run(*post, "ready", "w", *revision, text="done")
+        cand = json.loads(run(*gate, "prepare", mode, *(arg for one in checks for arg in ("--check", one)),
+                              "--revert-probe", command))["candidate"]
+        if detached:
+            token = DetachedChecks._queue(Path(board))
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert verify.detached_checks(Path(board), proj, cand, token) == 0
+            printed = ""
+        else:
+            printed = run(*gate, "test", cand, "v")
+        assert "baseline-" not in g("worktree", "list"), "the throwaway checkout is removed"
+        return json.loads((Path(board) / "verification.json").read_text()), printed
+
+    def test_a_new_test_that_passes_without_the_change_is_recorded_and_said(self):
+        options: typing.Any
+        for options in ({}, {"mode": "isolated"}, {"folder": "app"}):
+            record, printed = self._run(self.WEAK, **options)
+            probe = record["revert_probe"]
+            assert probe["passes"] is True, (options, probe)
+            assert probe["command"] == self.COMMAND, probe
+            assert probe["tests"] == {"paths": [os.path.join(options.get("folder", ""), "tests/value_test.sh")], "count": 1}, probe
+            assert Path(probe["log"]).is_file(), probe
+            assert "do not guard the change" in printed, printed
+            assert printed.splitlines()[-1].startswith("VERIFIED "), printed
+        record, _ = self._run(self.WEAK, detached=True)
+        assert record["check"]["state"] == "green", record["check"]
+        assert record["revert_probe"]["passes"] is True, record["revert_probe"]
+
+    def test_a_new_test_that_fails_without_the_change_records_nothing(self):
+        options: typing.Any
+        # The last: the change is in the shared checkout's HEAD already, and the run's start is still without it.
+        for options in ({}, {"mode": "isolated"}, {"folder": "app"}, {"detached": True}, {"commits": True}):
+            record, printed = self._run(self.GUARDS, **options)
+            assert record["revert_probe"] == {"command": self.COMMAND}, (options, record["revert_probe"])
+            assert "Revert probe" not in printed, printed
+
+    def test_a_probe_that_says_nothing_says_why(self):
+        record, printed = self._run(self.GUARDS, command="no-such-runner tests")
+        assert "it could not run there" in record["revert_probe"]["skipped"], record["revert_probe"]
+        assert "Revert probe not judged" in printed, printed
+        record, _ = self._run("", checks=("true",), command="true")
+        assert record["revert_probe"]["skipped"] == "the candidate adds or changes no test file", record["revert_probe"]
+
+    def test_the_test_files_are_never_written_through_a_link_out_of_the_checkout(self):
+        source, checkout, outside = self._folder(), self._folder(), self._folder()
+        (source / "tests").mkdir()
+        (source / "tests" / "a.sh").write_text("new")
+        (outside / "a.sh").write_text("the user's")
+        (checkout / "tests").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "leaves the checkout"):
+            verify.lay_tests_over(source, checkout, ["tests/a.sh"])
+        assert (outside / "a.sh").read_text() == "the user's"
+        (checkout / "test_gone.py").write_text("old")
+        verify.lay_tests_over(source, checkout, ["test_gone.py"])
+        assert not (checkout / "test_gone.py").exists()
+
+    def test_the_plan_keeps_the_probe_and_refuses_one_that_cannot_tell(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Probe")
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        plan = json.loads((Path(board) / "verification-plan.json").read_text())
+        assert plan == ["shared", "--check=true", "--revert-probe=sh t.sh"], plan
+        candidate = {"mode": "shared", "checks": ["true"], "classes": ["integration"]}
+        assert not verify.same_plan(plan, candidate)
+        assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
+        for flags, why in ((("--check", "true", "--revert-probe", "sh %s/t.sh" % proj), "absolute path"),
+                           (("--check", "true", "--revert-probe", " "), "it needs one and a --check"),
+                           (("--no-checks", "--revert-probe", "sh t.sh"), "it needs one and a --check")):
+            refused = attempt(*gate, "prepare", "shared", *flags)
+            assert refused.returncode, flags
+            assert why in refused.stderr, refused.stderr
+
+
 class AnalysisGaps(Folders):
     """Cases the diff analysis and the check runner once got wrong."""
 
