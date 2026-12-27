@@ -479,7 +479,7 @@ def command(args, env=None, limit: float = COMMAND_SECONDS):
     started = time.time()
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            process = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
+            process = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)  # nosec B603: a check's own argument list, no shell
             _running.add(process)
             late = ""
             try:
@@ -1035,7 +1035,7 @@ def chunk_cases() -> list:
             globals()["HANG_FLOOR"], globals()["HANG_TIMES"] = held
         # An interrupted run ends its tests: they are in groups of their own, which no signal to it reaches.
         code = "import sys; sys.path.insert(0, 'tests'); import check; check.catch_signals(); check.python_tests(%r)" % hang
-        with subprocess.Popen([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as run:
+        with subprocess.Popen([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as run:  # nosec B603: this interpreter on code written here, no shell
             until = time.monotonic() + 30
             while not (os.path.exists(child) and os.path.getsize(child)) and time.monotonic() < until:
                 time.sleep(0.05)

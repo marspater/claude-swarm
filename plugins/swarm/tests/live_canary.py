@@ -26,7 +26,7 @@ import os
 import shlex
 import shutil
 import signal
-import subprocess
+import subprocess  # nosec B404: the canary's work is to start claude, git and the board
 import sys
 import tempfile
 import threading
@@ -358,7 +358,7 @@ def stats_of(project: Path, board: Path = BOARD) -> "dict[str, Any]":
     if not (project / ".swarm").is_dir():
         return {}
     try:
-        done = subprocess.run([sys.executable, "-B", str(board), str(project / ".swarm"), "stats", "--runs=1", "--json"],
+        done = subprocess.run([sys.executable, "-B", str(board), str(project / ".swarm"), "stats", "--runs=1", "--json"],  # nosec B603: this checkout's board.py on a folder the canary made, no shell
                               capture_output=True, text=True, timeout=60, check=True)
         return next(iter(json.loads(done.stdout)["runs"]), {})
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
@@ -372,7 +372,7 @@ def make_fixture(project: Path) -> None:
         path.write_text(text, encoding="utf-8")
     git = ["git", "-C", str(project), "-c", "user.name=canary", "-c", "user.email=canary@localhost", "-c", "commit.gpgsign=false"]
     for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "Fixture"]):
-        subprocess.run([*git, *command], check=True)
+        subprocess.run([*git, *command], check=True)  # nosec B603 B607: git with the fixture's own words, no shell
 
 
 def verdicts(scenario: Scenario, run: "Run | None") -> "dict[str, Verdict]":
@@ -452,7 +452,7 @@ def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, A
     stream = home / (name + ".stream.jsonl")
     began, why = time.monotonic(), ""
     with open(stream, "wb") as out, open(home / (name + ".stderr"), "wb") as err:
-        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,
+        child = subprocess.Popen(command, cwd=str(project), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,  # nosec B603  # nosemgrep: the claude binary found on PATH and arguments fixed above, no shell
                                  start_new_session=True)
         try:
             assert child.stdin is not None
@@ -597,7 +597,7 @@ def signal_check() -> None:
             here = shlex.quote(str(home)) + '/"$(basename "$PWD")"'
             fake.write_text("#!/bin/sh\nsleep 60 &\necho $! > %s.kid\necho $$ > %s.pid\nwait\n" % (here, here), encoding="utf-8")
             fake.chmod(0o755)
-            canary = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(__file__).resolve().parent), str(fake)],
+            canary = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(__file__).resolve().parent), str(fake)],  # nosec B603: this interpreter on a stand-in written here, no shell
                                       env={**os.environ, "TMPDIR": str(home)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 deadline = time.monotonic() + 30
@@ -625,7 +625,7 @@ def signal_check() -> None:
 
 def end_check() -> None:
     """A session that ignores the polite signal is ended all the same, and its input closed."""
-    child = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"], stdin=subprocess.PIPE,
+    child = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"], stdin=subprocess.PIPE,  # nosec B603: a fixed line for /bin/sh, nothing of anyone's in it
                              stdout=subprocess.PIPE, start_new_session=True)
     assert child.stdin is not None and child.stdout is not None
     with child.stdout:
