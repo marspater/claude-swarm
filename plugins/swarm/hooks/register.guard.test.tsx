@@ -4924,6 +4924,33 @@ test('while a successor is starting no second one is, and nobody else is woken f
   expect([asked, led.sends.length, led.seen.prompts, rolesOf(led).filter(command => command.includes('start-failed'))]).toEqual([1, 0, [], []])
 })
 
+test('a successor\'s start the host never answers is this conversation\'s after a minute, told once, and an agent it makes later is stopped', async ($, on) => {
+  let asked = 0
+  const held = gate()
+  let led!: Led
+  on('agent.spawn', async (_, e) => {
+    asked++
+    await held.wait()
+    led.agents.push({ id: 'late', description: e.description, type: 'swarm:coordinator', status: 'running', spawnedBy: 'swarm' })
+    return { model: e.model ?? '' }
+  })
+  led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
+  for (let i = 0; i < 25; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  for (let i = 0; i < 25; i++) await led.clock.advance(2000)
+  expect(asked).toBe(1)
+  expect(rolesOf(led).at(-1)).toBe('revoke c1 start-failed The host did not answer the start of @coordinator within 60 seconds.')
+  expect(led.seen.prompts).toHaveLength(1)
+  expect(led.seen.prompts[0]).toContain('its successor could not be started')
+  expect(led.seen.prompts[0]).toContain('did not answer the start of @coordinator')
+  expect(led.seen.prompts[0]).toContain('Start another with Agent')
+  expect(led.stopped).toEqual([])
+  held.open()
+  await led.clock.advance(2000)
+  expect(led.stopped).toEqual(['late'])
+  expect(rolesOf(led).filter(command => command.startsWith('started'))).toEqual([])
+})
+
 test('a successor that cannot be started gives the run back to this conversation, which is told', async ($, on) => {
   const started = successors(on)
   const led = await ledRun($, on, HEAVY)

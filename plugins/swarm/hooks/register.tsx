@@ -1429,7 +1429,7 @@ const PIECE_CHARS = 60
 const RELIST_MS = 1000
 // How long the host has to answer a start of the hooks' own: a background start answers once its agent exists.
 const START_ANSWER_MS = 60_000
-/** Stops what a start of @NAME made after its limit: the coordinator was asked to make that start itself. */
+/** Stops what a start of @NAME made after its limit: whoever makes it instead was asked to by then. */
 async function stopLateStart($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<void> {
   const launched = await launching.catch(() => undefined)
   if (!launched || launched.deny !== undefined) return
@@ -1439,6 +1439,13 @@ async function stopLateStart($: EngineInterface, name: string, type: string, lau
   const recorded = memberNamed(ownedRoster?.members ?? {}, name)?.id
   await Promise.all(ids.filter(id => id !== recorded).map(id => retireLateSpawn($, id)))
 }
+/** What the host answers to LAUNCHING, a start of @NAME; undefined past the limit, and an agent it makes later is stopped. BEFORE holds the agents listed ahead of it. */
+async function answerInTime($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<AgentSpawnResult | undefined> {
+  const launched = await Promise.race([launching, $.clock.sleep(START_ANSWER_MS)])
+  if (!launched) void stopLateStart($, name, type, launching, before)
+  return launched || undefined
+}
+const unansweredStart = (name: string): string => `The host did not answer the start of @${name} within ${START_ANSWER_MS / 1000} seconds.`
 /**
  * Asks the host for the member START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
@@ -1449,11 +1456,10 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   const expected = start.model ?? ''
   const { prompt, description, subagentType, parentAgentId } = start
   const launching = $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
-  const launched = await Promise.race([launching, $.clock.sleep(START_ANSWER_MS)])
+  const launched = await answerInTime($, name, subagentType, launching, before)
   if (!launched) {
     unseenStarts.set(name, { type: subagentType, before })
-    void stopLateStart($, name, subagentType, launching, before)
-    return { deny: `The host did not answer the start of @${name} within ${START_ANSWER_MS / 1000} seconds.` }
+    return { deny: unansweredStart(name) }
   }
   if (launched.deny !== undefined) return launched
   // The agent is at work by now. A list that fails is asked once more, since an answer with no id leaves nothing else to
@@ -1971,8 +1977,10 @@ async function succeed($: EngineInterface, dir: string, state: CoordinatorState,
     const launch = async (): Promise<AgentSpawnResult> => {
       // The family, as a call takes it: the host refuses a full model id here. Its alias then decides the model, since
       // no `agent.spawn` hook of this plugin sees its own call: the newest of the family, which COORDINATOR_MODEL is.
-      launched = await $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
-      return launched
+      const before = new Set((await $.agent.list().catch(() => [])).map(agent => agent.id))
+      const launching = $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
+      launched = await answerInTime($, COORDINATOR, COORDINATOR_TYPE, launching, before)
+      return launched ?? { deny: unansweredStart(COORDINATOR) }
     }
     const started = await startRole($, dir, launch)
       .catch((error: unknown): AgentSpawnResult => ({ deny: `The start failed: ${error instanceof Error ? error.message : String(error)}` }))
