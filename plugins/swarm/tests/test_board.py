@@ -14322,6 +14322,7 @@ class TaskGoals(unittest.TestCase):
             before = roster()
             assert "@wa-2 has @wa's whole piece" in run(d, "confirm", "wa", seq, given), given
             assert roster() == before, given
+        assert [(e["member"], e["seq"]) for e in board_events(d) if e["kind"] == "confirm-moot"] == [("wa", int(seq))] * 3
         code, _, err = engine.board(d, "confirm", "wa", "99", "assign=1:wa-2")
         assert code, err  # a number that is no report of its own is still refused
 
