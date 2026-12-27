@@ -10,7 +10,7 @@ import { clipToFile } from './diet'
 import { EDITS, holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch, VERIFY_CHECKS_DENIAL } from './guard'
-import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
+import { BOARD_ACTIONS, HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { STATUS_LOOP_MS, elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -612,6 +612,8 @@ test('the hive reads a lookup by its command, and draws whatever mood and time i
   for (const elapsed of [-5, NaN, Infinity, 12.7]) {
     const art = hiveArt('forage', elapsed)
     expect(art).not.toMatch(/NaN|Infinity|--\d|\d\.\d+ms/)
+    // A state that comes in takes the same time into its own stylesheet.
+    expect(hiveArt('forage', elapsed, true, 'sleep')).not.toMatch(/NaN|Infinity|--\d|\d\.\d+ms/)
   }
   expect(hiveArt('unknown' as never)).toBe(hiveArt('sleep'))
   expect(drawGraph({ title: 'T', dir: 'd', isClosed: false, posts: [post('@coordinator hi', ['coordinator'])], members: [], attention: [], budget: 0, tokens: {} }, 1, new Set(), true, true, true, NaN, false, Infinity).svg!).not.toContain('NaN')
@@ -2890,7 +2892,10 @@ test('the hive has one bee, in every scene, on both sides and both grids: a pose
     const [open] = [...eyesAt(false)]
     expect(eyesAt(true).size).toBe(1)
     expect(eyesAt(false).size).toBe(1)
-    expect(open === shut).toBe(!isFine)
+    expect(open === shut).toBe(false)
+    // Open, the eye has its glint; shut, it is the eye alone.
+    expect(open?.startsWith(shut ?? 'none') || isFine).toBe(true)
+    expect(open).toContain('fill="#fff"')
     // The wings beat between two frames, and a bee at rest wears the folded one: there is no third wing.
     const folded = new Set(scenes.flatMap(({ svg }) => groupsOf(svg, 'hw-b')))
     const up = new Set(scenes.flatMap(({ svg }) => groupsOf(svg, 'hw-a')))
@@ -2925,6 +2930,17 @@ test('a tool call is the state of the work it does, whatever the command is wrap
     ['SendUserFile', '', 'relay'],
     ['TodoWrite', '', 'forage'],
     ['mcp__other__tool', '', 'forage'],
+    // Any `cd` and any variable set in front of a lookup leave it a lookup, as does git's own `-C`.
+    ['Bash', 'cd app && cd sub && git status', 'inspect'],
+    ['Bash', 'FOO=1 git status', 'inspect'],
+    ['Bash', 'git -C app status', 'inspect'],
+    // A word that names a check is no check where the command only carries words.
+    ['Bash', 'echo check', 'build'],
+    ['Bash', 'echo test', 'build'],
+    ['Bash', 'mkdir test', 'build'],
+    ['Bash', 'git commit -m "fix the test"', 'build'],
+    ['Bash', 'echo start && npm test', 'verify'],
+    ['Bash', 'CI=1 npm test', 'verify'],
     // A name every object has is no tool: a plain object for the table answered `constructor` with a function.
     ['constructor', '', 'forage'],
   ] as const
@@ -2978,6 +2994,43 @@ test('the build scene is a hammer swung onto the skep: upright, then down on its
   const fine = hiveArt('build', 100, true)
   expect(fine).toContain('M61 12h4v1h-4zM60 13h6v7h-6zM61 20h4v1h-4zM66 15h9v3h-9z')
   expect(fine).toContain('M70 0h7v1h-7zM69 1h9v4h-9zM70 5h7v1h-7zM72 6h3v9h-3z')
+})
+
+test('the small bee is the fine bee, part for part, where a pixel can hold one', () => {
+  const [small] = groupsOf(hiveArt('forage', HIVE_ELAPSED), 'bee-figure')
+  const [fine] = groupsOf(hiveArt('forage', HIVE_ELAPSED, true), 'bee-figure')
+  // The same parts in the same colours: stinger, body, light top, dark underside, stripes, blush, antennae. The fine
+  // bee alone has the outline, which the 8x6 grid cannot hold.
+  // The paint of every path: 'fill="var(--ink)" fill-opacity=".22"' from '<path fill="var(--ink)" fill-opacity=".22" d="M1 5z"/>'.
+  // https://regex101.com/?flavor=javascript&regex=%3Cpath%20%28.*%3F%29%20d%3D&flags=g&testString=%3Cpath%20fill%3D%22var%28--ink%29%22%20fill-opacity%3D%22.22%22%20d%3D%22M1%205z%22%2F%3E%0A%3Cg%20class%3D%22bee%22%3E
+  const paints = (figure = ''): string[] => [...figure.matchAll(/<path (.*?) d=/g)].map(match => match[1] ?? '')
+  const outline = 'fill="var(--ink)"'
+  const withoutOutline = paints(fine).filter((paint, index, all) => !(paint === outline && all[index - 1] === outline))
+  expect(paints(small)).toEqual(withoutOutline)
+  // A stinger at the tail's tip, two antennae a pixel apart, and the blush under the eye.
+  expect(small).toContain('<path fill="var(--ink)" d="M7 3h1v1H7z"/>')
+  expect(small).toContain('<path fill="var(--antennae)" d="M0 1h1v1H0zM2 1h1v1H2z"/>')
+  expect(small).toContain('<path fill="var(--blush)" fill-opacity=".78" d="M0 4h1v1H0z"/>')
+  // The eye is open in flight and shut at rest, on the same pixel.
+  expect(groupsOf(hiveArt('forage', HIVE_ELAPSED), 'bee-eye')[0]).toBe('<path fill="var(--ink)" d="M1 3h1v1H1z"/><path fill="#fff" d="M1 2h1v1H1z"/>')
+  expect(groupsOf(hiveArt('sleep', HIVE_ELAPSED), 'bee-eye')[0]).toBe('<path fill="var(--ink)" d="M1 3h1v1H1z"/>')
+})
+
+test('a state comes in from the time it changed, and a new session has seen no state', () => {
+  // The hive's clock is of the run and its state: with the run alone, its time ran from the run's first drawing, so
+  // a state changed two seconds later came in already over.
+  expect(hiveScene('/p/.swarm/run', 'sleep')).not.toBe(hiveScene('/p/.swarm/run', 'forage'))
+  expect(hiveScene('/p/.swarm/run', 'forage')).toBe(hiveScene('/p/.swarm/run', 'forage'))
+  expect(hiveScene('/p/.swarm/run', 'forage')).not.toBe(hiveScene('/p/.swarm/other', 'forage'))
+  // What was shown before: nothing for a run's first state, the last state after a change, the same after a redraw.
+  const first = hiveSeen(HIVE_UNSEEN, '/p/.swarm/run', 'forage')
+  expect(first).toEqual({ dir: '/p/.swarm/run', mood: 'forage', before: undefined })
+  const second = hiveSeen(first, '/p/.swarm/run', 'build')
+  expect(second.before).toBe('forage')
+  expect(hiveSeen(second, '/p/.swarm/run', 'build')).toBe(second)
+  expect(hiveSeen(second, '/p/.swarm/other', 'build').before).toBeUndefined()
+  // A session that starts over starts from nothing seen: the same run in the same state comes in from no state.
+  expect(hiveSeen(HIVE_UNSEEN, second.dir, second.mood).before).toBeUndefined()
 })
 
 test('a waiting bee ends its bob on the frame it starts on', () => {
