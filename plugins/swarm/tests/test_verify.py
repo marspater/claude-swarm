@@ -5142,9 +5142,9 @@ class DetachedChecks(Folders):
         from board.candidate import tree_note
         (quick, quicks), (suite, suites), (extra, extras) = map(self._counting, ("quick", "suite", "extra"))
         board, first = self._run("true")
-        first, check = self._again(board, quick, suite)
+        first, check = self._again(board, "unit:" + quick, "unit:" + suite)
         self.assertEqual((check["state"], quicks(), suites()), ("green", 1, 1))
-        second, check = self._again(board, quick, suite)
+        second, check = self._again(board, "unit:" + quick, "unit:" + suite)
         self.assertNotEqual(second, first)
         self.assertEqual((check["state"], quicks(), suites()), ("green", 1, 1), check)
         self.assertEqual([one["reused"] for one in check["results"]], [first, first])
@@ -5157,45 +5157,46 @@ class DetachedChecks(Folders):
                       tree_note(check))
         # a third names the run that measured it; a new check runs, and so does the one after it, whose pass was
         # measured with nothing put in ahead of it: the new check may have left it another setup
-        _, check = self._again(board, quick, extra, suite)
+        _, check = self._again(board, *("unit:" + one for one in (quick, extra, suite)))
         self.assertEqual((quicks(), suites(), extras()), (1, 2, 1))
         self.assertEqual([one.get("reused") for one in check["results"]], [first, None, None])
         (self.proj / "file.txt").write_text("changed\n")
-        _, check = self._again(board, quick, suite)
+        _, check = self._again(board, "unit:" + quick, "unit:" + suite)
         self.assertEqual((check["state"], quicks(), suites()), ("green", 2, 3))
         # a log that is gone is no evidence
         Path(check["results"][0]["log"]).unlink()
-        self._again(board, quick, suite)
+        self._again(board, "unit:" + quick, "unit:" + suite)
         self.assertEqual((quicks(), suites()), (3, 3))
 
     def test_only_a_pass_of_a_run_that_said_something_of_the_files_is_reused(self):
         for name, ends, state in (("red", 1, "code-failure"), ("missing", 127, "infrastructure")):
             with self.subTest(name):
                 board, _ = self._run("true", name=name)
-                first, check = self._again(board, "echo a", "exit %d" % ends)
+                first, check = self._again(board, "unit:echo a", "unit:exit %d" % ends)
                 self.assertEqual(check["state"], state, check)
-                _, check = self._again(board, "echo a", "exit %d" % ends)
+                _, check = self._again(board, "unit:echo a", "unit:exit %d" % ends)
                 # the pass beside a code failure stands; an infrastructure run says nothing of any check
                 self.assertEqual([one.get("reused") for one in check["results"]], [first if name == "red" else None, None])
         (slow, slows), (quick, quicks) = self._counting("slow"), self._counting("beside")
         board, _ = self._run("true", name="late")
         for turn in (1, 2):
-            cand = json.loads(run(*self.gate, "prepare", "shared", "--check", quick, "--check", slow.replace("exit", "sleep 5; exit")))["candidate"]
+            cand = json.loads(run(*self.gate, "prepare", "shared", "--check", "unit:" + quick,
+                                  "--check", "unit:" + slow.replace("exit", "sleep 5; exit")))["candidate"]
             self._checks(cand, self._queue(board), {"SWARM_VERIFY_TIMEOUT": "1"})
             self.assertEqual((self._check(board)["state"], quicks(), slows()), ("timeout", 1, turn))
         # a check that changed what it read leaves no result, whatever it exited
         dirties, ran = self._counting("dirties")
         board, _ = self._run("true", name="dirtied")
-        _, check = self._again(board, "echo v2 > file.txt; " + dirties)
+        _, check = self._again(board, "unit:echo v2 > file.txt; " + dirties)
         self.assertEqual(check["reason"], "dirty")
         engine.git_in(self.proj)("checkout", "--", "file.txt")
-        self._again(board, "echo v2 > file.txt; " + dirties)
+        self._again(board, "unit:echo v2 > file.txt; " + dirties)
         self.assertEqual(ran(), 2)
         # one that failed and then passed on the same files comes and goes: it is run
         flaky, runs = self._counting("flaky")
         board, _ = self._run("true", name="unsteady")
-        self._again(board, flaky, failed_before=[{"command": flaky, "reason": "exit"}])
-        self._again(board, flaky)
+        self._again(board, "unit:" + flaky, failed_before=[{"command": flaky, "reason": "exit"}])
+        self._again(board, "unit:" + flaky)
         self.assertEqual(runs(), 2)
 
     def test_a_pass_whose_output_a_later_check_may_read_is_reused_only_with_all_after_it(self):
@@ -5203,17 +5204,17 @@ class DetachedChecks(Folders):
         makes = 'echo made > "$SWARM_VERIFY_OUTPUT_DIR/a"; ' + count
         reads = 'test -s "$SWARM_VERIFY_OUTPUT_DIR/a"'
         board, _ = self._run("true")
-        self._again(board, makes, reads)
-        _, check = self._again(board, makes, reads)
+        self._again(board, "unit:" + makes, "unit:" + reads)
+        _, check = self._again(board, "unit:" + makes, "unit:" + reads)
         self.assertEqual((check["state"], counted()), ("green", 1), "nothing is left to read it")
-        _, check = self._again(board, makes, reads + " && true")
+        _, check = self._again(board, "unit:" + makes, "unit:" + reads + " && true")
         self.assertEqual((check["state"], counted()), ("green", 2), check)
         # what a compile check built lies in ignored files no digest holds: other sources may be built there by now
         build, builds = self._counting("build")
-        self._again(board, "compile:" + build, "true")
-        self._again(board, "compile:" + build, "true")
+        self._again(board, "compile:" + build, "unit:true")
+        self._again(board, "compile:" + build, "unit:true")
         self.assertEqual(builds(), 1)
-        self._again(board, "compile:" + build, "echo new")
+        self._again(board, "compile:" + build, "unit:echo new")
         self.assertEqual(builds(), 2)
         # an isolated candidate has a checkout of its own: what a pass left in another is not there
         log = board / "checks" / "a.log"
@@ -5229,6 +5230,23 @@ class DetachedChecks(Folders):
         for key in ("digest", "exact", "symlink_digest", "mode"):
             with self.subTest(key):
                 self.assertEqual(verify.reused_results({**table, key: "x"}, log.parent, []), [None, None])
+
+    def test_a_pass_of_a_bare_or_integration_check_is_never_reused(self):
+        """Such a check may read what no digest holds; the class is the lead's word that this one does not."""
+        (unit, units), (bare, bares), (whole, wholes) = map(self._counting, ("unit", "bare", "whole"))
+        board, _ = self._run("true")
+        first, _ = self._again(board, "unit:" + unit, bare, "integration:" + whole)
+        _, check = self._again(board, "unit:" + unit, bare, "integration:" + whole)
+        self.assertEqual((check["state"], units(), bares(), wholes()), ("green", 1, 2, 2), check)
+        self.assertEqual([one.get("reused") for one in check["results"]], [first, None, None])
+        # both classes count: the one it passed as and the one it is asked for now
+        self._again(board, bare)
+        self._again(board, "unit:" + bare)
+        self.assertEqual(bares(), 4, "it passed as a bare check")
+        self._again(board, "unit:" + bare)
+        self.assertEqual(bares(), 4, "it passed as a unit check")
+        self._again(board, bare)
+        self.assertEqual(bares(), 5, "it is a bare check now")
 
     def test_a_duplicate_completion_records_once(self):
         board, cand = self._run("sleep 1")

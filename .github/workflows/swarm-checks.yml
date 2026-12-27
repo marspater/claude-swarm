@@ -17,8 +17,8 @@ jobs:
   python:
     name: Python engine
     runs-on: ubuntu-24.04
-    # As the matrix jobs below: 1,011 tests, each command a real process, took 25 minutes on 25 December 2026.
-    timeout-minutes: 35
+    # As the matrix jobs below: each command is a real process, and Python 3.15 took 32 minutes on main in December 2026.
+    timeout-minutes: 50
     defaults:
       run:
         working-directory: plugins/swarm
@@ -70,7 +70,7 @@ jobs:
   linux:
     name: Linux engine (Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:

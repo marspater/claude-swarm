@@ -4636,8 +4636,9 @@ def kept_results(check, logs):
 def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | None]") -> "list[dict | None]":
     """The results CANDIDATE's checks need not be run for, by place: those KEPT from its own run before, and each pass a
     candidate it replaced holds of the same command on the same files (`checked_of`), `reused` naming that candidate. A
-    command that ever failed on these files is run, and so is one that other checks ran ahead of then. So is one that may have left something for a check still to run,
-    where this run may not have it: in an output folder, in files moved out, in another isolated checkout, or as what a
+    command that ever failed on these files is run, and so is one that other checks ran ahead of then, and one that is or
+    was `integration`, as a bare check is. So is one that may have left something for a check still to run, where this run
+    may not have it: in an output folder, in files moved out, in another isolated checkout, or as what a
     `compile` check built, which other sources may have been built over since."""
     passed: "dict[str, dict[str, Any]]" = {}
     before: "dict[str, list[str]]" = {}  # the checks that ran ahead of each pass, in order
@@ -4659,7 +4660,8 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
         one = kept[index] if index < len(kept) else None
         # Only after the same checks in the same order: one put in, taken out or changed ahead of it may have left it
         # another setup, in the checkout or in an output folder, and its old pass says nothing of that.
-        if one is None and command in passed and command not in failed and before[command] == candidate["checks"][:index]:
+        if (one is None and command in passed and command not in failed and before[command] == candidate["checks"][:index]
+                and "integration" not in (passed[command].get("class", "integration"), candidate["classes"][index])):
             result = passed[command]
             log = logs / os.path.basename(str(result.get("log")))  # as `kept_results` reads one
             leaves = (result.get("output") or candidate["mode"] == "isolated"
