@@ -139,6 +139,34 @@ test('auto_spawn on: while a start is under way no second one is made, by a poll
   expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
 })
 
+test('auto_spawn on: a start the host never answers is the coordinator\'s after a minute, and an agent it makes later is stopped', async ($, on) => {
+  let led!: Led
+  let asked = 0
+  const held = gate()
+  on('agent.spawn', async (_, e) => {
+    if (++asked > 1) return { model: e.model ?? '' }
+    await held.wait()
+    led.agents.push({ id: 'late', description: e.description, type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
+    return { model: e.model ?? '' }
+  })
+  led = await owedRun($, on, { auto_spawn: 'on' })
+  await poll(led, 20)
+  expect(asked).toBe(1)
+  expect(spawnWakes(led)).toBe(0)
+  await poll(led, 15)
+  expect(spawnWakes(led)).toBe(1)
+  expect(outcomes(led)).toEqual([{ member: 'ui', started: false, why: expect.stringContaining('did not answer') }])
+  expect(led.board().filter(command => command.startsWith('start-failed '))).toEqual(['start-failed ui 2'])
+  // Its place is free: the coordinator's own start is not refused as one already under way.
+  const { deny } = await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@ui: the pane', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: NEWEST, background: true, fork: false } as never)
+  expect(deny).toBeUndefined()
+  held.open()
+  await poll(led, 1)
+  expect(led.stopped).toEqual(['late'])
+  expect(recorded(led)).toEqual([])
+})
+
 test('auto_spawn on: a member that was starting when the conversation was cleared is stopped and not recorded; the run it drives on starts another', async ($, on) => {
   let led!: Led
   const held = gate()
