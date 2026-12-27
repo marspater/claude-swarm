@@ -9831,6 +9831,19 @@ class DetachedChecks(unittest.TestCase):
             # Once on the start in the run; on a candidate once, and again in the engine's rerun of a failure no change explains.
             assert times() == ran, text
 
+    def test_a_final_check_that_reads_what_an_ordinary_one_left_is_compared_with_both_run_on_the_start(self):
+        """The start had no build of its own, so it failed in the same words, and a regression was waived as old."""
+        reads = 'test "$(cat .swarm/built 2>/dev/null)" = one || { echo FAILED t.py::test_value; exit 1; }'
+        for name, builds, why in (("built", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built", "it passes on the base"),
+                                  ("unlike", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built; ! grep -qx one .swarm/built", "not set up alike")):
+            with self.subTest(name):
+                d, _ = self._final_run(final=reads, narrow=builds, mode="isolated")
+                verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+                now = self._passed_once(d, "final")
+                failed = now["check"]["results"][0]
+                assert (now["check"]["state"], failed["reason"]) == ("code-failure", "exit"), now["check"]
+                assert why in failed["start_why"], failed
+
     def test_a_final_check_that_was_a_quick_one_and_failed_at_the_start_is_compared_like_any_other(self):
         """Its entry from the first plan marked the failure `failing-before`, which was then never compared."""
         for change, state, reason in (("two", "green", "waived"), ("three", "code-failure", "exit")):
