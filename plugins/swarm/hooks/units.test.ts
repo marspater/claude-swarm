@@ -5,7 +5,7 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, namedIn, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
 import { holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
@@ -699,6 +699,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     check_policy: [keyof Policy, unknown, string][]
     holds?: { name: string; entry: { paused?: string; paused_by?: string; decision?: unknown }; held: boolean; decision: Decision }[]
     plans?: { name: string; text: string; recorded: boolean }[]
+    board_names?: { name: string; action: string; args: string[]; expect: string }[]
     held_names?: { name: string; args: string[]; expect: string }[]
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
@@ -739,13 +740,15 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'plans', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'board_names', 'brief', 'budget_bound', 'causes', 'check_policy', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'edit_mark', 'effort', 'finding_fields', 'gate_slots', 'generations', 'goals_calls', 'handlers', 'held_names', 'holds', 'idle_complete', 'kind', 'kinds', 'latest', 'limits', 'new_run', 'outcomes', 'own_claim', 'peeked', 'plans', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'uncovered', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const one of parity.holds ?? []) expect([one.name, isHeldMember(one.entry), decisionOf(one.entry)]).toEqual([one.name, one.held, one.decision])
   // which member a `pause` holds: what keeps the leader to the run's own pause
   const team = { coordinator: { last_read_seq: 0 }, parser: { last_read_seq: 0 } }
   for (const one of parity.held_names ?? []) expect([one.name, heldName(one.args, team)]).toEqual([one.name, one.expect])
+  // whom a call names, its flags read past as the board reads past them
+  for (const one of parity.board_names ?? []) expect([one.name, namedIn(one.action, one.args) ?? '']).toEqual([one.name, one.expect])
   for (const one of parity.plans ?? []) expect([one.name, isPlan(one.text)]).toEqual([one.name, one.recorded])
   for (const one of parity.cold_wakes ?? []) expect([one, coldWake(one.member, one.now)]).toEqual([one, one.expect])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself

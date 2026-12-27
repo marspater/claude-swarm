@@ -2270,6 +2270,23 @@
   {"name": "options_alone", "args": ["--options=[\"ship it\", \"wait\"]"], "expect": ""},
   {"name": "another_flag_is_a_reason", "args": ["--why", "parser"], "expect": ""}
  ],
+ "board_names": [
+  {"name": "a_name_first", "action": "ready", "args": ["ghost", "--no-ask"], "expect": "ghost"},
+  {"name": "a_flag_before_ready", "action": "ready", "args": ["--no-ask", "ghost"], "expect": "ghost"},
+  {"name": "a_value_before_ready", "action": "ready", "args": ["--uncovered=[]", "ghost"], "expect": "ghost"},
+  {"name": "a_spaced_value_and_an_at_name", "action": "ready", "args": ["--uncovered=[\"the retry path\"]", "--no-ask", "@Ghost"], "expect": "ghost"},
+  {"name": "ready_reads_past_any_flag", "action": "ready", "args": ["--why", "ghost"], "expect": "ghost"},
+  {"name": "ready_with_no_name", "action": "ready", "args": ["--uncovered=[]"], "expect": ""},
+  {"name": "a_flag_before_post", "action": "post", "args": ["--no-ask", "ghost", "hi"], "expect": "ghost"},
+  {"name": "an_answer_before_post", "action": "post", "args": ["--re=1", "--no-ask", "ghost", "hi"], "expect": "ghost"},
+  {"name": "a_hand_back_before_post", "action": "post", "args": ["--handback", "--no-ask", "@ghost", "hi"], "expect": "ghost"},
+  {"name": "post_stops_at_a_flag_it_does_not_take", "action": "post", "args": ["--why", "--no-ask", "ghost", "hi"], "expect": ""},
+  {"name": "a_flag_before_revise", "action": "revise", "args": ["--re=1", "--ask", "ghost", "why"], "expect": "ghost"},
+  {"name": "revise_stops_at_a_flag_of_ready", "action": "revise", "args": ["--no-ask", "--uncovered=[]", "ghost", "why"], "expect": ""},
+  {"name": "an_answer_before_verdict", "action": "verdict", "args": ["--re=1", "ghost"], "expect": "ghost"},
+  {"name": "a_flag_before_read", "action": "read", "args": ["--headers", "ghost"], "expect": "ghost"},
+  {"name": "retry_takes_no_flag", "action": "retry", "args": ["ghost"], "expect": "ghost"}
+ ],
  "plans": [
   {"name": "recorded_checks", "text": "[\"shared\", \"--check=npm test\"]", "recorded": true},
   {"name": "recorded_without_checks", "text": "[\"shared\", \"--no-checks\"]", "recorded": true},

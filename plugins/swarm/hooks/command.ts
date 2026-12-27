@@ -926,7 +926,7 @@ const NAME_WORD = /^@*(\w[\w-]*)$/
 // https://regex101.com/?flavor=javascript&regex=%5B%24%60%5D&flags=g&testString=--re%3D%24N%0A--re%3D%60x%60%0A--uncovered%3D%5B%5D
 const MAY_SPLIT = /[$`]/
 /**
- * The member board.py takes a call of ACTION with ARGS to name, or undefined when none
+ * The member board.py takes a call of ACTION with ARGS to name (tests/parity.json `board_names`), or undefined when none
  * can be read. A flag before the name that holds an expansion hides it: `--re=$X` may bring a name of its own. Quoting is
  * gone from ARGS, so a quoted `$` counts too.
  */
