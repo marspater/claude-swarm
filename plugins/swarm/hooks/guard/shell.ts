@@ -764,6 +764,15 @@ export function withHeldLiterals(top: readonly Statement[], nested: readonly Sta
   }
   return spelled
 }
+/**
+ * COMMAND's own statements, in the order `possibleCommands` lists them first, each as `withHeldLiterals` spells it. For
+ * the run and project folders alone: a script, an action or a member's name is read off the statement as typed.
+ */
+export function heldStatements(command: string): readonly Statement[] {
+  const scripts = scriptsRun(command)
+  const isUnread = scripts.includes(UNREAD) || setsInHeredoc(command)
+  return withHeldLiterals(scanShell(command), isUnread ? [] : scripts.slice(1).flatMap(scanShell), isUnread, () => false)
+}
 // The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.
 const HELD_NAMES = 8
 // The longest a command may be with its names spelled out: a long path named often grows past any cap, and thousands of

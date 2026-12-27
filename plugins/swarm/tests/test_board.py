@@ -5309,7 +5309,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "board_names", "plans", "edit_mark", "handlers"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "board_names", "board_folders", "plans", "edit_mark", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5325,6 +5325,9 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["board_names"]:  # whom a call names, its flags read past (hooks/command.ts namedIn): @ghost is nobody
             _, _, err = engine.board(run_folder, case["action"], *case["args"], stdin="")
             assert ("unknown member @ghost;" in err) == (case["expect"] == "ghost"), (case, err)
+        for case in [one for one in vectors["board_folders"] if one["expect"]]:  # the run folder the hooks read off a line is the one a shell hands the board
+            said = subprocess.run(["bash", "-c", 'python3() { printf %s "$2"; }\n' + case["line"]], stdout=subprocess.PIPE, check=True, timeout=10).stdout
+            assert said.decode() == case["expect"], (case, said)
         for case in vectors["plans"]:  # whether the run has a check plan, which the first writer's start waits for
             with open(os.path.join(run_folder, "verification-plan.json"), "w", encoding="utf-8") as f:
                 f.write(case["text"])

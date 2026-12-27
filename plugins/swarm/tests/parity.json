@@ -2287,6 +2287,23 @@
   {"name": "a_flag_before_read", "action": "read", "args": ["--headers", "ghost"], "expect": "ghost"},
   {"name": "retry_takes_no_flag", "action": "retry", "args": ["ghost"], "expect": "ghost"}
  ],
+ "board_folders": [
+  {"name": "quoted", "line": "R=/p/.swarm/r; python3 /p/board.py \"$R\" show", "expect": "/p/.swarm/r"},
+  {"name": "unquoted_after_and", "line": "R=/p/.swarm/r && python3 /p/board.py $R show", "expect": "/p/.swarm/r"},
+  {"name": "braced_with_a_quoted_value", "line": "run=\"/p/.swarm/r\"; python3 /p/board.py \"${run}\" show", "expect": "/p/.swarm/r"},
+  {"name": "a_part_of_the_path", "line": "S=/p/.swarm; python3 /p/board.py \"$S/r\" show", "expect": "/p/.swarm/r"},
+  {"name": "two_names", "line": "P=/p; R=/p/.swarm/r; python3 /p/board.py \"$R\" show", "expect": "/p/.swarm/r"},
+  {"name": "a_substitution", "line": "R=$(echo /p/.swarm/r); python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "another_variable", "line": "S=/p/.swarm/r; R=$S; python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "a_glob", "line": "R=/p/.swarm/*; python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "an_earlier_line", "line": "R=/p/.swarm/r\npython3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "set_twice", "line": "R=/p/.swarm/r; R=/q; python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "set_for_the_call_alone", "line": "R=/p/.swarm/r python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "maybe_never_set", "line": "true || R=/p/.swarm/r; python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "single_quotes", "line": "R=/p/.swarm/r; python3 /p/board.py '$R' show", "expect": ""},
+  {"name": "a_nested_shell", "line": "R=/p/.swarm/r; bash -c 'python3 /p/board.py \"$R\" show'", "expect": ""},
+  {"name": "a_relative_value", "line": "R=.swarm/r; python3 /p/board.py \"$R\" show", "expect": ""}
+ ],
  "plans": [
   {"name": "recorded_checks", "text": "[\"shared\", \"--check=npm test\"]", "recorded": true},
   {"name": "recorded_without_checks", "text": "[\"shared\", \"--no-checks\"]", "recorded": true},

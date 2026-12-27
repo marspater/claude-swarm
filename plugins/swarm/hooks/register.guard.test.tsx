@@ -5080,6 +5080,16 @@ async function aliceAlone($: Parameters<typeof toolCall>[0], on: On, files: Part
 // ~/.zshrc is a link into a folder of dotfiles, as many keep it; /tmp/ssh leads into the settings.
 const HOME_LINKS: Record<string, string> = { '/home/me/.zshrc': '/home/me/dotfiles/zshrc', '/tmp/ssh': '/home/me/.ssh' }
 
+test("a member's board command may name its run folder in a variable of its own line", async ($, on) => {
+  const { bash } = await aliceAlone($, on)
+  const show = 'python3 /p/board.py "$R" show'
+  expect(await bash(`R=${OWNED}; ${show}`)).toBe('')
+  expect(await bash(`R=/project/.swarm/another; ${show}`)).toContain('may only access its own run')
+  expect(await bash(`R=$(cat /tmp/r); ${show}`)).toContain('cannot be read')
+  // A file the shell reads may give the name another value.
+  expect(await bash(`R=${OWNED}; . ./x.sh; ${show}`)).not.toBe('')
+})
+
 test('a member retired on disk since the last poll is refused its next write', async ($, on) => {
   const file = '/project/src/a.ts'
   let stamp = 1
