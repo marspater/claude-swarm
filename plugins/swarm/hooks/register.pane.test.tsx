@@ -548,6 +548,39 @@ test('a draw only the window\'s move asked for is the tree as built, counted as 
   await ui.unmount()
 })
 
+test('the render line says of each draw which row was asked for, how large the tree was and whether it was kept, and a move of Swarm\'s own is logged', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const drawn = () => seen.commands.filter(command => command.startsWith('event render '))
+    .flatMap(command => (JSON.parse(command.slice('event render '.length)) as { draws?: [number, number, number, number][] }).draws ?? [])
+  const scrolled = () => seen.commands.filter(command => command.startsWith('event scroll '))
+    .map(command => JSON.parse(command.slice('event scroll '.length)) as Record<string, unknown>)
+  await ui.redraw(PANE.props)
+  await ui.redraw(at(7))
+  // A second drawn later writes the line of the draws before it.
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const kept = drawn().filter(([, , , isKept]) => isKept)
+  expect(kept.map(([, offset]) => offset)).toEqual([7])
+  const built = drawn().filter(([, offset, , isKept]) => !offset && !isKept).at(-1)
+  // The kept tree is the one built last, so it is as large.
+  expect(built?.[2]).toBeGreaterThan(10)
+  expect(kept[0]?.[2]).toBe(built?.[2])
+  expect(kept[0]?.[0]).toBeGreaterThan(0)
+  // No press yet: nothing of Swarm's moved the window.
+  expect(scrolled()).toEqual([])
+  await ui.press({ key: 'tab-members' })
+  await clock.advance(10)
+  // The test kit moves no window and refuses the call, so the line also says it was refused.
+  expect(scrolled()).toMatchObject([{ site: 'tab', to: 'start', refused: expect.any(String) }])
+  await ui.unmount()
+})
+
 test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
   const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
   served(on, { board: () => long, roster: () => ROSTER })

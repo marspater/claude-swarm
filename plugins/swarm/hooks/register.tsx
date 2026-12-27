@@ -316,7 +316,11 @@ let isPaneOpen = false
 // draws come back: a whole draw is some 20 ms and a tree of some 200 KB, and it reads nothing of the row. So a draw only
 // the window's move asked for is answered with the tree as last built for the same seat (`face`), and one whole draw
 // follows once the window has rested, for whatever changed under the wheel meanwhile.
-let paneKept: { readonly face: string; readonly offset: number; readonly tree: JSX.Element } | undefined
+let paneKept: { readonly face: string; readonly offset: number; readonly tree: JSX.Element; readonly nodes: number } | undefined
+// The pane's draws since the last `render` line, which carries them: when, the window's row the host asked for, the
+// elements of the tree and whether it was the kept one. A window that moved by itself is read against them. The host
+// tells a draw nothing of its rows' count, so the elements stand for the height.
+let paneDraws: (readonly [at: number, offset: number, nodes: number, kept: 0 | 1])[] = []
 let windowMoves = 0
 const WINDOW_REST_MS = 150
 // The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
@@ -2133,6 +2137,24 @@ const relayNotice = () => 'Relay these Swarm board wakes now with your own SendM
   ).concat(unaddressed.map(({ name, seq }) =>
     `@${name}: owed mentions through #${seq}, but the roster has no agent address for it, so there is nothing to send. Start it, or record its agent with the board's member command (id=<agent id>).`,
   )).join('\n')
+
+/** The elements of a drawn TREE, whatever holds them: `render`'s measure of how much a draw changed. */
+function nodeCount(tree: unknown): number {
+  if (Array.isArray(tree)) return tree.reduce<number>((sum, one) => sum + nodeCount(one), 0)
+  if (typeof tree !== 'object' || tree === null || !('type' in tree)) return 0
+  const props = 'props' in tree ? tree.props : undefined
+  const held = 'children' in tree ? tree.children : undefined
+  const inProps = typeof props === 'object' && props !== null && 'children' in props ? props.children : undefined
+  return 1 + nodeCount(held ?? inProps)
+}
+
+/** The start of the pane, where a move of its window goes unless a site names another place. */
+const PANE_START = { to: 'start', in: PANE } as const
+/** Moves the pane's window for the press SITE, and says so in the run DIR's log: a move with no such line is not Swarm's. */
+async function scrollPane($: EngineInterface, dir: string, site: string, target: Parameters<EngineInterface['ui']['scroll']>[0] = PANE_START): Promise<void> {
+  const moved = await $.ui.scroll(target).catch((error: unknown) => ({ deny: String(error) }))
+  logEvent($, dir, 'scroll', { site, to: target.to, ...(moved.deny !== undefined && { refused: moved.deny }) })
+}
 
 // The member conversation the Members tab shows in place of its cards, where no main view can be moved to it.
 // `agentId` '' is the coordinator's: this session's main conversation.
@@ -9336,6 +9358,7 @@ export const register: Register = on => {
       routePages = 1
       // Another run's draws are another run's count.
       forgetRenders()
+      paneDraws = []
     }
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
@@ -9354,7 +9377,10 @@ export const register: Register = on => {
     }
     // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
     const tally = countRender(now)
-    if (tally) logEvent($, shown.dir, 'render', { ...tally })
+    if (tally) {
+      logEvent($, shown.dir, 'render', { ...tally, ...(paneDraws.length && { draws: paneDraws }) })
+      paneDraws = []
+    }
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`
     // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
@@ -9435,6 +9461,7 @@ export const register: Register = on => {
       if (current === 'board') await Promise.all([read($, expanded), read($, diff), read($, latestOnly), read($, earlier), read($, query), read($, inspected), read($, history)])
       if (current === 'graph') await Promise.all([read($, replay), read($, isPlaying), read($, livePulse), read($, expanded), read($, expandAll)])
       paneKept = { ...kept, offset }
+      paneDraws.push([now, offset, kept.nodes, 1])
       const move = ++windowMoves
       $.clock.after(WINDOW_REST_MS, () => {
         if (move !== windowMoves) return
@@ -9571,7 +9598,7 @@ export const register: Register = on => {
         await step()
         if (!isCurrent()) return
       }
-      void $.ui.scroll({ to: { key: `post-${seq}` }, in: PANE, block: 'nearest' }).catch(() => undefined)
+      void scrollPane($, shown.dir, 'post', { to: { key: `post-${seq}` }, in: PANE, block: 'nearest' })
     }
 
     // Every route as one line, busiest first: the terminal's graph, and a graph too dense or narrow to draw.
@@ -10161,7 +10188,7 @@ export const register: Register = on => {
             paddingY="xs"
           >
             <Box flexDirection="row" alignItems="center" columnGap="sm" flexShrink={1} minWidth={0}>
-              {pillButton($, e, { key: 'talk-back', label: '‹ Members', onPress: () => { closeTalk($); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
+              {pillButton($, e, { key: 'talk-back', label: '‹ Members', onPress: () => { closeTalk($); void scrollPane($, shown.dir, 'talk') } })}
               {member && (
                 HeaderArt ? (
                   imageSlot($, e, { source: statusDot(talkStatus, memberOffset, open.name), alt: talkStatus, width: 12, height: 12 })
@@ -10764,10 +10791,10 @@ export const register: Register = on => {
             {/* At an end of the history the list showed, the step is text, as a replay step that leads nowhere is. */}
             {runEdge.dir === shown.dir && runEdge.older === false
               ? disabledControl($, e, 'run-prev', '‹ Prev run')
-              : pillButton($, e, { key: 'run-prev', label: '‹ Prev run', onPress: async () => { await browse($, 1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
+              : pillButton($, e, { key: 'run-prev', label: '‹ Prev run', onPress: async () => { await browse($, 1); void scrollPane($, shown.dir, 'run') } })}
             {runEdge.dir === shown.dir && runEdge.newer === false
               ? disabledControl($, e, 'run-next', 'Next run ›')
-              : pillButton($, e, { key: 'run-next', label: 'Next run ›', onPress: async () => { await browse($, -1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
+              : pillButton($, e, { key: 'run-next', label: 'Next run ›', onPress: async () => { await browse($, -1); void scrollPane($, shown.dir, 'run') } })}
             {pillButton($, e, { key: 'run-export', label: exportingRun !== 0 ? 'Exporting…' : 'Export MD', onPress: () => exportRun($, shown.dir) })}
             {isDriven && !shown.isPaused && !shown.finished && pillButton($, e, {
               key: 'run-pause', label: 'Pause run', tone: 'caution',
@@ -10779,7 +10806,7 @@ export const register: Register = on => {
               key: 'run-live',
               label: 'Back to live run',
               variant: 'primary',
-              onPress: async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) },
+              onPress: async () => { await browse($, 0); void scrollPane($, shown.dir, 'run') },
             })}
           </Box>
           {pillButton($, e, { key: 'pane-close', label: 'Close', onPress: () => void $.ui.close({ id: PANE }).catch(() => undefined) })}
@@ -10825,7 +10852,7 @@ export const register: Register = on => {
                   (async () => { if ((await read($, diff)).seq !== 0 && isDiffCurrent()) await update($, diff, was => isDiffCurrent() ? NO_DIFF : was) })(),
                 ])
               }
-              void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined)
+              void scrollPane($, shown.dir, 'tab')
             }
             // One shape whether or not the tab is the open one, so opening it moves no tab. The open tab's pill is
             // inverted: there the count keeps the pill's own ink, which a status colour would not be read on.
@@ -10849,7 +10876,9 @@ export const register: Register = on => {
         {body}
       </Box>
     )
-    paneKept = { face, offset, tree }
+    const nodes = nodeCount(tree)
+    paneDraws.push([now, offset, nodes, 0])
+    paneKept = { face, offset, tree, nodes }
     return tree
   })
 }
