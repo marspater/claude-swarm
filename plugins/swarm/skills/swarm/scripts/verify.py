@@ -5922,7 +5922,7 @@ def log_command(run, action, typed):
     the verification lock is taken, so a refused busy command shows too. recover-index is a repair, not a step: unlogged."""
     if action != "recover-index":
         event(run, "command", tool="verify", command=action,
-              args=[arg if len(arg) <= 160 else arg[:160] + "…" for arg in typed[:8]])
+              args=[arg if len(arg) <= 160 else arg[:160] + "…" for arg in typed])
 
 
 def main():

@@ -530,6 +530,16 @@ class VerifyRegressions(Folders):
         run(*post, "verdict", "v", text=passing(line))
         run(*gate, "accept", cand["candidate"])
 
+    def test_a_prepare_of_many_arguments_is_logged_whole(self):
+        """Seen live: the log kept the first eight, and a run's fourth check was not in it."""
+        proj, _ = self._repo()
+        board, post, gate = team(proj, "Logged")
+        run(*post, "ready", "w", text="done")
+        typed = ["shared", *(arg for n in range(4) for arg in ("--check", "echo %d" % n)), "--check", "echo " + "x" * 200]
+        run(*gate, "prepare", *typed)
+        logged = [e["args"] for e in board_module.events_of(str(board)) if e.get("tool") == "verify" and e["command"] == "prepare"]
+        assert logged == [[*typed[:-1], typed[-1][:160] + "…"]], logged
+
     def test_a_folder_named_like_an_action_is_not_logged_as_an_argument(self):
         assert verify.typed_after(["verify.py", "test/.swarm/r", "test", "test", "c1", "v"], "test") == ["c1", "v"]
         assert verify.typed_after(["verify.py", "r", "p", "accept", "c1"], "accept") == ["c1"]
