@@ -9900,6 +9900,22 @@ class DetachedChecks(unittest.TestCase):
         assert table(d)["verified_by"] == "v", "a failure that came and went voided the pass"
         assert last_post(d, agent="coordinator")["check"]["state"] == "green"
 
+    def test_a_final_check_run_again_finds_what_an_earlier_one_left_in_the_output_folder(self):
+        """After a failure of its own, and after a stop between the two: its own want of the file would void the pass."""
+        for name, ends in (("failed", "exit 3"), ("stopped", "sleep 30")):
+            with self.subTest(name):
+                makes, made = self._counted("makes")
+                once = os.path.join(engine.folder(self), "once")
+                reads = 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token" && { test -e %s || { touch %s; %s; }; }' % (shlex.quote(once), shlex.quote(once), ends)
+                d, _ = self._final_run(final=['echo built > "$SWARM_VERIFY_OUTPUT_DIR/token"; ' + makes, reads])
+                verdict(d, "v", "pass", candidate=table(d)["candidate"])
+                if name == "stopped":
+                    until(lambda: os.path.exists(once))
+                    run(d, "checks", "--stop")
+                    run(d, "checks")
+                until(lambda: table(d)["check"]["state"] == "green")
+                assert (made(), self._passed_once(d, "final")["verified_by"]) == (2, "v"), table(d)["check"]
+
     def test_nothing_is_ready_to_accept_while_the_final_checks_run(self):
         d, _ = self._final_run("accept=user", final=["echo a", "sleep 30"])
         cand = table(d)["candidate"]
