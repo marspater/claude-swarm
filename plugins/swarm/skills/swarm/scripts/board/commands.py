@@ -1061,7 +1061,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
               "shows none)" % (new, kind_of(entry), new))
     try:
-        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
+        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in a run folder
             landed = json.load(f).get("accepted")
     except (OSError, ValueError, AttributeError):
         landed = False

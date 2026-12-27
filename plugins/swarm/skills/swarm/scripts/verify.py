@@ -2960,7 +2960,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             if symlinks:
                 apply_symlinks(project, work, symlinks)
             here = Path(candidate.get("worktree") or project)  # a shared candidate's checkout is the project's folder
-            roots = [str(here), str(here.resolve()), str(baseline), str(baseline.resolve()), str(candidate_output),
+            roots = [str(here), str(here.resolve()), str(baseline),  # NOSONAR pythonsecurity:S6549: resolved for its name alone, which is taken out of the logs compared
+                     str(baseline.resolve()), str(candidate_output),
                      output_dir]
 
             def printed(path):
