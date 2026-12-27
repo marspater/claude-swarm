@@ -3855,11 +3855,13 @@ def note_rewrites(probe: "dict[str, Any]", commands: "list[str]", isolated: bool
     """Try each of COMMANDS, not measured since the project folder is edited, in a checkout of the starting commit, and
     name in its entry's "rewrites" what no candidate could take from it: the tracked files it changed, or for an
     ISOLATED plan every file. Its exit is no measurement: that checkout lacks what is installed in the folder.
+    One that names the project by an absolute path stays untried: it would write in the user's folder from there.
     shortcut: a check that fails there for that before it writes is recorded as today, and its candidate ends dirty."""
     def tried(command: str, folder: Path, root: Path, links: "set[bytes] | tuple[bytes, ...]") -> "dict[str, Any]":
         log = start_log(probe["logs"], probe["record"]["head"], command, "apart")
         return probe_entry(probe, command, folder, root, links, log.with_name(log.stem + "-tried.log"))
 
+    commands = [command for command in commands if not names_project(command, probe["project"])]
     for command, entry in start_apart(probe["run"], probe["project"], probe["record"]["head"], commands, tried).items():
         if entry.get("changed" if isolated else "tracked"):
             probe["record"]["checks"][command]["rewrites"] = entry["changed" if isolated else "tracked"]

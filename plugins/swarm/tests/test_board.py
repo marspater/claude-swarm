@@ -9681,9 +9681,9 @@ class DetachedChecks(unittest.TestCase):
         counted, times = self._counted("final")
         release = os.path.join(engine.folder(self), "release")
         final = "until test -e %s; do sleep 0.05; done; %s" % (release, counted)
-        self.addCleanup(write, release, "")  # a check still held when an assertion fails would outlive the test
         narrow, narrow_times = self._counted("narrow")
         d, project = self._final_run(final=final, narrow=narrow)
+        self.addCleanup(write, release, "")  # after the run's own cleanup, so before it: that one waits for the check
         before, cand = narrow_times(), table(d)["candidate"]  # the plan tried it at the start as well
         assert (table(d)["final_checks"], table(d)["final_classes"], times()) == ([final], ["unit"], 0), table(d)
         asked = last_post(d, requests=cand)
