@@ -220,15 +220,15 @@ export const workerPrompt = (name: string, title: string, scripts: string, dir: 
   `You are @${name} in the swarm "${title}".\nYour brief is on the board. Start with: python3 ${shellQuote(`${scripts}/board.py`)} ${shellQuote(dir)} read ${name}`
 
 /** What a list of agents says of one, as far as a start of the hooks' own reads it. */
-interface ListedAgent { readonly id: string; readonly description: string; readonly type: string; readonly spawnedBy?: string; readonly model?: string }
+interface ListedAgent { readonly id: string; readonly description: string; readonly spawnedBy?: string; readonly model?: string }
 /**
  * Which agents a start of the hooks' own made, and whether it is the one asked for: a single agent, on the very model.
- * ANSWER's id names it; without one it is what LISTED holds that BEFORE did not, by who spawned it, its type and name.
+ * ANSWER's id names it; without one it is what LISTED holds under the MARK that ends the description of that start alone.
  */
-export function startedWorker(answer: { readonly model: string; readonly agentId?: string }, listed: readonly ListedAgent[], before: ReadonlySet<string>,
-  want: { readonly name: string; readonly type: string; readonly plugin: string; readonly model: string }): { readonly ids: readonly string[]; readonly model: string; readonly isRight: boolean } {
+export function startedWorker(answer: { readonly model: string; readonly agentId?: string }, listed: readonly ListedAgent[],
+  want: { readonly mark: string; readonly plugin: string; readonly model: string }): { readonly ids: readonly string[]; readonly model: string; readonly isRight: boolean } {
   const isMine = (agent: ListedAgent): boolean => answer.agentId ? agent.id === answer.agentId
-    : !before.has(agent.id) && agent.spawnedBy === want.plugin && agent.type === want.type && agent.description.startsWith(`@${want.name}: `)
+    : agent.spawnedBy === want.plugin && agent.description.endsWith(want.mark)
   const mine = listed.filter(isMine)
   const ids = answer.agentId ? [answer.agentId] : mine.map(agent => agent.id)
   const model = mine[0]?.model ?? answer.model

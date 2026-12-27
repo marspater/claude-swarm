@@ -2,7 +2,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
-import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
+import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
@@ -1078,8 +1078,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   if (named && unseen) {
     const agents = await $.agent.list().catch(() => undefined)
     if (!agents) return { deny: `Swarm could not list the agents, so whether an earlier start of @${named} is at work is unknown. Start it again in a moment.` }
-    const { ids } = startedWorker({ model: '' }, agents, unseen.before, { name: named, type: unseen.type, plugin: $.plugin.name, model: '' })
-    await Promise.all(ids.map(id => retireLateSpawn($, id)))
+    const { ids } = startedWorker({ model: '' }, agents, { mark: unseen, plugin: $.plugin.name, model: '' })
+    await Promise.all(ids.filter(id => agents.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))).map(id => retireLateSpawn($, id)))
     unseenStarts.delete(named)
   }
   const liveAgents = e.resume ? [] : await $.agent.list().catch(() => [])
@@ -1420,50 +1420,85 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
 // The starts the hooks made themselves under `auto_spawn`, by run, member and the post it is owed: one attempt each, and
 // one that failed is the coordinator's to make.
 const ownStarts = new Map<string, 'starting' | 'started' | 'failed'>()
-// The hooks' own starts whose agent no list showed, by member name, with its type and the agents listed before it: one may be at
-// work outside the roster, so the next start of that name stops it first.
-const unseenStarts = new Map<string, { readonly type: string; readonly before: ReadonlySet<string> }>()
+// The mark of the hooks' own start whose agent no list showed, by member name: one may be at work outside the roster, so
+// the next start of that name stops it first.
+const unseenStarts = new Map<string, string>()
 // The most characters of a writer's paths its agent is listed by: one may hold dozens of files.
 const PIECE_CHARS = 60
 // How long a start of the hooks' own waits before it asks again for a list of agents that failed.
 const RELIST_MS = 1000
 // How long the host has to answer a start of the hooks' own: a background start answers once its agent exists.
 const START_ANSWER_MS = 60_000
-/** Stops what a start of @NAME made after its limit: whoever makes it instead was asked to by then. */
-async function stopLateStart($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<void> {
-  const dir = ownedRoster?.dir ?? ''
-  const launched = await launching.catch(() => undefined)
-  if (!launched || launched.deny !== undefined) return
-  // With no id to tell it by, a later start of the same name still under way is waited for: until the board has its
-  // address, nothing says which of the two is the late one.
-  while (!launched.agentId && pendingStarts.has(`${dir}/${name}`)) await $.clock.sleep(RELIST_MS)
-  const listed = launched.agentId ? [] : await $.agent.list().catch(() => [])
-  const { ids } = startedWorker(launched, listed, before, { name, type, plugin: $.plugin.name, model: '' })
-  // One the roster holds came from a later start.
-  const saved = chargedRun(await $.fs.read(`${dir}/members.json`).catch(() => ''))
-  const recorded = memberNamed((saved ?? ownedRoster)?.members ?? {}, name)?.id
-  await Promise.all(ids.filter(id => id !== recorded).map(id => retireLateSpawn($, id)))
+// How often a start given up is looked for, `RELIST_MS` apart, before its end counts as unknown and the looks slow down.
+const LAUNCH_LOOKS = 60
+const ENDED_AGENT: ReadonlySet<AgentInfo['status']> = new Set(['completed', 'failed', 'killed'])
+/** One start of the hooks' own: the DESCRIPTION its agent is listed by ends in MARK, which no other start's does. */
+interface Launch { readonly name: string; readonly mark: string; readonly description: string }
+let launchCount = 0
+/** The identity of a start of @NAME, listed as WORDS: the host answers with an id or not, but lists the description as given. */
+async function launchOf($: EngineInterface, name: string, words: string): Promise<Launch> {
+  // The time keeps it apart from the marks given before the hooks were loaded again.
+  const mark = `[start ${(await $.clock.now()).toString(36)}-${++launchCount}]`
+  return { name, mark, description: `${words} ${mark}` }
 }
-/** What the host answers to LAUNCHING, a start of @NAME; undefined past the limit, and an agent it makes later is stopped. BEFORE holds the agents listed ahead of it. */
-async function answerInTime($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<AgentSpawnResult | undefined> {
+/**
+ * Stops what LAUNCH, which was given up, made or still makes, and looks again until the host shows it ended or refuses it.
+ * By the id it answers with or by its mark, never by name and type: another start's agent, on a roster or not, is not its.
+ * Once the host answered and a minute shows neither, whoever coordinates hears that one may be at work.
+ */
+async function endLaunch($: EngineInterface, launch: Launch, launching: Promise<AgentSpawnResult>): Promise<void> {
+  // A start that failed says nothing of whether it made an agent.
+  const settling = launching.catch((): AgentSpawnResult => ({ model: '' }))
+  const asked = new Set<string>()
+  let answer: AgentSpawnResult | undefined
+  for (let looks = 0; ; looks++) {
+    const pause = $.clock.sleep(looks < LAUNCH_LOOKS ? RELIST_MS : START_ANSWER_MS)
+    if (answer) await pause
+    else {
+      answer = await Promise.race([settling, pause]) || undefined
+      // The minute it has to show its agent begins here, however late the answer.
+      if (answer) looks = 0
+    }
+    if (answer?.deny !== undefined) return
+    const listed = await $.agent.list().catch(() => undefined)
+    const { ids } = startedWorker(answer ?? { model: '' }, listed ?? [], { mark: launch.mark, plugin: $.plugin.name, model: '' })
+    const isAtWork = (id: string): boolean => !listed || listed.some(agent => agent.id === id && !ENDED_AGENT.has(agent.status))
+    if (asked.size && ![...asked, ...ids].some(isAtWork)) return
+    const running = [...new Set([...asked, ...ids])].filter(id => !asked.has(id) || (listed && isAtWork(id)))
+    running.forEach(id => asked.add(id))
+    await Promise.all(running.map(id => retireLateSpawn($, id)))
+    if (looks !== LAUNCH_LOOKS || !answer) continue
+    const text = `The host answered Swarm's own start of @${launch.name}, which was given up, but does not show whether its agent ended. One may be at work outside the roster, listed as "${clean(launch.description)}". Swarm stops it once it is shown; nothing else was stopped for it.`
+    if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
+    else roleNotes.push(text)
+    $.clock.after(0, () => void refresh($))
+  }
+}
+/** Gives LAUNCH up, unwaited for. */
+const giveUp = ($: EngineInterface, launch: Launch, launching: Promise<AgentSpawnResult>): void => {
+  // A clock the host took back ends the watch with the hooks.
+  void endLaunch($, launch, launching).catch(() => undefined)
+}
+/** What the host answers to LAUNCHING, the start LAUNCH names; undefined past the limit, when it is given up. */
+async function answerInTime($: EngineInterface, launch: Launch, launching: Promise<AgentSpawnResult>): Promise<AgentSpawnResult | undefined> {
   const launched = await Promise.race([launching, $.clock.sleep(START_ANSWER_MS)])
-  if (!launched) void stopLateStart($, name, type, launching, before)
+  if (!launched) giveUp($, launch, launching)
   return launched || undefined
 }
-const unansweredStart = (name: string): string => `The host did not answer the start of @${name} within ${START_ANSWER_MS / 1000} seconds.`
+const unansweredStart = (name: string): string => `The host did not answer the start of @${name} within ${START_ANSWER_MS / 1000} seconds. It may still make an agent, on no roster, which Swarm then stops.`
 /**
  * Asks the host for the member START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
  * another model than the roster's is stopped here, before the board records it.
  */
 async function launchWorker($: EngineInterface, name: string, start: AgentSpawnInput): Promise<AgentSpawnResult> {
-  const before = new Set((await $.agent.list()).map(agent => agent.id))
   const expected = start.model ?? ''
-  const { prompt, description, subagentType, parentAgentId } = start
-  const launching = $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
-  const launched = await answerInTime($, name, subagentType, launching, before)
+  const { prompt, subagentType, parentAgentId } = start
+  const launch = await launchOf($, name, start.description)
+  const launching = $.agent.spawn({ prompt, description: launch.description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
+  const launched = await answerInTime($, launch, launching)
   if (!launched) {
-    unseenStarts.set(name, { type: subagentType, before })
+    unseenStarts.set(name, launch.mark)
     return { deny: unansweredStart(name) }
   }
   if (launched.deny !== undefined) return launched
@@ -1473,9 +1508,12 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
     await $.clock.sleep(RELIST_MS)
     return $.agent.list().catch(() => undefined)
   })
-  const { ids, model, isRight } = startedWorker(launched, listed ?? [], before, { name, type: subagentType, plugin: $.plugin.name, model: expected })
+  const { ids, model, isRight } = startedWorker(launched, listed ?? [], { mark: launch.mark, plugin: $.plugin.name, model: expected })
   if (isRight) return { model, agentId: ids[0]! }
-  if (!ids.length) unseenStarts.set(name, { type: subagentType, before })
+  if (!ids.length) {
+    unseenStarts.set(name, launch.mark)
+    giveUp($, launch, launching)
+  }
   await Promise.all(ids.map(id => retireLateSpawn($, id)))
   return { deny: ids.length ? `The host started @${name} on ${model}, not on ${expected}, so it was stopped.` : 'The host answered with no agent and no reason.' }
 }
@@ -1827,7 +1865,7 @@ let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<stri
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
 /** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran. */
-interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly turn?: string }
+interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly waived?: Landing['waived']; readonly turn?: string }
 // Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
 // the unread ones the notice is made from.
 const landingsSeen = new Map<string, LandingSeen>()
@@ -1982,9 +2020,10 @@ async function succeed($: EngineInterface, dir: string, state: CoordinatorState,
     const launch = async (): Promise<AgentSpawnResult> => {
       // The family, as a call takes it: the host refuses a full model id here. Its alias then decides the model, since
       // no `agent.spawn` hook of this plugin sees its own call: the newest of the family, which COORDINATOR_MODEL is.
-      const before = new Set((await $.agent.list().catch(() => [])).map(agent => agent.id))
-      const launching = $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
-      launched = await answerInTime($, COORDINATOR, COORDINATOR_TYPE, launching, before)
+      const mine = await launchOf($, COORDINATOR, '@coordinator: runs the board')
+      const launching = $.agent.spawn({ prompt, description: mine.description, subagentType: COORDINATOR_TYPE, model: familyOf(COORDINATOR_MODEL) })
+      launched = await answerInTime($, mine, launching)
+      if (launched && launched.deny === undefined && !launched.agentId) giveUp($, mine, launching)
       return launched ?? { deny: unansweredStart(COORDINATOR) }
     }
     const started = await startRole($, dir, launch)
@@ -3819,7 +3858,8 @@ function landingsDue(full: Swarm, policy: Policy, closes: readonly Post[], runni
   ]
   seen.map(one => ({ id: `${full.dir}\n${one.key}`, one })).filter(({ id }) => !landingsSeen.has(id)).forEach(({ id, one }) => landingsSeen.set(id, { ...one, turn: running }))
   // The report may name the commit a poll after the post is seen, and another candidate once one follows.
-  landingsSeen.forEach((one, id) => { if (full.landed?.candidate === one.candidate && full.landed.commit) landingsSeen.set(id, { ...one, commit: full.landed.commit }) })
+  const { landed } = full
+  landingsSeen.forEach((one, id) => { if (landed?.candidate === one.candidate) landingsSeen.set(id, { ...one, commit: landed.commit ?? one.commit, waived: landed.waived }) })
   return [...landingsSeen].filter(([id, one]) => id.startsWith(`${full.dir}\n`) && (running === undefined || one.turn !== running)).map(([, one]) => one)
 }
 /** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. LANDINGS are those it may hear of now. */
@@ -3842,7 +3882,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
-      ...landings.map(({ key, source, candidate, commit }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, candidate, commit, held.map(([name]) => name)) + stillOpen })),
+      ...landings.map(({ key, source, ...landing }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, landing, held.map(([name]) => name)) + stillOpen })),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.has(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
         text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` }] : []),
       ...lateChecks(full.posts, isChecking(full) ? full.check?.candidate : undefined).map(post => ({ key: `late:${post.seq}`, trigger: 'late' as const, source: `#${post.seq}`,

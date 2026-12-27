@@ -13969,6 +13969,13 @@ class TaskGoals(unittest.TestCase):
         report = json.loads(run(d, "attention", "--json"))
         assert not any(post.get("approval") for post in board_posts(d)), "the landing is read off no post"
         assert report["landed"] == {"candidate": cand, "commit": self.git("rev-parse", "HEAD"), "at": table(d)["landed_at"], "final": True}, report["landed"]
+        # A check that failed as it does without the work, in the first tier, the final one or the verifier's own run.
+        recorded = table(d)
+        write(os.path.join(d, "verification.json"), json.dumps({**recorded, "waived": ["make docs", "make lint"],
+            "first_check": {"state": "green", "results": [{"command": "make unit", "reason": None}, {"command": "make old", "reason": "waived"}]},
+            "check": {"state": "green", "tier": "final", "results": [{"command": "make lint", "reason": "waived"}]}}))
+        assert json.loads(run(d, "attention", "--json"))["landed"]["waived"] == ["make old", "make lint", "make docs"]
+        write(os.path.join(d, "verification.json"), json.dumps(recorded))
         assert "3 of 3 done" in run(d, "goals", "done=push:https://example.test/pull/7")
         # Work asked for after the landing: the run is at work again, whoever reads it.
         run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa BRIEF one more case")  # on call since the landing: a brief puts it back to work

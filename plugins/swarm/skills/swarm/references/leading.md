@@ -76,7 +76,7 @@ Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. 
 
 ## The end
 
-**When work has landed** the notice comes at the end of the coordinator's turn and holds what the board records: the candidate, its commit, the goals still open and what waits on the user. Relay that in one reply and read nothing first. Post nothing to the coordinator about the open goals: it has the same list. The board does not record what was pushed, except as a goal, so do not claim a push it does not show.
+**When work has landed** the notice comes at the end of the coordinator's turn and holds what the board records: the candidate, its commit, any check that was waived, the goals still open and what waits on the user. Relay that in one reply and read nothing first. Post nothing to the coordinator about the open goals: it has the same list. The board does not record what was pushed, except as a goal, so do not claim a push it does not show.
 
 **When the run is finished** (a read-only run's members have all reported, or the coordinator closed it), or when the user asks what was checked, read what the report needs, and only that: `status` gives each member's last post number, and `show` with that `seq` opens the verifier's verdict and the reports you must quote.
 

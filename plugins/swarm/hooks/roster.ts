@@ -84,7 +84,8 @@ export const finishOf = (value: unknown): Finish | undefined => isRecord(value) 
 /** `attention --json`'s `landed`, or null while no accepted work is in the project. */
 export function landingOf(value: unknown): Landing | null {
   if (!isRecord(value) || typeof value.candidate !== 'string') return null
-  return { candidate: clean(value.candidate), commit: cleanOrNull(value.commit), at: seconds(value.at), final: value.final === true }
+  const waived = Array.isArray(value.waived) ? value.waived.map(command => clean(String(command))) : []
+  return { candidate: clean(value.candidate), commit: cleanOrNull(value.commit), at: seconds(value.at), final: value.final === true, ...(waived.length && { waived }) }
 }
 
 export const DEFAULT_POLICY: Policy = {

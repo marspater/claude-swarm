@@ -1488,12 +1488,30 @@ const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
   ...['yarn', 'gh'].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => configWrites(rest)]),
 ])
 
+// Python's options that take a value, last in a cluster, with the value when it is attached: "-m" → ("m", ""), "-Bmpip" →
+// ("m", "pip"), "-Wignore" → ("W", "ignore"); rejects "-B" and "--m".
+// https://regex101.com/?flavor=javascript&regex=%5E-%5BbBdEhiIOPqRsSuvVx%5D%2A%28%5BcmWX%5D%29%28.%2A%29%24&flags=gm&testString=-m%0A-Bmpip%0A-Wignore%0A-B%0A--m
+const PYTHON_VALUED = /^-[bBdEhiIOPqRsSuvVx]*([cmWX])(.*)$/
+const PYTHON_VALUED_WORD = '--check-hash-based-pycs'
+/** The module Python runs with ARGS and that module's own words; nothing when it runs a script, inline code or its input. */
+function moduleRun(args: readonly string[]): readonly string[] {
+  for (let k = 0; k < args.length; k++) {
+    const word = args[k]!
+    if (!word.startsWith('-') || word === END_OF_OPTIONS) return []
+    const [, option, value] = PYTHON_VALUED.exec(word) ?? []
+    if (option === 'c') return []
+    if (option === 'm') return value ? [value, ...args.slice(k + 1)] : args.slice(k + 1)
+    if (option ? !value : word === PYTHON_VALUED_WORD) k++
+  }
+  return []
+}
+
 /** The operands CMD writes among REST, or undefined when CMD is no command read here. */
 function writeOperands(cmd: string, rest: readonly string[]): string[] | undefined {
   if (PIP_COMMAND.test(cmd)) return pipWrites(rest)
   // `python3 -m pip …` is pip.
-  const module = PYTHON_NAMES.some(name => cmd.startsWith(name)) ? rest.findIndex(word => MODULE_OPTION.test(word)) : -1
-  if (module >= 0 && rest[module + 1] === 'pip') return pipWrites(rest.slice(module + 2))
+  const [module, ...args] = PYTHON_NAMES.some(name => cmd.startsWith(name)) ? moduleRun(rest) : []
+  if (module === 'pip') return pipWrites(args)
   return WRITERS.get(cmd)?.(cmd, rest)
 }
 
@@ -1594,7 +1612,7 @@ function keygenWrites(rest: readonly string[]): string[] | undefined {
   const [signs] = valuesOf('-Y')
   if (signs !== undefined) return signs === 'sign' ? operands.map(file => `${file}.sig`) : undefined
   // They print a key, a fingerprint or a host's line, and write none.
-  if (has('-l', '-y', '-B', '-e', '-i', '-L', '-Q', '-F')) return undefined
+  if (has('-l', '-y', '-B', '-e', '-i', '-L', '-Q', '-F', '-r')) return undefined
   // A certificate goes beside the key it signs: `client.pub` and `client` both get `client-cert.pub`.
   if (valuesOf('-s').length) return operands.map(file => `${file.endsWith(PUBLIC_KEY) ? file.slice(0, -PUBLIC_KEY.length) : file}-cert${PUBLIC_KEY}`)
   const files = valuesOf('-f')
@@ -1662,14 +1680,39 @@ function splitWrites(rest: readonly string[]): string[] {
 // The word before a tool's own settings, and what changes them after it: `npm config set`, `pip config unset`.
 const CONFIG_WORDS: readonly string[] = ['config', 'c']
 const CONFIG_CHANGES: readonly string[] = ['set', 'unset', 'delete', 'rm', 'del', 'edit', 'fix']
+// The options before a package manager's subcommand that take no value.
+const MANAGER_FLAGS: readonly string[] = ['-s', '--silent', '-g', '--global', '-q', '--quiet', '-d', '--verbose', END_OF_OPTIONS]
+/**
+ * Where among WORDS a package manager's subcommand may stand: the first word that is no option, and each one before it
+ * that may be the value of an option not known here (`npm --prefix a config`). The words after it are its own, a script's
+ * name and arguments with them (`npm run config -- set`); yarn's `workspace <name>` and `workspaces foreach` hand theirs on.
+ */
+function commandPlaces(words: readonly string[]): readonly number[] {
+  const places: number[] = []
+  for (let k = 0; k < words.length; k++) {
+    const word = words[k]!
+    const before = words[k - 1] ?? ''
+    if (word.startsWith('-')) continue
+    if (word === 'workspace' || (word === 'workspaces' && words[k + 1] === 'foreach')) {
+      k++
+      continue
+    }
+    places.push(k)
+    if (!before.startsWith('-') || before.includes('=') || MANAGER_FLAGS.includes(before)) break
+  }
+  return places
+}
 /**
  * What a package manager's or gh's `config set` and its like change: the person's own settings, or the project's `.npmrc`
- * with npm's `--location=project`. Read off any two such words in a row: an option before them may take a value. With
- * SETALONE the tool takes a bare `set` for `config set`; yarn's (`yarn set version`) changes the project.
+ * with npm's `--location=project`. With SETALONE the tool takes a bare `set` for `config set`; yarn's (`yarn set version`)
+ * changes the project.
  */
 function configWrites(rest: readonly string[], setAlone = false): string[] | undefined {
-  const { operands, valuesOf } = readOptions(rest, 'L', ['--location'])
-  const isChange = (setAlone && operands[0] === 'set') || operands.some((word, k) => CONFIG_WORDS.includes(word) && CONFIG_CHANGES.includes(operands[k + 1] ?? ''))
+  const { valuesOf } = readOptions(rest, 'L', ['--location'])
+  const isChange = commandPlaces(rest).some(place => {
+    const [command = '', change = ''] = readOptions(rest.slice(place), 'L', ['--location']).operands
+    return (setAlone && command === 'set') || (CONFIG_WORDS.includes(command) && CONFIG_CHANGES.includes(change))
+  })
   if (!isChange) return undefined
   return valuesOf('-L', '--location').at(-1) === 'project' ? ['.npmrc'] : [OWN_SETTINGS]
 }

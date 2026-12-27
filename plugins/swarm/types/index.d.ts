@@ -50,8 +50,8 @@ export interface Goal extends GoalPart { readonly parts: readonly GoalPart[] }
 export interface Goals { readonly registered: boolean; readonly items: readonly Goal[]; readonly left: Readonly<Record<string, readonly string[]>> }
 /** The end of a run with nothing to land, once its goals are settled: when the last member reported, in epoch seconds. */
 export interface Finish { readonly at: number | null }
-/** The last accepted candidate, once its work is in the project; `final` while nothing asked for since is still ahead. `at` is epoch seconds. */
-export interface Landing { readonly candidate: string; readonly commit: string | null; readonly at: number | null; readonly final: boolean }
+/** The last accepted candidate, once its work is in the project; `final` while nothing asked for since is still ahead. `at` is epoch seconds, `waived` the checks that fail without its work too and so held nothing back. */
+export interface Landing { readonly candidate: string; readonly commit: string | null; readonly at: number | null; readonly final: boolean; readonly waived?: readonly string[] }
 
 export type Policy = {
   detached_checks?: 'on' | 'off'

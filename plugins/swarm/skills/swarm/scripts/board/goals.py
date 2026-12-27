@@ -367,6 +367,16 @@ def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through
                if name != COORDINATOR and isinstance(member, dict) and not member.get("killed"))
 
 
+def waived_checks(candidate: dict[str, Any]) -> list[str]:
+    """The checks of the accepted CANDIDATE that failed and held nothing back, as they fail without its work too: those of
+    the verifier's own run or the final one (`waived`), and those marked in the records of both tiers. Any other failure
+    keeps a candidate from being accepted."""
+    records = [candidate.get(key) for key in ("first_check", "check")]
+    marked = [result["command"] for record in records if isinstance(record, dict)
+              for result in record.get("results") or [] if isinstance(result, dict) and result.get("reason") == "waived"]
+    return list(dict.fromkeys([*marked, *(candidate.get("waived") or [])]))
+
+
 def landed_view(state: dict[str, Any], posts: list[dict[str, Any]], candidate: Any, is_landed: bool,
                 pending: bool, startable: Container[str]) -> dict[str, Any] | None:
     """attention --json's `landed`: the last candidate, once its work is in the project, or None. `final` is false while
@@ -375,8 +385,9 @@ def landed_view(state: dict[str, Any], posts: list[dict[str, Any]], candidate: A
     if not is_landed or not isinstance(candidate, dict) or not candidate.get("accepted"):
         return None
     follow_up = is_followed_up(state["members"], posts, state.get("accepted_seq", 0), startable)
+    waived = waived_checks(candidate)
     return {"candidate": candidate.get("candidate"), "commit": landed_commit(candidate) or None,
-            "at": candidate.get("landed_at"), "final": not follow_up and not pending}
+            "at": candidate.get("landed_at"), "final": not follow_up and not pending, **({"waived": waived} if waived else {})}
 
 
 def finished_view(state: dict[str, Any], posts: list[dict[str, Any]], items: list[dict[str, Any]], goals: dict[str, Any],

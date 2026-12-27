@@ -47,7 +47,7 @@ test('auto_spawn on: the hooks start the worker once, record it, and wake nobody
   await poll(led)
   expect(asked).toHaveLength(1)
   expect(asked[0]!.subagent_type ?? asked[0]!.subagentType).toBe('swarm:worker')
-  expect(asked[0]!.description).toBe('@ui: src/ui.ts')
+  expect(asked[0]!.description).toMatch(/^@ui: src\/ui\.ts \[start \w+-\d+\]$/)
   expect(asked[0]!.model).toBe('sonnet')
   expect(String(asked[0]!.prompt)).toContain('You are @ui in the swarm "Led swarm".')
   expect(String(asked[0]!.prompt)).toContain(`'${OWNED}' read ui`)
@@ -167,31 +167,92 @@ test('auto_spawn on: a start the host never answers is the coordinator\'s after 
   expect(recorded(led)).toEqual([])
 })
 
-test('auto_spawn on: a late agent that answers with no id is stopped only once the start that replaced it is recorded, and that one is spared', async ($, on) => {
+/** A run whose hooks' own start of @ui the host has not answered after its minute; `answer` lets it make @late, listed as `words` gives it. */
+async function givenUp($: Engine, on: On, words: (description: string) => string = description => description): Promise<{ led: Led; answer: () => void; replace: (id: string) => Record<string, unknown> }> {
   let led!: Led
-  let asked = 0
   const late = gate()
-  const second = gate()
+  let mark = ''
   on('agent.spawn', async (_, e) => {
-    const isFirst = ++asked === 1
-    if (isFirst) await late.wait()
-    led.agents.push({ id: isFirst ? 'late' : 'again', description: '@ui: its piece', type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
-    if (!isFirst) await second.wait()
+    mark = e.description
+    await late.wait()
+    led.agents.push({ id: 'late', description: words(e.description), type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
     return { model: e.model ?? '' }
   })
   led = await owedRun($, on, { auto_spawn: 'on' })
   await poll(led, 35)
-  const again = $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@ui: the pane', subagentType: 'swarm:worker', parentAgentId: 'c1',
-    provider: { plugin: 'swarm', tier: 'core' }, parentModel: NEWEST, background: true, fork: false } as never)
-  await poll(led, 1)
-  expect(asked).toBe(2)
-  late.open()
+  // Another start's agent, alike in all but the mark: the same plugin, type and member, listed under a mark of its own.
+  const replace = (id: string): Record<string, unknown> => {
+    const agent = { id, description: `${mark.slice(0, mark.lastIndexOf('-'))}-999]`, type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST }
+    led.agents.push(agent)
+    return agent
+  }
+  return { led, answer: late.open, replace }
+}
+
+test('auto_spawn on: a start given up that answers late with no id costs no other start its agent, on the roster or not', async ($, on) => {
+  const { led, answer, replace } = await givenUp($, on)
+  replace('accepted')
+  led.state.members.ui!.id = 'accepted'
+  // One the board has not recorded yet, as any start is for a moment.
+  replace('starting')
+  answer()
   await poll(led, 3)
+  expect(led.stopped).toEqual(['late'])
+})
+
+test('auto_spawn on: a start given up is looked for until its agent is seen to end, through a list that fails and a stop that is lost', async ($, on) => {
+  const { led, answer } = await givenUp($, on)
+  led.reach.isListLost = true
+  answer()
+  await poll(led, 5)
   expect(led.stopped).toEqual([])
-  led.state.members.ui!.id = 'again'
-  second.open()
-  await again
+  led.reach.isStopLost = true
+  led.reach.isListLost = false
   await poll(led, 2)
+  expect(led.stopped.length).toBeGreaterThan(1)
+  led.reach.isStopLost = false
+  await poll(led, 2)
+  const { length } = led.stopped
+  expect(led.agents.find(one => one.id === 'late')?.status).toBe('killed')
+  await poll(led, 5)
+  expect(led.stopped).toEqual(Array.from({ length }, () => 'late'))
+  expect(led.sends.filter(one => one.text.includes('outside the roster'))).toEqual([])
+})
+
+test('auto_spawn on: an agent listed without its start\'s mark is not stopped, and the coordinator is told once that it may be at work', async ($, on) => {
+  const { led, answer, replace } = await givenUp($, on, () => '@ui: src/ui.ts')
+  // Its coordinator starts another, and takes a turn for each wake as a live one does.
+  replace('accepted')
+  led.state.members.ui!.id = 'accepted'
+  // The host answers after more than the minute it is watched closely.
+  for (let i = 0, seen = led.sends.length; i < 150; i++) {
+    if (i === 75) answer()
+    await poll(led, 1)
+    if (led.sends.length === seen) continue
+    seen = led.sends.length
+    await $.turn.start({ text: '', turnId: `c1-${seen}`, agentId: 'c1' } as never)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: `c1-${seen}`, reason: 'answer', agentId: 'c1' } as never)
+    delete led.state.members.coordinator!.told
+  }
+  expect(led.stopped).toEqual([])
+  const told = led.sends.filter(one => one.text.includes('One may be at work outside the roster'))
+  expect(told).toHaveLength(1)
+  expect(told[0]!.text).toContain('Swarm\'s own start of @ui')
+})
+
+test('auto_spawn on: once another run is taken up, a start given up in the one before is stopped and that run\'s member of its name is not', async ($, on) => {
+  const NEXT = '/project/.swarm/next-20261122-100000'
+  const { led, answer, replace } = await givenUp($, on)
+  const next = { title: 'Next swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, ui: { role: 'worker', id: 'again', paths: 'src/ui.ts', last_read_seq: 1 } } }
+  led.reach.fileOf = path => path === `${NEXT}/members.json` ? JSON.stringify(next) : undefined
+  // This conversation takes the next run up as its coordinator, which the leader of an agent-led one may not.
+  delete led.state.policy
+  await poll(led, 1)
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${NEXT}" read coordinator` })).deny).toBeUndefined()
+  expect(led.seen.restore).toBe(NEXT)
+  replace('again')
+  answer()
+  await poll(led, 3)
   expect(led.stopped).toEqual(['late'])
 })
 
@@ -244,7 +305,7 @@ for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, 
     expect([asked, outcomes(led), spawnWakes(led)]).toEqual([[], [], 0])
     led.agents.find(one => one.id === before.id)!.status = 'completed'
     await poll(led)
-    expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model, one.description])).toEqual([[`swarm:${role}`, 'opus', '@ui: src/ui.ts']])
+    expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model])).toEqual([[`swarm:${role}`, 'opus']])
     expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
     expect([outcomes(led), spawnWakes(led), led.stopped]).toEqual([[{ member: 'ui', started: true }], 0, []])
   })
@@ -337,9 +398,9 @@ for (const { name, role, lostFor, started, wakes } of [
     expect(asked).toHaveLength(1)
     expect(recorded(led)).toEqual(started)
     expect(spawnWakes(led)).toBe(wakes)
-    expect(led.stopped).toEqual([])
+    // The worker nobody could see is stopped as soon as it is: the coordinator starts it now, and no two write the same files.
+    expect(led.stopped).toEqual(started.length ? [] : ['u1'])
     if (started.length) return
-    // The coordinator starts it now: the worker nobody could see is stopped first, so no two write the same files.
     led.reach.isListLost = true
     const again = { tool_use_id: 'again', prompt: 'Use the board.', description: '@ui: again', subagentType: `swarm:${role}`, parentAgentId: 'c1',
       provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false }
