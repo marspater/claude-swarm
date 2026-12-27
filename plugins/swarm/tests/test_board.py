@@ -34,7 +34,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import candidate, commands, roster, triage, waiters  # noqa: E402
+from board import candidate, commands, history, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
@@ -15992,6 +15992,42 @@ class RunLedger(unittest.TestCase):
         self.assertEqual(line["roles"]["coordinator"], 600)
         self.assertEqual(line["refused"], [{"tool": "Edit", "rule": "@… may not write …", "count": 2}])
         self.assertEqual(line["sent_back"], {})
+
+    def test_a_line_names_the_plugins_commit_and_the_newest_host(self):
+        d = self._open("typed", "close=coordinator")
+        run(d, "close")
+        self.assertEqual(self._lines()[-1]["host"], "")  # a board typed by hand: no hooks, no `host` event
+        self.assertEqual({key: self._lines()[-1][key] for key in ("commit", "dirty")},
+                         history.plugin_source(history.plugin_root()))
+        d = self._open("hooked", "close=coordinator")
+        for version in ("2.1.0", "2.1.7"):
+            run(d, "event", "host", json.dumps({"version": version}))
+        run(d, "close")
+        self.assertEqual(self._lines()[-1]["host"], "2.1.7")
+
+    def test_the_plugins_commit_is_its_checkouts_or_the_install_records(self):
+        plugin = os.path.join(self.project, "repo", "plugins", "swarm")
+        manifest = {"plugins/swarm/.claude-plugin/plugin.json": "{}", "other.txt": "1"}
+        git = engine.repository(os.path.join(self.project, "repo"), manifest)
+        head = git("rev-parse", "HEAD")
+        write(os.path.join(self.project, "repo", "other.txt"), "2")  # no file of the plugin
+        self.assertEqual(history.plugin_source(plugin), {"commit": head, "dirty": False})
+        write(os.path.join(plugin, "new.py"), "loaded all the same")
+        self.assertEqual(history.plugin_source(plugin), {"commit": head, "dirty": True})
+        # An installed copy, under a folder that a repository of the user's holds and does not track.
+        home = os.path.join(self.project, "home")
+        engine.repository(home, {"notes.txt": "mine"})
+        copy = os.path.join(home, "plugins", "cache", "m", "swarm", "1.0.0")
+        os.makedirs(copy)
+        self.assertEqual(history.plugin_source(copy), {"commit": "", "dirty": False})
+        record = os.path.join(home, "plugins", "installed_plugins.json")
+        installs = [{"installPath": "/elsewhere", "gitCommitSha": "b" * 40}, {"installPath": copy, "gitCommitSha": "a" * 40}]
+        write(record, json.dumps({"plugins": {"swarm@m": installs}}))
+        self.assertEqual(history.plugin_source(copy), {"commit": "a" * 40, "dirty": False})
+        for odd in ("[", "[]", '{"plugins": {"swarm@m": [7]}}'):
+            with self.subTest(record=odd):
+                write(record, odd)
+                self.assertEqual(history.plugin_source(copy), {"commit": "", "dirty": False})
 
     def test_every_way_a_run_ends_leaves_one_line_and_none_rewrites_the_last(self):
         killed = self._open("killed")
