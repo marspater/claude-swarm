@@ -12423,6 +12423,19 @@ class M4BoardTests(unittest.TestCase):
                 run(d, "milestone", "--next")
         assert [m["stage"] for m in saved(d)["milestones"]] == ["accepted", "accepted"]
 
+    def test_a_recorded_plan_and_a_long_command_are_logged_whole(self):
+        # Seen in a run: the log kept eight arguments of a command, and the plan's fourth check was not among them.
+        d, _ = self._git_init()
+        enroll(d, "w")
+        checks = ["echo %d" % n for n in range(6)]
+        self._verify(d, "prepare", "shared", *[part for one in checks for part in ("--check", one)], "--when-ready")
+        log = board.events_of(d)
+        plans = [line["args"] for line in log if line["kind"] == "plan"]
+        assert plans == [["shared", *("--check=" + one for one in checks)]], plans
+        run(d, "limit", "budget=900000", "max_workers=6", "max_members=9", "member_budget=90000", "advisor_calls=2", "handover=off",
+            "gate=off", "stall_steps=20", "max_effort=high")
+        assert [line["args"][-1] for line in board.events_of(d) if line.get("command") == "limit"] == ["max_effort=high"]
+
     def test_a_verifier_at_its_ceiling_hands_its_candidate_to_a_successor(self):
         d, _ = self._git_init("detached_checks=off")
         enroll(d, "w", "v role=verifier id=v-1")

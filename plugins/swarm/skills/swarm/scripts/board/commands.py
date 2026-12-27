@@ -2518,6 +2518,7 @@ def main(argv):
                 if state.get("closed"):
                     sys.exit(RUN_CLOSED)
                 before = state.get("owed_dispatch") if isinstance(state.get("owed_dispatch"), dict) else None
+                event(d, "plan", args=logged_args("prepare", planned(d) or []))
                 outcome = run_plan(COORDINATOR)
                 print(budget_line(state))
                 current = state.get("owed_dispatch")

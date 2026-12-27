@@ -9,7 +9,7 @@ import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCall
 import { clipToFile } from './diet'
 import { holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
@@ -5239,4 +5239,16 @@ test('a file is held whole once its lines were read without a gap, and is named 
   expect([named('/app/src/a.ts'), named('src/../b.ts'), named('/app/.claude/worktrees/agent-a1/src/a.ts')]).toEqual(['src/a.ts', 'b.ts', 'src/a.ts'])
   expect([named('/app/.claude/worktrees/c/x.ts', '/app/.claude/worktrees/c'), named('/app/.claude/worktrees/agent-1/x.ts', '/app/.claude/worktrees/c')]).toEqual(['x.ts', 'x.ts'])
   expect([named('/other/a.ts'), named('/app/.swarm/run/board.jsonl'), named('/application/a.ts'), named('/app')]).toEqual([undefined, undefined, undefined, undefined])
+})
+
+test('programsOf names the programs of a command and nothing it was given', () => {
+  for (const [command, programs] of [
+    ['A=hunter2 env B=x /usr/bin/python3 secret.py; ls /private', ['python3', 'ls']],
+    ['rtk bypass git push https://user:hunter2@host', ['git']],
+    ['"$X" a && ls && ls -l', ['?', 'ls']],
+    ["cat > f <<'EOF'\nhunter2 rm\nEOF\necho done", ['cat', 'echo']],
+    ['cat <<EOF\nhunter2 rm', []],
+    ['TOKEN=hunter2', []],
+    ['"two words" a', ['?']],
+  ] as const) expect([command, programsOf(command)]).toEqual([command, [...programs]])
 })

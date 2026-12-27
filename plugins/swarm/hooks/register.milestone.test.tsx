@@ -1878,6 +1878,34 @@ test('member Bash write guard: a command named only when the line runs is refuse
   expect(await bash('s1', 'rm src/a.ts')).toBeUndefined()
 })
 
+test('a refused Bash command is logged with its programs and the rule that matched, and with nothing else of it', async ($, on) => {
+  const state = swarmOf({ s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 } }, { title: 'T' })
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  const refused: Record<string, unknown>[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'event' && e.argv[4] === 'refused') refused.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return lsFiles(e.argv) ?? answer(board(e))
+  })
+  idleHost(on, agent('s1', 's'))
+  mock.env(on, {})
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const refusals = [
+    ['TOKEN=hunter2 /opt/private/flutter test > "$OUT/x"', 's1', ['flutter'], 'unnamed-file'],
+    ['cd src && $TOOL hunter2', 's1', ['cd', '?'], 'unnamed-command'],
+    ['cat a | tee other/a.ts', 's1', ['cat', 'tee'], 'path'],
+    ['echo hunter2 > ~/x; git commit -m x', undefined, ['echo', 'git'], 'unnamed-file+commit'],
+  ] as const
+  for (const [command, agentId] of refusals) {
+    const answered = await toolCall($, { tool: 'Bash', command, ...(agentId ? { agentId } : {}) })
+    // The host is given the denial alone.
+    expect([command, Object.keys(answered)]).toEqual([command, ['deny']])
+  }
+  expect(refused.map(line => [line.programs, line.rule])).toEqual(refusals.map(([, , programs, rule]) => [programs, rule]))
+  expect(JSON.stringify(refused)).not.toContain('hunter2')
+  expect(JSON.stringify(refused)).not.toContain('private')
+})
+
 for (const [label, env, denial] of [
   ['an inherited GIT_DIR', { GIT_DIR: '/other/.git' }, 'environment sets GIT_DIR'],
   ['an inherited GIT_CONFIG_PARAMETERS', { GIT_CONFIG_PARAMETERS: "'core.worktree'='/other'" }, 'environment sets GIT_CONFIG_PARAMETERS'],

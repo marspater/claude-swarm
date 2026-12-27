@@ -48,7 +48,8 @@ def event(d, kind, /, **fields):
 
 
 def logged_args(cmd, args):
-    return [] if cmd in UNLOGGED_ARGS else [arg if len(arg) <= 160 else arg[:160] + "…" for arg in args[:8]
+    """ARGS as the log keeps them: every one, each cut short. A count cut hid a run's fourth check from its reader."""
+    return [] if cmd in UNLOGGED_ARGS else [arg if len(arg) <= 160 else arg[:160] + "…" for arg in args
                                             if not arg.startswith("--binding=")]  # a conversation's key, as bind's
 
 
