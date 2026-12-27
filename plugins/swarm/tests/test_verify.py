@@ -5092,6 +5092,13 @@ class DetachedChecks(Folders):
         self.assertEqual((check["state"], counted()), ("green", 1), "nothing is left to read it")
         _, check = self._again(board, makes, reads + " && true")
         self.assertEqual((check["state"], counted()), ("green", 2), check)
+        # what a compile check built lies in ignored files no digest holds: other sources may be built there by now
+        build, builds = self._counting("build")
+        self._again(board, "compile:" + build, "true")
+        self._again(board, "compile:" + build, "true")
+        self.assertEqual(builds(), 1)
+        self._again(board, "compile:" + build, "echo new")
+        self.assertEqual(builds(), 2)
         # an isolated candidate has a checkout of its own: what a pass left in another is not there
         log = board / "checks" / "a.log"
         log.write_text("")

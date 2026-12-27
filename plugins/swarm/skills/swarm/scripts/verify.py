@@ -4637,7 +4637,8 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
     """The results CANDIDATE's checks need not be run for, by place: those KEPT from its own run before, and each pass a
     candidate it replaced holds of the same command on the same files (`checked_of`), `reused` naming that candidate. A
     command that ever failed on these files is run. So is one that may have left something for a check still to run,
-    where this run does not have it: in an output folder, in files moved out, in another isolated checkout."""
+    where this run may not have it: in an output folder, in files moved out, in another isolated checkout, or as what a
+    `compile` check built, which other sources may have been built over since."""
     passed: "dict[str, dict[str, Any]]" = {}
     failed = {one.get("command") for one in candidate["check"].get("failed_before") or []}
     for earlier in candidate.get("superseded") or []:
@@ -4657,7 +4658,9 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
         if one is None and command in passed and command not in failed:
             result = passed[command]
             log = logs / os.path.basename(str(result.get("log")))  # as `kept_results` reads one
-            if log.is_file() and not (run_after and (result.get("output") or candidate["mode"] == "isolated")):
+            leaves = (result.get("output") or candidate["mode"] == "isolated"
+                      or "compile" in (result.get("class"), candidate["classes"][index]))
+            if log.is_file() and not (run_after and leaves):
                 one = {**result, "class": candidate["classes"][index], "log": str(log)}
         run_after = run_after or one is None
         found.append(one)
