@@ -6053,9 +6053,10 @@ class DetachedChecks(Folders):
 
     def test_what_the_checks_write_after_a_writer_is_retired_is_their_output(self):
         """A writer killed or replaced in the middle of a turn never logs that turn's end: each later file read as its own."""
-        for name, retire in (("dropped", "BOARD member w killed=1"), ("replaced", "BOARD replace w w2")):
+        for name, *retire in (("dropped", "BOARD member w killed=1"), ("replaced", "BOARD replace w w2"),
+                              ("again", "BOARD rearm 900 id-w", "STEP", "BOARD member w killed=1")):  # its second turn is open
             with self.subTest(name):
-                board, post = self._scripted(name, "STEP", retire, "sleep 0.1", "echo built > junk.txt")
+                board, post = self._scripted(name, "STEP", *retire, "sleep 0.1", "echo built > junk.txt")
                 run(*post, "member", "w", "id=id-w")
                 run(*post, "checks", "--owed")
                 check = self._check(board)
@@ -6063,7 +6064,7 @@ class DetachedChecks(Folders):
                 self.assertEqual((check["reason"], (check.get("moved") or {}).get("paths")), ("superseded", ["junk.txt"]), check)
                 self.assertFalse((self.proj / "junk.txt").exists())
                 ends = [e for e in map(json.loads, filter(None, (board / "events.jsonl").read_text().splitlines())) if e["kind"] == "turn-over"]
-                self.assertEqual([e["member"] for e in ends], ["w"], "one end, of the turn that was open")
+                self.assertEqual([e["member"] for e in ends], ["w"] * (2 if name == "again" else 1), "one end for each turn")
 
     def test_retiring_a_writer_at_rest_ends_no_turn_of_its(self):
         """Its last turn's end stands: a later one would make what the checks wrote until then read as its own."""
