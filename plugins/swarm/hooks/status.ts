@@ -139,7 +139,7 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
  * person, off SHOWN's fields, with the members HELD for a decision of theirs. Labels and reasons are agents' words, so
  * they stand in a fence.
  */
-export function landingText(shown: Swarm, candidate: string, commit?: string | null, held: readonly string[] = []): string {
+export function landingText(shown: Swarm, { candidate, commit, waived = [] }: Pick<Landing, 'candidate'> & Partial<Landing>, held: readonly string[] = []): string {
   const { goals } = shown
   const left = goals?.registered ? goals.items.filter(goal => !SETTLED.has(goal.state)) : []
   const waits = [...userWaits(shown).filter(wait => wait.kind !== 'close').map(wait => `${wait.what} (${wait.step})`), ...held.map(name => `@${name} is held for a decision`)]
@@ -148,6 +148,7 @@ export function landingText(shown: Swarm, candidate: string, commit?: string | n
     goalText(goals) && `${goalText(goals)}.`,
     left.length ? `Not done yet, in the agents' words. The coordinator has the same list, so post it nothing about these:\n${
       fenced(clean(left.map(goal => `${goal.id} [${goal.state}]: ${goal.label}${goal.why && ` - ${clip(goal.why, COVERAGE_SHOWN)}`}`).join('\n')))}` : '',
+    waived.length ? `Tell the user which checks were waived, as they fail without this work too:\n${fenced(waived.map(command => clip(command, COVERAGE_SHOWN)).join('; '))}` : '',
     waits.length ? `Waits on the user: ${waits.join('; ')}.` : 'Nothing else waits on the user.',
     'The run stays open for what they still want, and they end it with /swarm-approve close.',
   ].filter(Boolean).join(' ')

@@ -3853,6 +3853,9 @@ const TOOL_WRITES: readonly (readonly [command: string, ...writes: string[]])[] 
   // A value another option took is no flag, nor is a word after `--`.
   ["curl -d '-O' -o /tmp/r http://h/peer.txt", '/tmp/r'], ["curl --data '-O' -o /tmp/r http://h/peer.txt", '/tmp/r'], ['curl -d x -O http://h/peer.txt', '/p/peer.txt'], ['curl --head -O http://h/peer.txt', '/p/peer.txt'],
   ['ssh-keygen -s ca -I id keys/client.pub', '/p/keys/client-cert.pub'], ['ssh-keygen -s ca -I id keys/plain', '/p/keys/plain-cert.pub'],
+  ['ssh-keygen -r host -f key.pub'], ['ssh-keygen -r host'],
+  ['python3 inspect.py -m pip install -t src x'], ['python3 -c pass -m pip install -t src x'], ['python3 -- inspect.py -m pip install -t src x'], ['python3 -W ignore -Bm pip install -t src x', '/p/src'], ['python3 -Ximporttime -mpip install -t src x', '/p/src'],
+  ['npm run config -- set'], ['npm --silent run config set'], ['npm --prefix=a run config set'], ['npm -C a run config set'], ['pip install config set'], ['yarn workspace a config set b c', SETTINGS], ['npm --prefix a set b c', SETTINGS], ['npm -g config set a b', SETTINGS],
   ['yarn set version 4.5.3'], ['pnpm set a b', SETTINGS],
   ['crontab /tmp/c', SETTINGS], ['crontab -', SETTINGS], ['crontab -r', SETTINGS], ['crontab -l'],
 ]
@@ -5515,6 +5518,7 @@ test('goals, a landing and a running check are kept only in their own shape', ()
   expect([finishOf(null), finishOf(7), finishOf({ at: 'x' }), finishOf({ at: 9 })]).toEqual([undefined, undefined, { at: null }, { at: 9 }])
   expect([goalsOf(undefined), goalsOf({ items: 3 }), landingOf(null), landingOf({ commit: 'x' })]).toEqual([undefined, undefined, null, null])
   expect(landingOf({ candidate: 'c1', commit: null, at: 'x', final: 1 })).toEqual({ candidate: 'c1', commit: null, at: null, final: false })
+  expect(landingOf({ candidate: 'c1', waived: ['make lint', 7] })?.waived).toEqual(['make lint', '7'])
   const running = { candidate: 'c1', token: 't1', state: 'running', queued: 1, started: 2, finished: null }
   expect(checkOf({ ...running, step: { index: 1, count: 2, command: 'make', started: 3 } })?.step).toEqual({ index: 1, count: 2, command: 'make', started: 3 })
   expect(checkOf({ ...running, step: { index: 1 } })).not.toHaveProperty('step')

@@ -2,7 +2,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
-import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
+import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
@@ -1434,15 +1434,23 @@ async function stopLateStart($: EngineInterface, name: string, type: string, lau
   const dir = ownedRoster?.dir ?? ''
   const launched = await launching.catch(() => undefined)
   if (!launched || launched.deny !== undefined) return
-  // With no id to tell it by, a later start of the same name still under way is waited for: until the board has its
-  // address, nothing says which of the two is the late one.
-  while (!launched.agentId && pendingStarts.has(`${dir}/${name}`)) await $.clock.sleep(RELIST_MS)
-  const listed = launched.agentId ? [] : await $.agent.list().catch(() => [])
-  const { ids } = startedWorker(launched, listed, before, { name, type, plugin: $.plugin.name, model: '' })
-  // One the roster holds came from a later start.
-  const saved = chargedRun(await $.fs.read(`${dir}/members.json`).catch(() => ''))
-  const recorded = memberNamed((saved ?? ownedRoster)?.members ?? {}, name)?.id
-  await Promise.all(ids.filter(id => id !== recorded).map(id => retireLateSpawn($, id)))
+  if (launched.agentId) return retireLateSpawn($, launched.agentId)
+  // With no id to tell it by, it is one of the agents like it that no roster holds: this run's, or that of the run driven
+  // by now. While a start of that name is under way in either, or the agents or the present roster cannot be read,
+  // nothing says which one is late, so it is looked for again.
+  const isStarting = (): boolean => [...pendingStarts.keys()].some(key => key.endsWith(`/${name}`))
+  const membersIn = async (run: string): Promise<Roster | undefined> => chargedRun(await $.fs.read(`${run}/members.json`).catch(() => ''))?.members
+  for (;; await $.clock.sleep(RELIST_MS)) {
+    const listed = isStarting() ? undefined : await $.agent.list().catch(() => undefined)
+    if (!listed || isStarting()) continue
+    const present = ownedPath || ownedRoster?.dir
+    const rosters = await Promise.all([dir, ...(present && present !== dir ? [present] : [])].map(membersIn))
+    if (present && !rosters.at(-1)) continue
+    const recorded = new Set([...rosters, ownedRoster?.members].flatMap(members => [...agentIdsOf(members ?? {}, listed, () => true)]))
+    const { ids } = startedWorker(launched, listed, before, { name, type, plugin: $.plugin.name, model: '' })
+    await Promise.all(ids.filter(id => !recorded.has(id)).map(id => retireLateSpawn($, id)))
+    return
+  }
 }
 /** What the host answers to LAUNCHING, a start of @NAME; undefined past the limit, and an agent it makes later is stopped. BEFORE holds the agents listed ahead of it. */
 async function answerInTime($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<AgentSpawnResult | undefined> {
@@ -1827,7 +1835,7 @@ let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<stri
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
 /** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran. */
-interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly turn?: string }
+interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly waived?: Landing['waived']; readonly turn?: string }
 // Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
 // the unread ones the notice is made from.
 const landingsSeen = new Map<string, LandingSeen>()
@@ -3819,7 +3827,8 @@ function landingsDue(full: Swarm, policy: Policy, closes: readonly Post[], runni
   ]
   seen.map(one => ({ id: `${full.dir}\n${one.key}`, one })).filter(({ id }) => !landingsSeen.has(id)).forEach(({ id, one }) => landingsSeen.set(id, { ...one, turn: running }))
   // The report may name the commit a poll after the post is seen, and another candidate once one follows.
-  landingsSeen.forEach((one, id) => { if (full.landed?.candidate === one.candidate && full.landed.commit) landingsSeen.set(id, { ...one, commit: full.landed.commit }) })
+  const { landed } = full
+  landingsSeen.forEach((one, id) => { if (landed?.candidate === one.candidate) landingsSeen.set(id, { ...one, commit: landed.commit ?? one.commit, waived: landed.waived }) })
   return [...landingsSeen].filter(([id, one]) => id.startsWith(`${full.dir}\n`) && (running === undefined || one.turn !== running)).map(([, one]) => one)
 }
 /** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. LANDINGS are those it may hear of now. */
@@ -3842,7 +3851,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
-      ...landings.map(({ key, source, candidate, commit }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, candidate, commit, held.map(([name]) => name)) + stillOpen })),
+      ...landings.map(({ key, source, ...landing }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, landing, held.map(([name]) => name)) + stillOpen })),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.has(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
         text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` }] : []),
       ...lateChecks(full.posts, isChecking(full) ? full.check?.candidate : undefined).map(post => ({ key: `late:${post.seq}`, trigger: 'late' as const, source: `#${post.seq}`,

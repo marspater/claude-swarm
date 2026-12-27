@@ -4617,6 +4617,17 @@ test('a landing notice names a member held for the user, and says nothing waits 
   expect(said).toContain('Candidate c-1 landed')
   expect(said).toContain('Waits on the user: @parser is held for a decision.')
   expect(said).not.toContain('Nothing else waits')
+  expect(said).not.toContain('waived')
+})
+
+test('a landing notice names the checks that were waived', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  Object.assign(led.report, { landed: { candidate: 'c-1', commit: null, at: 1, final: true, waived: ['make lint', 'make docs'] } })
+  led.list.push(LANDED)
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts.join('\n')).toContain('Tell the user which checks were waived, as they fail without this work too:\n~~~\nmake lint; make docs\n~~~')
 })
 
 test('a compaction takes the leader\'s guide out of its conversation, and the next prompt that enters brings it back once', async ($, on) => {

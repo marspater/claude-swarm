@@ -195,6 +195,40 @@ test('auto_spawn on: a late agent that answers with no id is stopped only once t
   expect(led.stopped).toEqual(['late'])
 })
 
+test('auto_spawn on: a late agent that answers with no id after another run was taken up is stopped once the agents can be listed, and that run\'s member of its name never', async ($, on) => {
+  const NEXT = '/project/.swarm/next-20261122-100000'
+  let led!: Led
+  const late = gate()
+  on('agent.spawn', async (_, e) => {
+    await late.wait()
+    led.agents.push({ id: 'late', description: '@ui: its piece', type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
+    return { model: e.model ?? '' }
+  })
+  led = await owedRun($, on, { auto_spawn: 'on' })
+  await poll(led, 35)
+  const next = { title: 'Next swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, ui: { role: 'worker', id: 'again', paths: 'src/ui.ts', last_read_seq: 1 } } }
+  let isUnreadable = false
+  led.reach.fileOf = path => path === `${NEXT}/members.json` ? isUnreadable ? '{' : JSON.stringify(next) : undefined
+  // This conversation takes the next run up as its coordinator, which the leader of an agent-led one may not.
+  delete led.state.policy
+  await poll(led, 1)
+  const taken = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${NEXT}" read coordinator` })
+  expect(taken.deny).toBeUndefined()
+  expect(led.seen.restore).toBe(NEXT)
+  await poll(led, 2)
+  led.agents.push({ id: 'again', description: '@ui: its piece', type: 'swarm:worker', status: 'running', spawnedBy: 'swarm', model: NEWEST })
+  led.reach.isListLost = true
+  late.open()
+  await poll(led, 3)
+  led.reach.isListLost = false
+  isUnreadable = true
+  await poll(led, 2)
+  expect(led.stopped).toEqual([])
+  isUnreadable = false
+  await poll(led, 3)
+  expect(led.stopped).toEqual(['late'])
+})
+
 test('auto_spawn on: a member that was starting when the conversation was cleared is stopped and not recorded; the run it drives on starts another', async ($, on) => {
   let led!: Led
   const held = gate()
