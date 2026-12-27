@@ -2209,12 +2209,14 @@ def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] 
 def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, ...]") -> None:
     """Symlink validated ignored top-level folders from PROJECT into isolated checkout WORK."""
     for name in symlinks:
+        target = link_at(work, name)
+        if target is None:  # read back from a run's records, which may hold a path
+            raise ValueError(f"--symlink {name!r} is not one folder name in {work}")
         if git(work, "ls-files", "--", name):
             raise ValueError(f"--symlink {name!r} is tracked in the candidate's commit")
-        target = work / name
         if os.path.lexists(target):
             raise ValueError(f"--symlink {name!r} already exists in the candidate checkout")
-        os.symlink(str(project / name), str(target))
+        os.symlink(str(project / name), target)  # NOSONAR pythonsecurity:S2083: `link_at` lets in one folder name only
 
 
 def refuse_unsettled(state, posts):

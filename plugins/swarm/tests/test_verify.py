@@ -4034,6 +4034,19 @@ class BaselineDiff(Folders):
         assert not verify.names_project("python3 %s2/check.py" % project, project)
         assert not verify.names_project("python3 %sApp/check.py" % project, project)
 
+    def test_a_recorded_symlink_name_that_is_a_path_links_nothing(self):
+        """The names are read back from the plan and the candidate's record, which `validate_symlinks` never sees again."""
+        proj = self._folder()
+        engine.repository(proj, {"a.py": "a\n"})
+        work = proj / "work"
+        work.mkdir()
+        for name in ("../escaped", "deps/../../escaped", str(proj / "escaped"), "..", ""):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "not one folder name"):
+                    verify.apply_symlinks(proj, work, [name])
+        self.assertFalse(os.path.lexists(proj / "escaped"))
+        self.assertEqual(list(work.iterdir()), [])
+
     def test_stale_baseline_dir_does_not_block_baseline_diff_retry(self):
         proj = self._folder()
         g = engine.repository(proj, {"check.sh": self.OLD})
