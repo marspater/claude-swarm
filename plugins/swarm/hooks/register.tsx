@@ -1427,6 +1427,18 @@ const unseenStarts = new Map<string, { readonly type: string; readonly before: R
 const PIECE_CHARS = 60
 // How long a start of the hooks' own waits before it asks again for a list of agents that failed.
 const RELIST_MS = 1000
+// How long the host has to answer a start of the hooks' own: a background start answers once its agent exists.
+const START_ANSWER_MS = 60_000
+/** Stops what a start of @NAME made after its limit: the coordinator was asked to make that start itself. */
+async function stopLateStart($: EngineInterface, name: string, type: string, launching: Promise<AgentSpawnResult>, before: ReadonlySet<string>): Promise<void> {
+  const launched = await launching.catch(() => undefined)
+  if (!launched || launched.deny !== undefined) return
+  const listed = launched.agentId ? [] : await $.agent.list().catch(() => [])
+  const { ids } = startedWorker(launched, listed, before, { name, type, plugin: $.plugin.name, model: '' })
+  // One the roster holds came from a later start.
+  const recorded = memberNamed(ownedRoster?.members ?? {}, name)?.id
+  await Promise.all(ids.filter(id => id !== recorded).map(id => retireLateSpawn($, id)))
+}
 /**
  * Asks the host for the member START describes, as `memberSpawn` settled it, and answers with an agent only when it runs
  * on the very model asked for. A start of a plugin's own names a family, whose alias the host reads: one that means
@@ -1436,7 +1448,13 @@ async function launchWorker($: EngineInterface, name: string, start: AgentSpawnI
   const before = new Set((await $.agent.list()).map(agent => agent.id))
   const expected = start.model ?? ''
   const { prompt, description, subagentType, parentAgentId } = start
-  const launched = await $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
+  const launching = $.agent.spawn({ prompt, description, subagentType, model: familyOf(expected), ...(parentAgentId && { parentAgentId }) })
+  const launched = await Promise.race([launching, $.clock.sleep(START_ANSWER_MS)])
+  if (!launched) {
+    unseenStarts.set(name, { type: subagentType, before })
+    void stopLateStart($, name, subagentType, launching, before)
+    return { deny: `The host did not answer the start of @${name} within ${START_ANSWER_MS / 1000} seconds.` }
+  }
   if (launched.deny !== undefined) return launched
   // The agent is at work by now. A list that fails is asked once more, since an answer with no id leaves nothing else to
   // know the agent by; one that fails again must not lose the id the host did answer with.
