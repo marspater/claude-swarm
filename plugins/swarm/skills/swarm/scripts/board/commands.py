@@ -50,8 +50,8 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1; what the turn that made the run spent before it, with apart=before)
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
-       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time, tokens per accepted milestone and rework rate, then each member's context ledger (wakes, cold wakes, peak and mean held context, the tokens cold wakes read again), the peak-context distribution a cap is set under, and the run's cold steps by the band of context they re-read; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
-       board.py DIR ledger [--last N]             what repeats over the project's closed runs (all, or the last N): causes of findings, pieces that needed more than one cycle, refusals by rule, tokens by role
+       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time, tokens per accepted milestone and rework rate, then each member's context ledger (wakes, cold wakes, peak and mean held context, the tokens cold wakes read again), the peak-context distribution a cap is set under, and the run's cold steps by the band of context they re-read; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction (what a successor spent before its first edit or post, a verifier's before its first test or verdict), bare reads (member turns that read the board once and did nothing else, by wake cause), workers and policy; reads only, takes no lock, is no board tool
+       board.py DIR ledger [--last N]             what repeats over the project's closed runs (all, or the last N): causes of findings, pieces that needed more than one cycle, refusals by rule, tokens by role, what successors spent catching up, automatic handovers with their trigger and held tokens, reread tax by member, member turns that only read the board, paths= rejected together
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
@@ -399,7 +399,7 @@ def account(d, args):
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}), **({"cold": int(bool(cold))} if steps_here else {}),
+            **({"tools": tools_detail} if tools_detail else {}), **({"edited": True} if edited else {}), **({"cold": int(bool(cold))} if steps_here else {}),
             **({"end": True} if end else {}), **({"apart": apart} if apart else {}))
     print(json.dumps(result))
 

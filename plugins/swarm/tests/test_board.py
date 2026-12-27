@@ -12589,6 +12589,8 @@ class M3BoardTests(unittest.TestCase):
                 ("an edit and a test", [step("w2", Edit=1), post, command("test", "c1", "v2", tool="verify"), step("v2"), judged],
                  (200, 2), (300, 3)),
                 ("a new file", [step("w2", Bash=1), step("w2", Write=1), post], (300, 3), (None, None)),
+                ("a file changed through Bash", [{**step("w2", Bash=1), "edited": True}, post, {**step("v2", Bash=1), "edited": True}, judged],
+                 (200, 2), (400, 4)),
                 ("a post before any edit, and a verdict", [post, step("w2", Edit=1), judged, step("v2")], (200, 2), (300, 3)),
                 ("another's edit and test, and a verifier's question",
                  [step("w", Edit=1), command("test", "c1", "v", tool="verify"), command("prepare", "shared", tool="verify"),
@@ -12596,6 +12598,16 @@ class M3BoardTests(unittest.TestCase):
             with self.subTest(said):
                 rows = {row["member"]: (row["tokens"], row["steps"]) for row in board.metrics.reconstruction_stats(members, start + log)}
                 assert rows == {"w2": writer, "v2": verifier}, rows
+
+    def test_a_step_keeps_the_mark_of_a_changed_file_beside_its_tools(self):
+        d = self._init("detached_checks=off")
+        enroll(d, "w id=w-1")
+        actor = hashlib.sha256(b"swarm-agent:w-1").hexdigest()
+        for at, counts in enumerate(("Bash:1:9,edited:1:0", "Bash:1:9")):
+            run(d, "account", "%064x" % (at + 1), actor, "10", "start:1,1,1,1,100", "tools=" + counts)
+        steps = [event for event in board_events(d) if event["kind"] == "step"]
+        assert [step.get("edited") for step in steps] == [True, None], steps
+        assert [step["tools"] for step in steps] == [{"Bash": {"calls": 1, "bytes": 9}}] * 2, steps
 
     def test_stats_counts_the_tokens_of_turns_that_made_a_bare_read(self):
         # Seen 2026-12-27: four wakes on a passed verdict each read the board and ended, 222,322 tokens together.

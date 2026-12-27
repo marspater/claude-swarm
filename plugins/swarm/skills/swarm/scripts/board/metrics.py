@@ -1029,16 +1029,16 @@ def reconstruction_cost(log: "list[dict]", succ: str, verifies: bool) -> "tuple[
     """(tokens, steps, found) SUCC spent in LOG catching up, before its own work began; found is False when it did not.
 
     A writer's begins at its first edit of a file or its first post, a verifier's (VERIFIES) at its first `test` or its
-    verdict. A step's `tools` are the calls whose results it read, so the step that names an edit came after it and is
-    not counted. shortcut: an edit made through Bash is in no field of the log, so such a writer is counted up to its
-    first post; stop there too once `account` keeps on the step the `edited` mark the hooks send it."""
+    verdict. A step's `tools` are the calls whose results it read, so the step that names an edit, or that the hooks
+    marked `edited` for a file a Bash command named, came after it and is not counted. A log older than the mark, and a
+    program that writes files its command does not name, show no such edit: that writer is counted up to its first post."""
     tokens = 0
     steps = 0
     for ev in log:
         kind = ev.get("kind")
         if kind == "step" and ev.get("actor") == succ:
             tools = ev.get("tools")
-            if not verifies and isinstance(tools, dict) and not EDITS.isdisjoint(tools):
+            if not verifies and (ev.get("edited") is True or isinstance(tools, dict) and not EDITS.isdisjoint(tools)):
                 return tokens, steps, True
             if type(ev.get("charged")) is int:
                 tokens += ev["charged"]
