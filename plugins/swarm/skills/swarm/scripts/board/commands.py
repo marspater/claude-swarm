@@ -1135,11 +1135,11 @@ def main(argv):
                     ) if open_findings else "\nNo finding is open: the candidate after this one is yours to review whole."
             waits = ("you verify the candidate prepared after it, whole, and no earlier one. You start when that "
                      "candidate exists and its checks are green: the coordinator launches your agent then.") if entry.get(
-                "after_candidate") else "you verify the candidate still on the table, whole, once its checks allow."
+                "after_candidate") else "you verify the candidate still on the table%s, whole, once its checks allow." % (", " + due if due else "")
             # Fresh, but held to what its predecessor was asked: the checks and the repository's rules are in those briefs,
             # which a successor's own read, starting after them, never shows.
             asked = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p))
-            earlier = ("\nWhat @%s was asked to check is yours to check: read its briefs first (%s), each with show --post=<n>."
+            earlier = ("\nWhat @%s was asked to check is yours to check: read its briefs first (%s), each with show --post=<n>. A candidate they name is an earlier one."
                        % (old, asked)) if asked else ""
             if "after_candidate" in entry:  # the brief about to be posted: a later one starts it early
                 entry["after_brief"] = len(posts) + 1
@@ -2066,23 +2066,36 @@ def main(argv):
             stop_gate(d, state, old, "killed", persist=False)
             if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
                 print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
+            done = finished_ready(members, posts, old)
+            # What OLD was asked up to the report that settled it is no work of NEW's: those briefs are named, for the rules
+            # they set, and only what came after is quoted. Seen in a run: a member asked to delete some files was handed
+            # the first brief of three writers, and a verifier the id of a candidate three behind.
+            judged = max((p["seq"] for p in posts if p["agent"] == old and "outcome" in p), default=0)
+            stood = {(ready_post or {}).get("seq"), (done or {}).get("seq"), members[old].get("last_landed_seq")}
+            # A READY that left work uncovered, or a blocked verdict, settles nothing.
+            settled = max((p["seq"] for p in posts if p["agent"] == old and (
+                p.get("outcome") in ("pass", "fail") or p["seq"] in stood and not p.get("uncovered"))), default=0)
             # The old member's own briefs are those its fields name it alone in; one that names others too is shared, and
             # goes along, but never stands in for the member's own.
-            briefs = [(p, [n for n in briefed(p) if n != new]) for p in posts if p["agent"] == COORDINATOR and old in briefed(p)]
+            briefs = [(p, [n for n in briefed(p) if n != new]) for p in posts
+                      if p["agent"] == COORDINATOR and old in briefed(p) and p["seq"] > settled]
             own = [p for p, reached in briefs if reached == [old]]
             shared = [p for p, reached in briefs if len(reached) > 1]
-            done = finished_ready(members, posts, old)
-            if done:  # a predecessor's own brief quotes those shared with the members before it, and is left out here
-                line = set(lineage(new, members))
-                shared = [p for p in posts if p["agent"] == COORDINATOR and len(briefed(p)) > 1 and line & set(briefed(p))]
+            line = set(lineage(new, members))
+            earlier = [p["seq"] for p in posts if p["agent"] == COORDINATOR and p["seq"] <= settled and line & set(briefed(p))]
 
             def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
                 lines = post["text"].split("\n")
+                if ROW_HEAD in lines:  # the team as it stood then, which the engine wrote below the coordinator's words
+                    at = lines.index(ROW_HEAD)
+                    rows = next((k for k, row in enumerate(lines[at + 1:], at + 1) if not row.startswith("- ")), len(lines))
+                    lines[at:rows] = []
                 if post.get("brief") == old:  # the commit OLD was to start from: NEW is given its own
                     lines = lines[:1] + [line for line in lines[1:] if not line.startswith(START_FROM)]
                 head = REPORT_WORD.match(lines[0])
                 # Only the BRIEF heading goes: `SHUTDOWN handling must …` in a brief by its field is the task's own words.
                 first = (lines[0][head.end():] if head and head[1] == "BRIEF" else re.sub(r"^(?:@[\w-]+[ \t,:]*)*", "", lines[0], flags=re.A)).strip()
+                first = first.lstrip(":").lstrip()  # `BRIEF: do this`
                 return "\n".join(([first] if first else []) + lines[1:])
 
             history = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == old) or "none"
@@ -2090,7 +2103,6 @@ def main(argv):
             owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
                                | set(open_questions))
             if members[old].get("role") == "verifier":  # a plain note after its last verdict may be an order for the next candidate
-                judged = max((p["seq"] for p in posts if p["agent"] == old and "outcome" in p), default=0)
                 owed_seqs = sorted({*owed_seqs, *(p["seq"] for p in posts if p["seq"] > judged and p["agent"] == COORDINATOR
                                                   and old in p["to"] and is_plain_note(p))})
             owed = " ".join("#%d" % seq for seq in owed_seqs)
@@ -2104,7 +2116,18 @@ def main(argv):
                     "the coordinator's next post to you asks (none waits for you yet)"))
                 parts += [show(p).rstrip("\n") for p in waiting]
             else:
-                parts += [brief_body(p) for p in own[-1:]]
+                # With nothing settled the newest brief of its own is the piece; after a report each one is more work.
+                parts += [brief_body(p) for p in (own if settled else own[-1:])]
+            if earlier:
+                parts.append("Its earlier briefs, reported on in #%d: %s. Read them, each with show --post=<n>, for the rules %s"
+                             % (settled, " ".join("#%d" % seq for seq in earlier), "and checks they set."
+                                if entry.get("role") == "verifier" else "they set: the work they ask for is done."))
+            if entry.get("role") == "verifier":
+                on_table = table_of(d) or {}
+                parts.append(("The candidate on the table now is %s: test no other." % on_table["candidate"]
+                              if on_table.get("candidate") and not on_table.get("accepted") else
+                              "No candidate is on the table now: the next one reaches you in a post of its own.")
+                             + " An id in an earlier brief or post is an earlier candidate's.")
             body = "\n".join(parts) or "(@%s had no brief on the board)" % old
             if policy_of(state)["handover"] == "on":
                 meta = {}

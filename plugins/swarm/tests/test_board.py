@@ -7304,12 +7304,12 @@ class PieceHandover(unittest.TestCase):
         assert "@w-2 takes over" in engine.board(d, "claim", "w", "a1", str(seq))[2]
         brief = last_post(d, brief="w-2")
         assert (brief["to"], brief["ask"], brief["agent"]) == (["w-2"], False, "coordinator"), brief
-        for said in ("Shared brief #2: Seams: tokens are tuples", "Paths: src", "@w's work is done and reported in #3",
+        for said in ("Its earlier briefs, reported on in #3: #1 #2.", "Paths: src", "@w's work is done and reported in #3",
                      "#%d " % seq, "@w One more case", "Read #3 before you start", "Handover record: ", "w-1.json"):
             assert said in brief["text"], (said, brief["text"])
-        assert "Build the parser" not in brief["text"], brief["text"]
+        assert "Build the parser" not in brief["text"] and "tokens are tuples" not in brief["text"], brief["text"]
         assert seq in questions(d)  # quoting it answers nothing: it is the successor's to answer
-        # Its own successor, once it finishes too, still has the brief shared with the first holder, and only the new ask.
+        # Its own successor, once it finishes too, is still pointed to the brief shared with the first holder, and has only the new ask.
         run(d, "member", "w-2", "id=a2")
         run(d, "read", "w-2")
         run(d, "ready", "w-2", "--uncovered=[]", stdin="case added")
@@ -7317,11 +7317,47 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", "@w-2 Rename the flag")
         run(d, "replace", "w-2", "w-3")
         text = last_post(d, brief="w-3")["text"]
-        assert "Shared brief #2: " in text, text
+        assert "Its earlier briefs, reported on in #%d: #1 #2 #%d." % (done, brief["seq"]) in text, text
         assert "reported in #%d" % done in text, text
         assert "Rename the flag" in text, text
         assert "Build the parser" not in text, text
         assert "One more case" not in text, text
+
+    def test_a_successor_is_briefed_with_what_came_after_the_last_report(self):
+        # Seen in a run: asked to delete some files once its work had landed, a writer was replaced, and its successor was
+        # handed the first brief of three writers, the team as it stood an hour before and a line that began with ": ".
+        d = self.finished()
+        self.assertIn("The team, by what each has.", json.loads(run(d, "show", "--post=2", "--json"))["text"])
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF: delete the golden files\nName each file")
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        self.assertTrue(text.startswith("@w-2 BRIEF (replaces w)\ndelete the golden files\nName each file\n"), text)
+        self.assertIn("Its earlier briefs, reported on in #3: #1 #2.", text)
+        for gone in ("tokens are tuples", "Build the parser", "The team, by what each has"):
+            self.assertNotIn(gone, text)
+        # With no report to settle it, a brief is still the work, without the team the engine wrote below it.
+        run(d, "replace", "x", "x-2")
+        text = last_post(d, brief="x-2")["text"]
+        self.assertIn("Shared brief #2: Seams: tokens are tuples\nPredecessor: x was retired.", text)
+
+    def test_a_verifiers_successor_is_told_the_candidate_on_the_table(self):
+        # Seen in a run: a successor's brief quoted its predecessor's, which named a candidate three behind.
+        d = self.finished()
+        enroll(d, "v role=verifier")
+        put_table(d, {"candidate": "0ld0", "mode": "shared", "inputs": {}})
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v BRIEF\nTest candidate 0ld0")
+        run(d, "replace", "v", "v-2")
+        text = last_post(d, brief="v-2")["text"]
+        self.assertIn("Test candidate 0ld0\nThe candidate on the table now is 0ld0: test no other.", text)
+        fail(d, "v-2", ["w"], "It drops a token.")
+        put_table(d, {"candidate": "new1", "mode": "shared", "inputs": {}})
+        run(d, "replace", "v-2", "v-3")
+        text = last_post(d, brief="v-3")["text"]
+        self.assertIn("The candidate on the table now is new1: test no other.", text)
+        self.assertNotIn("0ld0", text)
+        put_table(d, {"candidate": "new1", "mode": "shared", "inputs": {}, "accepted": True})
+        run(d, "replace", "v-3", "v-4")
+        self.assertIn("No candidate is on the table now", last_post(d, brief="v-4")["text"])
 
     def test_a_finished_member_replaced_with_nothing_waiting_hands_on_no_task(self):
         d = self.finished()
