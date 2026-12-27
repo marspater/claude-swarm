@@ -416,7 +416,7 @@ async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, strin
   }
 }
 
-for (const [has, more, says] of [['an estimate', { estimate: 1_400_000 }, true], ['none', {}, false], ['one that is no whole number', { estimate: '1400000' }, false]] as const) {
+for (const [has, more, says] of [['an estimate', { estimate: 1_400_000 }, true], ['none', {}, false], ['one written as text', { estimate: '1400000' }, true], ['one that is no figure', { estimate: 'soon' }, false]] as const) {
   test(`the notice at 80% of the budget names what the team is estimated at, where the board keeps ${has}`, async ($, on) => {
     const noteAfter = await kindsRun($, on, undefined, more)
     await noteAfter('inv', 1000, 810_000)
