@@ -2269,5 +2269,15 @@
   {"name": "options_before_a_reason", "args": ["--options=[\"ship it\", \"wait\"]", "which", "one?"], "expect": ""},
   {"name": "options_alone", "args": ["--options=[\"ship it\", \"wait\"]"], "expect": ""},
   {"name": "another_flag_is_a_reason", "args": ["--why", "parser"], "expect": ""}
+ ],
+ "plans": [
+  {"name": "recorded_checks", "text": "[\"shared\", \"--check=npm test\"]", "recorded": true},
+  {"name": "recorded_without_checks", "text": "[\"shared\", \"--no-checks\"]", "recorded": true},
+  {"name": "no_arguments", "text": "[]", "recorded": false},
+  {"name": "an_argument_that_is_no_text", "text": "[\"shared\", 1]", "recorded": false},
+  {"name": "an_object", "text": "{\"mode\": \"shared\"}", "recorded": false},
+  {"name": "a_text", "text": "\"shared\"", "recorded": false},
+  {"name": "cut_short", "text": "[\"shared\"", "recorded": false},
+  {"name": "empty", "text": "", "recorded": false}
  ]
 }

@@ -1,7 +1,7 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { FINDING_FIELDS } from './board-tool'
 import { wakeMessage } from './command'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { CHECK_PLAN, isPlanFile, BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
@@ -656,8 +656,8 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   on('process.run', (_, e) => ({
     value: { exitCode: 0, stdout: e.argv.includes('restore') ? OWNED : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
   }))
-  on('fs.read', () => ({
-    value: JSON.stringify({
+  on('fs.read', (_, e) => ({
+    value: isPlanFile(e.path) ? CHECK_PLAN : JSON.stringify({
       title: 'Model swarm',
       members: { coordinator: {}, builder: { role: 'worker', model: 'opus' } },
     }),

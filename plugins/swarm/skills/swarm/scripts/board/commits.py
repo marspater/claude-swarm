@@ -228,10 +228,18 @@ def nested_repository(home: str, base: str) -> "tuple[str | None, str]":
         shown(found[0]), ", ".join(map(shown, found))))
 
 
-def write_diff(d, name, base):
+def within_repository(claim: str, inside: str) -> "str | None":
+    """CLAIM, a path from the project folder, as the repository in the folder INSIDE ("lib/" or "" for the project's own)
+    names it: "." for all of it, None when it lies outside."""
+    if not inside or path_covers(claim, inside.rstrip("/")):
+        return claim if not inside else "."
+    return claim[len(inside):] if path_covers(inside.rstrip("/"), claim) else None
+
+
+def write_diff(d, name, base, paths=()):
     """Write what the project's HEAD holds since it parted from BASE, or for a BASE of `A..B` what B holds against A, to a
     file of its own in the run folder's `diffs`, for a member with no shell to read in ranges, and return the lines that
-    say where each file is in it. Commit against commit: no filter, file monitor or other program a work-tree diff may
+    say where each file is in it. With PATHS, from the project folder, only what lies under them. Commit against commit: no filter, file monitor or other program a work-tree diff may
     start, and none for textconv or an external diff. Raises ValueError."""
     home = os.path.dirname(os.path.dirname(os.path.abspath(d)))
     nested, ref = nested_repository(home, base)
@@ -244,7 +252,10 @@ def write_diff(d, name, base):
         return (git(home, *args, optional=optional) or b"").decode(errors="replace")
     # A project below its repository's root: what lies beside it is not the run's.
     within = ask("rev-parse", "--show-prefix").rstrip("\n")
-    scope = ("--", ".") if within else ()
+    held = [one for one in (within_repository(claim, inside) for claim in paths) if one]
+    # Each path as it is spelled, in any letter case as a claim is judged. No pathspec at all would mean every file.
+    scope = ("--", *(":(literal,icase)" + one for one in held)) if held else ("--", ".") if within else ()
+    is_outside = bool(paths) and not held
     commit = ask("rev-parse", "--verify", "--quiet", first_ref + "^{commit}", optional=True).strip()
     tip = ask("rev-parse", "--verify", "--quiet", (last_ref or "HEAD") + "^{commit}", optional=True).strip()
     if dots:
@@ -256,8 +267,8 @@ def write_diff(d, name, base):
         if not since:
             raise ValueError("%s is no commit this project's HEAD shares history with" % base)
         start = since[0]
-    log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..%s" % (start, tip), *scope)
-    patch = ask("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
+    log = "" if is_outside else ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..%s" % (start, tip), *scope)
+    patch = "" if is_outside else ask("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
                 "--src-prefix=a/" + inside, "--dst-prefix=b/" + inside, start, tip, *scope)
     since_what = "in" if dots else "since"
     head = ["Commits %s %s (%s), newest first:" % (since_what, base, start[:12]), *log.splitlines(), ""]
@@ -268,15 +279,18 @@ def write_diff(d, name, base):
         raise OSError("diffs in the run folder is a link")
     # Named by what it compares: the ranges an earlier answer gave stay right while the member reads by them. Two clones
     # hold the same commits, so a repository below the project is part of the name.
+    scoped = "-" + hashlib.sha256("\0".join(sorted(paths)).encode("utf-8", "surrogateescape")).hexdigest()[:8] if paths else ""
     clone = hashlib.sha256(nested.encode("utf-8", "surrogateescape")).hexdigest()[:8] + "-" if nested else ""
-    path = os.path.join(folder, "%s-%s%s-%s.patch" % (name, clone, start[:12], tip[:12]))
+    path = os.path.join(folder, "%s-%s%s-%s%s.patch" % (name, clone, start[:12], tip[:12], scoped))
     atomic_write(path, "\n".join(lines))
     # A line of a file's text starts with a blank, "+" or "-", so only Git's own header starts so.
     starts = [at for at, line in enumerate(lines, 1) if at > len(head) and line.startswith("diff --git ")]
     ends = [at - 1 for at in starts[1:]] + [len(lines)]
     listed = ["  lines %d-%d  %s" % (first, last, lines[first - 1].rsplit(" b/", 1)[-1]) for first, last in zip(starts, ends)]
+    only = ["Only what lies under your paths= is in it: %s." % ", ".join(map(shown, paths))] if paths else []
     return ["%s: %d commit(s) and %d file(s) changed %s %s, %d lines. Uncommitted edits are not in it%s." % (
                 path, len(log.splitlines()), len(starts), since_what, base, len(lines), ", nor is anything outside " + shown(within) if within else ""),
+            *only,
             *listed[:DIFF_LISTED],
             *(["  and %d more: Grep the file for ^diff --git" % (len(listed) - DIFF_LISTED)] if len(listed) > DIFF_LISTED else []),
             *(["Read the ranges you need with offset and limit, never the whole file at once."] if starts else [])]

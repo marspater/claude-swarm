@@ -265,6 +265,28 @@ export function withoutRtk(words: readonly string[]): RtkWords {
   return command.startsWith('-') ? { unknown: true } : { unknown: false, words: [...words.slice(0, at), ...words.slice(run)] }
 }
 
+const PROGRAMS_LOGGED = 8
+const UNSPELLED = '?'
+// A program's name as a log may hold it: matches "flutter", "g++", "python3.12" and "["; rejects "a b", "$X" and "TOKEN=x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%5B%7B1%2C2%7D%7C%5B%5Cw.%2B-%5D%7B1%2C40%7D%29%24&flags=gm&testString=flutter%0Ag%2B%2B%0Apython3.12%0A%5B%0Aa%20b%0A%24X%0ATOKEN%3Dx
+const PROGRAM_NAME = /^(?:\[{1,2}|[\w.+-]{1,40})$/
+/**
+ * The names of the programs COMMAND's own statements run, each once and in order: never a folder, an argument or the
+ * value of an assignment before one. A name the line does not spell reads `?`, and what stands in a statement cut short
+ * is not read at all, as it may be the text of a heredoc.
+ */
+export function programsOf(command: string): string[] {
+  const names = scanShell(command).filter(stmt => !stmt.unread).flatMap(stmt => {
+    const read = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
+    if (read.unknown) return ['rtk']
+    const word = read.words[executableIndex(read.words)]
+    if (word === undefined || assignment.test(word)) return []
+    const name = baseName(word)
+    return [PROGRAM_NAME.test(name) ? name : UNSPELLED]
+  })
+  return [...new Set(names)].slice(0, PROGRAMS_LOGGED)
+}
+
 /** Whether word I is an assignment before the command (`B=/p/board.py python3 …`): it names the script but never runs it. */
 export const prefixAssignment = (words: readonly string[], i: number): boolean => assignment.test(words[i]!) && i < executableIndex(words)
 

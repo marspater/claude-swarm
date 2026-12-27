@@ -3352,6 +3352,52 @@ test('an agent returned after the run was killed is stopped and never registered
   expect((await toolCall($, { tool: 'Read', file_path: '/project/src/file', agentId: 'late-agent' })).deny).toContain('retired')
 })
 
+// Seen in a run: the plan was recorded three minutes after a writer had started, and every start check was skipped.
+test('the first member that may write waits for a recorded check plan, and one that only reads does not', async ($, on) => {
+  const unreadable = undefined
+  let plan: string | undefined = unreadable
+  const started: string[] = []
+  const members: Record<string, { role: string; id?: string; writes?: string; profile?: string; model?: string }> = {
+    coordinator: { role: 'coordinator' }, w: { role: 'worker' }, x: { role: 'worker' }, filer: { role: 'worker', writes: '0' },
+    scout: { role: 'worker', profile: 'explorer', writes: '0' },
+  }
+  const { answer, board } = owning(on, {
+    board: () => '', roster: () => JSON.stringify({ members }),
+    read: path => {
+      if (!path.endsWith('/verification-plan.json')) return undefined
+      if (plan === undefined) throw new Error('ENOENT')
+      return plan
+    },
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'started') members[e.argv[4]!]!.id = e.argv[5]!
+    return answer(e.argv[3] === 'locate' ? OWNED : board(e))
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', (_, e) => {
+    started.push(e.tool_use_id)
+    return { model: e.model ?? 'sonnet', agentId: e.tool_use_id }
+  })
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const spawn = (name: string, type = 'worker') => $.agent.spawn({ tool_use_id: name, description: `@${name}: work`,
+    prompt: 'Read your brief.', subagentType: `swarm:${type}`, provider: { plugin: 'swarm', tier: 'core' },
+    parentModel: 'sonnet', background: true, fork: false })
+  await spawn('filer')
+  await spawn('scout', 'explorer')
+  expect(started).toEqual(['filer', 'scout'])
+  for (const none of [unreadable, '', '[]', '["shared"'] as const) {
+    plan = none
+    expect((await spawn('w')).deny).toContain('no recorded check plan')
+  }
+  expect(started).toEqual(['filer', 'scout'])
+  plan = '["shared", "--no-checks"]'
+  expect((await spawn('w')).agentId).toBe('w')
+  // The folder has changed hands by now: a plan asked for here would come too late for the start checks.
+  plan = unreadable
+  expect((await spawn('x')).agentId).toBe('x')
+})
+
 test('two first starts can join the same run while an assignment check waits', async ($, on) => {
   const waiting = gate()
   let holdList = false

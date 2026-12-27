@@ -4,11 +4,11 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { AttentionItem, Decision, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, NOT_IN_SESSION, AGENT_AT_REST, isHeldByOwnWork } from './roster'
 import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -1222,6 +1222,12 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   }
   if (member.milestone_held === '1') {
     return { deny: `@${named} belongs to milestone ${member.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
+  }
+  // The start checks run on the folder as nobody has changed it, so the plan that names them comes before the first writer.
+  // Seen in a run: it was recorded three minutes after one started, and every start check was skipped.
+  if (isWriter(member) && !Object.values(state.members).some(one => isWriter(one) && one.id) &&
+      !isPlan(await $.fs.read(`${owned}/verification-plan.json`).catch(() => ''))) {
+    return { deny: `@${named} may write, and this run has no recorded check plan, so it is not started: the start checks need the folder as it is before any member's work. Record the plan first, with the verify script: prepare <shared|isolated> --when-ready --check '<command>' (--no-checks where only designers write). Then start @${named} again. Members that only read start without one.` }
   }
   // A replacement is not started beside the member it replaces (transitively) or beside a killed member with overlapping paths.
   const queue = [named]
@@ -2993,13 +2999,13 @@ async function looksLikeMember($: EngineInterface, agentId: string): Promise<boo
  * the guard cannot place, a command that hides what it runs, or a program typed into an interpreter. The board's and
  * the verifier's own commands, read-only ones, and writes outside the checkout or into a cache folder pass.
  */
-async function coordinatorBash($: EngineInterface, command: string, checkout: string, isInit = false): Promise<string | undefined> {
+async function coordinatorBash($: EngineInterface, command: string, checkout: string, isInit = false): Promise<Refusal | undefined> {
   let tmpDir: string | undefined = ''
   if (usesTmpDir(command)) {
     try {
       tmpDir = await $.env.get('TMPDIR')
     } catch {
-      return `Swarm: the coordinator ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path. ${COORDINATOR_EDIT_INSTEAD}`
+      return { deny: `Swarm: the coordinator ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path. ${COORDINATOR_EDIT_INSTEAD}`, rule: 'tmpdir' }
     }
   }
   const cwd = (await $.session.cwd().catch(() => '')) || checkout
@@ -3009,7 +3015,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   // cleared by a second such statement and by any neighbour unnamed or unreadable (`$TOOL commit -am x` beside it).
   const isBoardInit = isInit && writes.heldInit === true && !writes.targets.length
   if (writes.unnamed && !isBoardInit) {
-    return `Swarm: the coordinator's Bash command defines, or hides, the command it runs (\`alias\`, \`eval\`, \`bash -c "$X"\`), so the files it writes cannot be read. Nothing in it ran. Type the commands themselves. ${COORDINATOR_EDIT_INSTEAD}`
+    return { deny: `Swarm: the coordinator's Bash command defines, or hides, the command it runs (\`alias\`, \`eval\`, \`bash -c "$X"\`), so the files it writes cannot be read. Nothing in it ran. Type the commands themselves. ${COORDINATOR_EDIT_INSTEAD}`, rule: 'hidden-command' }
   }
   // Every reason at once: seen live, a command refused for its variable path would have been refused again for its
   // inline program once retyped, and each refusal is a whole step at the run's largest context.
@@ -3019,16 +3025,19 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
     ...when(runsCommit(command), 'the coordinator does not commit while a run is open: a shared candidate lands through `verify.py commit`.'),
     ...when(runsInlineProgram(command), 'the coordinator does not run an interpreter\'s inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command.'),
   ]
-  if (reasons.length) return `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`
+  if (reasons.length) {
+    const rule = [...when(writes.unreadable && !isBoardInit, 'unnamed-file'), ...when(runsCommit(command), 'commit'), ...when(runsInlineProgram(command), 'inline-program')].join('+')
+    return { deny: `Swarm: ${reasons.join(' Also, ')} Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`, rule }
+  }
   if (writes.byGit) {
     let variable: string | undefined
     try {
       variable = await inheritedGitVariable($)
     } catch {
-      return `Swarm: the coordinator ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. ${COORDINATOR_EDIT_INSTEAD}`
+      return { deny: `Swarm: the coordinator ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. ${COORDINATOR_EDIT_INSTEAD}`, rule: 'git-variable' }
     }
     if (variable) {
-      return `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`
+      return { deny: `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`, rule: 'git-variable' }
     }
   }
   const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
@@ -3041,7 +3050,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
     const denied = coordinatorBashWrite(real, realCheckout)
     if (!denied) continue
     if (await isCacheOutput($, real, realCheckout)) continue
-    return denied
+    return { deny: denied, rule: 'path' }
   }
   return undefined
 }
@@ -3051,7 +3060,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
  * shared-checkout writer's foreground command, the checkout whose HEAD is read before and after it.
  */
 async function memberCall($: EngineInterface, call: MemberCall, activeDir: string, memberName: string, member: Roster[string], members: Roster):
-  Promise<{ deny?: string; headWatch?: { checkout: string; name: string } }> {
+  Promise<Partial<Refusal> & { headWatch?: { checkout: string; name: string } }> {
   const { command } = call
   const isIsolated = member.isolated === '1' || isolatedAgents.has(call.agentId)
   const isShared = inSharedCheckout(member, call.agentId)
@@ -3068,15 +3077,15 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     }
     return checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, { raw: rawTarget })
   } else if (call.tool === 'Bash') {
-    if (isOverlong(command)) return { deny: OVERLONG_DENIAL }
+    if (isOverlong(command)) return { deny: OVERLONG_DENIAL, rule: 'overlong' }
     // init prints the folder's real path when the command named it from the shell's folder, and the members type that.
     const spoof = actsAsAnother(command, memberName, member, [activeDir, await realRun($, activeDir)], isIsolated ? undefined : checkout)
     if (spoof) {
-      return { deny: `The board refused this command: ${spoof}. Nothing in it ran, whatever was chained before the board command included: run that part again on its own. Use the board tool, which acts as you (several posts: one show each, in one message), or the board command under your own name.` }
+      return { deny: `The board refused this command: ${spoof}. Nothing in it ran, whatever was chained before the board command included: run that part again on its own. Use the board tool, which acts as you (several posts: one show each, in one message), or the board command under your own name.`, rule: 'board-command' }
     }
     if (isShared && await commitsInSharedCheckout($, command, checkout)) {
       // Named from the list the guard refuses, so the two never differ.
-      return { deny: `Shared-checkout writers must not commit or move the shared branch (\`git ${COMMITTING.join('`, `')}\`): leave your edits in the working tree and report via \`BOARD ready ${memberName} --uncovered='[]'\`.` }
+      return { deny: `Shared-checkout writers must not commit or move the shared branch (\`git ${COMMITTING.join('`, `')}\`): leave your edits in the working tree and report via \`BOARD ready ${memberName} --uncovered='[]'\`.`, rule: 'commit' }
     }
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
     if (cwd) {
@@ -3089,21 +3098,21 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         try {
           tmpDir = await $.env.get('TMPDIR')
         } catch {
-          return { deny: `@${memberName} ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path.` }
+          return { deny: `@${memberName} ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path.`, rule: 'tmpdir' }
         }
       }
       const writes = bashWriteTargets(command, shellCwd, tmpDir ?? '')
       // Refused for every member, before any target: such a command may be any command, writing anything.
       if (writes.unnamed === 'defined') {
-        return { deny: `@${memberName} ran a Bash command that defines an alias or a command name the guard cannot follow (\`alias r=…\`, \`BASH_ALIASES[…]=\`, \`BASH_FUNC_…=\`, \`enable -f\`, \`git -c alias.x=… x\`): it cannot tell what a later call to it writes. Nothing in it ran. Type the commands themselves, each with its name spelled out, or save them to a script file and run that file.` }
+        return { deny: `@${memberName} ran a Bash command that defines an alias or a command name the guard cannot follow (\`alias r=…\`, \`BASH_ALIASES[…]=\`, \`BASH_FUNC_…=\`, \`enable -f\`, \`git -c alias.x=… x\`): it cannot tell what a later call to it writes. Nothing in it ran. Type the commands themselves, each with its name spelled out, or save them to a script file and run that file.`, rule: 'hidden-command' }
       }
       if (writes.unnamed) {
-        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), or a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`. Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.` }
+        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), or a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`. Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.`, rule: 'unnamed-command' }
       }
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``
-        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script), a file the shell reads that the guard cannot see (\`source x\`, \`. x\`, \`BASH_ENV=x\`, \`--rcfile x\`), which may change the folder or what the command does, or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.` }
+        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script), a file the shell reads that the guard cannot see (\`source x\`, \`. x\`, \`BASH_ENV=x\`, \`--rcfile x\`), which may change the folder or what the command does, or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.`, rule: 'unnamed-file' }
       }
       // A Git variable the shell inherits moves what a git command's words name: read only for a git write, so any other
       // command costs nothing.
@@ -3112,14 +3121,14 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         try {
           variable = await inheritedGitVariable($)
         } catch {
-          return { deny: `@${memberName} ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. Change the files with Edit or Write instead.` }
+          return { deny: `@${memberName} ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. Change the files with Edit or Write instead.`, rule: 'git-variable' }
         }
         if (variable) {
-          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.` }
+          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.`, rule: 'git-variable' }
         }
       }
       const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, writes)
-      if (refused.deny) return refused
+      if (refused.deny) return { ...refused, rule: 'path' }
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
     // command ends after this call does, so there is no after to read.
@@ -5733,18 +5742,23 @@ function forgetKills(): void {
 
 // A denial in the run's debug log: which member, which tool, and the first line of why.
 const REFUSED = 'refused'
+/** A denial with the id of the rule that gave it, for the log alone: `refusedAgain` takes the id off before the host reads the answer. */
+interface Refusal { readonly deny: string; readonly rule?: string }
 /**
  * One `refused` line for a denial in ANSWER to AGENT's TOOL call, and nothing for an allow: each line starts a
- * process. The member is named as the roster names it, else by its agent id. Never throws, so logging cannot turn a
- * refusal into a pass; with no run folder nothing is logged.
+ * process. The member is named as the roster names it, else by its agent id. A Bash COMMAND leaves the names of its
+ * programs and the rule that matched, never an argument, a path or an assigned value. Never throws, so logging cannot
+ * turn a refusal into a pass; with no run folder nothing is logged.
  */
-function logRefusal($: EngineInterface, agentId: string | undefined, tool: string, answer: unknown): void {
+function logRefusal($: EngineInterface, agentId: string | undefined, tool: string, answer: unknown, command?: string): void {
   try {
     const deny = typeof answer === 'object' && answer !== null && 'deny' in answer ? answer.deny : undefined
     if (typeof deny !== 'string') return
+    const rule = typeof answer === 'object' && answer !== null && 'rule' in answer ? answer.rule : undefined
     const dir = (agentId === undefined ? undefined : agentRuns.get(agentId)) ?? ownedRoster?.dir
     const member = agentId === undefined ? mainName() : memberOfAgent(agentId)?.[0] ?? agentId
-    logEvent($, dir, REFUSED, { member, tool, why: clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS) })
+    logEvent($, dir, REFUSED, { member, tool, why: clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS),
+      ...(rule ? { rule } : {}), ...(command === undefined ? {} : { programs: programsOf(command) }) })
   } catch {
     // The answer stands as it is.
   }
@@ -5810,8 +5824,11 @@ async function countRan(e: { readonly agentId?: string; readonly tool: string },
  * the member's turn at its next step (`turn.step`). Counted once the checks have refused it, never in their place: a
  * call that a grant or a resume let through since runs. The final report is not counted: REPORT_REFUSED asks for it again.
  */
-async function refusedAgain<R extends ToolCallResult>($: EngineInterface, e: { readonly agentId?: string; readonly tool: string }, answer: R): Promise<R | { deny: string }> {
-  logRefusal($, e.agentId, e.tool, answer)
+async function refusedAgain<R extends ToolCallResult>(
+  $: EngineInterface, e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown }, given: R & { readonly rule?: string },
+): Promise<R | { deny: string }> {
+  logRefusal($, e.agentId, e.tool, given, e.tool === 'Bash' ? String(e.command ?? '') : undefined)
+  const answer: R | { deny: string } = given.deny === undefined || given.rule === undefined ? given : { deny: given.deny }
   try {
     const repeats = repeatsOf(e.agentId)
     if (!repeats || e.agentId === undefined || e.tool === 'SubagentHandback') return answer
@@ -6255,16 +6272,16 @@ function roleDenial(e: Caller, command: string): string | undefined {
 
 function toolCallFallbackDeny(
   e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown },
-): { deny: string } | undefined {
+): Refusal | undefined {
   const memberId = memberIdOf(e)
   if (e.tool === 'Bash') {
     const command = String(e.command)
     const role = isAgentLed(ownedRoster) ? roleDenial(e, command) : undefined
-    if (role) return { deny: role }
+    if (role) return { deny: role, rule: 'role' }
     // A conversation with no run has no limit to set and no checks to run by hand: the main path refuses neither
     // there, so its fallback does not. `approve` is refused to everyone.
     const denial = fallbackBashDenial(String(e.command), Boolean(isRestoreOwed || closedRun || ownedPath), memberId === undefined)
-    if (denial) return { deny: FALLBACK_DENIALS[denial] }
+    if (denial) return { deny: FALLBACK_DENIALS[denial], rule: denial }
   }
   const isEditTool = e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit'
   const isOpen = (dir: string) => Boolean(dir) && !(ownedRoster?.dir === dir && ownedRoster.closed)
@@ -6273,11 +6290,11 @@ function toolCallFallbackDeny(
   }
   // No reader ran: a command that may write is refused while a run is open, as none can tell which file it writes.
   if (memberId === undefined && e.tool === 'Bash' && isOpen(ownedPath) && mayWriteBash(String(e.command))) {
-    return { deny: COORDINATOR_BASH_UNCHECKED }
+    return { deny: COORDINATOR_BASH_UNCHECKED, rule: 'unchecked' }
   }
   if (memberId === undefined) return undefined
   const denied = uncheckedMemberCall(memberId, e)
-  return denied ? { deny: denied } : undefined
+  return denied ? { deny: denied, rule: 'unchecked' } : undefined
 }
 
 type PendingIncrement = { readonly amounts: number[]; readonly epoch: number; settled: boolean }
@@ -7052,7 +7069,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const { action } = e
   const takes = Object.hasOwn(COORDINATOR_TAKES, action) ? COORDINATOR_TAKES[action] : undefined
   if (!takes) return { deny: `Unknown board action. The coordinator's are ${Object.keys(COORDINATOR_TAKES).join(', ')}.` }
-  if (action === 'init' && e.agentId !== undefined) return { deny: INIT_IS_THE_LEADERS }
+  if (action === 'init' && e.agentId !== undefined) return { deny: INIT_IS_THE_LEADERS, rule: 'init' }
   const isLeader = isLeading(e)
   if (isLeader && !leaderMay(action, e.name?.trim())) return { deny: LEADER_DENIAL }
   const [needs, may] = takes
@@ -7121,8 +7138,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   }
   // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
   const isMilestonePlan = action === 'milestone' && standing.budget === 0 && !options.some(option => option.trim() === '--raise')
-  if ((action === 'limit' || action === 'milestone') && !isMilestonePlan && breaksBudget(options, standing)) return { deny: BUDGET_IS_USERS }
-  if (action === 'init' && breaksInitEnvelope(String(e.title ?? ''))) return { deny: BUDGET_IS_USERS }
+  if ((action === 'limit' || action === 'milestone') && !isMilestonePlan && breaksBudget(options, standing)) return { deny: BUDGET_IS_USERS, rule: 'limit' }
+  if (action === 'init' && breaksInitEnvelope(String(e.title ?? ''))) return { deny: BUDGET_IS_USERS, rule: 'limit' }
   const needsRaise = (action === 'limit' || action === 'milestone') && !isMilestonePlan && !options.some(option => option.trim() === '--raise') && options.some(option => {
     const asked = budgetAsked(option)
     if (!asked) return false
@@ -7193,7 +7210,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // Its run folder is an argument, never shell text: quoted whole, so a name holding a glob keeps its own characters.
   const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
   const increments = action === 'limit' ? incrementsAsked(options) : []
-  if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS }
+  if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS, rule: 'limit' }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
   const done = await pauseAware($, [call], e.agentId, async () => {
     const postText = action === 'post' ? text : undefined
@@ -7560,12 +7577,12 @@ export const register: Register = on => {
       if (e.tool === 'Bash' && isOverlong(String(e.command ?? ''))) {
         const hasRun = Boolean(isRestoreOwed || closedRun || ownedPath) || Boolean(await read($, run))
         const overlong = fallbackBashDenial(String(e.command), hasRun, memberId === undefined)
-        if (overlong) return { deny: FALLBACK_DENIALS[overlong] }
+        if (overlong) return { deny: FALLBACK_DENIALS[overlong], rule: overlong }
       }
       // A member's command that is nothing but the board's `ready` or `post` reports as the board tool does: let through a pause.
       const reporting = reportsOnly(e)
       const stopped = await refusal($, memberId, reporting)
-      if (stopped) return { deny: stopped }
+      if (stopped) return { deny: stopped, rule: 'stopped' }
       const bashCommand = e.tool === 'Bash' ? String(e.command ?? '') : undefined
       // Before the ceiling, which counts a read it lets through against the step's others: one refused here brings nothing.
       const whole = memberId !== undefined && e.tool === 'Read' && ownedRoster ? wholeOutputRead(e, ownedRoster.dir) ?? await slicedRead($, e, memberOfAgent(memberId)?.[1].sliced) : undefined
@@ -7575,7 +7592,7 @@ export const register: Register = on => {
         if (e.tool !== 'Read') throw error
         return READ_UNCHECKED
       })
-      if (ceiling) return { deny: ceiling }
+      if (ceiling) return { deny: ceiling, rule: 'context-ceiling' }
       const lookup = actsAsCoordinator(e)
         ? await coordinatorRead($, e.tool, String((e as { file_path?: unknown; path?: unknown }).file_path ?? (e as { path?: unknown }).path ?? ''))
         : {}
@@ -7597,29 +7614,29 @@ export const register: Register = on => {
       // The board command(s) this call runs, if any: each run folder and subcommand.
       const command = e.tool === 'Bash' ? String(e.command) : ''
       if (command && waitsOnLooseMatch(command) && await read($, run)) {
-        return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.' }
+        return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.', rule: 'loose-wait' }
       }
       if (command && memberId !== undefined && killsByName(command)) {
-        return { deny: 'Nothing ran: this ends every process of that name, a teammate\'s and the user\'s own among them. End a process you started by its PID (`kill PID`; take it from `$!` when you start it), or your own children with `pkill -P $$ NAME`.' }
+        return { deny: 'Nothing ran: this ends every process of that name, a teammate\'s and the user\'s own among them. End a process you started by its PID (`kill PID`; take it from `$!` when you start it), or your own children with `pkill -P $$ NAME`.', rule: 'kill-by-name' }
       }
       const calls = e.tool === 'Bash' ? boardCalls(command) : []
       // Never the board's own: what a read of it answers is the others' to change, and it is the member's way to report.
       const repeated = memberId === undefined || calls.length ? undefined : await repeatedCall($, e)
-      if (repeated) return { deny: repeated }
+      if (repeated) return { deny: repeated, rule: 'repeated-call' }
       // Refused to every agent, member or not: the board's checks waiter alone runs it, and it calls no tool. Only in
       // a conversation that has, had or may yet be given back a run: one with none has no checks to run by hand, and
       // the refusal there met every command that named verify.py beside a glob or a variable (seen 2026-12-07, in a
       // session that only edited the plugin).
-      if (command && runsVerifyChecks(command) && (isRestoreOwed || closedRun || await read($, run))) return { deny: VERIFY_CHECKS_DENIAL }
-      if (memberId === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL }
+      if (command && runsVerifyChecks(command) && (isRestoreOwed || closedRun || await read($, run))) return { deny: VERIFY_CHECKS_DENIAL, rule: 'checks' }
+      if (memberId === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL, rule: 'approve' }
       const role = command && isAgentLed(ownedRoster) ? roleDenial(e, command) : undefined
-      if (role) return { deny: role }
-      if (command && e.agentId !== undefined && memberId === undefined && (hiddenInit(command) || submitsInit(command, calls) || calls.some(c => c.action === 'init'))) return { deny: INIT_IS_THE_LEADERS }
+      if (role) return { deny: role, rule: 'role' }
+      if (command && e.agentId !== undefined && memberId === undefined && (hiddenInit(command) || submitsInit(command, calls) || calls.some(c => c.action === 'init'))) return { deny: INIT_IS_THE_LEADERS, rule: 'init' }
       if (memberId === undefined && e.tool === 'Bash') {
         const deny = await bashLimitDenial($, command, calls)
-        if (deny) return { deny }
+        if (deny) return { deny, rule: 'limit' }
         const asked = calls.filter(c => c.action === 'limit').flatMap(c => incrementsAsked(limitOptions(c)))
-        if (!takeIncrements(asked)) return { deny: BUDGET_IS_USERS }
+        if (!takeIncrements(asked)) return { deny: BUDGET_IS_USERS, rule: 'limit' }
         increments = asked
         incrementEpoch = sessionEpoch
         if (increments.length) {
@@ -7669,7 +7686,7 @@ export const register: Register = on => {
               ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/'))
               : await $.session.cwd().catch(() => '')
             const denied = await coordinatorBash($, command, checkout, submitsInit(command, calls))
-            if (denied) return { deny: isLeading(e) ? leaderEditDenial(denied) : denied }
+            if (denied) return { ...denied, ...(isLeading(e) ? { deny: leaderEditDenial(denied.deny) } : {}) }
           }
         }
         if (isCoordinatorBg || isMemberGuard) {
@@ -7692,7 +7709,7 @@ export const register: Register = on => {
           // to report.
           const rosterReadable = Boolean(activeDir) && ownedRoster?.dir === activeDir && Boolean(ownedRoster.members)
           if (isMemberGuard && memberId !== undefined && !rosterReadable && await looksLikeMember($, memberId)) {
-            return { deny: ROSTER_UNREAD }
+            return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
           }
           if (activeDir && ownedRoster && ownedRoster.dir === activeDir && (memberId !== undefined || !ownedRoster.closed)) {
             if (memberId === undefined) {
@@ -7701,7 +7718,7 @@ export const register: Register = on => {
               }
               if (e.tool === 'Bash' && e.run_in_background === true) {
                 if (WATCHER_BG_RE.test(command)) {
-                  return { deny: 'Do not run background watcher, poll, or board commands while driving a Swarm run: Swarm hooks already monitor the board, and background completions wake the coordinator and re-read its whole conversation.' }
+                  return { deny: 'Do not run background watcher, poll, or board commands while driving a Swarm run: Swarm hooks already monitor the board, and background completions wake the coordinator and re-read its whole conversation.', rule: 'background' }
                 }
                 if (bgWarnedRun !== activeDir) {
                   bgWarning = 'Swarm: Running a background Bash command while driving a Swarm run will wake the coordinator and re-read its whole conversation when it finishes.'
@@ -7727,7 +7744,7 @@ export const register: Register = on => {
               })
               // A Swarm agent whose run could not be looked up (a board past its time) is unchecked, not a stranger: thrown
               // on, the fallback would let its command through.
-              if (placed === undefined) return { deny: ROSTER_UNREAD }
+              if (placed === undefined) return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
               if (!found && placed === activeDir) {
                 const stamp = await $.fs.stat(`${activeDir}/members.json`).then(st => `${st.size}:${st.mtimeMs}`, () => '')
                 const isKnownMiss = stamp !== '' && rosterMiss?.dir === activeDir && rosterMiss.stamp === stamp && rosterMiss.ids.has(memberId)
@@ -7751,10 +7768,10 @@ export const register: Register = on => {
               if (memberName && memberName !== 'coordinator' && member) guarded = [memberName, member]
               // A roster read just now may have retired it.
               const stoppedNow = stoppedMember(memberId, reporting)
-              if (stoppedNow) return { deny: stoppedNow }
+              if (stoppedNow) return { deny: stoppedNow, rule: 'stopped' }
               // Nor is a Swarm agent the lookup names no run for a stranger: a failed lookup, and one that two open runs
               // answer to, read the same.
-              if (!guarded && !placed && await looksLikeMember($, memberId)) return { deny: ROSTER_UNREAD }
+              if (!guarded && !placed && await looksLikeMember($, memberId)) return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
               // The owned roster naming this agent settles its run: a lookup that fails, by throwing or by an
               // error exit, must not let a known member past the guard.
               const memberDir = guarded ? activeDir : agentRuns.get(memberId) ?? await agentRun($, memberId, agent, listFailed)
@@ -7762,7 +7779,7 @@ export const register: Register = on => {
                 if (memberName && memberName !== 'coordinator' && member) {
                   const target = e.tool === 'NotebookEdit' ? String(e.notebook_path ?? '') : e.tool === 'Edit' || e.tool === 'Write' ? String(e.file_path ?? '') : ''
                   const checked = await memberCall($, { agentId: memberId, tool: e.tool, target, command, isBackground: e.tool === 'Bash' && e.run_in_background === true }, activeDir, memberName, member, ownedRoster.members)
-                  if (checked.deny !== undefined) return { deny: checked.deny }
+                  if (checked.deny !== undefined) return { deny: checked.deny, rule: checked.rule }
                   headWatch = checked.headWatch
                 }
               }
@@ -7770,7 +7787,7 @@ export const register: Register = on => {
           }
         }
         // An agent the roster does not name runs no approve either: /swarm-approve runs it, never as a tool call.
-        if (guarded === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL }
+        if (guarded === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL, rule: 'approve' }
       } catch (error) {
         if (isCoordinatorEdit) {
           return { deny: COORDINATOR_EDIT_UNCHECKED }
@@ -7778,7 +7795,7 @@ export const register: Register = on => {
         // Fail closed for a known member of the owned run; only safe own-member board commands pass so it can report.
         if (guarded === undefined) throw error
         if (e.tool !== 'Bash' || !isSafeMemberBoardBash(command, guarded[0], guarded[1], normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`))) {
-          return { deny: `Swarm could not check @${guarded[0]}'s call against the run's roster (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator.` }
+          return { deny: `Swarm could not check @${guarded[0]}'s call against the run's roster (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator.`, rule: 'unchecked' }
         }
       }
       // In a substitution the folder is not printed: the script typed out, or a variable of this command that holds it.
@@ -7788,7 +7805,7 @@ export const register: Register = on => {
       // Absent counts as a pointer read; one that could not be read leaves nothing to compare, and no run is inferred.
       const pointed = mayMake ? await pointedRun($) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
-      if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
+      if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS, rule: 'limit' }
       const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true

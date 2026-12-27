@@ -47,7 +47,7 @@ The first line says what the post is. Keep it to one line that makes sense alone
 | First line | From | Must contain |
 | --- | --- | --- |
 | `@<name> BRIEF` | coordinator | Posted with `post --brief=<name>` (tool field `brief`, which takes the same comma list), which is what marks it as that member's brief. Owns, must not touch, depends on, shared contracts, done when, repository rules, how to report |
-| `@<a> @<b> @<verifier> BRIEF` | coordinator | A shared seam or convention, once, in a `Seams:` block, posted before anyone is started and before the individual briefs, which then do not repeat it, with `post --brief=<a>,<b>,<verifier>` naming every member it binds. `BOARD replace` copies it into the successor's brief above that member's own brief, whatever order they were posted in |
+| `@<a> @<b> @<verifier> BRIEF` | coordinator | A shared seam or convention, once, in a `Seams:` block, posted before anyone is started and before the individual briefs, which then do not repeat it, with `post --brief=<a>,<b>,<verifier>` naming every member it binds. `BOARD replace` copies it into the successor's brief above that member's own brief, whatever order they were posted in, until that member has reported: then the successor is given its number to read |
 | a question (`--ask`), with a mention | anyone | The exact thing you need, and the file and line it is about |
 | `READY` (written by `ready`) | a member | What changed or was found, the files, the exact commands run and their result; for an isolated writer, the commit |
 | `FINDING` (written by an investigator's `ready`) | an investigator | The same as a `READY`. It reaches only the coordinator, and releases nobody until `BOARD confirm` |

@@ -5309,7 +5309,7 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "own_claim", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "limits", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "edit_mark", "handlers"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "plans", "edit_mark", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         from board import metrics
@@ -5320,6 +5320,11 @@ class BoardRegressions(unittest.TestCase):
             assert board.decision_of(case["entry"]) == case["decision"], case
         for case in vectors["held_names"]:  # which member a `pause` holds, its --options and --recommend taken out first
             assert board.held_name(board.decision_args(case["args"])[0], {"coordinator", "parser"}) == case["expect"], case
+        run_folder = self.init_run()
+        for case in vectors["plans"]:  # whether the run has a check plan, which the first writer's start waits for
+            with open(os.path.join(run_folder, "verification-plan.json"), "w", encoding="utf-8") as f:
+                f.write(case["text"])
+            assert (board.planned(run_folder) is not None) == case["recorded"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
@@ -7304,12 +7309,12 @@ class PieceHandover(unittest.TestCase):
         assert "@w-2 takes over" in engine.board(d, "claim", "w", "a1", str(seq))[2]
         brief = last_post(d, brief="w-2")
         assert (brief["to"], brief["ask"], brief["agent"]) == (["w-2"], False, "coordinator"), brief
-        for said in ("Shared brief #2: Seams: tokens are tuples", "Paths: src", "@w's work is done and reported in #3",
+        for said in ("Its earlier briefs, reported on in #3: #1 #2.", "Paths: src", "@w's work is done and reported in #3",
                      "#%d " % seq, "@w One more case", "Read #3 before you start", "Handover record: ", "w-1.json"):
             assert said in brief["text"], (said, brief["text"])
-        assert "Build the parser" not in brief["text"], brief["text"]
+        assert "Build the parser" not in brief["text"] and "tokens are tuples" not in brief["text"], brief["text"]
         assert seq in questions(d)  # quoting it answers nothing: it is the successor's to answer
-        # Its own successor, once it finishes too, still has the brief shared with the first holder, and only the new ask.
+        # Its own successor, once it finishes too, is still pointed to the brief shared with the first holder, and has only the new ask.
         run(d, "member", "w-2", "id=a2")
         run(d, "read", "w-2")
         run(d, "ready", "w-2", "--uncovered=[]", stdin="case added")
@@ -7317,11 +7322,47 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", "@w-2 Rename the flag")
         run(d, "replace", "w-2", "w-3")
         text = last_post(d, brief="w-3")["text"]
-        assert "Shared brief #2: " in text, text
+        assert "Its earlier briefs, reported on in #%d: #1 #2 #%d." % (done, brief["seq"]) in text, text
         assert "reported in #%d" % done in text, text
         assert "Rename the flag" in text, text
         assert "Build the parser" not in text, text
         assert "One more case" not in text, text
+
+    def test_a_successor_is_briefed_with_what_came_after_the_last_report(self):
+        # Seen in a run: asked to delete some files once its work had landed, a writer was replaced, and its successor was
+        # handed the first brief of three writers, the team as it stood an hour before and a line that began with ": ".
+        d = self.finished()
+        self.assertIn("The team, by what each has.", json.loads(run(d, "show", "--post=2", "--json"))["text"])
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF: delete the golden files\nName each file")
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        self.assertTrue(text.startswith("@w-2 BRIEF (replaces w)\ndelete the golden files\nName each file\n"), text)
+        self.assertIn("Its earlier briefs, reported on in #3: #1 #2.", text)
+        for gone in ("tokens are tuples", "Build the parser", "The team, by what each has"):
+            self.assertNotIn(gone, text)
+        # With no report to settle it, a brief is still the work, without the team the engine wrote below it.
+        run(d, "replace", "x", "x-2")
+        text = last_post(d, brief="x-2")["text"]
+        self.assertIn("Shared brief #2: Seams: tokens are tuples\nPredecessor: x was retired.", text)
+
+    def test_a_verifiers_successor_is_told_the_candidate_on_the_table(self):
+        # Seen in a run: a successor's brief quoted its predecessor's, which named a candidate three behind.
+        d = self.finished()
+        enroll(d, "v role=verifier")
+        put_table(d, {"candidate": "0ld0", "mode": "shared", "inputs": {}})
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v BRIEF\nTest candidate 0ld0")
+        run(d, "replace", "v", "v-2")
+        text = last_post(d, brief="v-2")["text"]
+        self.assertIn("Test candidate 0ld0\nThe candidate on the table now is 0ld0. An id in an older post is an older candidate's", text)
+        fail(d, "v-2", ["w"], "It drops a token.")
+        put_table(d, {"candidate": "new1", "mode": "shared", "inputs": {}})
+        run(d, "replace", "v-2", "v-3")
+        text = last_post(d, brief="v-3")["text"]
+        self.assertIn("The candidate on the table now is new1. ", text)
+        self.assertNotIn("0ld0", text)
+        put_table(d, {"candidate": "new1", "mode": "shared", "inputs": {}, "accepted": True})
+        run(d, "replace", "v-3", "v-4")
+        self.assertIn("No candidate is on the table now", last_post(d, brief="v-4")["text"])
 
     def test_a_finished_member_replaced_with_nothing_waiting_hands_on_no_task(self):
         d = self.finished()
@@ -12423,6 +12464,19 @@ class M4BoardTests(unittest.TestCase):
                 run(d, "milestone", "--next")
         assert [m["stage"] for m in saved(d)["milestones"]] == ["accepted", "accepted"]
 
+    def test_a_recorded_plan_and_a_long_command_are_logged_whole(self):
+        # Seen in a run: the log kept eight arguments of a command, and the plan's fourth check was not among them.
+        d, _ = self._git_init()
+        enroll(d, "w")
+        checks = ["echo %d" % n for n in range(6)]
+        self._verify(d, "prepare", "shared", *[part for one in checks for part in ("--check", one)], "--when-ready")
+        log = board.events_of(d)
+        plans = [line["args"] for line in log if line["kind"] == "plan"]
+        assert plans == [["shared", *("--check=" + one for one in checks)]], plans
+        run(d, "limit", "budget=900000", "max_workers=6", "max_members=9", "member_budget=90000", "advisor_calls=2", "handover=off",
+            "gate=off", "stall_steps=20", "max_effort=high")
+        assert [line["args"][-1] for line in board.events_of(d) if line.get("command") == "limit"] == ["max_effort=high"]
+
     def test_a_verifier_at_its_ceiling_hands_its_candidate_to_a_successor(self):
         d, _ = self._git_init("detached_checks=off")
         enroll(d, "w", "v role=verifier id=v-1")
@@ -14123,6 +14177,7 @@ class FreshVerifier(unittest.TestCase):
         self._successor(d, held=False)
         assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
         assert table(d)["candidate"] == "c1", table(d)
+        assert "the candidate still on the table, c1, whole" in last_post(d, brief="v-2")["text"], board_posts(d)[-1]
 
     def test_a_brief_to_a_held_successor_starts_it_on_the_candidate_that_stands(self):
         """A fail whose findings the coordinator rules no defect: nobody reworks, so no candidate is prepared and the
@@ -14520,6 +14575,34 @@ class WhatWasNotCovered(unittest.TestCase):
         for wrong in ("app:--output=x", "app:", "app:HEAD~1...HEAD", "app:deps:HEAD"):
             assert "base is one branch" in engine.board(d, "diff", "probe", wrong)[2], wrong
 
+    def test_a_diff_holds_only_what_lies_under_the_readers_paths(self):
+        # Seen in a run: four investigators of four areas were each handed the same 471 KB patch.
+        project = engine.folder(self)
+        for name in ("app", "deps"):
+            git = engine.repository(os.path.join(project, name), {"ui/a.py": "one\n", "data/b.py": "one\n", "ui*/c.py": "one\n"})
+            for path in ("ui/a.py", "data/b.py", "ui*/c.py"):
+                write(os.path.join(project, name, path), "two\n")
+            git("commit", "-qam", "Change " + name)
+        d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
+        enroll(d, "every profile=investigator writes=0", "ui profile=investigator writes=0 paths=app/UI,app/none",
+               "whole profile=investigator writes=0 paths=app", "far profile=investigator writes=0 paths=deps/ui")
+
+        def files(name):
+            said = run(d, "diff", name, "app:HEAD~1")
+            with open(said.split(": ")[0], encoding="utf-8") as f:
+                return said, re.findall(r"^diff --git a/\S+ b/(\S+)$", f.read(), re.M)
+        every = ["app/data/b.py", "app/ui*/c.py", "app/ui/a.py"]
+        self.assertEqual([sorted(files(name)[1]) for name in ("every", "whole", "ui", "far")], [every, every, ["app/ui/a.py"], []])
+        self.assertIn("0 commit(s) and 0 file(s)", files("far")[0])
+        self.assertIn("Only what lies under your paths= is in it: app/UI, app/none", files("ui")[0])
+        self.assertNotIn("paths=", files("every")[0])
+        # A scope changed since writes a file of its own: the ranges given before stay right.
+        before = files("ui")[0].split(": ")[0]
+        run(d, "member", "ui", "paths=app/data")
+        after = files("ui")
+        self.assertEqual(after[1], ["app/data/b.py"])
+        self.assertNotEqual(after[0].split(": ")[0], before)
+
     def test_a_diff_of_two_clones_at_the_same_commits_goes_to_two_files(self):
         project = engine.folder(self)
         git = engine.repository(os.path.join(project, "app"), {"a.py": "one\n"})
@@ -14547,6 +14630,9 @@ class WhatWasNotCovered(unittest.TestCase):
         said = run(d, "diff", "probe", "HEAD~2")
         self.assertIn("1 commit(s) and 1 file(s) changed", said)
         self.assertIn("nor is anything outside mine/", said)
+        enroll(d, "part profile=investigator writes=0 paths=a.py", "beside profile=investigator writes=0 paths=other")
+        self.assertIn("1 commit(s) and 1 file(s) changed", run(d, "diff", "part", "HEAD~2"))
+        self.assertIn("0 commit(s) and 0 file(s) changed", run(d, "diff", "beside", "HEAD~2"))
         with open(said.split(": ")[0], encoding="utf-8") as f:
             patch = f.read()
         self.assertIn("mine/a.py", patch)

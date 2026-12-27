@@ -4320,6 +4320,19 @@ class LandingDataLoss(Folders):
         assert json.loads((board / "verification.json").read_text())["candidate"] == cand  # nothing is prepared anew
         first = run(*post, "read", "v2")
         assert "test %s v2" % cand in first, first
+        assert "The candidate on the table now is %s." % cand in first, first
+        # One the replaced verifier judged is not its successor's to test: the brief says so, and the rework's names itself.
+        run(*post, "verdict", "v2", text=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [
+            {"status": "open", "evidence": "It drops a line.", "cause": "unit", "path": "file.txt"}]}))
+        ruled = json.loads((board / "board.jsonl").read_text().splitlines()[-1])["seq"]
+        run(*post, "replace", "v2", "v3")
+        second = run(*post, "read", "v3")
+        assert "Candidate %s has its verdict in #%d: the next one to test reaches you" % (cand, ruled) in second, second
+        assert "The candidate on the table now is" not in second, second
+        (proj / "file.txt").write_text("reworked\n")
+        run(*post, "ready", "w", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "The line is kept."}}), text="done")
+        newer = json.loads((board / "verification.json").read_text())["candidate"]
+        assert newer != cand and "test %s v3" % newer in run(*post, "read", "v3")
 
     def test_attention_calls_a_pass_stale_when_acceptance_would_refuse_it_and_only_then(self):
         def stale(board):
@@ -4561,6 +4574,69 @@ class LandingDataLoss(Folders):
             assert "nothing has changed since" in said, said
             assert json.loads((board / "verification.json").read_text())["candidate"] == first["candidate"]
             assert (board / "board.jsonl").read_text() == before
+
+    def test_a_ready_over_the_files_that_landed_is_settled_with_them(self):
+        # Seen in a run: a READY that had nothing to delete was prepared, checked and reviewed as a candidate of its own.
+        proj = self._folder()
+        g, board, post, gate, first = self._accepted_shared(proj)
+        run(*post, "member", "w", "id=w-1")
+        assert "COMMITTED" in run(*gate, "commit", first["candidate"], "-m", "land")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+
+        def on_table():
+            return json.loads((board / "verification.json").read_text())
+
+        def entry(name):
+            return json.loads((board / "members.json").read_text())["members"][name]
+
+        landed = entry("w")["last_landed_seq"]
+        run(*post, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF: delete the golden files again")
+        said = run(*post, "ready", "w", text="nothing to delete")
+        assert "nothing has changed since" in said, said
+        table = on_table()
+        assert table["candidate"] == first["candidate"] and table["accepted"], table
+        assert table["inputs"]["w"][0] == entry("w")["last_landed_seq"] > landed, table["inputs"]
+        assert entry("w")["on_call"] == "1", entry("w")
+        shown = json.loads(run(*post, "attention", "--json"))
+        assert {one["kind"] for one in shown["items"]} == {"unread", "unstarted"}, shown["items"]  # @v's brief, and what @coordinator reads
+        # So is the READY of a successor, which holds the piece its predecessor landed.
+        run(*post, "replace", "w", "w-2", "id=w-2-1", "takeover=its agent is gone")
+        run(*post, "post", "coordinator", "--no-ask", "--brief=w-2", "@w-2 BRIEF: look again")
+        said = run(*post, "ready", "w-2", text="still nothing")
+        assert "nothing has changed since" in said, said
+        assert set(on_table()["inputs"]) == {"w-2"} and on_table()["candidate"] == first["candidate"], on_table()
+        # The same words over other files are work.
+        (proj / "file.txt").write_text("v3\n")
+        run(*post, "post", "coordinator", "--ask", "--brief=w-2", "@w-2 BRIEF: once more")
+        run(*post, "ready", "w-2", text="still nothing")
+        second = on_table()
+        assert second["candidate"] != first["candidate"] and not second.get("accepted"), second
+
+    def test_a_ready_that_can_change_no_candidate_prepares_none(self):
+        # Seen in a run: an issue filer's READY ran the plan over the files as they were by then, and replaced the
+        # candidate the verifier was testing.
+        proj, _ = self._repo()
+        board, post, gate = team(proj, "Observer")
+        for name in ("filer", "probe"):
+            run(*post, "member", name, "writes=0")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+        (proj / "file.txt").write_text("v2\n")
+        run(*post, "ready", "w", text="done")
+        first = json.loads((board / "verification.json").read_text())["candidate"]
+        (proj / "file.txt").write_text("half an edit\n")
+        run(*post, "ready", "filer", text="filed the issue")
+        assert json.loads((board / "verification.json").read_text())["candidate"] == first
+        # One that answers a finding is what the plan waits for, whatever it writes.
+        failing = {"outcome": "fail", "rejects": ["filer"], "findings": [{"cause": "review", "evidence": "the issue names no file"}]}
+        run(*post, "verdict", "v", text=json.dumps(failing))
+        run(*post, "ready", "filer", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "named it"}}), text="named the file")
+        assert json.loads((board / "verification.json").read_text())["candidate"] != first
+        # One a writer waits for is part of the candidate.
+        run(*post, "member", "w", "depends=probe")
+        run(*post, "ready", "probe", text="read it")
+        run(*post, "ready", "w", text="done again")
+        second = json.loads((board / "verification.json").read_text())
+        assert second["candidate"] != first and {"w", "probe"} <= set(second["inputs"]), second
 
     def test_a_commit_refuses_a_link_whose_target_the_index_hides(self):
         proj, g = self._repo()

@@ -2,7 +2,7 @@ import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { CHECK_PLAN, isPlanFile, BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1679,7 +1679,7 @@ test('concurrent starts reserve a member once and a recorded agent is resumed ra
   const addresses: string[] = []
   projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('fs.read', () => ({ value: JSON.stringify({ title: 'Demo', members: { coordinator: {}, parser } }) }))
+  on('fs.read', (_, e) => ({ value: isPlanFile(e.path) ? CHECK_PLAN : JSON.stringify({ title: 'Demo', members: { coordinator: {}, parser } }) }))
   on('process.run', (_, e) => {
     if (e.argv[3] === 'started' && e.argv[5]) {
       parser.id = e.argv[5]
@@ -3348,6 +3348,7 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   })
   on('fs.read', (_, e) => {
     if (run1Deleted && e.path.startsWith(run1)) return { deny: 'ENOENT' }
+    if (isPlanFile(e.path)) return { value: CHECK_PLAN }
     if (e.path.startsWith(run1)) return { value: JSON.stringify(state1) }
     if (e.path.startsWith(run2)) return { value: JSON.stringify(state2) }
     return { value: '' }
@@ -3812,7 +3813,7 @@ test('wave 3 fixes: multi-word kind filter, non-round budget pause dedup, specia
   on('ui.close', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => { prompts.push(e.text); return { text: e.text } })
   on('turn.complete', () => ({ text: '' }))
-  on('fs.read', (_, e) => ({ value: e.path.endsWith('members.json') ? JSON.stringify(state) : board }))
+  on('fs.read', (_, e) => ({ value: isPlanFile(e.path) ? CHECK_PLAN : e.path.endsWith('members.json') ? JSON.stringify(state) : board }))
   on('agent.list', () => ({ value: [agent('s1', 'scout: explore', 'running', 'explorer')] as never }))
   on('agent.spawn', (_, e) => ({ model: e.model ?? 'sonnet', agentId: 'spawned' }))
   const usage = (fresh: number) => ({ model: 'm', input_tokens: fresh, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
