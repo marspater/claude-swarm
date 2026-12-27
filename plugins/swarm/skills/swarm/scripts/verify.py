@@ -576,9 +576,11 @@ def board_busy(lock: Path, record: Path) -> str:
 
 
 @contextmanager
-def board_lock(run: Path) -> "Iterator[None]":
-    """The board's lock, waited for BOARD_WAIT seconds at most. Who holds it is in `<the lock file>.holder` meanwhile, for
-    the refusal alone: the lock itself says whether it is held. `board/commands.py` writes and reads the same record."""
+def board_lock(run: Path, patient: bool = False) -> "Iterator[None]":
+    """The board's lock, waited for BOARD_WAIT seconds at most, or for good when PATIENT: a take that puts on record what
+    was done since the lock was let go, or goes on from a record already marked running, would lose that by giving up.
+    Who holds it is in `<the lock file>.holder` meanwhile, for the refusal alone: the lock itself says whether it is
+    held. `board/commands.py` writes and reads the same record, and takes the lock again by the same rule."""
     path = run / ".lock"
     record = path.with_name(path.name + ".holder")
     with path.open("a") as lock:
@@ -588,7 +590,7 @@ def board_lock(run: Path) -> "Iterator[None]":
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                if not patient and time.monotonic() >= deadline:
                     raise BoardBusy(board_busy(path, record)) from None
             time.sleep(BOARD_POLL)
         # Folders by their name alone, so the action is still in the part that is kept.
@@ -604,8 +606,9 @@ def board_lock(run: Path) -> "Iterator[None]":
 
 def read_board(run):
     """The roster and the posts, read under the board's lock: a load completes a post its writer has saved and not yet
-    appended, so beside that writer it would append the post a second time. For a caller that does not hold the lock."""
-    with board_lock(run):
+    appended, so beside that writer it would append the post a second time. For a caller that does not hold the lock,
+    in the middle of its work: `prepare`, with the candidate built."""
+    with board_lock(run, patient=True):
         return load(run)
 
 
@@ -2318,7 +2321,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
                                      subset, baseline, allowed, finals, probe)
         if mode != "isolated":
             shared_hygiene(run, project, recorded, allowed)
-        with board_lock(run):
+        with board_lock(run, patient=True):
             previous, standing, comparison = settle_candidate(run, project, mode, subset, keep_standing, identifier,
                                                               candidate, recorded, entries, commit)
         if standing is not None:
@@ -4595,7 +4598,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     probed = (revert_probe(run, project, candidate, longest(limits), deadline, probe_log(logs, identifier, number))
               if candidate.get("revert_probe") else None)
 
-    with board_lock(run):
+    with board_lock(run, patient=True):
         # Before the candidate is read: a rejection cut short while the checks ran is completed here, and withdraws
         # this attempt as it would have. Read first, the attempt it withdrew was published as a pass.
         load(run)
@@ -5066,7 +5069,7 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
     began_at = time.monotonic()
-    with board_lock(run):
+    with board_lock(run, patient=True):
         candidate = checks_in(run, project, identifier, token, "queued")
         tested = tier_tested(candidate)
         commands = tested["checks"]
@@ -5135,7 +5138,7 @@ def detached_checks(run, project, identifier, token):
               if candidate.get("revert_probe") and not is_final and outcome(results)[0] == "green" else None)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
     changed, output = judge_tree(run, candidate, start)
-    with board_lock(run):
+    with board_lock(run, patient=True):
         candidate = checks_in(run, project, identifier, token, "running")
         written, moved = [], {}
         if changed is None and candidate["mode"] == "shared":
@@ -5164,7 +5167,7 @@ def detached_checks(run, project, identifier, token):
 def lock_waited(run, project, identifier, token):
     """The queued checks TOKEN names, which did not get the verification lock in time: queued again once, then
     infrastructure. The exit code."""
-    with board_lock(run):
+    with board_lock(run, patient=True):
         return conclude(run, checks_in(run, project, identifier, token, "queued"), "infrastructure", "lock-wait", [])
 
 
@@ -5422,7 +5425,8 @@ def gate_action(run, project, name, token):
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
                 waited = round(time.monotonic() - t0, 3)
-                with board_lock(run):  # a newer READY may have replaced this gate while it waited: run nothing then
+                # A newer READY may have replaced this gate while it waited: run nothing then.
+                with board_lock(run, patient=True):
                     gate_in(run, name, token, "running")
                 cause, folder = gate_worktree_add(project, work, commit)
                 created = folder is not None
@@ -5434,7 +5438,7 @@ def gate_action(run, project, name, token):
             results, cause = run_gate_commands(run, project, (name, token, commit), cmds, base, folder)
         term_state, term_reason = outcome(results, cause)
         seconds = round(sum(r.get("seconds") or 0 for r in results), 3)
-        with board_lock(run):
+        with board_lock(run, patient=True):
             state, _, gate_rec = gate_in(run, name, token, "running")
             gate_rec.update(state=term_state, reason=term_reason, results=results,
                             finished=time.time(), waited=waited, seconds=seconds)
@@ -6117,7 +6121,7 @@ def commit(run, project, identifier, message, within=None):
         revision = git(root, "commit-tree", tree, *(("-p", parent) if parent else ()),
                        *(("-S",) if signing else ()), "-F", str(msg)).decode().strip()
         # The hooks ran outside the board lock. Check the acceptance and source again before the ref update.
-        with board_lock(run):
+        with board_lock(run, patient=True):
             if candidate_for(run, project, identifier) != candidate:
                 raise ValueError("the accepted candidate changed during the commit")
             check_current(run, candidate, allow_closed=True)

@@ -105,6 +105,25 @@ def verified(d, proj, mode):
 class Folders(unittest.TestCase):
     """The temporary folders and repositories a test works in, removed when it ends."""
 
+    @contextlib.contextmanager
+    def _board_held_past_the_limit(self, board, name):
+        """The board's lock held by another process from the end of verify's NAME on, for longer than a command asks for it."""
+        program = ("import sys, time; sys.path.insert(0, %r); import verify\n"
+                   "with verify.board_lock(verify.Path(sys.argv[1])):\n"
+                   "    print('held', flush=True); time.sleep(1.5)\n" % str(SCRIPTS))
+        work, holders = getattr(verify, name), []
+
+        def then_held(*args, **kwargs):
+            done = work(*args, **kwargs)
+            holders.append(subprocess.Popen([sys.executable, "-B", "-c", program, str(board)], stdout=subprocess.PIPE, text=True))
+            self.addCleanup(holders[-1].communicate)
+            self.assertEqual(holders[-1].stdout.readline(), "held\n")
+            return done
+        with mock.patch.object(verify, name, then_held), mock.patch.object(verify, "BOARD_WAIT", 0.2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            yield
+        self.assertEqual(len(holders), 1, "the board was held once, after the work")
+
     def _folder(self):
         return Path(engine.folder(self)).resolve()
 
@@ -5544,6 +5563,26 @@ class DetachedChecks(Folders):
                 self.assertEqual(result["reason"], "exit", result)
                 self.assertIn(why, result["start_why"])
 
+    def test_a_board_held_past_the_limit_loses_no_finished_checks(self):
+        board, cand = self._run("true")
+        token = self._queue(board)
+        with self._board_held_past_the_limit(board, "run_checks"):
+            self.assertEqual(verify.detached_checks(board, self.proj, cand, token), 0)
+        check = self._check(board)
+        self.assertEqual((check["state"], [one["exit"] for one in check["results"]]), ("green", [0]))
+
+    def test_a_board_held_past_the_limit_loses_no_verifiers_test_and_no_prepared_candidate(self):
+        board, cand = self._run("true")
+        with self._board_held_past_the_limit(board, "run_checks"):
+            verify.test_candidate(board, self.proj, cand, "v")
+        self.assertEqual(json.loads((board / "verification.json").read_text())["verified_by"], "v")
+        for step in ("candidate_record", "shared_hygiene"):  # before the scan reads the board, and before the record
+            (self.proj / "file.txt").write_text(step)
+            with self.subTest(step), self._board_held_past_the_limit(board, step):
+                verify.prepare(board, self.proj, "shared", ["true"])
+            last, cand = cand, json.loads((board / "verification.json").read_text())["candidate"]
+            self.assertNotEqual(cand, last)
+
     def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
         board, _ = self._run("true")
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
@@ -6497,6 +6536,14 @@ class GateChecks(Folders):
         gate = self._gate_state(board, "w1")
         self.assertEqual(gate["state"], "code-failure")
         self.assertEqual(gate["results"][0]["reason"], "failing-before")
+
+    def test_a_board_held_past_the_limit_loses_no_finished_gate(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "x = 1\n"))
+        with self._board_held_past_the_limit(board, "run_gate_commands"):
+            self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
+        gate = self._gate_state(board, "w1")
+        self.assertEqual((gate["state"], [one["exit"] for one in gate["results"]]), ("green", [0]))
 
     def test_gate_resolves_a_base_ref_to_its_commit(self):
         proj, board = self._project()
@@ -7707,6 +7754,13 @@ class M4VerifyTests(Folders):
         with mock.patch.object(verify.os, "replace", side_effect=replace):
             with self.assertRaisesRegex(ValueError, "recover-index"):
                 verify.commit(run_folder, project, cand, "land a")
+
+    def test_a_board_held_past_the_limit_while_the_commit_hooks_ran_stops_no_commit(self):
+        proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
+        before = git("rev-parse", "HEAD")
+        with self._board_held_past_the_limit(Path(d), "pending_commit_hooks"):
+            verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
+        self.assertNotEqual(git("rev-parse", "HEAD"), before)
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
