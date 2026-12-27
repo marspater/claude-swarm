@@ -131,7 +131,8 @@ def placeholder_authors(base: str, head: str) -> "list[str]":
     found = []
     for line in git("log", "--format=%h%x09%ae%x09%an <%ae>", "%s..%s" % (base, head)).splitlines():
         commit, email, author = line.split("\t", 2)
-        if email.lower() in ("t@t", "x@x") or email.lower().endswith(("example.com", ".invalid")):
+        domain = email.lower().rpartition("@")[2]
+        if email.lower() in ("t@t", "x@x") or domain == "example.com" or domain.endswith((".example.com", ".invalid")):
             found.append("%s is by %s" % (commit, author))
     return found
 
@@ -951,9 +952,15 @@ def selector():
                 main(["--list", "--only", "py"])
             if not {"lint", "pytypes"} <= set(out.getvalue().split("\n")):
                 wrong.append("%s did not pick lint and pytypes: listed %r" % (path, out.getvalue()))
-        # A canary edit runs the canary's tests alone, and beside one narrowed board test both.
-        canary = len(module_tests("test_canary"))
-        for paths, count in ((["tests/live_canary.py"], canary), (["tests/fixtures/canary/a.json", "tests/test_board.py"], canary + 1)):
+        # A canary edit runs the canary's tests alone, and beside one narrowed board test both. A fixture is not read as Python.
+        canary, report = len(module_tests("test_canary")), next(glob.iglob(os.path.join(ROOT, "tests/fixtures/canary/**/coverage-report.txt"), recursive=True))
+
+        def read_as_python(path: str, base: "str | None") -> "list[str]":
+            if not path.endswith(".py"):
+                wrong.append("%s was read as a Python test file" % path)
+            return ["tests.test_board.BoardRegressions.test_one"]
+        globals()["touched_tests"] = read_as_python
+        for paths, count in ((["tests/live_canary.py"], canary), ([os.path.relpath(report, ROOT), "tests/test_board.py"], canary + 1)):
             globals()["changed"] = lambda base, paths=paths: paths
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 main(["--list", "--only", "py"])
@@ -1065,7 +1072,8 @@ def author_cases() -> "list[str]":
                     "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "one")
                 return git("rev-parse", "HEAD").strip()
             for name, email, is_named in (("Test", "test@example.com", True), ("t", "t@t", True), ("x", "x@x", True),
-                                          ("t", "t@example.invalid", True), ("Ann", "ann@users.noreply.github.com", False)):
+                                          ("t", "t@example.invalid", True), ("t", "t@mail.Example.com", True),
+                                          ("Ann", "ann@notexample.com", False), ("Ann", "ann@users.noreply.github.com", False)):
                 base = commit("Test", "test@example.com")
                 commit(name, email)
                 head = commit("Ann", "ann@users.noreply.github.com")
@@ -1321,10 +1329,10 @@ def main(argv):
             picked.update(checks)
             if re.search(LINT, path):
                 picked.update(("lint", "pytypes"))
-            # A test file's own edit may name single tests; any other reason to run its module runs all of it.
-            named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
             if "canary" in path and checks == ("board",):  # its own tests, whatever changed in it: they take a second
-                named = module_tests("test_canary")
+                named = module_tests("test_canary")  # before `touched_tests`, which reads Python: a fixture is none
+            else:  # a test file's own edit may name single tests; any other reason to run its module runs all of it
+                named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
             if named is None:
                 whole.update(check for check in checks if check in ("board", "verify"))
             else:

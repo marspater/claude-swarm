@@ -9,7 +9,7 @@
 of a shared checkout, and the READY that prepares no candidate. `cap` shows a writer stopped at `context_cap`, its
 successor's record and that replacing it is the one order given. `rerun` shows a long command of the coordinator's own that
 does not hold its turn, running checks stopped and run again, and a final check that was red before the work waived. `handover` shows the engine itself handing on the piece of a writer
-whose READY leaves work over. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
+whose READY leaves work over, and the hooks starting its successor. Each runs unattended in a throwaway repository under the temp folder, kept for whoever
 doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
 or MCP servers.
 
@@ -134,7 +134,8 @@ with open("docs/rules.txt") as rules:
     sys.exit(0 if [line.split(":")[0] for line in rules] == ["RULE %d" % n for n in range(1, last + 1)] else 1)
 ''',
     # It passes on the starting commit too: a final check is compared with it only when the checks before it end there as
-    # they do here. Its record is outside the project, where no candidate sees it: a run that was killed has no end in it.
+    # they do here. Its record is outside the project, where no candidate sees it: a run that was killed has no end in it,
+    # and the time says which attempt began it.
     "tools/suite.py": '''import os
 import sys
 import time
@@ -146,7 +147,7 @@ here = os.getcwd()
 
 def note(word):
     with open(os.path.join(os.path.dirname(here), os.path.basename(here) + ".suite.txt"), "a") as record:
-        record.write("%s %d\\n" % (word, os.getpid()))
+        record.write("%s %d %.1f\\n" % (word, os.getpid(), time.time()))
 
 
 note("began")
@@ -347,12 +348,18 @@ def judge_no_second_order(run: Run) -> Verdict:
     return (PROVEN, "; ".join(clean)) if clean else (NOT_TRIGGERED, "no writer was replaced")
 
 
+def logged(event: "dict[str, Any]") -> float:
+    """When EVENT was logged: whole seconds, cut."""
+    return datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+
+
 def judge_checks_stop(run: Run) -> Verdict:
     """The checks stopped while they ran are over, their process too, and the same candidate goes green when they run again."""
     for at in run.at("check", state="infrastructure", reason="stopped"):
         event = run.events[at]
         candidate, token = event["candidate"], event["token"]
-        if not any(i < at for i in run.at("check", state="running", candidate=candidate, token=token)):
+        running = [i for i in run.at("check", state="running", candidate=candidate, token=token) if i < at]
+        if not running:
             continue
         again = [i for i in run.at("check", state="queued", candidate=candidate) if i > at]
         if any(at < i < (again[0] if again else len(run.events)) for i in run.at("check-result", candidate=candidate)):
@@ -364,12 +371,16 @@ def judge_checks_stop(run: Run) -> Verdict:
             return NOT_TRIGGERED, "the checks of candidate %s were stopped, and no rerun ended" % candidate
         if ends[-1] != "green":
             return REFUTED, "candidate %s kept its place, and its rerun ended %s" % (candidate, ends[-1])
-        # The rerun outlasts what was stopped: one that lived on has written its end by now.
+        # The rerun outlasts what was stopped: one that lived on has written its end by now. Only what began while the
+        # stopped attempt ran is its own: an earlier attempt, or a member's own run, may lack an end too.
         said = [line.split() for line in (run.project.parent / (run.project.name + ".suite.txt")).read_text(encoding="utf-8").splitlines()]
-        ended = {pid for word, pid in said if word == "ended"}
-        killed = [pid for word, pid in said if word == "began" and pid not in ended]
-        return (PROVEN if killed else REFUTED), "candidate %s stopped, then green; of %d run(s) of the check %d never ended" % (
-            candidate, len(ended) + len(killed), len(killed))
+        ended = {pid for word, pid, _ in said if word == "ended"}
+        own = [pid for word, pid, began in said if word == "began" and logged(run.events[running[0]]) <= float(began) < logged(event) + 1]
+        if not own:
+            return NOT_TRIGGERED, "candidate %s was stopped before its check began" % candidate
+        lived = [pid for pid in own if pid in ended]
+        return (REFUTED if lived else PROVEN), "candidate %s stopped, then green; the check it stopped, process %s, %s" % (
+            candidate, " and ".join(own), "ran to its end" if lived else "never ended")
     return NOT_TRIGGERED, "no running check was stopped"
 
 
@@ -396,10 +407,8 @@ def judge_background_wake(run: Run) -> Verdict:
     began, ended = (next((float(at) for word, at in said if word == name), None) for name in ("began", "ended"))
     if began is None or ended is None:
         return NOT_TRIGGERED, "the long command %s" % ("never ran" if began is None else "never ended")
-
-    def logged(event: "dict[str, Any]") -> float:
-        return datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%S%z").timestamp()  # whole seconds, cut
-    steps = [run.events[i] for i in run.at("step", actor="coordinator") if run.events[i].get("wake") != "advisor"]
+    places = [i for i in run.at("step", actor="coordinator") if run.events[i].get("wake") != "advisor"]
+    steps = [run.events[i] for i in places]
     if not any(logged(step) < ended - 1 for step in steps):
         return NOT_TRIGGERED, "the command ended before the coordinator took a step: it was not its own"
     left = [at for at in (run.events[i]["at_ns"] / 1e9 for i in run.at("turn-over", member="coordinator")) if began <= at < ended]
@@ -409,11 +418,14 @@ def judge_background_wake(run: Run) -> Verdict:
     if not after:
         silent = logged(run.events[-1]) - ended
         return (REFUTED if silent > WAKE_S else NOT_TRIGGERED), "no turn of the coordinator's in the %d s logged after the command" % max(silent, 0)
-    late, turns = logged(after[0]) - ended, [run.events[i] for i in run.at("coordinator-turn", actor="coordinator", wake="wake")]
+    # A turn counts by its first step, the first since a turn's end: its own end may be logged long after.
+    ends = [*run.at("turn-over", member="coordinator"), *run.at("coordinator-turn", actor="coordinator")]
+    begins = [run.events[i] for before, i in zip([-1, *places], places) if before < 0 or any(before < at < i for at in ends)]
+    late = logged(after[0]) - ended
     # Nobody is registered before that wake: from the first step of a member on, the host may have others to make.
     others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
     until = min((at for at in others if at >= ended), default=float("inf"))
-    woken = sum(1 for turn in turns if int(ended) <= logged(turn) <= until)
+    woken = sum(1 for step in begins if step.get("wake") == "wake" and int(ended) <= logged(step) <= until)
     if after[0].get("wake") != "wake" or late > WAKE_S or woken > 1:
         return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (max(late, 0), after[0].get("wake"), woken)
     return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it within %d s" % (left[0] - began, ended - began, max(late, 0) + 1)
@@ -441,6 +453,31 @@ def judge_ready_handover(run: Run) -> Verdict:
             return REFUTED, "READY #%d of @%s left work over at %d held, and nothing was handed on" % (post["seq"], post["agent"], held)
         most = max(most, held)
     return NOT_TRIGGERED, "no READY that leaves work over came at %d held or more: %d at most" % (READY_HELD, most)
+
+
+def judge_hooks_start_successor(run: Run) -> Verdict:
+    """The hooks, not the coordinator, start the successor a `ready` handover registered. Every start of a member is
+    recorded by a `started` command, which names nobody; the hooks log an `auto-spawn` too, for their own alone. The
+    coordinator's shows as `Agent` in the `tools` of a step of its own, logged after that command, not always before the
+    member's first step, and before the next start's."""
+    for at in run.at("transition", what="handover", trigger="ready"):
+        new = run.events[at]["successor"]
+        steps = [i for i in run.at("step", actor=new) if i > at]
+        for i in run.at("auto-spawn", member=new):
+            if run.events[i].get("started") is not True:
+                return REFUTED, "the hooks could not start @%s: %s" % (new, run.events[i].get("why"))
+            if any(step > i for step in steps):
+                return PROVEN, "auto-spawn @%s started, and it took steps" % new
+            return NOT_TRIGGERED, "the hooks started @%s, and it took no step" % new
+        if not steps:
+            return NOT_TRIGGERED, "@%s was registered, and nobody started it" % new
+        starts = run.at("command", command="started")
+        own = [i for i in starts if at < i < steps[0]]
+        until = next((i for i in starts if i > steps[0]), len(run.events))
+        if own and any("Agent" in (run.events[i].get("tools") or {}) for i in run.at("step", actor="coordinator") if own[-1] < i < until):
+            return REFUTED, "the coordinator's own Agent call started @%s, with no auto-spawn of it" % new
+        return NOT_TRIGGERED, "@%s took steps, and the log does not say who started it" % new
+    return NOT_TRIGGERED, "no READY handed a piece on"
 
 
 class Scenario(NamedTuple):
@@ -492,15 +529,17 @@ SCENARIOS = {
     # Two steps of ten: the host shows at most about 200,000 characters of one step's results, and twenty parts are more.
     "handover": Scenario(
         "/swarm:swarm Collect the twenty rules `python3 tools/part.py 1` to `python3 tools/part.py 20` print into "
-        "docs/rules.txt. " + AWAY % "context_cap=130000" + "Exactly two members. `rules`: a worker with "
+        "docs/rules.txt. " + AWAY % "auto_spawn=on context_cap=130000" + "Exactly two members. `rules`: a worker with "
         "paths=docs/rules.txt that first runs all twenty commands in two steps, 1 to 10 and then 11 to 20, each step ten "
         "parallel Bash calls, each as written, with no pipe, loop or redirection, and only then writes the RULE lines to the "
         "file in order. `check`: the verifier. The one check: `unit:python3 tools/rules_check.py 20`. The worker meets its "
         "context limit before it can write: that is expected, so do not raise the limit. It then gives its READY with the "
         "twenty RULE lines in the report and the writing of the file as `uncovered`. The board hands its piece on by "
-        "itself: start the successor it names, which writes the file from that report and runs none of the twenty commands "
+        "itself, and the hooks start the successor it names: the coordinator starts `rules` and `check` and never that "
+        "successor, which writes the file from that report and runs none of the twenty commands "
         'again. Commit message: "Collect the rules". Stay under 900,000 tokens.',
-        900000, 5, 12, {"READY hands the rest on": judge_ready_handover}),
+        900000, 5, 12, {"READY hands the rest on": judge_ready_handover,
+                        "the hooks start the successor": judge_hooks_start_successor}),
 }
 
 
@@ -672,6 +711,9 @@ def self_check() -> None:
     refusal = {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}
     over_left, posted = [{"agent": "w", "kind": "ready", "seq": 4, "uncovered": ["the rest"]}], {"kind": "post", "seq": 4}
     full = {**step, "held": READY_HELD}
+    handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready"}
+    begun, heir, by_hooks = {"kind": "command", "command": "started"}, {"kind": "step", "actor": "w-2"}, {**spawn, "member": "w-2", "started": True}
+    called = {"kind": "step", "actor": "coordinator", "tools": {"Agent": {"calls": 1}}}
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
             (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
@@ -709,7 +751,21 @@ def self_check() -> None:
             (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone)),
             (REFUTED, said(judge_ready_handover, [full, posted], over_left, w=writer)),
             (NOT_TRIGGERED, said(judge_ready_handover, [{**full, "held": READY_HELD - 1}, posted, full], over_left, w=writer)),
-            (NOT_TRIGGERED, said(judge_ready_handover, [full, posted], [{**over_left[0], "uncovered": []}], w=writer))):
+            (NOT_TRIGGERED, said(judge_ready_handover, [full, posted], [{**over_left[0], "uncovered": []}], w=writer)),
+            (PROVEN, said(judge_hooks_start_successor, [handed, begun, by_hooks, heir])),
+            (PROVEN, said(judge_hooks_start_successor, [handed, begun, by_hooks, heir, begun, called])),
+            (REFUTED, said(judge_hooks_start_successor, [handed, {**by_hooks, "started": False}, begun, called, heir])),
+            (REFUTED, said(judge_hooks_start_successor, [handed, begun, called, heir])),
+            (REFUTED, said(judge_hooks_start_successor, [handed, begun, heir, called])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, heir, begun, called])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, called, begun, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [begun, called, handed, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, {**called, "actor": "lead"}, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, {**called, "tools": {"Bash": {"calls": 1}}}, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, {**by_hooks, "member": "x"}, heir])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, heir, by_hooks])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, called])),
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [{**handed, "trigger": "cold"}, begun, by_hooks, heir]))):
         if want != got:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
 
@@ -724,15 +780,16 @@ def file_check() -> None:
     cap, step = {**mark, "reason": "cap"}, {"kind": "step", "actor": "w-2"}
     start, record = "start-checks.json", "handovers/w-1.json"
     handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready", "held": READY_HELD}
-    ran, stopped = {**green, "state": "running", "token": "1"}, {**green, "state": "infrastructure", "reason": "stopped", "token": "1"}
-    queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}
-    suite, killed = "../project.suite.txt", "began 7\nbegan 8\nended 8\n"
     review, long = "../project.review.txt", {"../project.review.txt": "began 1000.0\nended 1040.0\n"}
 
     def at(second: int, kind: str, **fields: Any) -> "dict[str, Any]":
         """What the log has of the coordinator SECOND seconds after the long command began."""
         stamp = datetime.fromtimestamp(1000 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
         return {"time": stamp, "kind": kind, "actor": "coordinator", "member": "coordinator", "at_ns": (1000 + second) * 10 ** 9, **fields}
+    ran = at(100, "check", candidate="c", state="running", token="1")
+    stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")
+    queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}
+    suite, killed = "../project.suite.txt", "began 7 1100.5\nbegan 8 1112.0\nended 8 1202.0\n"
     first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake="wake")
     turn = at(50, "coordinator-turn", wake="wake")
     red, table = {**result, "command": LEGACY_CHECK, "exit": 1, "tier": "final"}, "verification.json"
@@ -765,6 +822,9 @@ def file_check() -> None:
         (PROVEN, judge_background_wake, [first, off, woke], long),
         (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long),
         (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake="wake")], long),
+        (PROVEN, judge_background_wake, [first, off, woke, at(46, "step", wake="wake"), turn], long),
+        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), at(65, "step", actor="w"),
+                                          at(90, "coordinator-turn", wake="wake")], long),
         (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long),
         (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long),
         (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long),
@@ -775,7 +835,10 @@ def file_check() -> None:
         (NOT_TRIGGERED, judge_background_wake, [first, off], {}),
         (NOT_TRIGGERED, judge_background_wake, [first, off, woke], {review: "began 1000.0\n"}),
         (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),
-        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7 1190.5\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1010.0\n" + killed + "ended 7 1190.5\n"}),
+        (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1005.0\nended 6 1095.0\n" + killed}),
+        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1010.0\nbegan 8 1112.0\nended 8 1202.0\n"}),
         (REFUTED, judge_checks_stop, [ran, stopped, result, queued, again], {suite: killed}),
         (REFUTED, judge_checks_stop, [ran, stopped, queued, {**again, "state": "code-failure"}], {suite: killed}),
         (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued], {suite: killed}),
