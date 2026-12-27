@@ -335,6 +335,12 @@ def final_note(table: dict) -> str:
         "`%s`" % command for command in finals_of(table)[0])) if final_owed(table) else ""
 
 
+def red_before(table: dict) -> "list[dict]":
+    """The final checks of candidate TABLE that ended green although they fail, as they do on the commit the run began
+    from (`verify.final_on_start`)."""
+    return [one for one in (check_of(table) or {}).get("results") or [] if one.get("reason") == "waived" and one.get("start_same")]
+
+
 def write_table(d, table):
     """Under the board lock, always: verify.py writes the same file under it."""
     import verify  # late: verify.py imports this module

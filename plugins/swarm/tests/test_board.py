@@ -9575,7 +9575,7 @@ class DetachedChecks(unittest.TestCase):
 
     def test_a_failed_final_check_voids_the_pass_and_reaches_its_owner(self):
         final, times = self._counted("final", ends=1)
-        d, project = self._final_run(final="echo a.py:1: wrong; " + final, mode="isolated")
+        d, project = self._final_run(final="grep -q two a.py || exit 0; echo a.py:1: wrong; " + final, mode="isolated")
         cand = table(d)["candidate"]
         verdict(d, "v", "pass", candidate=cand, unguarded=[])
         now = self._passed_once(d, "final")
@@ -9590,6 +9590,43 @@ class DetachedChecks(unittest.TestCase):
         assert out[0] and "final checks are code-failure" in out[2], out
         code, _, err = self._verify(d, project, "accept", cand)
         assert code and "not green" in err, err
+
+    def test_a_final_check_red_before_the_work_keeps_the_pass_and_lands_nothing_by_itself(self):
+        """Nobody tries a final check on the starting commit, so a suite that was red there voided every pass."""
+        final, times = self._counted("final", ends=1)
+        last, lasts = self._counted("last")
+        # It names the file the worker changed: that alone would have sent it to the worker.
+        d, project = self._final_run("accept=preapproved", final=["echo FAILED a.py::test_old; " + final, last], mode="isolated")
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand, unguarded=[])
+        now = self._passed_once(d, "final")
+        assert (now["check"]["state"], now["verified_by"], now.get("accepted")) == ("green", "v", None), now
+        assert (times(), lasts()) == (2, 1), "once on the candidate, once on the start, and the one after it as well"
+        sent = last_post(d, agent="coordinator")
+        assert (sent["to"], sent["route"], sent.get("outcome"), sent["check"]["tier"]) == (["coordinator"], "failing-before", None, "final"), sent
+        assert "w" in board.readiness(saved(d)["members"], board_posts(d))
+        report = json.loads(run(d, "attention", "--json"))
+        # Nothing but this post brings the coordinator: a run with a candidate to accept has no idle wake.
+        assert (report["ready_to_accept"], report["quiet"], report["coordinator_wake"]) == (cand, None, {"seq": sent["seq"], "trigger": "route"}), report
+        code, _, err = self._verify(d, project, "accept", cand)
+        assert code == 0, err
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            assert "Waived as failing on the base in the same way: echo FAILED a.py::test_old" in f.read()
+
+    def test_a_final_check_runs_on_the_starting_commit_once_in_a_run(self):
+        count, times = self._counted("final", ends=1)
+        final = "echo FAILED t.py::test_old in $PWD; grep -q three a.py && echo FAILED t.py::test_new; " + count
+        d, project = self._final_run(final=final, mode="isolated")
+        git = engine.git_in(project)
+        for text, ran, state in (("three", 3, "code-failure"), ("four", 4, "green")):
+            first = table(d)["candidate"]
+            run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-" + text, ["a.py"], text), stdin=text)
+            until(lambda: table(d)["candidate"] != first)
+            self._passed_once(d)
+            verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+            now = self._passed_once(d, "final")
+            # Candidate and start, then the rerun no worker's change explains: the start's own failure hides no new one.
+            assert (now["check"]["state"], times()) == (state, ran), now["check"]
 
     def test_a_rerun_of_the_final_checks_runs_the_one_that_failed_and_names_it(self):
         """The place of a result is one among the final checks, never among those every candidate runs."""

@@ -294,6 +294,8 @@ type OwnWorkCause = (typeof OWN_WORK)[number]
 const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(OWN_WORK)
 const isOwnWorkCause = (value: unknown): value is OwnWorkCause => typeof value === 'string' && OWN_WORK_CAUSES.has(value)
 
+const CHECKS_GREEN = 'green'
+
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
 // A check the start commit fails belongs to no worker and wakes nobody. One the board routed to its owner is that
 // owner's wake only while the owner can take it (board.py post_wake reads `rejects_ready`, the rule fail_owned states
@@ -304,7 +306,9 @@ function flaggedWake(post: PostOccasion['post'], rejectsReady: boolean | undefin
   if (post.approval) return 'approval'
   if (post.milestone) return 'milestone'
   if (post.check) {
-    if (post.route === 'failing-before' || (post.route === 'one-owner' && rejectsReady === true)) return null
+    // Final checks that end green although one fails as the start commit does wait on this turn: only it lands them.
+    const isLandable = post.check.state === CHECKS_GREEN
+    if ((post.route === 'failing-before' && !isLandable) || (post.route === 'one-owner' && rejectsReady === true)) return null
     return post.route ? 'route' : 'check'
   }
   if (post.ask === true) return post.granted === true ? null : 'unread'

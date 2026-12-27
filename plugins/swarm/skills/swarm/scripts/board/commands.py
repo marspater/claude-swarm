@@ -111,7 +111,7 @@ from .candidate import (
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
     came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, passed_candidate, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
-    stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
+    red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -715,7 +715,7 @@ def init(d, title, policy=None, envelope=0):
         # The commit the run starts from: `ready` holds no member to a file committed before it.
         head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
         if head:
-            state["start"] = head.decode().strip()
+            state["start"] = state["began"] = head.decode().strip()  # `start` moves on with each landing
             state["started_at"] = int(time.time())  # `work_apart` reads no commit made after it
         save(d, state)
         atomic_write(os.path.join(parent, "current"), run + "\n")
@@ -1633,14 +1633,17 @@ def main(argv):
                 save(d, state)
 
         def ready_transition(table, verifier):
-            """Candidate TABLE, passed by VERIFIER and by every check, goes on as the run's accept policy says."""
+            """Candidate TABLE, passed by VERIFIER and by every check, goes on as the run's accept policy says. One whose
+            final checks fail as they did before the work is never landed by the engine."""
             eff_accept = accept_policy(state)
             event(d, "transition", what="ready-to-accept", candidate=table["candidate"], verifier=verifier, accept=eff_accept)
-            if eff_accept == "preapproved" and not table.get("partial"):
+            if eff_accept == "preapproved" and not table.get("partial") and not red_before(table):
                 land(table["candidate"], by="engine")
 
         def final_passed(table, mark):
             """The final checks of candidate TABLE passed and its verdict stands: no second one is asked for."""
+            if red_before(table):
+                return final_red_before(table, mark, red_before(table))
             cand, verifier, eff_accept = mark["candidate"], table["verified_by"], accept_policy(state)
             lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
             # Under preapproved the landing posts what is left to do: this one is then the record alone.
@@ -1651,6 +1654,22 @@ def main(argv):
             posts.append(post_message(COORDINATOR, "%sThe final checks of candidate %s passed, and the pass of @%s stands.%s\n%s" % (
                 "@coordinator " if to else "", cand, verifier.lstrip("@"), step, lines), to, told=False, check=mark))
             ready_transition(table, verifier)
+
+        def final_red_before(table, mark, red):
+            """The final checks RED of candidate TABLE fail as they do on the commit the run began from: its pass stands,
+            no worker is given them, and nothing lands until `accept` is run or approved."""
+            cand, run_dir = mark["candidate"], os.path.abspath(d)
+            step = ("It waits for the user's /swarm-approve accept." if accept_policy(state) == "user" else
+                    "To accept it as it is: verify.py %s %s accept %s" % (run_dir, os.path.dirname(os.path.dirname(run_dir)), cand))
+            posts.append(post_message(COORDINATOR, "@coordinator The final checks of candidate %s fail, and in the same way on "
+                                      "the commit the run began from: nothing in this run causes it, and the pass of @%s "
+                                      "stands. Name them in your report to the user. %s\n%s" % (
+                                          cand, table["verified_by"].lstrip("@"), step,
+                                          "\n".join(result_line(one) + (failure_note(one) + start_note(one) if one in red else "")
+                                                    for one in table["check"]["results"]) + tree_note(table["check"])),
+                                      [COORDINATOR], told=False, check=mark, route="failing-before"))
+            event(d, "route", candidate=cand, finding=None, to=COORDINATOR, why="failing-before", token=mark["token"])
+            ready_transition(table, table["verified_by"])
 
         def green_post(table, mark, recipients=None, told=False):
             """The one CANDIDATE post of green checks: every verifier, and the coordinator when one of them has no agent
