@@ -32,10 +32,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import typing
 import unittest
@@ -59,6 +61,7 @@ RULES = (
     (r"hooks/register\.fixtures\.tsx$", ("types", "host", "validate")),
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"(?:\.\./)*\.github/workflows/", ("selector",)),
+    (r"(?:\.\./)*ARCHITECTURE\.md$", ("rules",)),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
 # The pure TypeScript tests, in one bun run: the host binary is not needed, and the workflow's plugin job runs the same
@@ -72,8 +75,8 @@ RUFF = "0.17.8"
 PYRIGHT = "1.1.414"
 BASELINE = os.path.join(ROOT, "tests/pyright-baseline.json")
 TIMED = ("units", "host", "engine")  # their tests have time limits, so they take turns with other runs (`machine_turn`)
-ORDER = ("selector", "lint", "pytypes", "types", "units", "validate", "host", "parity", "board", "verify")
-SIDE = {"selector": "py", "lint": "py", "pytypes": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
+ORDER = ("selector", "rules", "lint", "pytypes", "types", "units", "validate", "host", "parity", "board", "verify")
+SIDE = {"selector": "py", "rules": "py", "lint": "py", "pytypes": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
 
 
 def git(*args):
@@ -86,9 +89,10 @@ def changed(base):
     names = git("diff", "--name-only", "--no-renames", "-z", "--relative", base or "HEAD", "--", ".").split("\0")
     names += git("ls-files", "--others", "--exclude-standard", "-z", "--", ".").split("\0")
     up = git("rev-parse", "--show-cdup").strip()
-    flows = git("diff", "--name-only", "--no-renames", "-z", base or "HEAD", "--", ":(top).github/workflows").split("\0")
-    flows += git("ls-files", "--others", "--exclude-standard", "-z", "--", ":(top).github/workflows").split("\0")
-    names += [up + name for name in flows if name]
+    above = (":(top).github/workflows", ":(top)ARCHITECTURE.md")
+    found = git("diff", "--name-only", "--no-renames", "-z", base or "HEAD", "--", *above).split("\0")
+    found += git("ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", *above).split("\0")
+    names += [up + name for name in found if name]
     return sorted({name for name in names if name})
 
 
@@ -211,6 +215,24 @@ def over_ceiling():
 # compaction but no reference, so neither text can point at the other's copy.
 SHARED_IN = ("skills/swarm/SKILL.md", "agents/coordinator.md")
 SHARED_MARKS = ("<!-- shared:board -->", "<!-- /shared:board -->")
+
+
+def rules_broken(text: "str | None" = None) -> "tuple[bool, str, float]":
+    """Run the shell block under "Rules that must hold" in ARCHITECTURE.md (TEXT when given) as it stands there, from the
+    repository root: the document is the only place that says what must hold. It prints a line for each rule that does not."""
+    top = os.path.join(ROOT, "../..")
+    if text is None:
+        try:
+            with open(os.path.join(top, "ARCHITECTURE.md"), encoding="utf-8") as file:
+                text = file.read()
+        except OSError as error:
+            return False, "ARCHITECTURE.md could not be read: %s" % error, 0.0
+    section = re.search(r"^## Rules that must hold$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    blocks = re.findall(r"^```sh\n(.*?)^```$", section[1], re.M | re.S) if section else []
+    if len(blocks) != 1 or "$.agent.spawn(" not in blocks[0] or "check.py" in blocks[0]:
+        return False, 'ARCHITECTURE.md needs one sh block under "Rules that must hold" that counts the agent starts and does not run check.py', 0.0
+    passed, output, took = command(["sh", "-c", 'cd "$1" && eval "$2"', "rules", top, blocks[0]])
+    return passed and not output.strip(), output, took
 
 
 def shared_drift() -> "list[str]":
@@ -434,10 +456,50 @@ def record_types() -> int:
     return 0
 
 
-def command(args, env=None):
+COMMAND_SECONDS = 1800  # no check takes this long, on a busy machine either: one that does hangs
+_running = set()  # what `command` waits for now, in any thread
+_stopping = threading.Event()  # set once this run was interrupted: nothing may start any more
+
+
+def end_group(process: "subprocess.Popen[bytes]") -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS answers EPERM for a group that has ended
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def end_running() -> None:
+    """End every process group `command` waits for: each is out of reach of the signal that ends this process."""
+    _stopping.set()
+    for process in list(_running):
+        end_group(process)
+
+
+def command(args, env=None, limit: float = COMMAND_SECONDS):
+    """Whether ARGS ran and exited 0, its output, and its seconds. Past LIMIT seconds its process group is ended. The output
+    goes to files: a pipe would stay open for as long as anything the command left behind holds it."""
     started = time.time()
-    done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, env=env)
-    return done.returncode == 0, done.stdout + done.stderr, time.time() - started
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
+            _running.add(process)
+            late = ""
+            try:
+                if _stopping.is_set():
+                    end_group(process)
+                process.wait(limit)
+            except subprocess.TimeoutExpired:
+                late = "\ntimed out after %d s: its process group was ended\n" % limit
+            finally:
+                if process.poll() is None:
+                    end_group(process)
+                    process.wait()
+                _running.discard(process)
+            said = ""
+            for stream in (out, err):
+                stream.seek(0)
+                said += stream.read().decode("utf-8", "replace")
+    except OSError as error:
+        return False, "could not start %s: %s" % (args[0], error), time.time() - started
+    return process.returncode == 0 and not late, said + late, time.time() - started
 
 
 # What a chunk's process runs: unittest's own text runner, plus each test's time in the file CHECK_TIMINGS names.
@@ -459,6 +521,10 @@ sys.exit(not result.wasSuccessful())
 CHUNK_SECONDS = 10.0  # a chunk's recorded time, about
 ALONE_SECONDS = 5.0  # a test over this runs in a process of its own
 UNKNOWN_SECONDS = 1.0  # what a test with no recorded time counts for
+# A process of tests is ended as hung past this many times its recorded time, and never before HANG_FLOOR seconds: a
+# machine at ten times its cores ran some tests fifteen times slower.
+HANG_TIMES = 30
+HANG_FLOOR = 300
 # No background maintenance: its lock files come and go in `.git` while a test copies the repository.
 GIT_CONFIG = ("[user]\n\tname = Swarm Test\n\temail = swarm@example.invalid\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n"
               "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
@@ -578,28 +644,50 @@ def machine_turn(folder: str) -> "typing.Iterator[None]":
 
 
 def red_in(chunk: "list[str]", output: str) -> "list[str]":
-    """The tests of CHUNK that unittest's OUTPUT names as failed: all of them when it names none, as when the process died."""
+    """The tests of CHUNK that unittest's OUTPUT names as failed: none when the process died or was ended."""
     red = set(re.findall(r"^(?:FAIL|ERROR): (\w+)", output, re.M))
-    return [name for name in chunk if name.rsplit(".", 1)[1] in red] or list(chunk)
+    return [name for name in chunk if name.rsplit(".", 1)[1] in red]
+
+
+def hang_limit(chunk: "list[str]", timings: "dict[str, float]") -> float:
+    return max(HANG_FLOOR, HANG_TIMES * sum(timings.get(name, UNKNOWN_SECONDS) for name in chunk))
+
+
+def after(name: str, chunk: "list[str]") -> str:
+    """NAME, which failed in CHUNK and passed alone, with the tests that ran before it in that process: one of them may have
+    left state behind. The first test of a chunk has none, so only the machine can explain it."""
+    short = [one.rsplit(".", 1)[1] for one in chunk[:chunk.index(name) + 1]]
+    before = short[:-1]
+    if not before:
+        return short[-1]
+    return "%s (perhaps by state left by a test before it: %s%s)" % (
+        short[-1], ", ".join(before[-3:]), " and %d more" % (len(before) - 3) if len(before) > 3 else "")
 
 
 def python_tests(ids, strict=False, env=None, timings=None):
     """The ids in chunks (CHECK_CHUNKS=0: one test per process), on all cores but two (CHECK_JOBS sets another count).
     A failed chunk prints its output and its tests run again one per process, and those runs decide, so a test that
-    leaks state into its neighbours is no false red; strict skips the second run and fails with the names.
+    leaks state into its neighbours is no false red, though the note names it; strict skips the second run and fails with
+    the names. A process past its `hang_limit` is ended and counts as failed.
     TIMINGS (name -> seconds) picks the chunks and takes the new times of the tests that passed. Measured on ten
     cores: eight workers finish in the time of the longest chunk."""
     timings = {} if timings is None else timings
-    counter = itertools.count()
+    known = dict(timings)
+    counter = itertools.count()  # of the processes started
     with tempfile.TemporaryDirectory() as scratch:
         def one(chunk):
             record = os.path.join(scratch, "%d.json" % next(counter))
-            passed, output, took = command([sys.executable, "-c", RUNNER, *chunk], dict(env or os.environ, CHECK_TIMINGS=record))
+            passed, output, took = command([sys.executable, "-c", RUNNER, *chunk], dict(env or os.environ, CHECK_TIMINGS=record),
+                                           hang_limit(chunk, known))
             return chunk, passed, output, took, read_json(record)
         started = time.time()
         chunks = chunked(ids, timings, os.environ.get("CHECK_CHUNKS") != "0")
         with ThreadPoolExecutor(max_workers=int(os.environ.get("CHECK_JOBS") or max(2, (os.cpu_count() or 4) - 2))) as pool:
-            results = list(pool.map(one, chunks))
+            try:
+                results = list(pool.map(one, chunks))
+            except BaseException:  # an interrupt: the pool would wait for what its threads wait for
+                end_running()
+                raise
         took = {name: seconds for _, _, _, _, times in results for name, seconds in times.items()}
         failed, retried = [], []
         for chunk, passed, output, _, _ in results:
@@ -607,21 +695,23 @@ def python_tests(ids, strict=False, env=None, timings=None):
                 continue
             if strict:  # the output of each chunk here: the caller prints the end of what is returned, which holds the names
                 print("chunk of %d tests failed:\n%s" % (len(chunk), output.strip()[-6000:]), flush=True)
-                failed += red_in(chunk, output)
+                failed += red_in(chunk, output) or chunk
                 continue
             if len(chunk) > 1:
                 print("chunk of %d tests failed, its tests run again one by one:\n%s" % (len(chunk), output.strip()[-3000:]), flush=True)
             alone = [(name, *one([name])[1:3]) for name in chunk]
-            failed += [output for _, passed_alone, output in alone if not passed_alone]
-            if all(passed_alone for _, passed_alone, _ in alone):  # else the chunk's red is explained by the test that failed
-                retried += red_in(chunk, output)
+            failed += ["%s failed alone too:\n%s" % (name, said) for name, passed_alone, said in alone if not passed_alone]
+            fine = {name for name, passed_alone, _ in alone if passed_alone}
+            # A process that died names no test: any of them, unless the one that fails alone explains it.
+            red = red_in(chunk, output) or (chunk if len(fine) == len(chunk) else [])
+            retried += [after(name, chunk) for name in red if name in fine]
     bad = {name for chunk, passed, _, _, _ in results if not passed for name in chunk}  # a time from a failing chunk is no guide
     # The least of each: a busy machine's times would cut the next run into more processes, which makes it busier.
     timings.update({name: min(seconds, timings.get(name, seconds)) for name, seconds in took.items() if name not in bad})
     slowest = sorted(took.items(), key=lambda item: -item[1])[:3]
-    note = "%d tests in %d processes, slowest %s" % (len(ids), len(chunks), ", ".join("%s %.0fs" % (name.rsplit(".", 1)[1], seconds) for name, seconds in slowest))
+    note = "%d tests in %d processes, slowest %s" % (len(ids), next(counter), ", ".join("%s %.0fs" % (name.rsplit(".", 1)[1], seconds) for name, seconds in slowest))
     if retried:
-        note += "; passed only when run alone: " + ", ".join(name.rsplit(".", 1)[1] for name in retried)
+        note += "; passed only when run alone: " + ", ".join(retried)
     return not failed, "\n".join(failed), time.time() - started, note
 
 
@@ -661,6 +751,7 @@ def selector():
         "hooks/guard/shell.ts": ("types", "units", "host", "validate"),
         "skills/swarm/SKILL.md": ("validate",),
         "../../.github/workflows/swarm-checks.yml": ("selector",),
+        "../../ARCHITECTURE.md": ("rules",),
     }
     wrong = ["%s picks %s, not %s" % (path, picked, checks) for path, checks in expected.items()
              if (picked := next(found for pattern, found in RULES if re.match(pattern, path))) != checks]
@@ -693,7 +784,7 @@ def selector():
     orig_cmd = globals()["command"]
     calls = {"n": 0}
     try:
-        def flaky_cmd(_args, _env=None):
+        def flaky_cmd(_args, _env=None, _limit=None):
             calls["n"] += 1
             return (calls["n"] > 1, "FAIL: one (t.C.one)\n", 0.01)
         globals()["command"] = flaky_cmd
@@ -788,7 +879,7 @@ def selector():
         globals()["touched_tests"] = lambda path, base: ["tests.test_board.BoardRegressions.test_one"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
-        if out.getvalue().split("\n")[1:5] != ["lint", "pytypes", "parity", "board: 1 tests"]:
+        if out.getvalue().split("\n")[1:6] != ["rules", "lint", "pytypes", "parity", "board: 1 tests"]:
             wrong.append("a narrowed board edit beside parity.json listed %r" % out.getvalue())
         for path in ("ruff.toml", "tests/engine.py", "pyrightconfig.json", "tests/pyright-baseline.json"):
             globals()["changed"] = lambda base, path=path: [path]
@@ -845,12 +936,16 @@ def selector():
             os.makedirs(os.path.join(repo, ".github/workflows"))
             with open(os.path.join(repo, ".github/workflows/w.yml"), "w", encoding="utf-8"):
                 pass
+            with open(os.path.join(repo, "ARCHITECTURE.md"), "w", encoding="utf-8"):
+                pass
             missing = {"skills/swarm/scripts/board.py", 'hooks/a"b.ts', ".github/workflows/w.yml"} - set(changed(None))
+            globals()["ROOT"] = os.path.join(repo, "hooks")  # below the top, as the plugin is
+            missing |= {"../.github/workflows/w.yml", "../ARCHITECTURE.md"} - set(changed(None))
         if missing:
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
-    wrong += cache_cases() + type_cases() + turn_cases()
+    wrong += cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
     return not wrong, "\n".join(wrong), time.time() - started
 
 
@@ -876,6 +971,108 @@ def type_cases() -> list:
         if (len(new), gone) != expected:
             wrong.append("%s: %r new and %d gone, not %r" % (name, new, gone, expected))
     return wrong
+
+
+# Tests for `chunk_cases`: one that leaves state for the next, one that fails on its own, one that never ends.
+SAMPLES = """
+import os, subprocess, unittest
+left = []
+class Leak(unittest.TestCase):
+    def test_a_leaks(self): left.append(1)
+    def test_b_sees_it(self): self.assertEqual(left, [])
+    def test_c_is_broken(self): self.fail("always")
+class Hang(unittest.TestCase):
+    def test_hangs(self):
+        with subprocess.Popen(["sleep", "60"]) as child:
+            with open(os.environ["CHECK_CHILD"], "w") as file: file.write(str(child.pid))
+"""
+
+
+def chunk_cases() -> list:
+    """What python_tests says of a chunk that leaks state, fails in part, hangs, cannot start or is interrupted."""
+    wrong = []
+    leak = ["check_samples.Leak.test_" + name for name in ("a_leaks", "b_sees_it", "c_is_broken")]
+    hang = ["check_samples.Hang.test_hangs"]
+    held = globals()["HANG_FLOOR"], globals()["HANG_TIMES"]
+
+    def gone(path):
+        try:
+            with open(path, encoding="utf-8") as file:
+                pid = int(file.read())
+        except (OSError, ValueError):  # a busy machine: ended before it started its child
+            return True
+        for _ in range(100):  # init reaps it in its own time
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+        with open(os.path.join(folder, "check_samples.py"), "w", encoding="utf-8") as file:
+            file.write(SAMPLES)
+        child = os.path.join(folder, "child")
+        env = dict(os.environ, PYTHONPATH=folder, CHECK_CHILD=child)
+        cause = "test_b_sees_it (perhaps by state left by a test before it: test_a_leaks)"
+        passed, _, _, note = python_tests(leak[:2], env=env)
+        if not passed or cause not in note or "2 tests in 3 processes" not in note:
+            wrong.append("a leak between two tests: %r, %s" % (passed, note))
+        passed, output, _, note = python_tests(leak, env=env)
+        if passed or cause not in note or "test_c" in note.split("alone:")[-1] or "test_c_is_broken failed alone" not in output:
+            wrong.append("a leak beside a test that fails alone: %r, %s\n%s" % (passed, note, output))
+        if python_tests(leak[:2], strict=True, env=env)[:2] != (False, leak[1]):
+            wrong.append("strict passed over a leak")
+        try:
+            globals()["HANG_FLOOR"], globals()["HANG_TIMES"] = 2, 0
+            for strict in (True, False):
+                passed, output, _, _ = python_tests(hang, strict=strict, env=env)
+                if passed or hang[0] not in output or not gone(child):
+                    wrong.append("a hung test, strict=%s: %r, %s" % (strict, passed, output))
+                with contextlib.suppress(OSError):
+                    os.unlink(child)
+        finally:
+            globals()["HANG_FLOOR"], globals()["HANG_TIMES"] = held
+        # An interrupted run ends its tests: they are in groups of their own, which no signal to it reaches.
+        code = "import sys; sys.path.insert(0, 'tests'); import check; check.catch_signals(); check.python_tests(%r)" % hang
+        with subprocess.Popen([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as run:
+            until = time.monotonic() + 30
+            while not (os.path.exists(child) and os.path.getsize(child)) and time.monotonic() < until:
+                time.sleep(0.05)
+            run.terminate()
+            try:
+                run.wait(20)
+            except subprocess.TimeoutExpired:
+                run.kill()
+                wrong.append("an interrupted run waited for its hung test")
+        if not gone(child):
+            wrong.append("an interrupted run left its test running")
+    held_popen = subprocess.Popen
+    try:
+        def refused(*_args, **_options):
+            raise BlockingIOError(35, "Resource temporarily unavailable")
+        setattr(subprocess, "Popen", refused)
+        with contextlib.redirect_stdout(io.StringIO()):
+            passed, output, _, _ = python_tests(leak[:1])
+        if passed or "could not start" not in output:
+            wrong.append("a test process that could not start: %r, %s" % (passed, output))
+    finally:
+        setattr(subprocess, "Popen", held_popen)
+    limits = [hang_limit(["a"], {"a": 1.0}), hang_limit(["a", "b"], {"a": 20.0, "b": 10.0})]
+    if limits != [HANG_FLOOR, 30 * HANG_TIMES]:
+        wrong.append("hang_limit gave %r" % limits)
+    return wrong
+
+
+def rules_cases() -> list:
+    """rules_broken runs the document's own block: it fails on a line said, on a failed command, and on no block at all."""
+    page = "## Rules that must hold\n```sh\n: '$.agent.spawn('\n%s\n```\n## Next\n"
+    return ["rules_broken said %r of %s" % (not passed, name) for name, text, passed in (
+        ("a block that says nothing", page % "test -d plugins/swarm", True),
+        ("a rule that does not hold", page % "echo missing: x", False),
+        ("a command that fails", page % "false", False),
+        ("a block that runs this file", page % "true tests/check.py", False),
+        ("a page without the section", "## Next\n", False)) if rules_broken(text)[0] != passed]
 
 
 def turn_cases() -> list:
@@ -936,7 +1133,14 @@ def cache_cases() -> list:
     return wrong
 
 
+def catch_signals() -> None:
+    """A signal that ends this run is an exit like any other, so that `command` ends the groups it waits for."""
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda got, _frame: sys.exit(128 + got))
+
+
 def main(argv):
+    catch_signals()
     if argv == ["--record-types"]:
         return record_types()
     flags = {"--all", "--list", "--strict"}
@@ -965,6 +1169,7 @@ def main(argv):
                 whole.update(check for check in checks if check in ("board", "verify"))
             else:
                 narrowed[checks[0]] = named
+        picked.add("rules")  # a fifth of a second, and any file of the engine or the hooks can break one
     if "board" in whole:
         picked.discard("parity")  # the whole module holds it; a board edit narrowed to single tests does not
     picked = [check for check in ORDER if check in picked and only in (None, SIDE[check])]
@@ -996,6 +1201,8 @@ def main(argv):
                 note = "%s: %s" % (" and ".join(engine), note)
             elif check == "selector":
                 passed, output, took = selector()
+            elif check == "rules":
+                passed, output, took = rules_broken()
             elif check == "lint":
                 ruff = pinned("ruff", RUFF)
                 if ruff is None:
