@@ -786,9 +786,9 @@ def file_check() -> None:
         """What the log has of the coordinator SECOND seconds after the long command began."""
         stamp = datetime.fromtimestamp(1000 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
         return {"time": stamp, "kind": kind, "actor": "coordinator", "member": "coordinator", "at_ns": (1000 + second) * 10 ** 9, **fields}
-    ran = at(100, "check", candidate="c", state="running", token="1")
-    stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")
-    queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}
+    ran = at(100, "check", candidate="c", state="running", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
+    stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
+    queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     suite, killed = "../project.suite.txt", "began 7 1100.5\nbegan 8 1112.0\nended 8 1202.0\n"
     first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake="wake")
     turn = at(50, "coordinator-turn", wake="wake")

@@ -1462,15 +1462,15 @@ def main(argv):
         return
 
     try:
-        lock = BoardLock(open(os.path.join(d, LOCK_FILE), "a"))
+        lock = BoardLock(open(os.path.join(d, LOCK_FILE), "a"))  # NOSONAR pythonsecurity:S8707: a fixed name in the run folder the command was given
         is_shared = False
     except OSError:
         if cmd not in READ_COMMANDS:
             raise
         try:
-            lock = BoardLock(open(os.path.join(d, LOCK_FILE), "rb"), shared=True)
+            lock = BoardLock(open(os.path.join(d, LOCK_FILE), "rb"), shared=True)  # NOSONAR pythonsecurity:S8707: a fixed name in the run folder the command was given
         except FileNotFoundError:  # an old read-only copy may lack a lock file
-            lock = BoardLock(open(os.path.join(d, ROSTER_FILE), "rb"), shared=True)
+            lock = BoardLock(open(os.path.join(d, ROSTER_FILE), "rb"), shared=True)  # NOSONAR pythonsecurity:S8707: a fixed name in the run folder the command was given
         is_shared = True
     with lock, lock_flag(is_shared), (
             member_logged(d, args) if cmd == "member" else contextlib.nullcontext({})) as member_log:

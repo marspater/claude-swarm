@@ -627,7 +627,7 @@ def line_lengths(home: str, path: str) -> "list[int]":
     name = os.path.join(os.path.realpath(home), path)
     if os.path.realpath(name) != os.path.normpath(name) or not os.path.isfile(name):
         return []
-    with open(name, "rb") as f:
+    with open(name, "rb") as f:  # NOSONAR pythonsecurity:S8707: a regular file below the project folder, no link on the way (checked above)
         return [len(line) for line in f]
 
 
