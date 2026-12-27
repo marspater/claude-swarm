@@ -2871,6 +2871,80 @@ test('the hive has one bee, in every scene, on both sides and both grids: a pose
   })
 })
 
+test('a tool call is the state of the work it does, whatever the command is wrapped in', () => {
+  const cases = [
+    // Looking, also behind a `cd` and through the host's own lookup tools.
+    ['Bash', 'cd plugins/swarm && git status', 'inspect'],
+    ['Bash', 'head -20 tests/check.py', 'inspect'],
+    ['TaskOutput', '', 'inspect'],
+    ['ToolSearch', '', 'inspect'],
+    ['Skill', '', 'inspect'],
+    // Linting and type-checking verify as tests do; a word that only holds "check" does not.
+    ['Bash', 'bunx -p typescript@7.1.2 tsc --noEmit', 'verify'],
+    ['Bash', 'ruff check .', 'verify'],
+    ['Bash', 'cd app && npm run lint', 'verify'],
+    ['Bash', 'git checkout main', 'build'],
+    ['Bash', 'cd app && make', 'build'],
+    // Asking the person or sending them something is talk; planning tools say only that work goes on.
+    ['AskUserQuestion', '', 'relay'],
+    ['SendUserFile', '', 'relay'],
+    ['TodoWrite', '', 'forage'],
+    ['mcp__other__tool', '', 'forage'],
+    // A name every object has is no tool: a plain object for the table answered `constructor` with a function.
+    ['constructor', '', 'forage'],
+  ] as const
+  cases.forEach(([tool, command, mood]) => expect([tool, command, toolMood(tool, command)]).toEqual([tool, command, mood]))
+})
+
+test('a new hive state comes in from the one before it, once, and a state shown with none before it is as it was', () => {
+  const enterMs = 480
+  HIVE_MOODS.forEach(mood => {
+    const plain = hiveArt(mood, 0, true)
+    // No state before, or the same one: nothing comes in.
+    expect(hiveArt(mood, 0, true, mood)).toBe(plain)
+    expect(plain.includes('.enter{') || plain.includes('class="enter')).toBe(false)
+    const before = HIVE_RESTING.includes(mood) ? 'build' : 'sleep'
+    const fresh = hiveArt(mood, 0, true, before)
+    // The prop or marks come up from nothing, and the bees move in from the seats the last state had them in, in
+    // whole pixels of the art: between the ground and the air that is 1 and 3 for the left bee, 1 and 6 for the right.
+    expect(fresh).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -0ms both}`)
+    expect(fresh).toContain('<g class="enter">')
+    const sign = HIVE_RESTING.includes(mood) ? -1 : 1
+    expect(fresh).toContain(`@keyframes enter-left{from{transform:translate(${sign}px,${sign * 3}px)}to{transform:none}}`)
+    expect(fresh).toContain(`@keyframes enter-right{from{transform:translate(${-sign}px,${sign * 6}px)}to{transform:none}}`)
+    expect(fresh).toContain(`.enter-right{animation:enter-right ${enterMs}ms steps(6,end) -0ms both}`)
+    expect(fresh).toContain('<g class="enter-left"><g transform="translate(')
+    expect(fresh).toContain('.enter,.enter-left,.enter-right{animation:none!important}')
+    // Drawn again later, the entry is where it would be by then, and over for good after its time.
+    expect(hiveArt(mood, 200, true, before)).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -200ms both}`)
+    expect(hiveArt(mood, 60_000, true, before)).toContain(`.enter{animation:enter ${enterMs}ms steps(4,end) -${enterMs}ms both}`)
+    // The art's own grid comes in the same way.
+    expect(hiveArt(mood, 0, false, before)).toContain('<g class="enter-right"><g transform="translate(')
+  })
+  // Two states in flight share their seats: the bees stay, and only the prop comes in.
+  const flying = hiveArt('verify', 0, true, 'build')
+  expect(flying).toContain('<g class="enter">')
+  expect(flying).not.toContain('@keyframes enter-left')
+  // A state before that is no state of the hive is none.
+  expect(hiveArt('build', 0, true, 'unknown' as never)).toBe(hiveArt('build', 0, true))
+})
+
+test('the build scene is a hammer swung onto the skep: upright, then down on its top with sparks', () => {
+  const coarse = hiveArt('build', 100)
+  // Upright: the head across the top of the handle. Down: the handle flat from the same end, which is the hand that
+  // swings it, and the head on the row above the skep's top (row 7).
+  expect(coarse).toContain('<path class="prop prop-a" fill="var(--wing)" d="M23 0h3v2h-3zM24 2h1v3h-1z"/>')
+  expect(coarse).toContain('<g class="prop-b"><path fill="var(--wing)" d="M20 4h2v3h-2zM22 5h3v1h-3z"/>')
+  expect(coarse).not.toContain('M19 0h6v2h-6zM21 2h2v3h-2z')
+  // The two frames change places at the strike, and the sparks rise with it.
+  expect(coarse).toContain('@keyframes signal{0%,55%,100%{opacity:1}35%{opacity:0}}')
+  expect(coarse).toContain('@keyframes strike{0%,55%,100%{opacity:0}35%{opacity:1}}')
+  // The fine drawing is the same hammer, three cells to the pixel: its head ends on the cell above the skep's top.
+  const fine = hiveArt('build', 100, true)
+  expect(fine).toContain('M61 12h4v1h-4zM60 13h6v7h-6zM61 20h4v1h-4zM66 15h9v3h-9z')
+  expect(fine).toContain('M70 0h7v1h-7zM69 1h9v4h-9zM70 5h7v1h-7zM72 6h3v9h-3z')
+})
+
 test('a waiting bee ends its bob on the frame it starts on', () => {
   const bobbing = ['w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map(seed => memberBee('#9a5b7a', 'waiting', 0, seed)).filter(svg => svg.includes('w-bob'))
   expect(bobbing.length).toBeGreaterThan(0)

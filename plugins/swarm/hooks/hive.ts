@@ -16,17 +16,31 @@ const boardAction = (command: string) => {
   const loose = /\bboard\.py\S*\s+\S+\s+([a-z-]+)/.exec(command)?.[1]
   return boardCalls(command)[0]?.action ?? (loose && BOARD_ACTIONS.has(loose) ? loose : undefined)
 }
+// The state a tool by itself stands for. A tool that is not here (planning, a connector's) is `forage`: at work, and
+// nothing more is known. A new host tool belongs in a row here.
+const TOOL_MOODS: ReadonlyMap<string, Mood> = new Map(
+  (
+    [
+      ['inspect', ['Read', 'Grep', 'Glob', 'LSP', 'WebSearch', 'WebFetch', 'NotebookRead', 'TaskOutput', 'BashOutput', 'TaskGet', 'TaskList', 'ToolSearch', 'Skill', 'ListMcpResourcesTool', 'ReadMcpResourceTool']],
+      ['build', ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash']],
+      ['relay', ['Agent', 'SendMessage', 'mcp__swarm__board', 'AskUserQuestion', 'SendUserFile', 'PushNotification']],
+    ] as const
+  ).flatMap(([mood, tools]) => tools.map((tool): [string, Mood] => [tool, mood])),
+)
+
 export function toolMood(tool: string, command = ''): Mood {
   // The board first, by its subcommand: a post that mentions tests or reading is still a post.
   const board = tool === 'Bash' ? boardAction(command) : undefined
   if (board) return ['read', 'show', 'who', 'status', 'plan', 'attention', 'wake', 'tail', 'export', 'diff', 'ledger'].includes(board) ? 'inspect' : 'relay'
-  // A command that only looks is a lookup whatever its arguments are called: `cat test.py` runs no test.
-  if (tool === 'Bash' && /^(?:git (?:diff|log|show|status)|cat|rg|ls|find|grep)\b/.test(command.trim())) return 'inspect'
-  if (tool === 'Bash' && /\bverify\.py\b|\b(test|pytest|vitest|jest|unittest|check|verify)\b/.test(command)) return 'verify'
-  if (['Read','Grep','Glob','LSP','WebSearch','WebFetch'].includes(tool)) return 'inspect'
-  if (['Write','Edit','MultiEdit','NotebookEdit','Bash'].includes(tool)) return 'build'
-  if (['Agent','SendMessage','mcp__swarm__board'].includes(tool)) return 'relay'
-  return 'forage'
+  // A command that only looks is a lookup whatever its arguments are called: `cat test.py` runs no test. A `cd` in
+  // front of it changes nothing of that: "cd app && git status" looks; "cd app && make" does not.
+  // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Acd%20%5B%5E%26%3B%5D%2B%28%3F%3A%26%26%7C%3B%29%5Cs*%29%3F%28%3F%3Agit%20%28%3F%3Adiff%7Clog%7Cshow%7Cstatus%7Cblame%7Cbranch%29%7Ccat%7Crg%7Cls%7Cfind%7Cgrep%7Chead%7Ctail%7Cwc%7Ctree%7Cstat%29%5Cb&flags=gm&testString=cd%20app%20%26%26%20git%20status%0Acat%20test.py%0Acd%20app%20%26%26%20make
+  if (tool === 'Bash' && /^(?:cd [^&;]+(?:&&|;)\s*)?(?:git (?:diff|log|show|status|blame|branch)|cat|rg|ls|find|grep|head|tail|wc|tree|stat)\b/.test(command.trim())) return 'inspect'
+  // A command that tests, lints or type-checks verifies: "npm test", "bunx tsc --noEmit" and "ruff check ." do;
+  // "git checkout main" and "mkdir attestation" do not.
+  // https://regex101.com/?flavor=javascript&regex=%5Cbverify%5C.py%5Cb%7C%5Cb%28test%7Cpytest%7Cvitest%7Cjest%7Cunittest%7Ccheck%7Cverify%7Cvalidate%7Ctsc%7Ceslint%7Cruff%7Cmypy%7Cpyright%7Clint%7Ctypecheck%7Cclippy%7Cvet%29%5Cb&flags=gm&testString=npm%20test%0Abunx%20tsc%20--noEmit%0Aruff%20check%20.%0Agit%20checkout%20main%0Amkdir%20attestation
+  if (tool === 'Bash' && /\bverify\.py\b|\b(test|pytest|vitest|jest|unittest|check|verify|validate|tsc|eslint|ruff|mypy|pyright|lint|typecheck|clippy|vet)\b/.test(command)) return 'verify'
+  return TOOL_MOODS.get(tool) ?? 'forage'
 }
 // A run of tool calls as one line, by what they did, as the desktop app folds them: "Searched code, read 13 files, 1 failed".
 export function toolSummary(uses: readonly { tool: string; input?: Record<string, unknown>; isError?: true }[]): string {
@@ -295,6 +309,16 @@ const FINE_BEE: BeeArt = {
   left: `translate(8 0) scale(${-1 / FINE} ${1 / FINE})`,
   right: FINE_SCALE,
 }
+
+// Where the two bees sit, in pixels of the art: on the ground beside the skep at rest, in the air in flight.
+const BEE_SEATS = {
+  rest: { left: [3, 14], right: [33, 14] },
+  flight: { left: [2, 11], right: [34, 8] },
+} as const
+const RESTING: readonly SceneMood[] = ['sleep', 'paused']
+// How long a new state takes to come in, and in how many steps its prop and glow come up.
+const ENTER_MS = 480
+const ENTER_FADE_STEPS = 4
 
 /** The bee in a pose: at rest its wings are folded and its eye shut; in flight the wings beat between up and folded. */
 function beeBody(resting: boolean, art: BeeArt): string {
@@ -1063,9 +1087,7 @@ const SKEP = {
 const skepRows = (from: number, to: number): string =>
   cells(from, SKEP.halves.slice(from - SKEP.top, to - SKEP.top).map(half => [SKEP.middle - half, SKEP.middle + half]))
 
-// Fine cells of a hammer (head and handle, from its top row), a pause bar (from its left column) and a grain of
-// pollen (from both).
-const fineHammer = (top: number): string => cells(top, [[58, 74], ...rowsOf(4, [57, 75]), [58, 74], ...rowsOf(9, [63, 69])])
+// Fine cells of a pause bar (from its left column) and of a grain of pollen (from its left column and top row).
 const fineBar = (x: number): string => cells(3, [[x + 1, x + 5], ...rowsOf(13, [x, x + 6]), [x + 1, x + 5]])
 const fineGrain = (x: number, y: number): string => cells(y, [[x + 1, x + 5], ...rowsOf(4, [x, x + 6]), [x + 1, x + 5]])
 
@@ -1111,13 +1133,15 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
       '@keyframes strike{0%,55%,100%{opacity:0}35%{opacity:1}}' +
       '@keyframes spark{0%,30%,75%,100%{opacity:0;transform:translateY(0)}38%{opacity:1;transform:translateY(0)}55%{opacity:.85;transform:translateY(-1px)}}',
     art:
-      '<path class="prop prop-a" fill="var(--wing)" d="M19 0h6v2h-6zM21 2h2v3h-2z"/>' +
-      '<g class="prop-b"><path fill="var(--wing)" d="M19 1h6v2h-6zM21 3h2v3h-2z"/><path fill="#fff" fill-opacity=".4" d="M20 1h4v1h-4z"/></g>' +
-      '<path class="spark" fill="var(--spark)" d="M16 3h1v1h-1zM27 3h1v1h-1zM17 5h1v1h-1zM26 5h1v1h-1z"/>',
+      // A hammer at work on the skep's top, swung about the end of its handle: held upright, then brought down flat
+      // with its head on the top row, and sparks where it lands.
+      '<path class="prop prop-a" fill="var(--wing)" d="M23 0h3v2h-3zM24 2h1v3h-1z"/>' +
+      '<g class="prop-b"><path fill="var(--wing)" d="M20 4h2v3h-2zM22 5h3v1h-3z"/><path fill="#fff" fill-opacity=".4" d="M20 4h1v1h-1z"/></g>' +
+      '<path class="spark" fill="var(--spark)" d="M18 5h1v1h-1zM19 3h1v1h-1zM23 6h1v1h-1z"/>',
     fine:
-      `<g class="prop prop-a" fill="var(--wing)">${fine(fineHammer(0))}</g>` +
-      `<g class="prop-b">${fine(fineHammer(3), ' fill="var(--wing)"')}${fine(cells(4, rowsOf(2, [60, 72])), ' fill="#fff" fill-opacity=".4"')}</g>` +
-      fineSparks([[48, 9], [81, 9], [51, 15], [78, 15]]),
+      `<g class="prop prop-a" fill="var(--wing)">${fine(cells(0, [[70, 77], ...rowsOf(4, [69, 78]), [70, 77], ...rowsOf(9, [72, 75])]))}</g>` +
+      `<g class="prop-b">${fine(cells(12, [[61, 65], ...rowsOf(7, [60, 66]), [61, 65]]) + cells(15, rowsOf(3, [66, 75])), ' fill="var(--wing)"')}${fine(cells(13, rowsOf(2, [61, 63])), ' fill="#fff" fill-opacity=".4"')}</g>` +
+      fineSparks([[54, 15], [57, 9], [69, 18]]),
   },
   verify: {
     duration: 2400,
@@ -1167,20 +1191,41 @@ const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: s
  * warm doorway hearth glow, grounded apiary sill, and stepped integer-pixel bee choreography across all 8 moods.
  * `isFine` draws the scene on the fine grid, three cells to a pixel, for the hive shown at three times its size: the
  * same places, colours and stylesheet, so the motion is the art's own, and still nothing but whole cells.
+ * `from` is the state the hive showed before this one. A drawing is a new image, so nothing can carry over from the
+ * last one: the new one opens instead with the bees moving in from where that state had them, and with its prop, its
+ * marks and its glow coming up from nothing, once, `elapsed` into which it may already be.
  */
-export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0, isFine = false): string {
+export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0, isFine = false, from?: Mood | 'paused' | 'attention'): string {
   // The mood comes from stored state and the time from a clock: unknown moods fall back cleanly to sleep.
   const mood: SceneMood = Object.hasOwn(scenes, shown) ? (shown as SceneMood) : 'sleep'
   const [leftPath, rightPath] = scenes[mood]
   const sleeping = mood === 'sleep'
   const paused = mood === 'paused'
   const resting = sleeping || paused
+  const before: SceneMood | undefined = from !== undefined && from !== mood && Object.hasOwn(scenes, from) ? (from as SceneMood) : undefined
+  const seats = BEE_SEATS[resting ? 'rest' : 'flight']
+  const seatsBefore = before === undefined ? seats : BEE_SEATS[RESTING.includes(before) ? 'rest' : 'flight']
+  const entered = Math.min(ENTER_MS, Math.max(0, Math.round(elapsed)))
+  // A bee comes in from its last seat in whole pixels of the art, the longer way's count of them.
+  const enterBee = (side: 'left' | 'right'): string => {
+    const [dx, dy] = [seatsBefore[side][0] - seats[side][0], seatsBefore[side][1] - seats[side][1]]
+    const steps = Math.max(Math.abs(dx), Math.abs(dy))
+    return steps ? `.enter-${side}{animation:enter-${side} ${ENTER_MS}ms steps(${steps},end) -${entered}ms both}@keyframes enter-${side}{from{transform:translate(${dx}px,${dy}px)}to{transform:none}}` : ''
+  }
+  const enterStyle = before === undefined
+    ? ''
+    : `.enter{animation:enter ${ENTER_MS}ms steps(${ENTER_FADE_STEPS},end) -${entered}ms both}@keyframes enter{from{opacity:0}to{opacity:1}}` +
+      enterBee('left') + enterBee('right') +
+      '@media(prefers-reduced-motion:reduce){.enter,.enter-left,.enter-right{animation:none!important}}'
+  const entering = (art: string): string => (before === undefined || !art ? art : `<g class="enter">${art}</g>`)
   const moodPhase = hashSeed(mood) % 400
   const beeArt = isFine ? FINE_BEE : COARSE_BEE
   const body = beeBody(resting, beeArt)
-  const bee = (x: number, y: number, side: 'left' | 'right') => {
+  const bee = (side: 'left' | 'right') => {
     const seat = beeArt[side]
-    return `<g transform="translate(${x} ${y})"><g class="bee ${side}">${seat ? `<g transform="${seat}">${body}</g>` : body}</g></g>`
+    const [x, y] = seats[side]
+    const seated = `<g transform="translate(${x} ${y})"><g class="bee ${side}">${seat ? `<g transform="${seat}">${body}</g>` : body}</g></g>`
+    return before === undefined ? seated : `<g class="enter-${side}">${seated}</g>`
   }
   const isWarningMood = mood === 'attention' || paused
   const auraColor = isWarningMood ? 'var(--warn)' : 'var(--honey)'
@@ -1259,10 +1304,10 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0, isFin
       '<path stroke="var(--honey)" stroke-opacity=".55" stroke-width="1" d="M14 20.5h16"/>' +
       '<path fill="var(--ink)" d="M21 15h2v1h1v4h-4v-4h1z"/>'
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 22" shape-rendering="crispEdges"><style>${HIVE_TOKENS}${HIVE_BEE_TOKENS}${scene.style}</style>` +
-    `${aura}${skep}${doorwayGlow}` +
-    `${bee(resting ? 3 : 2, resting ? 14 : 11, 'left')}${bee(resting ? 33 : 34, resting ? 14 : 8, 'right')}` +
-    `${scene.art}</svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 22" shape-rendering="crispEdges"><style>${HIVE_TOKENS}${HIVE_BEE_TOKENS}${scene.style}${enterStyle}</style>` +
+    `${entering(aura)}${skep}${entering(doorwayGlow)}` +
+    `${bee('left')}${bee('right')}` +
+    `${entering(scene.art)}</svg>`
 }
 
 export function terminalStatusGlyph(status: string, isPaused = false): string {

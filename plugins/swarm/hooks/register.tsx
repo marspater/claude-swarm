@@ -324,6 +324,7 @@ const WINDOW_REST_MS = 150
 // beside the hive too, so the hive fills the room beside the title and that line. There the art is the fine drawing
 // (`hiveArt`'s `isFine`), whose cell is one CSS pixel at that multiple alone: at 3x a pixel of the art is a block.
 const HIVE_ART = { width: 44, height: 22 } as const
+let hiveShown: { dir: string; mood: Mood; before: Mood | undefined } = { dir: '', mood: 'sleep', before: undefined }
 const HIVE_SIZES = [
   { from: 56, scale: 3, columns: 17, isLineBeside: true, isFine: true },
   { from: 36, scale: 2, columns: 11, isLineBeside: false, isFine: false },
@@ -9154,6 +9155,9 @@ export const register: Register = on => {
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
+    // The state the hive of this run showed before the one it shows now, for the new one to come in from.
+    if (hiveShown.dir !== shown.dir) hiveShown = { dir: shown.dir, mood, before: undefined }
+    else if (hiveShown.mood !== mood) hiveShown = { dir: shown.dir, mood, before: hiveShown.mood }
     const hiveSize = HIVE_SIZES.find(size => columns >= size.from) ?? HIVE_SIZES[2]
     const hiveWidth = HIVE_ART.width * hiveSize.scale
     const hiveHeight = HIVE_ART.height * hiveSize.scale
@@ -10499,7 +10503,7 @@ export const register: Register = on => {
               })}
             </Box>
           ),
-          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset, hiveSize.isFine), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
+          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset, hiveSize.isFine, hiveShown.before), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
           budgetBar: shown.budget > 0 && wideBar($, e, {
             source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth),
             alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,
