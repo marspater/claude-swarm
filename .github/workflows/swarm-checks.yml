@@ -31,7 +31,8 @@ jobs:
           python-version: '3.13'
       - run: "python3 -m pip install --only-binary ':all:' ruff==0.17.8 pyright==1.1.414"
       # Every board command as a real process, as a member runs it: local runs call it in-process for speed.
-      - run: SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
+      # Strict here alone: a test that fails once and passes when run alone is red in this job, not a line in a green log.
+      - run: SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --strict --only py
 
   plugin:
     name: Plugin validation and host tests
