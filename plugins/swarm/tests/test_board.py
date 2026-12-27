@@ -4512,6 +4512,23 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", *refused.split(), ok=False)
         run(d, "member", "note", "writes=0", "paths=src/big.src", "lines=1-20")  # any member that only reads
 
+    def test_every_range_a_refusal_suggests_is_one_the_board_accepts(self):
+        d = self.init_run()
+        run(d, "limit", "context_cap=30000")  # leaves an investigator 22,500 tokens
+        self._files(src__big=120)
+        err = engine.board(d, "member", "big", "profile=investigator", "paths=src/big.src")[2]
+        ranges = re.findall(r"lines=(\d+)-(\d+)", err)
+        assert len(ranges) == 6, err
+        assert [int(first) for first, _ in ranges] == [1, *(int(last) + 1 for _, last in ranges[:-1])], ranges
+        for number, (first, last) in enumerate(ranges):
+            run(d, "member", "part%d" % number, "profile=investigator", "paths=src/big.src", "lines=%s-%s" % (first, last))
+        # Lines of any length: no part is over the room, every line is in one, and a line over it alone gets no advice.
+        for lengths in ([30, 30, 30, 30, 90, 5], [90] * 7, [1, 99, 1, 99, 1], [100]):
+            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, 50)]
+            assert all(0 < sum(lengths[first - 1:last]) <= 100 for first, last in cuts), (lengths, cuts)
+            assert [n for first, last in cuts for n in range(first, last + 1)] == list(range(1, len(lengths) + 1)), (lengths, cuts)
+        assert roster.split_at([10, 101], 50) == []
+
     def test_a_picture_is_nothing_to_read(self):
         d = self.init_run()
         self._files(app__a=10)
