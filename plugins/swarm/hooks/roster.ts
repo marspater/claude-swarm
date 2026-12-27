@@ -249,7 +249,7 @@ export function coldWake(member: { readonly last_step_at?: unknown }, now: numbe
 export function isPlan(text: string): boolean {
   try {
     const plan: unknown = JSON.parse(text)
-    return Array.isArray(plan) && plan.length > 0 && plan.every(arg => typeof arg === 'string')
+    return Array.isArray(plan) && Boolean(plan.length) && plan.every(arg => typeof arg === 'string')
   } catch {
     return false
   }

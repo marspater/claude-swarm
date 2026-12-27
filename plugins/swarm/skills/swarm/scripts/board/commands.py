@@ -2124,10 +2124,14 @@ def main(argv):
                                 if entry.get("role") == "verifier" else "they set: the work they ask for is done."))
             if entry.get("role") == "verifier":
                 on_table = table_of(d) or {}
-                parts.append(("The candidate on the table now is %s: test no other." % on_table["candidate"]
-                              if on_table.get("candidate") and not on_table.get("accepted") else
-                              "No candidate is on the table now: the next one reaches you in a post of its own.")
-                             + " An id in an earlier brief or post is an earlier candidate's.")
+                at = None if on_table.get("accepted") else on_table.get("candidate")
+                ruled = at and next((p["seq"] for p in reversed(posts) if p["agent"] in line and p.get("candidate") == at
+                                     and p.get("outcome") in ("pass", "fail")), None)
+                parts.append(("The candidate on the table now is %s." % at if at and not ruled else
+                              "Candidate %s has its verdict in #%d: the next one to test reaches you in a post of its own." % (at, ruled)
+                              if ruled else "No candidate is on the table now: the next one reaches you in a post of its own.")
+                             # The plan runs again below, and may put a newer one on the table.
+                             + " An id in an older post is an older candidate's, and a post after this one that names another replaces it.")
             body = "\n".join(parts) or "(@%s had no brief on the board)" % old
             if policy_of(state)["handover"] == "on":
                 meta = {}

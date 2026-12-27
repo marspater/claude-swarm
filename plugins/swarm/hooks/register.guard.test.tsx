@@ -3354,8 +3354,8 @@ test('an agent returned after the run was killed is stopped and never registered
 
 // Seen in a run: the plan was recorded three minutes after a writer had started, and every start check was skipped.
 test('the first member that may write waits for a recorded check plan, and one that only reads does not', async ($, on) => {
-  const unreadable = Symbol('unreadable')
-  let plan: string | typeof unreadable = unreadable
+  const unreadable = undefined
+  let plan: string | undefined = unreadable
   const started: string[] = []
   const members: Record<string, { role: string; id?: string; writes?: string; profile?: string; model?: string }> = {
     coordinator: { role: 'coordinator' }, w: { role: 'worker' }, x: { role: 'worker' }, filer: { role: 'worker', writes: '0' },
@@ -3365,8 +3365,8 @@ test('the first member that may write waits for a recorded check plan, and one t
     board: () => '', roster: () => JSON.stringify({ members }),
     read: path => {
       if (!path.endsWith('/verification-plan.json')) return undefined
-      if (plan === unreadable) throw new Error('ENOENT')
-      return plan as string
+      if (plan === undefined) throw new Error('ENOENT')
+      return plan
     },
   })
   on('process.run', (_, e) => {

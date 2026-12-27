@@ -7353,12 +7353,12 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v BRIEF\nTest candidate 0ld0")
         run(d, "replace", "v", "v-2")
         text = last_post(d, brief="v-2")["text"]
-        self.assertIn("Test candidate 0ld0\nThe candidate on the table now is 0ld0: test no other.", text)
+        self.assertIn("Test candidate 0ld0\nThe candidate on the table now is 0ld0. An id in an older post is an older candidate's", text)
         fail(d, "v-2", ["w"], "It drops a token.")
         put_table(d, {"candidate": "new1", "mode": "shared", "inputs": {}})
         run(d, "replace", "v-2", "v-3")
         text = last_post(d, brief="v-3")["text"]
-        self.assertIn("The candidate on the table now is new1: test no other.", text)
+        self.assertIn("The candidate on the table now is new1. ", text)
         self.assertNotIn("0ld0", text)
         put_table(d, {"candidate": "new1", "mode": "shared", "inputs": {}, "accepted": True})
         run(d, "replace", "v-3", "v-4")
@@ -14177,6 +14177,7 @@ class FreshVerifier(unittest.TestCase):
         self._successor(d, held=False)
         assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
         assert table(d)["candidate"] == "c1", table(d)
+        assert "the candidate still on the table, c1, whole" in last_post(d, brief="v-2")["text"], board_posts(d)[-1]
 
     def test_a_brief_to_a_held_successor_starts_it_on_the_candidate_that_stands(self):
         """A fail whose findings the coordinator rules no defect: nobody reworks, so no candidate is prepared and the

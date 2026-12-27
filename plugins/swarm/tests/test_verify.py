@@ -4271,6 +4271,19 @@ class LandingDataLoss(Folders):
         assert json.loads((board / "verification.json").read_text())["candidate"] == cand  # nothing is prepared anew
         first = run(*post, "read", "v2")
         assert "test %s v2" % cand in first, first
+        assert "The candidate on the table now is %s." % cand in first, first
+        # One the replaced verifier judged is not its successor's to test: the brief says so, and the rework's names itself.
+        run(*post, "verdict", "v2", text=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [
+            {"status": "open", "evidence": "It drops a line.", "cause": "unit", "path": "file.txt"}]}))
+        ruled = json.loads((board / "board.jsonl").read_text().splitlines()[-1])["seq"]
+        run(*post, "replace", "v2", "v3")
+        second = run(*post, "read", "v3")
+        assert "Candidate %s has its verdict in #%d: the next one to test reaches you" % (cand, ruled) in second, second
+        assert "The candidate on the table now is" not in second, second
+        (proj / "file.txt").write_text("reworked\n")
+        run(*post, "ready", "w", "--answers=" + json.dumps({"F1": {"status": "fixed", "evidence": "The line is kept."}}), text="done")
+        newer = json.loads((board / "verification.json").read_text())["candidate"]
+        assert newer != cand and "test %s v3" % newer in run(*post, "read", "v3")
 
     def test_attention_calls_a_pass_stale_when_acceptance_would_refuse_it_and_only_then(self):
         def stale(board):
