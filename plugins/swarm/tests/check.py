@@ -14,12 +14,16 @@ once: each test spawns board.py or verify.py many times, so the suite is bound b
 A failed chunk prints its output and its tests are run again, one per process: those runs decide. An edit inside one
 test of a test file runs that test alone. CHECK_CHUNKS=0 runs one test per process, as before.
 
+The unit, host and engine tests have time limits and take most cores, so runs of check.py in several worktrees take
+turns at them (`machine_turn`): a run that waits says so.
+
 Test processes read and write Python bytecode in <tmp>/swarm-checks-<uid>/pyc (never in the plugin folder), so the
 standard library is compiled once, and use <tmp>/swarm-checks-<uid>/gitconfig as their global git config, so the user's
 hooks and signing do not slow every commit. Delete the folder to start from nothing.
 """
 import ast
 import contextlib
+import fcntl
 import glob
 import io
 import itertools
@@ -33,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import typing
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -66,6 +71,7 @@ RUFF = "0.17.8"
 # what came in 3.9 or 3.10, so `str.removeprefix` passes here, and only the workflow's 3.8 job runs into it.
 PYRIGHT = "1.1.414"
 BASELINE = os.path.join(ROOT, "tests/pyright-baseline.json")
+TIMED = ("units", "host", "engine")  # their tests have time limits, so they take turns with other runs (`machine_turn`)
 ORDER = ("selector", "lint", "pytypes", "types", "units", "validate", "host", "parity", "board", "verify")
 SIDE = {"selector": "py", "lint": "py", "pytypes": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
 
@@ -556,10 +562,29 @@ def chunked(ids, timings: dict, per_chunk: bool = True) -> list:
     return sorted(chunks, key=lambda chunk: -sum(seconds(name) for name in chunk))
 
 
+@contextlib.contextmanager
+def machine_turn(folder: str) -> "typing.Iterator[None]":
+    """Held for one check whose tests have time limits (TIMED): each takes most cores, and the check.py of every other
+    worktree of this user takes its turn on the same lock in FOLDER, which the system frees when its holder ends."""
+    with open(os.path.join(folder, "turn.lock"), "a") as turn:
+        try:
+            fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("waiting for the timed checks of another check.py on this machine", flush=True)
+            fcntl.flock(turn, fcntl.LOCK_EX)
+        yield
+
+
+def red_in(chunk: "list[str]", output: str) -> "list[str]":
+    """The tests of CHUNK that unittest's OUTPUT names as failed: all of them when it names none, as when the process died."""
+    red = set(re.findall(r"^(?:FAIL|ERROR): (\w+)", output, re.M))
+    return [name for name in chunk if name.rsplit(".", 1)[1] in red] or list(chunk)
+
+
 def python_tests(ids, strict=False, env=None, timings=None):
     """The ids in chunks (CHECK_CHUNKS=0: one test per process), on all cores but two (CHECK_JOBS sets another count).
     A failed chunk prints its output and its tests run again one per process, and those runs decide, so a test that
-    leaks state into its neighbours is no false red; strict skips the second run and fails with the chunk's output.
+    leaks state into its neighbours is no false red; strict skips the second run and fails with the names.
     TIMINGS (name -> seconds) picks the chunks and takes the new times of the tests that passed. Measured on ten
     cores: eight workers finish in the time of the longest chunk."""
     timings = {} if timings is None else timings
@@ -578,17 +603,19 @@ def python_tests(ids, strict=False, env=None, timings=None):
         for chunk, passed, output, _, _ in results:
             if passed:
                 continue
-            if strict:
-                failed.append(output)
+            if strict:  # the output of each chunk here: the caller prints the end of what is returned, which holds the names
+                print("chunk of %d tests failed:\n%s" % (len(chunk), output.strip()[-6000:]), flush=True)
+                failed += red_in(chunk, output)
                 continue
             if len(chunk) > 1:
                 print("chunk of %d tests failed, its tests run again one by one:\n%s" % (len(chunk), output.strip()[-3000:]), flush=True)
             alone = [(name, *one([name])[1:3]) for name in chunk]
             failed += [output for _, passed_alone, output in alone if not passed_alone]
             if all(passed_alone for _, passed_alone, _ in alone):  # else the chunk's red is explained by the test that failed
-                retried += [name for name, _, _ in alone]
+                retried += red_in(chunk, output)
     bad = {name for chunk, passed, _, _, _ in results if not passed for name in chunk}  # a time from a failing chunk is no guide
-    timings.update({name: seconds for name, seconds in took.items() if name not in bad})
+    # The least of each: a busy machine's times would cut the next run into more processes, which makes it busier.
+    timings.update({name: min(seconds, timings.get(name, seconds)) for name, seconds in took.items() if name not in bad})
     slowest = sorted(took.items(), key=lambda item: -item[1])[:3]
     note = "%d tests in %d processes, slowest %s" % (len(ids), len(chunks), ", ".join("%s %.0fs" % (name.rsplit(".", 1)[1], seconds) for name, seconds in slowest))
     if retried:
@@ -666,13 +693,21 @@ def selector():
     try:
         def flaky_cmd(_args, _env=None):
             calls["n"] += 1
-            return (calls["n"] > 1, "flaky", 0.01)
+            return (calls["n"] > 1, "FAIL: one (t.C.one)\n", 0.01)
         globals()["command"] = flaky_cmd
-        if not python_tests(["t.one"], strict=False)[0]:
+        pair, said = ["t.C.one", "t.C.two"], io.StringIO()
+        with contextlib.redirect_stdout(said):
+            passed, _, _, note = python_tests(pair, strict=False)
+            calls["n"] = 0
+            strict_passed, strict_output, _, _ = python_tests(pair, strict=True)
+        if not passed:
             wrong.append("python_tests(strict=False) did not retry flaky failure")
-        calls["n"] = 0
-        if python_tests(["t.one"], strict=True)[0]:
+        if not note.endswith("passed only when run alone: one"):
+            wrong.append("python_tests named more than the test that failed in the chunk: " + note)
+        if strict_passed:
             wrong.append("python_tests(strict=True) masked first-attempt failure")
+        if strict_output != "t.C.one":
+            wrong.append("python_tests(strict=True) returned %r, not the failed test's name" % strict_output)
     finally:
         globals()["command"] = orig_cmd
     # --only names a side: alone it is a mistake, not "both".
@@ -813,7 +848,7 @@ def selector():
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
-    wrong += cache_cases() + type_cases()
+    wrong += cache_cases() + type_cases() + turn_cases()
     return not wrong, "\n".join(wrong), time.time() - started
 
 
@@ -839,6 +874,22 @@ def type_cases() -> list:
         if (len(new), gone) != expected:
             wrong.append("%s: %r new and %d gone, not %r" % (name, new, gone, expected))
     return wrong
+
+
+def turn_cases() -> list:
+    """machine_turn keeps a second run out while it is held, and lets it in afterwards."""
+    with tempfile.TemporaryDirectory() as folder, open(os.path.join(folder, "turn.lock"), "a") as other:
+        with machine_turn(folder):
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return ["machine_turn let a second run in"]
+            except BlockingIOError:
+                pass
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return ["machine_turn held the machine past its check"]
+    return []
 
 
 def cache_cases() -> list:
@@ -937,41 +988,42 @@ def main(argv):
     engine = [check for check in picked if check in ids]
     for check in [check for check in picked if check not in ids] + (["engine"] if engine else []):
         note = ""
-        if check == "engine":
-            passed, output, took, note = engine_tests([name for module in engine for name in ids[module]], strict=strict)
-            note = "%s: %s" % (" and ".join(engine), note)
-        elif check == "selector":
-            passed, output, took = selector()
-        elif check == "lint":
-            ruff = pinned("ruff", RUFF)
-            if ruff is None:
-                passed, output, took = False, not_found("ruff", RUFF), 0.0
+        with machine_turn(cache_dir()) if check in TIMED else contextlib.nullcontext():
+            if check == "engine":
+                passed, output, took, note = engine_tests([name for module in engine for name in ids[module]], strict=strict)
+                note = "%s: %s" % (" and ".join(engine), note)
+            elif check == "selector":
+                passed, output, took = selector()
+            elif check == "lint":
+                ruff = pinned("ruff", RUFF)
+                if ruff is None:
+                    passed, output, took = False, not_found("ruff", RUFF), 0.0
+                else:
+                    passed, output, took = command([*ruff, "check", "--no-cache", "skills/swarm/scripts", "tests"])
+            elif check == "pytypes":
+                passed, output, took, note = pytypes()
+            elif check == "parity":
+                passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
+            elif check == "types":
+                passed, output, took = command(list(TSC))
+                note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
+                                                   written, drift[2]) if part)
+            elif check == "units":
+                passed, output, took = command(["bun", "test", *UNITS])
+            elif binary is None:
+                passed, output, took = False, "claude was not found on PATH or in the desktop app: this check did NOT run", 0.0
+            elif check == "host":
+                passed, output, took = command([binary, "plugin", "test", "."])
+                output = "\n".join(line for line in output.split("\n") if not line.startswith("(pass)"))
             else:
-                passed, output, took = command([*ruff, "check", "--no-cache", "skills/swarm/scripts", "tests"])
-        elif check == "pytypes":
-            passed, output, took, note = pytypes()
-        elif check == "parity":
-            passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
-        elif check == "types":
-            passed, output, took = command(list(TSC))
-            note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
-                                               written, drift[2]) if part)
-        elif check == "units":
-            passed, output, took = command(["bun", "test", *UNITS])
-        elif binary is None:
-            passed, output, took = False, "claude was not found on PATH or in the desktop app: this check did NOT run", 0.0
-        elif check == "host":
-            passed, output, took = command([binary, "plugin", "test", "."])
-            output = "\n".join(line for line in output.split("\n") if not line.startswith("(pass)"))
-        else:
-            passed, output, took = command([binary, "plugin", "validate", "."])
-            # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
-            passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
-            # The plugin's own text: a later phase whose reference is not in the plugin opens a wake that carries nothing.
-            gaps = references_missing() + over_ceiling() + shared_drift()
-            if gaps:
-                passed = False
-                output = (output + "\n" + "\n".join(gaps)).strip()
+                passed, output, took = command([binary, "plugin", "validate", "."])
+                # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
+                passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
+                # The plugin's own text: a later phase whose reference is not in the plugin opens a wake that carries nothing.
+                gaps = references_missing() + over_ceiling() + shared_drift()
+                if gaps:
+                    passed = False
+                    output = (output + "\n" + "\n".join(gaps)).strip()
         failures += not passed
         print("%s %-8s %5.1fs%s" % ("ok  " if passed else "FAIL", check, took, "  " + note if note else ""), flush=True)
         if not passed:

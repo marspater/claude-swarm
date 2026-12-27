@@ -4268,10 +4268,10 @@ class BoardRegressions(unittest.TestCase):
     # The audit of 0.3.46.
 
     def test_the_shell_order_patterns_are_linear_in_a_run_of_spaces(self):
-        start = time.monotonic()
+        start = time.process_time()  # this process's own time: a busy machine is no part of it
         assert not board.SHELL_SPAN.search(": `git log " + " " * 30000 + "x")  # an unclosed span of blanks
         assert not board.SHELL_WITH.search("with `git log " + " " * 30000 + "x")
-        assert time.monotonic() - start < 1
+        assert time.process_time() - start < 1
 
     # The review of the uncommitted change on 0.3.50.
 
@@ -4969,7 +4969,7 @@ class BoardRegressions(unittest.TestCase):
 
     def test_long_runs_of_backticks_tildes_and_url_punctuation_are_unquoted_in_linear_time(self):
         # Seconds each before the scanner: the pattern rescanned the rest of the text for every shorter opener (S5852).
-        started = time.monotonic()
+        started = time.process_time()  # this process's own time: a busy machine is no part of it
         assert board.unquoted("x " + "`" * 8000 + " is it?") == "x " + "`" * 8000 + " is it?"
         assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 7999) == "`" * 8000 + "\n@x?\n" + "`" * 7999
         assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 8001 + " y") == "`" * 8000 + "\n@x?\n" + "`" * 8001 + " y"
@@ -4977,13 +4977,13 @@ class BoardRegressions(unittest.TestCase):
         assert board.unquoted("x " + "` " * 20000 + "?") == "x " + " " * 20000 + "?"
         assert board.unquoted("~" * 25000) == "~" * 25000
         assert board.unquoted("see http://a" + "." * 20000 + " ok") == "see  " + "." * 20000 + " ok"
-        assert time.monotonic() - started < 2
+        assert time.process_time() - started < 2
 
     def test_a_long_unbroken_token_is_unquoted_in_linear_time(self):
         # Quadratic before: 12,000 characters took 0.1 s, so this took most of a minute.
-        started = time.monotonic()
+        started = time.process_time()  # this process's own time: a busy machine is no part of it
         assert board.unquoted("x" * 300_000 + " is that so?").endswith(" is that so?")
-        assert time.monotonic() - started < 2
+        assert time.process_time() - started < 2
 
     def test_a_route_map_too_large_for_the_pane_is_left_out_of_the_report(self):
         posts = [{"seq": n + 1, "agent": "m%d" % n, "to": ["m%d" % (n + 1)], "text": "@m%d go" % (n + 1)} for n in range(50)]
@@ -7891,14 +7891,14 @@ class EngineRegressions(unittest.TestCase):
             try:
                 # Once it reads stdin it has either let the lock go (fixed) or still holds `.lock` (buggy).
                 reading_stdin(proc)
-                began = time.monotonic()
-                st = subprocess.run([sys.executable, BOARD, d, "status"], capture_output=True, text=True, timeout=5)
+                # Nothing ends its read before this test does, so a lock still held outlasts any limit here.
+                st = subprocess.run([sys.executable, BOARD, d, "status"], capture_output=True, text=True, timeout=30)
                 assert st.returncode == 0, st.stderr
                 ping = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "ping during " + cmd[0]],
-                                      capture_output=True, text=True, timeout=5)
+                                      capture_output=True, text=True, timeout=30)
                 assert ping.returncode == 0, ping.stderr
-                assert time.monotonic() - began < 4, "lock held while waiting on stdin for " + cmd[0]
-                out, err = proc.communicate("from pipe\n", timeout=10)
+                assert proc.poll() is None, "it did not wait on stdin: " + cmd[0]
+                out, err = proc.communicate("from pipe\n", timeout=30)
                 assert proc.returncode == 0 and "posted #" in out, (cmd, out, err)
             finally:
                 if proc.poll() is None:
@@ -8961,8 +8961,8 @@ class DetachedChecks(unittest.TestCase):
 
     def test_a_check_past_its_limit_is_ended_and_the_coordinator_gets_the_choices(self):
         d, project = self._ready()
-        flag = os.path.join(engine.folder(self), "alive")
-        slow = "echo stuck on the simulator; (sleep 4; touch %s) & sleep 30" % shlex.quote(flag)
+        child = os.path.join(engine.folder(self), "child")
+        slow = "echo stuck on the simulator; sleep 60 & echo $! > %s; sleep 30" % shlex.quote(child)
         done = self._ended(d, project, slow, policy=("check_timeout=1",))
         self.assertEqual((done["state"], done["reason"], done["tries"]), ("timeout", "timeout", 1), "never run again unasked")
         self.assertEqual((done["results"][0]["limit"], done["results"][0]["limit_from"]), (1, "check_timeout"))
@@ -8971,8 +8971,7 @@ class DetachedChecks(unittest.TestCase):
         for said in ("not a rejection of anyone's work", "ended at 1 s, the run's check_timeout", done["results"][0]["log"],
                      "| stuck on the simulator", "limit check_timeout=SECONDS", "drop the check", "fixed"):
             self.assertIn(said, posts[0]["text"])
-        time.sleep(4)
-        self.assertFalse(os.path.exists(flag), "what the check started outlived it")
+        self.assertFalse(engine.outlives(child), "what the check started outlived it")
         self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["timeouts"], 1)
         self.assertIn("checks: 1 ended at their limit", run(os.path.dirname(d), "stats"))
 
@@ -9467,7 +9466,7 @@ class DetachedChecks(unittest.TestCase):
         with open(os.path.join(os.path.dirname(d), ".verification.lock"), "a") as gate:  # outside Git: the .swarm folder's
             fcntl.flock(gate, fcntl.LOCK_EX)
             done = subprocess.run([sys.executable, VERIFY, d, project, "checks", cand, "--token=" + old],
-                                  capture_output=True, text=True, timeout=10)
+                                  capture_output=True, text=True, timeout=60)  # the lock is held for all of it
             assert done.returncode == 3, done.stderr
             assert "stale:" in done.stderr, done.stderr
             assert not os.path.exists(os.path.join(d, ".checks-running.json"))
@@ -10265,7 +10264,7 @@ class GateBoardTests(unittest.TestCase):
         waiter4_run = subprocess.Popen([sys.executable, BOARD, d4, "checks", "--owed"], start_new_session=True,
                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(waiter4_run.wait)
-        until(lambda: os.path.exists(os.path.join(d4, ".checks-running.json")), 15)
+        until(lambda: os.path.exists(os.path.join(d4, ".checks-running.json")), 60)  # the check itself sleeps 30 s from then
         c4b = self._commit(git4, project4, "a.py", "b")
         with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("b")), \
              contextlib.redirect_stdout(io.StringIO()):

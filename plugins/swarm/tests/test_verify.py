@@ -1496,15 +1496,14 @@ class VerifyRegressions(Folders):
         run(*post, "ready", "w", text="done")
         # The shell has a command after the child, so it cannot exec the child in its own place. The child
         # ignores a polite termination.
-        child = ("import signal, time, pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                 "time.sleep(1.5); pathlib.Path(%r).write_text('late')" % str(marker))
+        child = ("import os, signal, time, pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 "pathlib.Path(%r).write_text(str(os.getpid())); time.sleep(60)" % str(marker))
         check = "%s -c %s; true" % (shlex.quote(sys.executable), shlex.quote(child))
         cand = json.loads(run(*gate, "prepare", "shared", "--check", check))
         env = dict(os.environ, SWARM_VERIFY_TIMEOUT="0.3")
         res = subprocess.run([*gate, "test", cand["candidate"], "v"], capture_output=True, text=True, env=env)
         assert res.returncode != 0 and "timed out" in res.stderr, res.stderr
-        time.sleep(2)
-        assert not marker.exists(), "a descendant of the timed-out check kept running"
+        assert not engine.outlives(marker), "a descendant of the timed-out check kept running"
 
     def test_accept_does_not_overwrite_an_ignored_file(self):
         proj, g = self._repo()
@@ -1580,16 +1579,15 @@ class VerifyRegressions(Folders):
     def test_timeout_ends_descendants_in_their_own_group(self):
         with tempfile.TemporaryDirectory() as t:
             marker = Path(t) / "marker"
-            child = ("import os, time, pathlib; os.setpgid(0, 0); time.sleep(1.5); "
-                     "pathlib.Path(%r).write_text('late')" % str(marker))
+            child = ("import os, time, pathlib; os.setpgid(0, 0); "
+                     "pathlib.Path(%r).write_text(str(os.getpid())); time.sleep(60)" % str(marker))
             check = "%s -c %s & sleep 30" % (shlex.quote(sys.executable), shlex.quote(child))
             try:
                 verify.run_check(check, t, 0.4)
                 raise AssertionError("expected a timeout")
             except subprocess.TimeoutExpired:
                 pass
-            time.sleep(2)
-            assert not marker.exists(), "a descendant in its own process group kept running"
+            assert not engine.outlives(marker), "a descendant in its own process group kept running"
 
     def test_ready_head_refuses_untracked_source(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1784,11 +1782,9 @@ class VerifyRegressions(Folders):
     def test_low_a_check_that_ends_leaves_nothing_running(self):
         with tempfile.TemporaryDirectory() as t:
             marker = Path(t) / "marker"
-            child = "import time, pathlib; time.sleep(1.2); pathlib.Path(%r).write_text('late')" % str(marker)
-            check = "%s -c %s & exit 3" % (shlex.quote(sys.executable), shlex.quote(child))
+            check = "sleep 60 & echo $! > %s; exit 3" % shlex.quote(str(marker))
             assert verify.run_check(check, t, None) == 3
-            time.sleep(1.8)
-            assert not marker.exists(), "what a finished check left in the background kept running"
+            assert not engine.outlives(marker), "what a finished check left in the background kept running"
 
     # The audit of 0.3.47.
 
@@ -2315,17 +2311,17 @@ class VerifyRegressions(Folders):
         before = g("rev-parse", "HEAD")
         with subprocess.Popen([*gate, "commit", cand, "-m", "land"], cwd=proj,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30
             try:
-                while not (proj / ".swarm" / "hook-started").exists() and time.monotonic() < deadline:
+                while not (proj / ".swarm" / "hook-started").exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.025)
-                assert (proj / ".swarm" / "hook-started").exists()
+                assert (proj / ".swarm" / "hook-started").exists(), "the commit never reached its hook"
                 g("add", "file.txt")
                 # Force a different staged tree without changing any verified working-tree file.
                 g("update-index", "--chmod=+x", "file.txt")
             finally:
                 (proj / ".swarm" / "hook-release").touch()
-            _, error = process.communicate(timeout=10)
+            _, error = process.communicate(timeout=60)
             assert process.returncode and "the Git index or HEAD changed" in error, error
         assert g("rev-parse", "HEAD") == before
         assert g("diff", "--cached", "--summary") == "mode change 100644 => 100755 file.txt"
@@ -3472,15 +3468,15 @@ class DiffHygiene(Folders):
     def test_stripping_comments_is_one_pass_and_an_unclosed_block_comment_runs_to_the_end(self):
         lines = 30000
         swift = 'let globs = """\n' + "    src/a/*.go\n" * lines + '"""\nlet n = helper()\n'
-        start = time.monotonic()
+        start = time.process_time()  # this process's own time: a busy machine is no part of it
         code = verify.strip_comments("App.swift", swift)
-        assert time.monotonic() - start < 3, "quadratic: the old pattern takes over ten seconds here"
+        assert time.process_time() - start < 3, "quadratic: the old pattern takes over ten seconds here"
         assert "helper()" in code and code.count("/*") == lines  # the triple-quoted block is a string, kept whole
         unclosed = verify.strip_comments("a.go", "package a\n/* open\nvar x = Helper()\n")
         assert unclosed == "package a\n" and verify.strip_comments("a.go", "var a = 1 /* c */ + 2 // d\n") == "var a = 1  + 2 \n"
-        start = time.monotonic()
+        start = time.process_time()
         assert verify.imports_symbol("app.go", "package a\n" + "x /* y\n" * lines, "Helper", "a/lib.go") is False
-        assert time.monotonic() - start < 3
+        assert time.process_time() - start < 3
 
     def test_a_deleted_test_file_goes_to_its_owner_unless_its_own_ready_declares_it(self):
         """No check named a test file that was gone: finding it was left to whoever read the diff."""
@@ -3946,9 +3942,9 @@ class AnalysisGaps(Folders):
 
     def test_a_failure_is_normalized_in_linear_time(self):
         # The pattern took seconds on this input before SonarQube's S8786 rewrite.
-        started = time.monotonic()
+        started = time.process_time()  # this process's own time: a busy machine is no part of it
         assert verify.normalized_failure("1" * 40000 + " x", []) == "1" * 40000 + " x"
-        assert time.monotonic() - started < 2
+        assert time.process_time() - started < 2
 
     def _prepare(self, files, changes):
         """`prepare isolated` for one worker that turned FILES into CHANGES."""
@@ -4241,8 +4237,9 @@ class LandingDataLoss(Folders):
         board, post, gate = team(proj, "Two verifiers")
         run(*post, "member", "v2", "role=verifier")
         run(*post, "ready", "w", text="done")
-        started = self._folder() / "started"
-        cand = json.loads(run(*gate, "prepare", "shared", "--check", "touch %s; sleep 2" % shlex.quote(str(started))))["candidate"]
+        started, go = self._folder() / "started", self._folder() / "go"
+        check = "touch %s; for i in $(seq 300); do [ -e %s ] && break; sleep 0.1; done" % (shlex.quote(str(started)), shlex.quote(str(go)))
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
         # Both are sent the same candidate: the second starts while the first one's checks run.
         first = subprocess.Popen([*gate, "test", cand, "v"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 30
@@ -4250,9 +4247,12 @@ class LandingDataLoss(Folders):
             time.sleep(0.05)
         assert started.exists(), "the first one's checks never started"
         second = subprocess.Popen([*gate, "test", cand, "v2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert second.stderr is not None
+        told = second.stderr.readline()  # said as it begins to wait, or nothing once it ended
+        go.touch()
         out, err = first.communicate(timeout=60)
         assert first.returncode == 0 and "VERIFIED " + cand in out, (out, err)
-        waited, told = second.communicate(timeout=60)
+        waited, _ = second.communicate(timeout=60)
         # It waited its turn, and by then the candidate had passed: it runs nothing, so the pass stays the first one's.
         assert second.returncode == 0 and "post no verdict" in told and "already passed" in waited, (waited, told)
         assert "VERIFIED " + cand not in waited
@@ -4261,7 +4261,7 @@ class LandingDataLoss(Folders):
         # A prepare still hears at once that the checkout is busy: its dispatch is owed to a waiter instead.
         with (proj / ".git" / ".verification.lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            refused = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True, timeout=10)
+            refused = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True, timeout=60)
             assert refused.returncode == 1 and "already running" in refused.stderr, refused.stderr
 
     def test_an_isolated_candidate_whose_checkout_holds_a_mode_the_commit_does_not_is_refused(self):
@@ -6659,7 +6659,7 @@ class GateChecks(Folders):
             time.sleep(0.05)
         with verify.verification_lock(verify.lock_directory(proj, board), 0):
             pass  # lock is free while the gate runs
-        out, err = proc.communicate(timeout=20)
+        out, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(json.loads(out)["state"], "green")
 
@@ -6676,29 +6676,32 @@ class GateChecks(Folders):
             while self._gate_state(board2, "w1")["state"] != "running" and time.monotonic() < deadline:
                 time.sleep(0.02)
             time.sleep(1.5)
-        out2, err2 = proc2.communicate(timeout=20)
+        out2, err2 = proc2.communicate(timeout=60)
         self.assertEqual(proc2.returncode, 0, err2)
         gate2 = self._gate_state(board2, "w1")
         self.assertGreaterEqual(gate2["waited"], 1.4)
-        self.assertLess(gate2["seconds"], gate2["waited"])
+        # The commands' own time holds none of the wait, however slow the machine makes the commands.
+        self.assertLess(gate2["seconds"], gate2["finished"] - gate2["started"] - 1.4)
 
     def test_two_gates_run_side_by_side(self):
-        proj, board = self._project("sleep 6")
+        # A gate passes only while the other runs too: one after the other, the first waits in vain and fails.
+        met = self.root / "met"
+        met.mkdir()
+        proj, board = self._project("touch {0}/$$; for i in $(seq 300); do [ $(ls {0} | wc -l) -ge 2 ] && exit 0; sleep 0.1; done; exit 1"
+                                    .format(shlex.quote(str(met))))
         c1 = self._commit(proj, "a.py", "a = 1\n")
         c2 = self._commit(proj, "b.py", "b = 1\n")
         t1 = self._queue_gate(board, "w1", c1)
         t2 = self._queue_gate(board, "w2", c2)
-        t0 = time.monotonic()
         p1 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w1", "--token=" + t1],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         p2 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w2", "--token=" + t2],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        _, err1 = p1.communicate(timeout=20)
-        _, err2 = p2.communicate(timeout=20)
-        elapsed = time.monotonic() - t0
+        _, err1 = p1.communicate(timeout=90)
+        _, err2 = p2.communicate(timeout=90)
         self.assertEqual(p1.returncode, 0, err1)
         self.assertEqual(p2.returncode, 0, err2)
-        self.assertLess(elapsed, 12.0)  # one after the other sleeps that long; the rest is room for a busy machine
+        self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["green", "green"])
 
     def _gates(self, board, proj, names):
         """Each of NAMES' gates run to its end, all started at once as their waiters start them, each holding its lock."""
@@ -6746,14 +6749,18 @@ class GateChecks(Folders):
         for name in ("w1", "w2"):
             self._queue_gate(board, name, commit, token="tok-" + name)
         waiters = []
-        for name, state in (("w1", "running"), ("w2", "queued")):
+        looked = board / ".gate-running-w2.json"  # w2's gate removes a mark left under its name at its first look for a slot
+        for name, there in (("w1", lambda: self._gate_state(board, "w1")["state"] == "running"), ("w2", lambda: not looked.exists())):
+            if name == "w2":
+                looked.write_text(json.dumps({"member": "w2", "token": "killed"}))
             waiters.append(subprocess.Popen([*script, "checks", "--gate=" + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             self.addCleanup(waiters[-1].wait)
             self.addCleanup(run, *script, "kill")  # ends a waiter that never gets its slot, and the command of one that did
-            deadline = time.monotonic() + 15
-            while self._gate_state(board, name)["state"] != state and time.monotonic() < deadline:
+            deadline = time.monotonic() + 60
+            while not there() and time.monotonic() < deadline:
                 time.sleep(0.05)
-        time.sleep(2)
+            self.assertTrue(there(), "the waiter of %s never got there" % name)
+        time.sleep(1.5)
         self.assertEqual([self._gate_state(board, name)["state"] for name in ("w1", "w2")], ["running", "queued"])
         go.touch()
         for waiter in waiters:
