@@ -2951,6 +2951,11 @@ test('a tool call is the state of the work it does, whatever the command is wrap
     ['Bash', 'cd app && cat test.py && ls tests', 'inspect'],
     ['Bash', 'rg "lint|test" src', 'inspect'],
     ['Bash', 'git commit -m "mend; npm test"', 'build'],
+    // A new line ends a command as `&&` does; one inside quotes is part of its argument.
+    ['Bash', 'cd app\nnpm test', 'verify'],
+    ['Bash', 'git status\nbunx tsc --noEmit', 'verify'],
+    ['Bash', 'cd app\ngit status', 'inspect'],
+    ['Bash', 'echo "done\nnpm test"', 'build'],
     // A name every object has is no tool: a plain object for the table answered `constructor` with a function.
     ['constructor', '', 'forage'],
   ] as const
