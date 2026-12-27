@@ -4196,7 +4196,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             (waived if same else failed).append(command)
         elif returncode:
             failed.append(command)
-    if start and candidate["mode"] == "shared":
+    if start and output_dir is not None and candidate["mode"] == "shared":
         # Whatever the checks exited: a file left here is in the way of the next candidate too.
         with suppress(OSError, ValueError):  # not known to be the checks' own: they stay, and are named below
             created = untracked_sources(work) - untracked_before
@@ -4734,11 +4734,13 @@ def detached_checks(run, project, identifier, token):
     changed, output = judge_tree(run, candidate, start)
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
-        written, moved = [], []
+        written, moved = [], {}
         if changed is None and candidate["mode"] == "shared":
             try:
-                moved = clear_output(run, project, output, start, moved_to(output_dir)) if output else []
-                output = {name: entry for name, entry in output.items() if name not in moved}
+                if output and output_dir is not None:
+                    names = clear_output(run, project, output, start, moved_to(output_dir))
+                    moved = {**capped(names), "into": str(moved_to(output_dir))} if names else {}
+                    output = {name: entry for name, entry in output.items() if name not in names}
                 written = record_output(run, project, candidate, output)
             except (OSError, ValueError) as error:
                 if output:  # not on record, they are source: the next candidate would take them
@@ -4749,7 +4751,7 @@ def detached_checks(run, project, identifier, token):
         if not changed and superseded(run, candidate):
             cause = "superseded"
         return conclude(run, candidate, *outcome(results, cause), results, changed=changed, output=capped(written),
-                        moved={**capped(moved), "into": str(moved_to(output_dir))} if moved else None)
+                        moved=moved)
 
 
 def lock_waited(run, project, identifier, token):

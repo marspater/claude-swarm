@@ -5605,7 +5605,7 @@ class DetachedChecks(Folders):
         assert check["state"] == "green", check
         assert check["output"] == {"paths": wrote, "count": 3}, check
         digest = json.loads((board / "verification.json").read_text())["digest"]
-        again = json.loads(run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "held.sh"))))
+        again = json.loads(run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "held.sh")) + "; true"))
         assert again["digest"] == digest, again
         self._queue(board)
         run(sys.executable, SCRIPTS / "board.py", board, "checks", "--owed")  # they may write the same output anew
