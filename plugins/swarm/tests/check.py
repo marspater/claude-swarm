@@ -68,7 +68,8 @@ RULES = (
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"(?:\.\./)*\.github/workflows/", ("selector",)),
     (r"(?:\.\./)*ARCHITECTURE\.md$", ("rules",)),
-    (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
+    (r"README\.md$|skills/swarm/SKILL\.md$|agents/coordinator\.md$", ("units", "validate")),  # a unit test reads them
+    (r"", ("validate",)),  # the other skills and agents: text the plugin loads
 )
 # The pure TypeScript tests, in one bun run: the host binary is not needed, and the workflow's plugin job runs the same
 # list (`selector` fails when the two drift, since a unit test the workflow never names proves nothing in CI).
@@ -810,7 +811,9 @@ def selector():
         "hooks/register.fixtures.tsx": ("types", "host", "validate"),
         "hooks/register.tsx": ("types", "units", "host", "validate"),
         "hooks/guard/shell.ts": ("types", "units", "host", "validate"),
-        "skills/swarm/SKILL.md": ("validate",),
+        "skills/swarm/SKILL.md": ("units", "validate"),
+        "README.md": ("units", "validate"),
+        "skills/swarm/references/rework.md": ("validate",),
         "../../.github/workflows/swarm-checks.yml": ("selector",),
         "../../ARCHITECTURE.md": ("rules",),
     }
