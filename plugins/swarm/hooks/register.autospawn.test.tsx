@@ -194,6 +194,25 @@ for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, 
   })
 }
 
+for (const { how, answers, why } of [
+  { how: 'refuses', answers: () => ({ deny: 'No such model here' }), why: 'No such model here' },
+  { how: 'starts on an older model', answers: undefined, why: `The host started @ui on claude-opus-5-5, not on ${OPUS}, so it was stopped.` },
+]) {
+  test(`auto_spawn on: a verifier registered by a handover that the host ${how} is the coordinator's to start`, async ($, on) => {
+    let led!: Led
+    if (answers) on('agent.spawn', answers)
+    else starts(on, () => led, 'claude-opus-5-5', undefined, 'swarm:verifier')
+    led = await owedRun($, on, { auto_spawn: 'on' })
+    led.state.members.check = { role: 'verifier', id: 'v1', model: 'opus', effort: 'medium', last_read_seq: 1, killed: '1', replaced_by: 'ui', handed_over: 'heavy' }
+    led.state.members.ui = { role: 'verifier', model: 'opus', effort: 'medium', last_read_seq: 0 }
+    await poll(led)
+    expect(outcomes(led)).toEqual([{ member: 'ui', started: false, why }])
+    expect(led.board().filter(command => command.startsWith('start-failed '))).toEqual(['start-failed ui 2'])
+    expect(spawnWakes(led)).toBe(1)
+    expect(recorded(led)).toEqual([])
+  })
+}
+
 for (const [name, fields] of [
   ['a specialist', { role: 'worker', profile: 'explorer' }],
   ['a verifier nobody handed over to', { role: 'verifier' }],
