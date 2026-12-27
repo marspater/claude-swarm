@@ -5218,6 +5218,14 @@ test('a link that leads nowhere yet is no place a member may write, and one it r
   expect([await bash('rm /project/link'), await write('/project/new.ts')]).toEqual(['', ''])
 })
 
+test("a member changes no repository's hooks path through git config, and reads the settings", async ($, on) => {
+  on('env.get', () => ({ value: undefined }))
+  const { bash } = await aliceAlone($, on)
+  const refused = expect.stringContaining("Git's own folder")
+  expect([await bash('git config core.hooksPath /tmp/hooks'), await bash('git -C /project/src config --local core.hooksPath /tmp/hooks')]).toEqual([refused, refused])
+  expect([await bash('git config --get core.hooksPath'), await bash('git config --global --list'), await bash('git -C /tmp/other config user.name x')]).toEqual(['', '', ''])
+})
+
 test('a member writes nothing while its roster file cannot be looked at, and an agent of no run is not held to it', async ($, on) => {
   let isGone = false
   const { write, bash } = await aliceAlone($, on, { read: path => {
@@ -5239,11 +5247,13 @@ test("a member does not write the person's own settings, and writes anything els
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? home : undefined }))
   const { write, bash } = await aliceAlone($, on, { root: () => root, stat: path => HOME_LINKS[path] ? { realPath: HOME_LINKS[path], kind: 'file' } : undefined })
   const refused = expect.stringContaining("the person's own settings")
-  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
+  const settings = ['.claude/settings.json', '.claude/worktrees/x/a', '.ssh/config', '.SSH/config', '.config/gh/hosts.yml', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile',
+    '.claude.json', '.zlogin', '.zlogout', '.bash_login', '.bash_logout', '.inputrc', '.npmrc', '.yarnrc', '.yarnrc.yml', '.pypirc', '.vimrc', '.netrc', '.git-credentials', '.gnupg/gpg.conf', '.aws/credentials', '.kube/config', '.docker/config.json']
   for (const path of [...settings.map(name => `/home/me/${name}`), '/home/me/dotfiles/zshrc', '/tmp/ssh/authorized_keys']) {
     expect([path, await write(path), await bash(`echo x >> ${path}`)]).toEqual([path, refused, refused])
   }
-  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me']) expect([command, await bash(command)]).toEqual([command, refused])
+  for (const command of ['rm /home/me/.zshrc', 'rm -rf /home/me/.ssh', 'rm -rf /home/me', 'git config --global user.name x', 'git config --file /home/me/.gitconfig a.b c', 'npm config set a b', 'crontab /tmp/c',
+    'curl -o /home/me/.zshrc http://x', 'tar -xf /tmp/x.tar -C /home/me/.ssh', 'git clone /tmp/r /home/me/.ssh', 'rsync /tmp/x /home/me/.zshrc']) expect([command, await bash(command)]).toEqual([command, refused])
   for (const path of ['/tmp/out.txt', '/home/me/notes.md', '/home/me/.zshrc.bak', '/home/me/other/.git/config', '/home/me/other/.config/x']) {
     expect([path, await write(path), await bash(`echo x > ${path}`)]).toEqual([path, '', ''])
   }

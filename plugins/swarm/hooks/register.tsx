@@ -2994,8 +2994,15 @@ async function inLinkedGit($: EngineInterface, realRoot: string, realTarget: str
   return folders.some(folder => reaches(realTarget, folder, isTree))
 }
 
-/** What no member writes under the home folder: the person's own Claude, SSH, Git and shell settings. A denylist: the rest of what lies outside the repository passes. */
-const HOME_SETTINGS: readonly string[] = ['.claude', '.ssh', '.config', '.gitconfig', '.zshrc', '.zprofile', '.zshenv', '.bashrc', '.bash_profile', '.profile']
+/**
+ * What no member writes under the home folder: the person's own Claude, SSH, Git, shell, package manager and cloud settings,
+ * and their credentials. A denylist: the rest of what lies outside the repository passes. The README's Limits names each.
+ */
+const HOME_SETTINGS: readonly string[] = [
+  '.claude', '.claude.json', '.ssh', '.config', '.gitconfig', '.git-credentials', '.netrc', '.gnupg', '.aws', '.kube', '.docker',
+  '.zshrc', '.zprofile', '.zshenv', '.zlogin', '.zlogout', '.bashrc', '.bash_profile', '.bash_login', '.bash_logout', '.profile', '.inputrc',
+  '.npmrc', '.yarnrc', '.yarnrc.yml', '.pypirc', '.vimrc',
+]
 /**
  * Whether REAL_TARGET is one of HOME_SETTINGS, by the name in the home folder or by where a link of that name leads. In a
  * repository, at REPOSITORY, they are the person's only where it holds the home folder: a project under `~/.config` is a project.
@@ -3008,19 +3015,21 @@ async function inHomeSettings($: EngineInterface, realTarget: string, isTree: bo
   const realHome = await resolveRealPath($, normalizePath(home))
   if (repository !== undefined && !pathCovers(repository, realHome)) return false
   const named = HOME_SETTINGS.map(name => `${realHome === '/' ? '' : realHome}/${name}`)
-  const led = await Promise.all(named.map(path => resolveRealPath($, path)))
-  return [...named, ...led].some(path => reaches(realTarget, path, isTree))
+  if (named.some(path => reaches(realTarget, path, isTree))) return true
+  // The home folder is resolved, so one look at each name says where a link of that name leads.
+  const led = await Promise.all(named.map(async path => (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath))
+  return led.some(path => path !== undefined && reaches(realTarget, normalizePath(path), isTree))
 }
 
 /** What is refused of a write to REAL_TARGET, outside the repository at REAL_ROOT, or nothing. */
 async function outsideRefusal($: EngineInterface, who: Writer, realRoot: string, realTarget: string, isTree: boolean): Promise<{ deny?: string }> {
   if (await inLinkedGit($, realRoot, realTarget, isTree)) return { deny: gitFolderDenial(who, realTarget) }
-  return await inHomeSettings($, realTarget, isTree) ? { deny: settingsDenial(who, realTarget) } : {}
+  return await inHomeSettings($, realTarget, isTree) ? { deny: settingsDenial(who, `"${realTarget}"`) } : {}
 }
 const settingsDenial = (who: Writer, path: string): string =>
-  `@${who.name} cannot write "${path}": the person's own settings (${HOME_SETTINGS.map(name => `~/${name}`).join(', ')}) are not a member's to change. Say in your report what should change there.`
+  `@${who.name} cannot write ${path}: the person's own settings (~/.claude, ~/.ssh, ~/.config, the Git, shell and package manager files, credentials) are not a member's to change. Say in your report what should change there.`
 const gitFolderDenial = (who: Writer, path: string): string =>
-  `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) changes only through git commands.`
+  `@${who.name} cannot write "${path}": Git's own folder (hooks, config, refs) is not a member's to change by a file it names or by git config. Say in your report what should change there.`
 
 /**
  * What the roster says of one file a member writes: a refusal, or nothing. TARGET is an Edit, Write or NotebookEdit
@@ -3046,7 +3055,7 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   if (GIT_SEGMENT.test(found.rel)) return { deny: gitFolderDenial(who, found.rel) }
   // The project's own worktrees stay the claims' to judge, a home folder that is the project included.
   const repository = realTarget.slice(0, realTarget.length - found.rel.length).replace(TRAILING_SLASHES, '')
-  if (!IN_WORKTREE.test(found.rel) && await inHomeSettings($, realTarget, isTree, repository)) return { deny: settingsDenial(who, realTarget) }
+  if (!IN_WORKTREE.test(found.rel) && await inHomeSettings($, realTarget, isTree, repository)) return { deny: settingsDenial(who, `"${realTarget}"`) }
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
@@ -3228,7 +3237,9 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
           return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.`, rule: 'git-variable' }
         }
       }
-      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, writes)
+      const who = { call, name: memberName, member, members, isIsolated, isShared, cwd, root }
+      if (writes.settings) return { deny: settingsDenial(who, 'the file this command changes'), rule: 'path' }
+      const refused = await refusedTarget($, who, writes)
       if (refused.deny) return { ...refused, rule: 'path' }
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
