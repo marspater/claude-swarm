@@ -255,14 +255,17 @@ type BeeArt = {
   right: string
 }
 
-// The art's own grid: a bee of 8x6 pixels, the member bee brought down to them. Its head is the end with the antenna
-// and the eye, its stripes are on the body behind it, and nothing dark sits at the tail. At this grain an eye is one
+// The art's own grid: a bee of 8x6 pixels, the member bee brought down to them. Its front has to read at a glance,
+// so the head is a darker block of its own with the eye on it, a light pixel for the face before the eye and the
+// antenna above; the stripes are on the body behind it, and the tail ends in one pixel. At this grain an eye is one
 // pixel, open or shut.
 const COARSE_BEE: BeeArt = {
   figure:
-    '<path fill="var(--honey)" d="M1 2h6v1h1v2H6v1H1V5H0V3h1z"/>' +
+    '<path fill="var(--honey)" d="M2 2h5v1h1v1H7v1H6v1H2z"/>' +
     '<path fill="var(--spark)" fill-opacity=".42" d="M2 2h4v1H2z"/>' +
     '<path fill="var(--ink)" d="M3 2h1v4H3zM5 2h1v4H5z"/>' +
+    '<path fill="var(--wax)" d="M1 2h1v4H1V5H0V3h1z"/>' +
+    '<path fill="var(--spark)" d="M0 4h1v1H0z"/>' +
     '<path fill="var(--antennae)" d="M0 1h1v1H0z"/>',
   eyeOpen: '<path fill="var(--ink)" d="M1 3h1v1H1z"/>',
   eyeShut: '<path fill="var(--ink)" d="M1 3h1v1H1z"/>',
