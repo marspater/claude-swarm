@@ -108,11 +108,11 @@ from .budget import (
     showed, spent, stalled, usage_key, usage_keys, used_by,
 )
 from .candidate import (
-    BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
+    BUSY, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
     came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, passed_candidate, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
-    red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
+    drop_running_record, red_before, stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -2257,8 +2257,7 @@ def main(argv):
                 if running.get("token") == token and foreign_group(running.get("check_pgid")):
                     # Each command runs in a session of its own: one verify.py died running would go on in the checkout.
                     signal_group(running["check_pgid"], signal.SIGKILL)
-                with contextlib.suppress(OSError):
-                    os.remove(os.path.join(d, CHECKS_RUNNING))
+                drop_running_record(d, token)
                 end_check(d, table, "crashed")
 
         def unmerged(repo, deps, revision):

@@ -9581,6 +9581,28 @@ class DetachedChecks(unittest.TestCase):
         until(lambda: gone(again["check_pgid"]), 5)
         assert table(d)["check"]["reason"] == "stopped", table(d)["check"]
 
+    def test_checks_stop_keeps_the_running_record_of_another_candidate(self):
+        """Seen in a review: a crash left candidate A's command running, and stopping B's checks deleted the one record
+        that names it."""
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project, "shared", "--check", "sleep 30")
+        run(d, "checks")
+        first = self._running(d)
+        os.killpg(first["pgid"], 9)  # verify.py and its waiter: the command has a session of its own
+        self.addCleanup(lambda: gone(first["check_pgid"]) or os.killpg(first["check_pgid"], 9))
+        until(lambda: not board.checks_running(d))
+        waiter = self._hold(d)  # no board command starts the second one's checks, which would write their own record
+        second = self._prepare(d, project, "shared", "--check", "sleep 31")
+        for state in ("queued", "running"):
+            self._check(d, state)
+            assert "stopped the checks of candidate %s" % second in run(d, "checks", "--stop"), state
+            assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "stopped"), state
+            assert board.running_record(d).get("token") == first["token"], (state, board.running_record(d))
+            assert not gone(first["check_pgid"]), "stopping %s ended the checks of %s" % (second, first["candidate"])
+        waiter.close()
+
     def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true"):
         """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project). FINAL
         and NARROW may be lists of them."""

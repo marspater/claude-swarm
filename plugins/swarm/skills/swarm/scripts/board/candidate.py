@@ -429,6 +429,14 @@ def running_record(d):
     return running if isinstance(running, dict) else {}
 
 
+def drop_running_record(d: str, token: "str | None") -> None:
+    """Remove the running record when it is of the checks TOKEN names: another candidate's is all that says which command
+    a crash left running."""
+    if running_record(d).get("token") == token:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, CHECKS_RUNNING))
+
+
 def superseded_checks(d, table):
     """Whether the checks of a candidate the board has since moved past, or that a plan recorded since asks others
     of, are still to end: running, they hold the verification lock, so the BUSY a planned prepare met is theirs and

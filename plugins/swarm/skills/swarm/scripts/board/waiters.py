@@ -12,7 +12,7 @@ from common import SCRIPTS
 
 from .candidate import (
     CHECKS_RUNNING, CHECKS_WAITER, FAILING, FINAL_TIER, GATE_FLAG, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX, JSON_EXT, LIVE_CHECK, UNPOSTED,
-    check_of, checks_running, failing_class, gate_file, gate_running_record, gate_waiter_running, running_record,
+    check_of, checks_running, drop_running_record, failing_class, gate_file, gate_running_record, gate_waiter_running, running_record,
     final_due, table_of, tier_field, waiter_running, write_table,
 )
 from .journal import COORDINATOR, event, lock_held
@@ -269,13 +269,11 @@ def recover_check(d, table, check, posts):
     if running.get("token") == check.get("token") and not stop_recovered_group(
             running, record_written(os.path.join(d, CHECKS_RUNNING))):
         end_check(d, table, "crashed")
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, CHECKS_RUNNING))
+        drop_running_record(d, check.get("token"))
         with contextlib.suppress(OSError):
             spawn_checks(d)
         return
-    with contextlib.suppress(OSError):
-        os.remove(os.path.join(d, CHECKS_RUNNING))
+    drop_running_record(d, check.get("token"))
     check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
     write_table(d, table)
     check_event(d, table.get("candidate"), check)
@@ -366,8 +364,8 @@ def stop_checks(d, reason):
     if check and check.get("state") in LIVE_CHECK:
         end_check(d, table, reason)
         stopped = True
-    with contextlib.suppress(OSError):
-        os.remove(os.path.join(d, CHECKS_RUNNING))
+    if ours:
+        drop_running_record(d, running.get("token"))
     if stopped:
         print("stopped the checks of candidate %s" % (table or {}).get("candidate"))
     return stopped
