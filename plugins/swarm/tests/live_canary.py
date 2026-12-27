@@ -41,6 +41,8 @@ PROVEN, REFUTED, NOT_TRIGGERED = "PROVEN", "REFUTED", "NOT TRIGGERED"
 CAP = 30000
 POLL_S = 3
 LOOKUPS = ("Read", "Grep", "Glob")
+EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+BOARD_TOOL = "mcp__swarm__board"
 END_S = 20  # what a session and its commands get to end by themselves before they are killed
 SETTLE_S = 10  # from the last claim proven, or the run's end, to the verdict: what a late command logs still counts
 # A session answers no permission question, so what members run is allowed here, and anything else is refused to them.
@@ -203,6 +205,7 @@ def judge_quiet_ready(run: Run) -> Verdict:
     given = {item.get("to") for member in run.state["members"].values() for item in (member.get("leftover") or {}).get("items", ())}
     readers = [name for name, member in run.state["members"].items()
                if member.get("role") == "worker" and member.get("writes") == "0"]
+    quiet = []
     for post in run.posts:
         if post.get("kind") != "ready" or post["agent"] not in readers or post["agent"] in given:
             continue
@@ -217,9 +220,9 @@ def judge_quiet_ready(run: Run) -> Verdict:
                 return REFUTED, "READY #%d of @%s was followed by a prepare" % (post["seq"], post["agent"])
             if event["kind"] == "command" and event.get("command") in ("ready", "dispatch", "replace", "verdict", "member"):
                 break
-        return PROVEN, "READY #%d of @%s came after candidate %s and prepared none" % (
-            post["seq"], post["agent"], run.events[prepared[-1]]["candidate"])
-    return NOT_TRIGGERED, "no READY of a read-only member with a candidate on the table"
+        quiet.append("READY #%d of @%s came after candidate %s and prepared none" % (
+            post["seq"], post["agent"], run.events[prepared[-1]]["candidate"]))
+    return (PROVEN, "; ".join(quiet)) if quiet else (NOT_TRIGGERED, "no READY of a read-only member with a candidate on the table")
 
 
 def capped(run: Run) -> "tuple[str, int] | None":
@@ -240,10 +243,13 @@ def judge_cap_stop(run: Run) -> Verdict:
     ran = [run.events[i].get("tools") or {} for i in run.at("step", actor=name) if (run.events[i].get("held") or 0) >= CAP]
     if not ran:
         return NOT_TRIGGERED, "@%s has a record of its cap and no step that held %d" % (name, CAP)
-    later = sorted({tool for tools in ran[1:] for tool in tools if tool in (*LOOKUPS, "Edit", "Write")})
+    later = {tool for tools in ran[1:] for tool in tools} - {BOARD_TOOL}
+    barred = sorted(later & {*LOOKUPS, *EDITS})
     said = "@%s at %s held" % (name, run.events[at].get("held"))
-    if later:
-        return REFUTED, "%s still ran %s" % (said, ", ".join(later))
+    if barred:
+        return REFUTED, "%s still ran %s" % (said, ", ".join(barred))
+    if later:  # the log names no command: a commit or the board's, which may run, reads as any other
+        return NOT_TRIGGERED, "%s then ran %s, and the log does not say what for" % (said, ", ".join(sorted(later)))
     # The same rule refuses a read that would not fit before the cap: only another call's refusal is the stop itself.
     refused = [i for i in run.at("refused", member=name, rule="context-ceiling") if run.events[i]["tool"] not in LOOKUPS]
     if not refused:
@@ -482,6 +488,7 @@ def self_check() -> None:
     second, confirm = {**replaced, "args": ["x", "x-2"]}, {**replaced, "command": "confirm", "args": ["w", "4"]}
     moot, gone = {"kind": "confirm-moot", "member": "w", "seq": 4}, {**writer, "replaced_by": "w-2"}
     rejected = [{"agent": "v", "seq": 3, "rejects": ["r"]}, *posts]
+    readied, twice = {"kind": "command", "command": "ready", "args": ["r"]}, [*posts, {**posts[0], "seq": 5}]
     refusal = {"kind": "refused", "member": "w", "tool": "Edit", "rule": "context-ceiling"}
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
@@ -507,6 +514,12 @@ def self_check() -> None:
             (NOT_TRIGGERED, said(judge_quiet_ready, [queued, ready, prepare], posts, r=reader,
                                  w={**writer, "leftover": {"seq": 2, "items": [{"status": "assigned", "to": "r"}]}})),
             (NOT_TRIGGERED, said(judge_cap_stop, [{**step, "held": CAP - 1}, mark, refusal], w=writer)),
+            (REFUTED, said(judge_cap_stop, [mark, step, {**step, "tools": {"NotebookEdit": {"calls": 1}}}, refusal], w=writer)),
+            (NOT_TRIGGERED, said(judge_cap_stop, [mark, step, {**step, "tools": {"Bash": {"calls": 1}}}, refusal], w=writer)),
+            (PROVEN, said(judge_cap_stop, [mark, {**step, "tools": {"Bash": {"calls": 6}}},
+                                           {**step, "tools": {BOARD_TOOL: {"calls": 1}}}, refusal], w=writer)),
+            (REFUTED, said(judge_quiet_ready, [queued, ready, readied, {**ready, "seq": 5}, prepare], twice, r=reader)),
+            (PROVEN, said(judge_quiet_ready, [queued, ready, readied, {**ready, "seq": 5}], twice, r=reader)),
             (NOT_TRIGGERED, said(judge_auto_spawn, [{"kind": "auto-spawn", "started": True}], w=writer)),
             (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone))):
         if want != got:
