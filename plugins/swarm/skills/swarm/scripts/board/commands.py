@@ -110,7 +110,7 @@ from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, judged_commits, open_gates, place_findings, queued_check,
-    came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
+    came_and_went, changed_tests, failed_anew, flaky_note, timeout_note, passed_candidate, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
     stale_candidate_refusal, tree_note, final_due, final_note, final_owed, tier_field,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
@@ -1771,8 +1771,9 @@ def main(argv):
             event(d, "checks-late", candidate=name, token=token, minutes=minutes, limit=check["notice_after"], step=step.get("command"))
             leader = LEAD if led_by_agent(state) else COORDINATOR
             post_message(COORDINATOR, "@%s The checks of candidate %s have run for %d min, past the %d s after which you are "
-                         "told. %s Nothing is asked of you: the run goes on when they end. `checks --stop` ends them now, "
-                         "and `limit checks_notice=SECONDS` moves this notice." % (leader, name, minutes, check["notice_after"], doing),
+                         "told. %s Nothing is asked of you: the run goes on when they end.%s `limit checks_notice=SECONDS` moves "
+                         "this notice." % (leader, name, minutes, check["notice_after"], doing,
+                                           "" if leader == LEAD else " `checks --stop` ends them now."),
                          [leader], told=False, notice=LATE_NOTICE, candidate=name)
 
         def serve_checks():
@@ -2783,12 +2784,12 @@ def main(argv):
                 print("policy: " + ", ".join("%s=%s" % (k, "off" if v is None else v) for k, v in policy))
                 held_pass = table_of(d) or {}
                 # A pass given before the key was turned on is held by it from now (`verify.is_guarded`): said here, once.
-                if ready_to_accept(d, posts, held_pass) and not ready_to_accept(d, posts, held_pass, policy_of(state)):
+                if passed_candidate(d, posts, held_pass) and not passed_candidate(d, posts, held_pass, policy_of(state)):
                     print("Candidate %s's pass left a test unconfirmed, so it is not accepted under require_guarded=on: @%s confirms "
                           "each and passes it again with unguarded [], or run limit require_guarded=off"
                           % (held_pass["candidate"], held_pass["verified_by"]))
                 import verify  # late: verify.py imports this module
-                if ready_to_accept(d, posts, held_pass) and (owed := verify.owed_passes(members, posts, held_pass, policy_of(state))):
+                if passed_candidate(d, posts, held_pass) and (owed := verify.owed_passes(members, posts, held_pass, policy_of(state))):
                     print("Candidate %s is not accepted yet: %s. Ask for it with a post, or run limit each_verifier=off"
                           % (held_pass["candidate"], verify.owed_note(owed)))
             if changes and led_by_agent(state) and members[COORDINATOR].get("id"):
@@ -3141,7 +3142,9 @@ def main(argv):
                     sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
                 cand = ready_to_accept(d, posts, policy=policy_of(state), members=members)
                 if cand is None:
-                    sys.exit("no candidate is ready to accept")
+                    waits = passed_candidate(d, posts, policy=policy_of(state), members=members)
+                    sys.exit("candidate %s passed, but its final checks have not: nothing to approve yet" % waits if waits else
+                             "no candidate is ready to accept")
                 if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it
                     sys.exit("candidate %s is ready to accept, not %s: review %s, then approve again" % (cand, args[1], cand))
                 state.setdefault("approved", {})["accept"] = cand

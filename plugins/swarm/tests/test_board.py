@@ -9077,6 +9077,8 @@ class DetachedChecks(unittest.TestCase):
                 self.assertEqual([(p["to"], p["ask"]) for p in late], [([leader], False)])
                 self.assertIn("Check 1 of 1 runs, `sleep 5`", late[0]["text"])
                 self.assertIn("past the 1 s", late[0]["text"])
+                # an agent's run is its coordinator's to stop, and the leader told of it may not run `checks`
+                self.assertEqual("checks --stop" in late[0]["text"], who == "session")
                 self.assertEqual(json.loads(run(os.path.dirname(d), "stats", "--json"))["runs"][0]["checks"]["late"], 1)
 
     def test_the_leader_is_told_later_than_the_checks_usually_take(self):
@@ -9442,11 +9444,14 @@ class DetachedChecks(unittest.TestCase):
         assert table(d)["check"]["reason"] == "stopped", table(d)["check"]
 
     def _final_run(self, *policy, final, mode="shared", narrow="true"):
-        """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project)."""
+        """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project). FINAL
+        and NARROW may be lists of them."""
+        narrows = ["--check=unit:" + one for one in ([narrow] if isinstance(narrow, str) else narrow)]
+        finals = ["--final-check=unit:" + one for one in ([final] if isinstance(final, str) else final)]
         if mode == "shared":
             d, project = self._fresh(*policy)
             enroll(d, "w id=a1", "v role=verifier id=a2")
-            code, out, err = self._verify(d, project, "prepare", "shared", "--when-ready", "--check=unit:" + narrow, "--final-check=unit:" + final)
+            code, out, err = self._verify(d, project, "prepare", "shared", "--when-ready", *narrows, *finals)
             assert code == 0, (out, err)
             run(d, "ready", "w", "--no-ask", stdin="done")
         else:
@@ -9455,7 +9460,7 @@ class DetachedChecks(unittest.TestCase):
             d = run(os.path.join(project, ".swarm", "final"), "init", "Final", *policy).strip()
             self.addCleanup(self._settle, d)
             enroll(d, "w id=a1 isolated=1 paths=a.py", "v role=verifier id=a2")
-            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", "--check=unit:" + narrow, "--final-check=unit:" + final)
+            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *narrows, *finals)
             assert code == 0, (out, err)
             run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-work", ["a.py"], "two"), stdin="done")
         self._passed_once(d)
@@ -9520,6 +9525,37 @@ class DetachedChecks(unittest.TestCase):
         assert out[0] and "final checks are code-failure" in out[2], out
         code, _, err = self._verify(d, project, "accept", cand)
         assert code and "not green" in err, err
+
+    def test_a_rerun_of_the_final_checks_runs_the_one_that_failed_and_names_it(self):
+        """The place of a result is one among the final checks, never among those every candidate runs."""
+        first, firsts = self._counted("first")
+        fails_once = os.path.join(engine.folder(self), "failed")
+        second = "test -e %s || { touch %s; exit 1; }" % (fails_once, fails_once)
+        d, _ = self._final_run(final=[first, second], narrow=["echo a", "echo b", "echo c"])
+        assert table(d)["final_checks"] == [first, second], table(d)
+        verdict(d, "v", "pass", candidate=table(d)["candidate"])
+        until(lambda: (table(d)["check"].get("tries"), table(d)["check"]["state"]) == (2, "green"))
+        until(lambda: not board.checks_running(d))
+        assert firsts() == 1, "the final check that passed ran again"
+        assert [one["command"] for one in table(d)["check"]["results"]] == [first, second], table(d)["check"]
+        assert table(d)["verified_by"] == "v", "a failure that came and went voided the pass"
+        assert last_post(d, agent="coordinator")["check"]["state"] == "green"
+
+    def test_nothing_is_ready_to_accept_while_the_final_checks_run(self):
+        d, _ = self._final_run("accept=user", final=["echo a", "sleep 30"])
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand, unread=[], unguarded=["the retry"])
+        until(lambda: (board.running_record(d).get("step") or {}).get("command") == "sleep 30")
+        step = board.running_record(d)["step"]
+        assert (step["index"], step["count"]) == (2, 2), step
+        report = json.loads(run(d, "attention", "--json"))
+        assert (report["ready_to_accept"], report["quiet"], report["check"]["tier"]) == (None, None, "final"), report
+        assert not [one for one in report["items"] if one["kind"] in ("accept", "stale", "checks")], report["items"]
+        code, _, err = engine.board(d, "approve", "accept")
+        assert code and "candidate %s passed, but its final checks have not" % cand in err, err
+        assert "Candidate %s's pass left a test unconfirmed" % cand in run(d, "limit", "require_guarded=on")
+        run(d, "checks", "--stop")
+        assert (table(d)["check"]["tier"], table(d)["verified_by"]) == ("final", "v"), "stopping them voided the pass"
 
     def test_final_checks_wait_for_every_verifier_that_owes_a_pass(self):
         final, times = self._counted("final")
