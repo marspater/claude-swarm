@@ -2139,6 +2139,7 @@
   {"name": "34_a_retired_verifier_past_its_ceiling_leaves_no_gap", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}, "vd": {"role": "verifier", "ceiling": "1", "killed": "1"}}}, "posts": [{"seq": 1, "agent": "vd", "to": ["coordinator"], "ask": false, "text": "NOT VERIFIED c1"}, {"seq": 2, "agent": "ab", "to": ["coordinator"], "kind": "finding", "text": "FINDING one"}], "items": [], "landed": false, "expect": true}
  ],
  "edit_mark": "edited",
+ "step_tools": {"edits": ["Edit", "NotebookEdit", "Write"], "board": "mcp__swarm__board", "handback": "SubagentHandback"},
  "tools": [
   {"counts": [["Read", 3, 41200], ["Bash", 1, 900]], "detail": "tools=Read:3:41200,Bash:1:900"},
   {"counts": [["mcp__swarm__board", 12, 0], ["Web-Fetch_2", 1, 0]], "detail": "tools=mcp__swarm__board:12:0,Web-Fetch_2:1:0"},

@@ -1022,7 +1022,7 @@ def milestone_stats(state, log):
 
 BOARD_TOOL = "mcp__swarm__board"
 HANDBACK_TOOL = "SubagentHandback"  # how a member ends its turn
-EDITS = frozenset(("Edit", "Write", "NotebookEdit"))  # hooks/touched.ts EDITS
+EDITS = frozenset(("Edit", "Write", "NotebookEdit"))  # hooks/touched.ts EDITS (tests/parity.json `step_tools`, all three)
 
 
 def reconstruction_cost(log: "list[dict]", succ: str, verifies: bool) -> "tuple[int, int, bool]":
@@ -1031,7 +1031,7 @@ def reconstruction_cost(log: "list[dict]", succ: str, verifies: bool) -> "tuple[
     A writer's begins at its first edit of a file or its first post, a verifier's (VERIFIES) at its first `test` or its
     verdict. A step's `tools` are the calls whose results it read, so the step that names an edit came after it and is
     not counted. shortcut: an edit made through Bash is in no field of the log, so such a writer is counted up to its
-    first post; stop there too once the hooks log what a shell command wrote."""
+    first post; stop there too once `account` keeps on the step the `edited` mark the hooks send it."""
     tokens = 0
     steps = 0
     for ev in log:
