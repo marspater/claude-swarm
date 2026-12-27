@@ -7129,6 +7129,74 @@ class SoftDependencies(unittest.TestCase):
             assert "after" not in saved(d)["members"]["late"]
 
 
+class PlanStep(unittest.TestCase):
+    """`run_plan` called directly, with stand-ins for what it takes from `main` and for the `prepare` it starts."""
+
+    def _step(self, author="coordinator", *, code=0, out="", err="", meanwhile=None, waiter=False):
+        """(the run folder, what `run_plan` returned, its stand-ins) for a `prepare` that ended with CODE, OUT and ERR
+        after MEANWHILE(state) changed the board."""
+        d = run(os.path.join(engine.folder(self), ".swarm", "plan"), "init", "Plan", "detached_checks=off").strip()
+        enroll(d, "w id=a1 paths=src", "v role=verifier id=v1")
+        self.main = mock.Mock()
+
+        def outside_lock(_step):
+            state, posts = board.load(d)
+            if meanwhile:
+                meanwhile(state)
+            put_table(d, {"candidate": "c1"})
+            return subprocess.CompletedProcess([], code, out, err), state, posts
+
+        self.main.outside_lock.side_effect = outside_lock
+
+        def step():
+            state, posts = board.load(d)
+            with contextlib.redirect_stdout(io.StringIO()):
+                return commands.run_plan(
+                    d, state, posts, author, waiter, is_typed=False, outside_lock=self.main.outside_lock,
+                    post_message=self.main.post_message, owe_dispatch=self.main.owe_dispatch, green_post=self.main.green_post)
+
+        return d, step
+
+    def test_nothing_is_prepared_with_no_plan_or_before_the_team_is_ready(self):
+        d, step = self._step()
+        assert step() == (None, "")
+        put_plan(d, ["shared", "--check", "true"])
+        assert step() == (None, "")
+        assert not self.main.mock_calls, self.main.mock_calls
+
+    def _ready(self, d):
+        run(d, "ready", "w", "--uncovered=[]", stdin="done")
+        put_plan(d, ["shared", "--check", "true"])
+
+    def test_a_prepared_candidate_is_sent_to_its_verifier_once(self):
+        d, step = self._step(out=json.dumps({"candidate": "c1", "path": "/c1", "digest": "d1"}))
+        self._ready(d)
+        assert step() == ("done", "")
+        (_, text, to), fields = self.main.post_message.call_args
+        assert (to, fields["requests"]) == (["v"], "c1"), (to, fields)
+        assert "@v CANDIDATE c1 (path /c1, digest d1)" in text and text.endswith(" test c1 v"), text
+
+    def test_a_busy_checkout_leaves_the_dispatch_owed(self):
+        d, step = self._step("w", code=1, err=commands.BUSY)
+        self._ready(d)
+        assert step() == ("busy", "")
+        assert self.main.mock_calls[1:] == [mock.call.owe_dispatch("w", False)], self.main.mock_calls
+
+    def test_a_failure_is_returned_with_its_reason_and_told_by_the_one_whose_ready_it_followed(self):
+        d, step = self._step("w", code=1, err="verification: @w changed nothing\n")
+        self._ready(d)
+        assert step() == ("failed", "verification: @w changed nothing")
+        (sender, _, to), fields = self.main.post_message.call_args
+        assert (sender, to, fields["notice"]) == ("w", ["coordinator"], "prepare-failed"), (sender, to, fields)
+
+    def test_the_board_as_it_stands_after_prepare_decides(self):
+        d, step = self._step(out=json.dumps({"candidate": "c1", "path": "/c1", "digest": "d1"}),
+                             meanwhile=lambda state: state.update(closed="now"))
+        self._ready(d)
+        assert step() == ("done", "")
+        assert not self.main.post_message.called, "a closed journal takes no request"
+
+
 class PieceHandover(unittest.TestCase):
     """What a successor inherits, and `auto_handover`: a piece that changes hands at its READY or before a cold wake."""
 
@@ -7191,6 +7259,36 @@ class PieceHandover(unittest.TestCase):
         assert (members["a"]["killed"], members["a"]["replaced_by"], members["a-2"]["model"]) == ("1", "a-2", "opus"), members
         assert (members["b"]["depends"], members["a-2"]["generation"]) == ("a-2", 1), members
         assert "spawn @a-2 as swarm:worker" in said.getvalue(), said.getvalue()
+
+    def _hand_over(self, d, name, post_message):
+        state, posts = board.load(d)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return state, commands.hand_over(d, state, posts, name, post_message=post_message, run_plan=mock.Mock(), tell_match=mock.Mock())
+
+    def test_hand_over_does_nothing_until_it_is_due_and_then_returns_the_board_as_it_stands(self):
+        d = self.crew()
+        run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
+        before, post = saved(d), mock.Mock()
+        state, (new, after, _) = self._hand_over(d, "w", post)
+        assert (new, after is state, post.called, saved(d)) == ("", True, False, before), new
+        self.cold(d)
+        state, posts = board.load(d)
+        with contextlib.redirect_stdout(io.StringIO()):
+            new, after, _ = commands.hand_over(d, state, posts, "w", run_plan=mock.Mock(), tell_match=mock.Mock(),
+                                               post_message=lambda *_, **__: board.save(d, state))  # as `main`'s saves the roster
+        assert (new, after["members"]["w"]["replaced_by"], after["members"]["w-2"]["generation"]) == ("w-2", "w-2", 1), after
+        assert after is not state, "read back from the disk"
+        assert [e["successor"] for e in board_events(d) if e.get("what") == "handover"] == ["w-2"]
+
+    def test_hand_over_never_ends_the_command_when_the_replacement_is_refused(self):
+        d = self.crew()
+        run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
+        self.cold(d)
+        before = saved(d)
+        _, (new, after, posts) = self._hand_over(d, "w", mock.Mock(side_effect=SystemExit("no room for it")))
+        assert (new, after["members"], len(posts)) == ("", before["members"], len(board_posts(d))), after
+        told = [e for e in board_events(d) if e.get("what") == "handover-refused"]
+        assert [(e["member"], e["why"]) for e in told] == [("w", "no room for it")], told
 
     def test_a_ready_that_leaves_work_over_hands_the_piece_on(self):
         for policy in (("auto_handover=on",), ("auto_handover=on", "wake_on_ready=on", "wake_on_note=off")):
