@@ -2941,8 +2941,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     if inputs:
         why = "the candidate changes %s, so the base runs with other dependencies" % ", ".join(inputs)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
-    if any(names_project(ran[index][0], project) for index in asked):
-        why = ("the check names %s by an absolute path, so the base would run the candidate's own files: give it a "
+    if any(names_project(command, project) for command, _, _ in ran[:asked[-1] + 1]):
+        why = ("the check, or one before it, names %s by an absolute path, so the base would run the candidate's own files: give it a "
                "path relative to the folder it runs in" % project)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
     short = base[:12]
@@ -3042,25 +3042,42 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
 FINAL_START_FILE = "final-start.json"  # how each final check that failed on a candidate ended on the run's first commit
 
 
+def final_start(run: Path, needed: "list[str]") -> "dict[str, dict[str, Any]]":
+    """How the final checks NEEDED ended on the run's first commit, as FINAL_START_FILE keeps it, when it holds each of
+    them in this order with its log in the run's own `checks` folder; else {}: a check whose log is read instead leaves
+    no file for one that runs after it, so it is all of them or none."""
+    logs = os.path.realpath(run / "checks") + os.sep
+    try:
+        measured = json.loads((run / FINAL_START_FILE).read_text(encoding="utf-8"))
+        kept = [os.path.realpath(measured[command]["log"]) for command in needed]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    whole = list(measured)[:len(needed)] == needed and all(log.startswith(logs) and os.path.isfile(log) for log in kept)
+    return measured if whole else {}
+
+
 def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", results: "list[dict[str, Any]]", timeout: float,
                    deadline: float, output_dir: "Path | None", on_start=None) -> None:
     """Waive each failed final check of RESULTS that fails the same way on the commit the run began from (`began`), with
     that commit's log and `start_same`, or say why it is not the same (`start_why`).
 
     Nobody tried it there before the work, so a suite that was red already would void every pass. Whatever file it
-    names, it is measured: a red suite may name one that a worker changed. Each command runs there once in a run
-    (FINAL_START_FILE), alone, and every later failure of it is compared with that log."""
+    names, it is measured: a red suite may name one that a worker changed. The final checks before it run there first,
+    as they did here: alone, it could fail for want of a file one of them makes. That run is made once
+    (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
     if not failed or not began:
         return
-    try:
-        measured = json.loads((run / FINAL_START_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        measured = {}
-    for result in failed:
-        same, why = same_on_base(run, project, {**candidate, "base": began}, ran_of([result]), timeout, deadline, output_dir,
-                                 on_start=on_start, measured=measured)[0]
+    ran = ran_of(results)
+    needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
+    measured = final_start(run, needed)
+    verdicts = placed(results, same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline, output_dir,
+                                            on_start=on_start, measured=measured))
+    for index, result in enumerate(results):
+        if result["reason"] not in ("exit", "signal"):
+            continue
+        same, why = verdicts.get(index, (False, "a check before it ended with no exit code, so the start was not set up alike"))
         if same:
             result.update(reason="waived", start_log=str(base_log_of(Path(result["log"]))), start_same=True)
         else:

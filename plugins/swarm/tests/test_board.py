@@ -9270,6 +9270,18 @@ class DetachedChecks(unittest.TestCase):
             " (not the same on the start commit: it passes on the base abc123)"
         assert board.start_note({}) == ""
 
+    def test_a_check_after_one_that_names_the_project_absolutely_is_not_measured_on_the_base(self):
+        """What the first one set up there would come from the user's folder, not from the base."""
+        d, project, _git = self._git_project()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project, "shared", "--check", "cat %s/a.py" % os.path.realpath(project), "--check", "echo FAILED a.py:1; exit 1")
+        self._check(d, "queued")
+        self._waiter(d)
+        failed = table(d)["check"]["results"][1]
+        assert failed["reason"] == "exit", failed
+        assert "by an absolute path" in failed["start_why"], failed
+
     def test_a_check_naming_the_project_by_an_absolute_path_is_never_measured_on_the_base(self):
         # `sh -c '... /project/a.py ...'` still names the user's folder from a checkout of the start commit: the replay
         # would run the candidate's own files and compare them with themselves, which reads as "the same way" whatever
@@ -9669,6 +9681,15 @@ class DetachedChecks(unittest.TestCase):
                  if e["kind"] == "check" and e["state"] == "green" or e.get("what") in ("ready-to-accept", "accepted")]
         assert kinds == [("check", None), ("check", "final"), ("transition", "ready-to-accept"), ("transition", "accepted")], kinds
 
+    def test_a_start_log_outside_the_run_is_neither_read_nor_believed(self):
+        outside = os.path.join(engine.folder(self), "secret")
+        write(outside, "FAILED a.py::test_old\n")
+        final = "echo FAILED a.py::test_old; exit 1"
+        d, _ = self._final_run(final=final, mode="isolated")
+        for record in ({final: {"exit": 1, "overran": False, "log": outside, "roots": []}}, {final: 1}, [final]):
+            put(d, "final-start.json", record)
+            assert verify.final_start(verify.Path(d), [final]) == {}, record
+
     def test_a_failed_final_check_voids_the_pass_and_reaches_its_owner(self):
         final, times = self._counted("final", ends=1)
         d, project = self._final_run(final="grep -q two a.py || exit 0; echo a.py:1: wrong; " + final, mode="isolated")
@@ -9723,6 +9744,28 @@ class DetachedChecks(unittest.TestCase):
             now = self._passed_once(d, "final")
             # Candidate and start, then the rerun no worker's change explains: the start's own failure hides no new one.
             assert (now["check"]["state"], times()) == (state, ran), now["check"]
+
+    def test_a_final_check_that_reads_what_an_earlier_one_left_is_compared_with_both_run_on_the_start(self):
+        """Run alone there it failed for want of that file, with the same words, and a regression was waived."""
+        count, times = self._counted("setup")
+        setup = 'cp a.py "$SWARM_VERIFY_OUTPUT_DIR/value"; ' + count
+        reads = ('case "$(tail -n 1 "$SWARM_VERIFY_OUTPUT_DIR/value" 2>/dev/null)" in one|right) ;; '
+                 '*) echo FAILED t.py::test_value; exit 1;; esac')
+        d, project = self._final_run(final=[setup, reads], mode="isolated")
+        git = engine.git_in(project)
+        for text, ran, state in (("two", 3, "code-failure"), ("three", 5, "code-failure"), ("right", 6, "green")):
+            if text != "two":
+                first = table(d)["candidate"]
+                run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-" + text, ["a.py"], text), stdin=text)
+                until(lambda: table(d)["candidate"] != first)
+                self._passed_once(d)
+            verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+            now = self._passed_once(d, "final")
+            assert now["check"]["state"] == state, (text, now["check"])
+            if state != "green":
+                assert "it passes on the base" in now["check"]["results"][1]["start_why"], now["check"]
+            # Once on the start in the run; on a candidate once, and again in the engine's rerun of a failure no change explains.
+            assert times() == ran, text
 
     def test_a_rerun_of_the_final_checks_runs_the_one_that_failed_and_names_it(self):
         """The place of a result is one among the final checks, never among those every candidate runs."""
