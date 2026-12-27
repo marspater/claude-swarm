@@ -467,6 +467,19 @@ class VerifyScenario(Folders):
 class VerifyRegressions(Folders):
     """Focused regression tests for verify.py fixes."""
 
+    def test_no_test_reaches_the_repository_an_inherited_git_dir_names(self):
+        outside, outside_git = self._repo()
+        before = outside_git("config", "--local", "--list")
+        for module in ("test_verify", "test_board"):
+            inside = self._folder()
+            program = ("import subprocess, sys, %s\n"
+                       "for args in (['init', '-q'], ['config', 'user.name', 'leaked']):\n"
+                       "    subprocess.run(['git', '-C', sys.argv[1], *args], check=True)\n" % module)
+            subprocess.run([sys.executable, "-B", "-c", program, str(inside)], check=True, capture_output=True,
+                           cwd=Path(__file__).parent, env={**NO_GIT_ENV, "GIT_DIR": str(outside / ".git")})
+            assert outside_git("config", "--local", "--list") == before, module
+            assert (inside / ".git").is_dir(), module
+
     def test_git_strips_inherited_env_vars(self):
         p1, p2 = self._folder(), self._folder()
         g1 = engine.repository(p1)
