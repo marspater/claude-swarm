@@ -819,7 +819,11 @@ class VerifyRegressions(Folders):
         subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True, env=NO_GIT_ENV)
         locked = attempt(*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready")
         assert locked.returncode != 0, locked.stdout
-        assert "A check that changes tracked files" in locked.stderr, locked.stderr
+        # Nobody unattended can undo that (the guard refuses `git checkout`): what they can do leads.
+        first = locked.stderr.partition("The earlier plan still stands. ")[2]
+        assert first.startswith("A check that changes files Git tracks cannot be planned: run this command again without it, "
+                                "and tell the user that it was left out and that lock.txt is theirs to put back"), locked.stderr
+        assert "list the path in .git/info/exclude" not in locked.stderr, "no path to ignore helps here: " + locked.stderr
         assert "The earlier plan still stands" in locked.stderr, locked.stderr
         assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:true"]
         subprocess.run(["git", "-C", str(proj), "checkout", "--", "lock.txt"], check=True, env=NO_GIT_ENV)

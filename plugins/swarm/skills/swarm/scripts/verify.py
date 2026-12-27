@@ -3223,7 +3223,7 @@ def start_check(project: Path, command: str, log: Path, output_dir: str, root: "
                 deadline: "float | None" = None, busy: bool = False) -> "dict[str, Any]":
     """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG, "digest": its failure's, as
     `failure_digest` gives it with ROOT, PROJECT's checkout, taken out}, or {"skipped": why} when the folder is already
-    edited or the check is no quick one; "changed" names files it left changed. DEADLINE (`time.monotonic`), when
+    edited or the check is no quick one; "changed" names files it left changed, "tracked" those Git tracks. DEADLINE (`time.monotonic`), when
     given, bounds the read of the folder before the check and cuts TIMEOUT to what is left of it after that read
     (FULL_SPENT once none is); the read after the check gets what is left, at least LATE_READ_FLOOR, and one that runs
     out of it is FOLDER_UNREAD. BUSY: a member may be editing the folder now, so nothing it holds is this check's
@@ -3240,7 +3240,7 @@ def start_check(project: Path, command: str, log: Path, output_dir: str, root: "
         return {"skipped": FULL_SPENT}
     if edited:
         return {"skipped": "the folder already differs from its commit in %s"
-                % ", ".join(shown(os.fsdecode(name)) for name in edited[:5]), "edited": True}
+                % ", ".join(shown(os.fsdecode(name)) for _, name in edited[:5]), "edited": True}
     if deadline is not None:  # the read above came out of the span: the check gets what is left, never all of it
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
@@ -3250,17 +3250,22 @@ def start_check(project: Path, command: str, log: Path, output_dir: str, root: "
         entry["digest"] = failure_digest(log, [str(root), str(Path(root).resolve()), str(output_dir)])
     late = None if deadline is None else max(LATE_READ_FLOOR, deadline - time.monotonic())
     try:
-        left = [shown(os.fsdecode(name)) for name in changes_besides(project, links, late)[:8]]
+        wrote = changes_besides(project, links, late)
+        left = [shown(os.fsdecode(name)) for _, name in wrote[:8]]
+        tracked = [shown(os.fsdecode(name)) for code, name in wrote if code != b"??"][:8]
     except GitTimeout:  # never read as clean: the check ran, and may have written
-        left = [FOLDER_UNREAD % late]
+        left, tracked = [FOLDER_UNREAD % late], []
     if left:  # said, never undone: the files are the user's
         entry["changed"] = left
+    if tracked:
+        entry["tracked"] = tracked
     return entry
 
 
-def changes_besides(project: Path, links: "set[bytes] | tuple[bytes, ...]", timeout: "float | None") -> "list[bytes]":
-    """What PROJECT's folder differs from its commit in, LINKS left out (`pending_changes`, within TIMEOUT)."""
-    return [name for name in pending_changes(project, timeout=timeout) if name not in links]
+def changes_besides(project: Path, links: "set[bytes] | tuple[bytes, ...]", timeout: "float | None") -> "list[tuple[bytes, bytes]]":
+    """What PROJECT's folder differs from its commit in, LINKS left out: (XY, path) pairs (`pending_changes`, within
+    TIMEOUT)."""
+    return [(code, name) for code, name in pending_changes(project, codes=True, timeout=timeout) if name not in links]
 
 
 def start_apart(run: Path, project: Path, head: str, commands: "list[str]", measure: "Callable[..., dict[str, Any]]",
@@ -3644,7 +3649,8 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
             "which reads the folder anew and names the files it holds, then put right those the check left"
             % (" and ".join("`%s`" % command for command in unknown), LEFT_READ_TIMEOUT))
     if left:
-        advice = ("remove a file it added, restore one it changed (git checkout -- FILE) or have Git ignore the path"
+        advice = ("remove a file it added, restore one it changed (git checkout -- FILE; one Git tracks is the user's to put back "
+                  "where you may not) or have Git ignore the path"
                   if not any(claimed_now(every, path) for path in left)
                   else "remove a file it added or have Git ignore the path, and leave a file a member claims to that "
                        "member: it is that member's work, never the check's")
@@ -3759,7 +3765,7 @@ def folder_entry(previous: "dict[str, Any]", entry: "dict[str, Any]", base_log: 
     if previous.get("changed") and entry.get("edited"):
         return previous
     if base_log is not None and "skipped" in entry:
-        return {**previous, **({"changed": entry["changed"]} if entry.get("changed") else {})}
+        return {**previous, **{key: entry[key] for key in ("changed", "tracked") if entry.get(key)}}
     return entry
 
 
@@ -6340,15 +6346,21 @@ def main():
                     inside = [command for command in wrote if command not in apart]
                     named = " and ".join("`%s`" % command for command in wrote)
                     if inside:
+                        tracked = list(dict.fromkeys(name for command in inside for name in record["checks"][command].get("tracked", ())))
+                        # A coordinator nobody attends cannot restore a tracked file (the guard refuses `git checkout`).
+                        advice = (
+                            "A check that changes files Git tracks cannot be planned: run this command again without it, "
+                            "and tell the user that it was left out and that %s %s theirs to put back (git checkout -- "
+                            "FILE): until then a shared candidate is refused, since it would hold that change as the "
+                            "work. A new file it left is to be removed too" % (", ".join(tracked), "is" if len(tracked) == 1 else "are")
+                            if tracked else
+                            "Remove the new files it left, have it write under a path Git ignores (list the path in "
+                            ".git/info/exclude if the project's .gitignore is not yours to change) and run this command "
+                            "again. One that would only write again cannot be planned: run this command again without it, "
+                            "and tell the user it was left out")
                         raise ValueError(
-                            "the plan is not recorded: %s wrote into the project folder%s (see START CHECK above). %s. Put "
-                            "the folder back first: remove a new file it left, restore a tracked file it changed (git "
-                            "checkout -- FILE). Then, when it only leaves new files, have it write under a path Git "
-                            "ignores (list the path in .git/info/exclude if the project's .gitignore is not yours to "
-                            "change) and run this command again. A check that changes tracked files, or that would only "
-                            "write again, cannot be planned: run this command again without it, and tell the user it was "
-                            "left out" % (named, ", or a checkout of the starting commit" if inside != wrote else "",
-                                          standing))
+                            "the plan is not recorded: %s wrote into the project folder%s (see START CHECK above). %s. %s"
+                            % (named, ", or a checkout of the starting commit" if inside != wrote else "", standing, advice))
                     raise ValueError(
                         "the plan is not recorded: %s wrote files Git does not ignore in a checkout of the starting "
                         "commit (see START CHECK above; the project folder is untouched), and each candidate's or "
