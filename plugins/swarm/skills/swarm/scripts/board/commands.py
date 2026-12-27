@@ -5047,6 +5047,9 @@ def main(argv):
                 amount = f"{total} of {budget}" if budget else str(total)
                 print(f"Usage: {amount} tokens{envelope_note(state)}")
             print(budget_line(state))
+            if state.get("estimate"):
+                print(f"estimate: this team is expected to spend {state['estimate']:,} tokens"
+                      + (", more than the budget" if state["estimate"] > budget_bound(state) else ""))
             waits = checks_wait(state, posts, d)
             if waits:
                 print(waits)

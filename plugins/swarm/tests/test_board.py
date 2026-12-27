@@ -3344,11 +3344,14 @@ class BoardRegressions(unittest.TestCase):
         assert "budget: 2,580,000 tokens for now." in run(d, "dispatch")
         run(d, "member", "notify", "id=n-1")
         assert "budget: 2,580,000 tokens, fixed when the first member started. Only the user raises it" in run(d, "status")
+        assert "estimate: this team is expected to spend 2,580,000 tokens\n" in run(d, "status")
         # Added after the start: the total stands, the member has a share, and the answer says what the team now needs.
         grown = run(d, "member", "briefing", "owns=b")
         assert "This team is now estimated at 3,460,000" in grown, grown
         assert "limit --raise budget=<tokens>" in grown, grown
+        assert "estimate: this team is expected to spend 3,460,000 tokens, more than the budget" in run(d, "status")
         state = saved(d)
+        assert state["estimate"] == 3_460_000, state  # what the hooks read
         assert (state["limits"]["budget"], state["members"]["briefing"]["alloc"]) == ("2580000", 700000), state
         assert "estimated" not in run(d, "member", "briefing", "size=m")  # said once, not at every change
         run(d, "limit", "--raise", "budget=5000000")
