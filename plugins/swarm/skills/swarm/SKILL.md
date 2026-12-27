@@ -156,7 +156,7 @@ Before `init`, check that a swarm fits. When the task is one file, one question,
    Report with the board's ready command.
    ```
 
-   Register the verifier with `role=verifier`. Its brief names the workers, the requested checks, whether the run is shared or isolated, the absolute project and script paths, and any design pieces (the designer's deliverables, and the workers whose UI is built from its spec), so that it renders and measures them. Tell it to wait for a candidate from the coordinator before running the full checks. Under detached checks the board asks for its start, or wakes it, once they are green; without them, once every worker is ready.
+   Register the verifier with `role=verifier`. Its brief names the workers, the requested checks, whether the run is shared or isolated, the absolute project and script paths, and any design pieces (the designer's deliverables, and the workers whose UI is built from its spec), so that it renders and measures them. Tell it to wait for a candidate from the coordinator before running the full checks. The board asks for its start, or wakes it, once detached checks are green; without them, once every worker is ready.
 
 6. **Spawn every member that can act**, all in one message, each with the Agent tool in the background. A worker that waits for others, and the verifier, stay registered and briefed but unstarted until Attention lists them as unstarted once they are runnable: an agent started early reads its brief, idles past the cache lifetime and pays for its context twice.
    - `subagent_type`: the selected `swarm:` profile
