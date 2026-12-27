@@ -304,7 +304,7 @@ class VerifyScenario(Folders):
         gate("test", mutating["candidate"], "verifier", ok=False)
         gate("accept", mutating["candidate"], ok=False)
 
-        post("member", "investigator", "profile=investigator", "writes=0")
+        post("member", "investigator", "profile=investigator", "writes=0", "paths=any.txt")
         finding = post("ready", "investigator", text="The combined behavior is understood.").split()[1].lstrip("#")
         gate("prepare", "shared", "--check", check, ok=False)
         post("confirm", "investigator", finding)
@@ -1286,8 +1286,8 @@ class VerifyRegressions(Folders):
     def test_a_read_only_member_nothing_waits_for_cannot_void_the_candidate(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Observers")
-        run(*post, "member", "cause", "profile=investigator", "writes=0")
-        run(*post, "member", "sweep", "profile=investigator", "writes=0")
+        run(*post, "member", "cause", "profile=investigator", "writes=0", "paths=any.txt")
+        run(*post, "member", "sweep", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "w", "depends=cause")
         run(*post, "member", "v", "role=verifier")
         for name in ("cause", "sweep"):
@@ -1326,7 +1326,7 @@ class VerifyRegressions(Folders):
     def test_a_worker_outside_a_partial_candidate_keeps_no_observer_in_it(self):
         proj, g = self._repo()
         board, post, gate = started(proj, "Partial")
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "b")
         run(*post, "member", "c", "depends=scout")
         run(*post, "ready", "scout", text="found it")
@@ -1346,7 +1346,7 @@ class VerifyRegressions(Folders):
     def test_an_accepted_candidate_that_left_an_observer_out_is_not_prepared_again(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Accepted")
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "w")
         run(*post, "member", "v", "role=verifier")
         run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
@@ -5126,7 +5126,7 @@ class LandingDataLoss(Folders):
         run(*post, "ready", "w", work, text="done")
         made = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
         # A read-only member that nothing waits for changes nothing the candidate holds: it stands.
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "ready", "scout", text="found it")
         run(*post, "confirm", "scout", str(len((board / "board.jsonl").read_text().splitlines())))
         kept = json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--keep-standing"))
@@ -7810,7 +7810,7 @@ class M4VerifyTests(Folders):
         proj, d, git = self._git_project("detached_checks=off")
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
         b("member", "w1")
-        b("member", "audit", "profile=investigator", "writes=0")
+        b("member", "audit", "profile=investigator", "writes=0", "paths=any.txt")
         b("ready", "w1", text="done")
         # The investigator still reads: nobody waits for it and it owes no finding, so the fix is checked now.
         assert list(verify.inputs(Path(d), "shared")) == ["w1"]
@@ -7824,8 +7824,8 @@ class M4VerifyTests(Folders):
     def test_a_run_of_observers_alone_waits_for_their_reports(self):
         proj, d, git = self._git_project("detached_checks=off")
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
-        b("member", "a1", "profile=investigator", "writes=0")
-        b("member", "a2", "profile=investigator", "writes=0")
+        b("member", "a1", "profile=investigator", "writes=0", "paths=any.txt")
+        b("member", "a2", "profile=investigator", "writes=0", "paths=any.txt")
         b("ready", "a1", text="found one")
         with self.assertRaisesRegex(ValueError, "waiting for READY from @a"):
             verify.inputs(Path(d), "shared")
