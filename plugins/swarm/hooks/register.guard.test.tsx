@@ -4477,6 +4477,55 @@ for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
   })
 }
 
+const USER_CLOSES = { policy: { coordinator: 'agent', accept: 'coordinator', close: 'user', wake_on_ready: 'off', wake_on_note: 'off', wake_on_turn_end: 'off' } }
+const UNREAD_TESTS = { uncovered: [], unread: ['tests'], landed: 'c-1' }
+const LANDINGS: readonly (readonly [name: string, land: (led: Led) => void])[] = [
+  ['a landing the board posts', led => { led.list.push(LANDED) }],
+  ['a shared landing no post says', led => { led.state.accepted_seq = 1; led.report.left_open = UNREAD_TESTS }],
+]
+for (const [name, land] of LANDINGS) {
+  test(`${name} is told once the coordinator's turn that made it ends, read by the coordinator or not`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+    await restRole($, led)
+    await startsTurn($, 'c1-lands')()
+    led.agents[0]!.status = 'running'
+    await led.clock.advance(2000)
+    land(led)
+    for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+    // The turn reads its own landing post, which leaves the unread ones.
+    led.state.members.coordinator!.last_read_seq = led.list.length
+    for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+    expect(led.seen.prompts).toEqual([])
+    await endsTurn($, 'c1-lands')
+    // The next turn starts before a poll: the landing was not made in that one, so it waits no longer.
+    await startsTurn($, 'c1-next')()
+    for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed')])
+  })
+}
+
+test('a landing notice carries the commit, the open goals and what waits on the user, so the leader reads nothing', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await led.clock.advance(2000)
+  const goal = { seq: 0, owners: [], parts: [], why: '' }
+  Object.assign(led.report, {
+    landed: { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: true },
+    goals: { registered: true, left: {}, items: [
+      { ...goal, id: 'fix', label: 'All seven fixes', state: 'landed' }, { ...goal, id: 'push1', label: 'Pushed to the PR', state: 'todo' },
+      { ...goal, id: 'ci', label: 'CI is green', state: 'open', why: 'the runner is down' }] },
+  })
+  led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Raise the budget?', ask: true }, LANDED)
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toHaveLength(1)
+  const [notice] = led.seen.prompts
+  for (const fact of ['Candidate c-1 landed as commit 0ed1f1a.', 'read nothing first', '1 of 3 goals done.',
+    '~~~\npush1 [todo]: Pushed to the PR\nci [open]: CI is green - the runner is down\n~~~', 'Waits on the user: @coordinator asks a question (#2)', '/swarm-approve close']) {
+    expect(notice).toContain(fact)
+  }
+  expect(notice).not.toContain('All seven fixes')
+})
+
 test('a compaction takes the leader\'s guide out of its conversation, and the next prompt that enters brings it back once', async ($, on) => {
   const summary = [{ role: 'user', text: 'The summary.', toolUses: [] }]
   on('session.compact', () => ({ messages: summary }) as never)

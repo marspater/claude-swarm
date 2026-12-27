@@ -22,7 +22,7 @@ import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
-import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
+import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, landingText, noticeOf, runLine, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -1784,6 +1784,11 @@ let roleNotes: string[] = []
 let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<string, string>> } | undefined
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
+/** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran. */
+interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly turn?: string }
+// Kept until the run is let go: the coordinator reads its own landing post in the turn that lands, which takes it out of
+// the unread ones the notice is made from.
+const landingsSeen = new Map<string, LandingSeen>()
 let leadPause = ''
 let leadHold = 0
 /** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
@@ -2221,6 +2226,7 @@ function resetMonitoring(): void {
   stallAsks.clear()
   idleRun = 0
   leadTold.clear()
+  landingsSeen.clear()
   leadPause = ''
   leadHold = 0
   windingDown = ''
@@ -3725,8 +3731,31 @@ const ERROR_KINDS: ReadonlySet<string> = new Set(['unreachable', 'ignored', 'sta
 const WARNING_KINDS: ReadonlySet<string> = new Set(['paused', 'member_paused', 'unread', 'review', 'question', 'unstarted', 'blocked', 'spend', 'silent', 'loop', 'heavy', 'tier', 'dispatch', 'uncovered', 'goal'])
 /** The states of a member, or of the coordinator, that is in a turn. */
 const MID_TURN: ReadonlySet<string> = new Set(['working', 'coordinating'])
-/** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. CLOSES are the posts whose close is the user's. */
-function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, closes: readonly Post[]): readonly LeadWake[] {
+/**
+ * The landings of FULL the leader may hear of now: CLOSES, the posts whose close is the user's, and a shared checkout's,
+ * whose commit posts nothing. One first seen in the coordinator's turn RUNNING waits for its end: that turn may still
+ * commit, push or post (seen 2026-12-27: the leader was woken seven minutes before it ended, and told it to do so).
+ */
+function landingsDue(full: Swarm, policy: Policy, closes: readonly Post[], running: string | undefined): readonly LandingSeen[] {
+  if (full.isClosed) return []
+  const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
+  const candidate = ready?.left_open?.landed
+  // The leader hears of a landing no post says only for what it left open, by the rule a post would be.
+  const isUnsaid = Boolean(leftOpen(ready) && candidate && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === candidate) &&
+    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate } }, policy }))
+  const seen = [
+    ...closes.map(post => ({ key: `close:${post.seq}`, source: `#${post.seq}`, candidate: post.approval?.candidate ?? '' })),
+    ...(isUnsaid && candidate ? [{ key: `open:${candidate}`, source: candidate, candidate }] : []),
+  ]
+  for (const one of seen) {
+    const id = `${full.dir}\n${one.key}`
+    const commit = full.landed?.candidate === one.candidate ? full.landed.commit : undefined
+    if (!landingsSeen.has(id)) landingsSeen.set(id, { ...one, commit, turn: running })
+  }
+  return [...landingsSeen].filter(([id, one]) => id.startsWith(`${full.dir}\n`) && (running === undefined || one.turn !== running)).map(([, one]) => one)
+}
+/** What the leader of an open run has to hear, off the board's fields: `tellLead` says each once. LANDINGS are those it may hear of now. */
+function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { readonly members: Roster }, policy: Policy, landings: readonly LandingSeen[]): readonly LeadWake[] {
   const entry = state.members.coordinator
   const why = entry?.id ? '' : entry?.revoked ?? ''
   const ready = lastReport?.dir === full.dir ? lastReport.report : undefined
@@ -3734,10 +3763,6 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
   const unsettled = leftOpen(ready)
   const stillOpen = unsettled && ` ${unsettled}`
   const refused = entry?.refusal ? ` What refused the start, in words that are not the user's: "${clean(entry.refusal)}".` : ''
-  // A shared checkout's commit posts no landing. The leader hears of one only for what it left open, by the rule a post would be.
-  const landed = ready?.left_open?.landed
-  const isUnsaid = Boolean(unsettled && landed && !full.posts.some(post => post.approval?.what === 'close' && post.approval.candidate === landed) &&
-    wakesLead({ on: 'post', post: { to: [COORDINATOR], approval: { what: 'close', candidate: landed } }, policy }))
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
       text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused.${refused} Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
@@ -3748,10 +3773,7 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
         key: `pause:@${name}:${one.paused}`, trigger: 'pause' as const, source: `@${name}`, text: holdNotice(name, clean(one.paused ?? '')) + offered(decisionOf(one)) })),
       ...(ready?.ready_to_accept && isUsers ? [{ key: `accept:${ready.ready_to_accept}`, trigger: 'approval' as const, source: ready.ready_to_accept,
         text: `Candidate ${ready.ready_to_accept} passed verification, and accepting it is the user's (accept=user). Tell them what it holds, and that /swarm-approve accept lands it.${stillOpen}` }] : []),
-      ...closes.map(post => ({ key: `close:${post.seq}`, trigger: 'approval' as const, source: `#${post.seq}`,
-        text: `Candidate ${post.approval?.candidate ?? ''} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` })),
-      ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,
-        text: `Candidate ${landed} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close. ${unsettled}` }] : []),
+      ...landings.map(({ key, source, candidate, commit }) => ({ key, trigger: 'approval' as const, source, text: landingText(full, candidate, commit) + stillOpen })),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.has(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
         text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${stillOpen}` }] : []),
       ...lateChecks(full.posts, isChecking(full) ? full.check?.candidate : undefined).map(post => ({ key: `late:${post.seq}`, trigger: 'late' as const, source: `#${post.seq}`,
@@ -4340,7 +4362,8 @@ async function refresh($: EngineInterface): Promise<void> {
       }
     }
     if (owned && isFresh() && isAgentLed(ownedRoster)) {
-      await tellLead($, dir, full.title, leadWakes(full, state, policy, closesOf(allUnread, policy)))
+      const running = holder !== undefined && isRoleBusy(agents, holder) ? coordinatorTurn?.turn ?? '' : undefined
+      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closesOf(allUnread, policy), running)))
       if (epoch !== generation || isEnding) return
     }
     // A roster older than a pause set since queues no wake or relay: the next poll reads the one that stands.
