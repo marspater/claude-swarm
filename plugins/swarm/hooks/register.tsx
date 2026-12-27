@@ -1612,6 +1612,19 @@ function takeActorTools(actor: string): string {
 }
 // A background Bash command that watches or polls: refused to the coordinator, whom every event would wake.
 const WATCHER_BG_RE = /\b(sleep|watch|tail\s+-f|while|until|pgrep|lsof)\b|\bboard\.py\b|\bverify\.py\b|\.swarm\b|\.lock\b/
+// GitHub's own wait for a CI result: it ends once, by itself, so it wakes its starter once. Seen 2026-12-27: held in the
+// foreground, it kept a coordinator from hearing anybody for seven minutes.
+// Matches "gh pr checks 685 --watch" → ("gh pr checks 685 ") and "gh run watch" → (none, "gh run "); rejects "gh pr checks 685" and "gh pr checks $(cat a) --watch".
+// https://regex101.com/?flavor=javascript&regex=%28%5Cbgh%5Cs%2Bpr%5Cs%2Bchecks%5Cb%5B%5E%3B%26%7C%5Cn%60%28%29%3C%3E%5D%2A%3F%5Cs%29--watch%5Cb%7C%28%5Cbgh%5Cs%2Brun%5Cs%2B%29watch%5Cb&flags=g&testString=gh%20pr%20checks%20685%20--watch%0Agh%20run%20watch%0Agh%20pr%20checks%20685%0Agh%20pr%20checks%20%24%28cat%20a%29%20--watch
+const CI_WATCH = /(\bgh\s+pr\s+checks\b[^;&|\n`()<>]*?\s)--watch\b|(\bgh\s+run\s+)watch\b/g
+// The short wait in front of it, for checks a push has not started yet. Matches "sleep 20; gh pr" → "gh pr"; rejects "sleep 600; gh pr" and "sleep 20; make".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2Asleep%5Cs%2B%5Cd%7B1%2C2%7D%5Cs%2A%28%3F%3A%3B%7C%26%26%29%5Cs%2A%28%3F%3Dgh%5Cs%29&flags=gm&testString=sleep%2020%3B%20gh%20pr%0Asleep%20600%3B%20gh%20pr%0Asleep%2020%3B%20make
+const CI_WATCH_LEAD = /^\s*sleep\s+\d{1,2}\s*(?:;|&&)\s*(?=gh\s)/
+/** Whether the background COMMAND watches or polls, a CI watch that ends by itself apart: what else is on its line is judged as ever. */
+function isBackgroundWatcher(command: string): boolean {
+  const rest = command.replace(CI_WATCH, '$1$2')
+  return WATCHER_BG_RE.test(rest === command ? command : rest.replace(CI_WATCH_LEAD, ''))
+}
 
 
 /** The agent ids and addresses of the members `pick` chooses: retired ones, or ones paused on their own budget. */
@@ -8063,8 +8076,8 @@ export const register: Register = on => {
                 return { deny: 'Do not use Monitor while driving a Swarm run: each event wakes the coordinator and re-reads its whole conversation, and Swarm hooks already monitor the board.' }
               }
               if (e.tool === 'Bash' && e.run_in_background === true) {
-                if (WATCHER_BG_RE.test(command)) {
-                  return { deny: 'Do not run background watcher, poll, or board commands while driving a Swarm run: Swarm hooks already monitor the board, and background completions wake the coordinator and re-read its whole conversation.', rule: 'background' }
+                if (isBackgroundWatcher(command)) {
+                  return { deny: 'Do not run background watcher, poll, or board commands while driving a Swarm run: Swarm hooks already monitor the board, and background completions wake the coordinator and re-read its whole conversation. A CI watch that ends by itself may run so: `gh pr checks <number> --watch` or `gh run watch <id>`.', rule: 'background' }
                 }
                 if (bgWarnedRun !== activeDir) {
                   bgWarning = 'Swarm: Running a background Bash command while driving a Swarm run will wake the coordinator and re-read its whole conversation when it finishes.'

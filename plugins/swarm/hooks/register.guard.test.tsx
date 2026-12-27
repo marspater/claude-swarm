@@ -4135,6 +4135,28 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(await brought('b4')).toContain('the coordinator is told')
 })
 
+// Seen 2026-12-27: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
+// command in the background was refused as a watcher.
+test('a CI watch that ends by itself runs in the coordinator\'s background and wakes it once, and every other watcher is refused', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  await ledRun($, on)
+  const deny = async (command: string) => (await asked($, { tool: 'Bash', command, run_in_background: true, agentId: 'c1' })).deny
+  for (const command of ['gh pr checks 685 --watch', 'sleep 20; gh pr checks 685 --watch', 'sleep 20 && gh pr checks "$PR" -R o/r --watch --interval 30 | tail -5', 'gh run watch 123 --exit-status']) {
+    expect([command, await deny(command)]).toEqual([command, undefined])
+  }
+  for (const command of [
+    'sleep 20', 'sleep 20; gh pr checks 685', 'sleep 600; gh pr checks 685 --watch', 'gh pr checks 685 --watch; sleep 20', 'watch gh pr checks 685',
+    'while ! gh pr checks 685 --watch; do sleep 5; done', 'until gh run watch 1; do :; done', `gh pr checks 685 --watch; ${COORDINATED} status`,
+    'gh pr checks $(sleep 9) --watch', 'gh pr checks 685 --watch; tail -f log', 'npm run watch', 'gh pr checks 685; npm run x --watch',
+  ]) expect([command, await deny(command)]).toEqual([command, expect.stringContaining('Do not run background watcher')])
+  // Its end is the host's own resume of the coordinator, which goes through.
+  const woken = await $.agent.spawn({
+    tool_use_id: '', prompt: '<task-notification>\n<task-id>w1</task-id>\n<status>completed</status>\n</task-notification>', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'c1' },
+  } as never)
+  expect(woken.deny).toBeUndefined()
+})
+
 test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
   const { seen } = await ledRun($, on)
   for (const command of ['post coordinator --no-ask go', 'read coordinator', 'post lead --no-ask go', 'member lexer killed=1', 'started coordinator a1 c1', 'revoke c1 rollover', 'limit budget=1']) {
