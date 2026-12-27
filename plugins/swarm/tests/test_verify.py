@@ -467,6 +467,43 @@ class VerifyScenario(Folders):
 class VerifyRegressions(Folders):
     """Focused regression tests for verify.py fixes."""
 
+    def test_a_held_board_lock_is_waited_for_a_limited_time_and_its_holder_named(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Busy")
+        record = Path(board) / ".lock.holder"
+        # A second process, which lets go at the end of the block or by itself: without the limit the command waits for it and then goes through.
+        program = ("import select, sys; sys.path.insert(0, %r); import verify\n"
+                   "with verify.board_lock(verify.Path(sys.argv[1])):\n"
+                   "    print('held', flush=True); select.select([sys.stdin], [], [], 20)\n" % str(SCRIPTS))
+        with subprocess.Popen([sys.executable, "-B", "-c", program, str(board), "slow"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as holder:
+            assert holder.stdout is not None
+            assert holder.stdout.readline() == "held\n"
+            held = json.loads(record.read_text())
+            assert sorted(held) == ["command", "pid", "started"], held
+            assert held["pid"] == holder.pid, held
+            assert held["command"].endswith(" slow"), held
+            assert abs(time.time() - held["started"]) < 60, held
+            with mock.patch.object(verify, "BOARD_WAIT", 0.3):
+                with self.assertRaises(ValueError) as refused, verify.board_lock(Path(board)):
+                    pass
+                assert str(refused.exception).startswith("The board is busy: "), refused.exception
+                assert "process %d (%s)" % (holder.pid, held["command"]) in str(refused.exception), refused.exception
+                assert str(Path(board) / ".lock") in str(refused.exception), refused.exception
+                assert record.is_file(), "a refused command leaves the holder's record"
+                with mock.patch.object(sys, "argv", [engine.VERIFY, *map(str, gate[2:]), "accept", "none"]):
+                    with self.assertRaisesRegex(SystemExit, "^The board is busy: process %d " % holder.pid):
+                        verify.main()
+                for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
+                    record.write_text(text)
+                    with self.assertRaisesRegex(ValueError, "^The board is busy: a process that left no record"), verify.board_lock(Path(board)):
+                        pass
+        assert not record.exists(), "removed as the lock is let go"
+        with verify.board_lock(Path(board)):
+            assert json.loads(record.read_text())["pid"] == os.getpid()
+        assert not record.exists()
+        self.assertEqual(verify.BOARD_WAIT, 30)
+
     def test_no_test_reaches_the_repository_an_inherited_git_dir_names(self):
         outside, outside_git = self._repo()
         before = outside_git("config", "--local", "--list")

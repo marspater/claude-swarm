@@ -556,11 +556,50 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     return digest.hexdigest()
 
 
+BOARD_WAIT = 30  # seconds a command asks for the board's lock before it gives up
+BOARD_POLL = 0.05
+
+
+class BoardBusy(ValueError):
+    """The board's lock was not taken in time. No LockBusy: that is the verification lock's, which its callers queue behind."""
+
+
+def board_busy(lock: Path, record: Path) -> str:
+    """The refusal of a command that did not get LOCK in time, naming who holds it as the holder's RECORD says."""
+    try:
+        holder = json.loads(record.read_text(encoding="utf-8"))
+        who = "process %d (%s)" % (holder["pid"], shown(holder["command"]))
+    except (OSError, ValueError, KeyError, TypeError):  # none yet, cut short, or of a holder that writes none
+        who = "a process that left no record of itself"
+    return ("The board is busy: %s has held its lock %s for over %d seconds. Try again; if that process hangs, it has to be ended first"
+            % (who, lock, BOARD_WAIT))
+
+
 @contextmanager
-def board_lock(run):
-    with (run / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+def board_lock(run: Path) -> "Iterator[None]":
+    """The board's lock, waited for BOARD_WAIT seconds at most. Who holds it is in `<the lock file>.holder` meanwhile, for
+    the refusal alone: the lock itself says whether it is held. `board/commands.py` writes and reads the same record."""
+    path = run / ".lock"
+    record = path.with_name(path.name + ".holder")
+    with path.open("a") as lock:
+        deadline = time.monotonic() + BOARD_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise BoardBusy(board_busy(path, record)) from None
+            time.sleep(BOARD_POLL)
+        # Folders by their name alone, so the action is still in the part that is kept.
+        command = " ".join(os.path.basename(word) if word.startswith("/") else word for word in sys.argv)[:200]
+        with suppress(OSError):  # a folder it cannot write in costs the name, never the command
+            record.write_text(json.dumps({"pid": os.getpid(), "command": command, "started": time.time()}) + "\n", encoding="utf-8")
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                record.unlink()
 
 
 def read_board(run):
@@ -6391,7 +6430,14 @@ def action_lock(run: Path, project: Path, plan: "list[str] | None", wait: int) -
             board_action(run, project, "checks")
 
 
-def main():
+def main() -> None:
+    try:
+        act()
+    except BoardBusy as error:
+        sys.exit(str(error))  # in the board's own words, which start the line
+
+
+def act():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=Path)
     parser.add_argument("project", type=Path)
