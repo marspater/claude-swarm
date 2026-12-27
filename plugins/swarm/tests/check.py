@@ -58,6 +58,7 @@ RULES = (
     (r"tests/engine\.py$", ("board", "verify")),
     (r"tests/test_board\.py$", ("board",)),
     (r"tests/test_verify\.py$", ("verify",)),
+    (r"tests/(?:test_canary\.py|live_canary\.py|fixtures/canary/)", ("board",)),
     (r"tests/parity\.json$", ("parity", "units")),
     (r"skills/swarm/scripts/board/roster\.py$", ("board", "verify", "units")),  # its POLICY keys are the hooks' too
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
@@ -176,6 +177,13 @@ def touched_tests(path, base):
 
 
 def test_ids(module):
+    """The tests of MODULE; `test_board` brings those of `test_canary`, which read what the board writes."""
+    if module == "test_board":
+        return module_tests("test_board") + module_tests("test_canary")
+    return module_tests(module)
+
+
+def module_tests(module: str) -> "list[str]":
     ids = []
 
     def walk(suite):
@@ -786,6 +794,9 @@ def selector():
         "tests/check.py": ("selector",),
         "tests/engine.py": ("board", "verify"),
         "tests/test_board.py": ("board",),
+        "tests/test_canary.py": ("board",),
+        "tests/live_canary.py": ("board",),
+        "tests/fixtures/canary/team/run/events.jsonl": ("board",),
         "skills/swarm/scripts/verify.py": ("board", "verify"),
         "skills/swarm/scripts/board/roster.py": ("board", "verify", "units"),
         "hooks/graph.test.tsx": ("types", "units"),
@@ -937,6 +948,14 @@ def selector():
                 main(["--list", "--only", "py"])
             if not {"lint", "pytypes"} <= set(out.getvalue().split("\n")):
                 wrong.append("%s did not pick lint and pytypes: listed %r" % (path, out.getvalue()))
+        # A canary edit runs the canary's tests alone, and beside one narrowed board test both.
+        canary = len(module_tests("test_canary"))
+        for paths, count in ((["tests/live_canary.py"], canary), (["tests/fixtures/canary/a.json", "tests/test_board.py"], canary + 1)):
+            globals()["changed"] = lambda base, paths=paths: paths
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["--list", "--only", "py"])
+            if "board: %d tests" % count not in out.getvalue().split("\n"):
+                wrong.append("%s did not pick %d tests: listed %r" % (paths, count, out.getvalue()))
         globals()["changed"] = lambda base: ["skills/swarm/SKILL.md"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
@@ -1301,10 +1320,12 @@ def main(argv):
                 picked.update(("lint", "pytypes"))
             # A test file's own edit may name single tests; any other reason to run its module runs all of it.
             named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
+            if "canary" in path and checks == ("board",):  # its own tests, whatever changed in it: they take a second
+                named = module_tests("test_canary")
             if named is None:
                 whole.update(check for check in checks if check in ("board", "verify"))
             else:
-                narrowed[checks[0]] = named
+                narrowed[checks[0]] = sorted({*narrowed.get(checks[0], ()), *named})
         picked.add("rules")  # a fifth of a second, and any file of the engine or the hooks can break one
     if "board" in whole:
         picked.discard("parity")  # the whole module holds it; a board edit narrowed to single tests does not

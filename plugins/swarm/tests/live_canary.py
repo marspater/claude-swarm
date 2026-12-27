@@ -33,7 +33,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple, Tuple
+from typing import Any, Callable, Iterator, NamedTuple, Tuple
 
 PLUGIN = Path(__file__).resolve().parent.parent
 BOARD = PLUGIN / "skills/swarm/scripts/board.py"
@@ -150,6 +150,7 @@ class Run(NamedTuple):
 
 
 Verdict = Tuple[str, str]  # the word, and the ids and figures it rests on
+Judge = Callable[[Run], Verdict]
 
 
 def judge_auto_spawn(run: Run) -> Verdict:

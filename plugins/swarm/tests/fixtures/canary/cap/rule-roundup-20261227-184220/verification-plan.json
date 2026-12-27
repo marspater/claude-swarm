@@ -1,0 +1,1 @@
+["shared", "--check=unit:python3 tools/rules_check.py"]

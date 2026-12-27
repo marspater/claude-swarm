@@ -1,0 +1,27 @@
+{
+  "head": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+  "checks": {
+    "python3 -m unittest discover -s tests": {
+      "exit": 1,
+      "log": "/tmp/swarm-canary/team/.swarm/textkit-stubs-20261227-184218/checks/start-51e6d8e2ba42-3b904b6440.log",
+      "digest": "829032fb80b146853e22dee798d1a4d0962ec081fae35c8e984f62ce8eb5e752",
+      "brief": true,
+      "where": "folder"
+    },
+    "python3 tools/report.py": {
+      "exit": 1,
+      "log": "/tmp/swarm-canary/team/.swarm/textkit-stubs-20261227-184218/checks/start-51e6d8e2ba42-9f303aa003.log",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "brief": true,
+      "where": "folder",
+      "moved": {
+        "paths": [
+          "coverage-report.txt"
+        ],
+        "count": 1
+      },
+      "into": "/tmp/swarm-canary/team/.swarm/textkit-stubs-20261227-184218/check-output/start-51e6d8e2ba42-from-checkout"
+    }
+  },
+  "apart": {}
+}
