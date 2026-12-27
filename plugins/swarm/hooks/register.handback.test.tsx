@@ -2499,12 +2499,11 @@ test('a paused run keeps an unstarted member "not started" on its card, as its b
 
 test('pane visual polish: centered empty state with exact integer hive scaling', async ($, on) => {
   mock.clock(on)
-  // Empty state is centered with generous vertical padding and exact integer hive scaling (1x compact, 2x regular).
-  for (const columns of [30, 80]) {
+  // Empty state is centered with generous vertical padding and exact integer hive scaling (1x compact, 2x regular, 3x wide).
+  for (const [columns, width, height] of [[30, 44, 22], [50, 88, 44], [80, 132, 66]] as const) {
     const empty = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     const hive = (await empty.findAll({ type: 'Svg' })).find(svg => svg.props.alt === 'Sleeping bees')
-    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
+    expect([hive?.props.width, hive?.props.height]).toEqual([width, height])
     const boxes = await empty.findAll({ type: 'Box' })
     expect(boxes.some(box => box.props.alignItems === 'center' && box.props.paddingY === 'md')).toBe(true)
     await empty.unmount()

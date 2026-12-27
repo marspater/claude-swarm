@@ -148,6 +148,8 @@ export interface RunHeaderProps extends FactsProps {
   readonly title: string
   readonly titleStep: Drawing | false
   readonly hive: Drawing
+  /** Whether the run's line stands beside the hive, as the title does, or under both. */
+  readonly isLineBeside: boolean
   /** The budget's bar, as wide as the pane. */
   readonly budgetBar: Drawing | false
   readonly pause?: string
@@ -156,8 +158,10 @@ export interface RunHeaderProps extends FactsProps {
 }
 
 /**
- * The pane's header: the title beside the hive, and under both, over the pane's whole width, one line on where the run
- * stands. Everything starts at one edge, and the hive takes no more height than the title's two lines.
+ * The pane's header: the title beside the hive, and one line on where the run stands. In a wide pane that line is beside
+ * the hive too (ISLINEBESIDE), so a larger hive fills the room beside both; else it is under both, over the pane's whole
+ * width, as every later line is. The pane's width alone decides, never the line's text: a line that moved as its
+ * figures grew would have the header jump. Everything starts at one edge.
  */
 export function RunHeader($: EngineInterface, e: AnyRenderEvent, props: RunHeaderProps): Drawing {
   const { Box, Text } = $.ui.resolve(e)
@@ -175,16 +179,19 @@ export function RunHeader($: EngineInterface, e: AnyRenderEvent, props: RunHeade
     ['run-broken', broken, { size: 'caption', weight: 'medium', color: 'error' }],
     ['run-pause-reason', pause, { size: 'caption', color: 'warning' }],
   ] as const
+  const said = lines.filter(([, text]) => text).map(([key, text, look]) => <Box key={key} minWidth={0}><Text {...look} tabular wrap="wrap">{text}</Text></Box>)
+  const beside = line && props.isLineBeside ? 1 : 0
   return (
     <Box key="run-header" flexDirection="column" gap="xs" minWidth={0}>
       <Box flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" minWidth={0}>
         <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
           <Text size="heading" weight="semibold" wrap="wrap">{props.title}</Text>
           {props.titleStep}
+          {said.slice(0, beside)}
         </Box>
         {props.hive}
       </Box>
-      {lines.filter(([, text]) => text).map(([key, text, look]) => <Box key={key} minWidth={0}><Text {...look} tabular wrap="wrap">{text}</Text></Box>)}
+      {said.slice(beside)}
       {props.budgetBar}
       {disclosure($, e, { key: 'run-details', label: 'Details', isOpen: props.isOpen, onPress: props.onToggle })}
       {props.isOpen && RunFacts($, e, props)}

@@ -1304,13 +1304,13 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
-  for (const columns of [30, 36, 50, 140]) {
+  // The hive's size by the pane's width: 1x, 2x, 2x and 3x of its 44x22 art.
+  for (const [columns, width, height] of [[30, 44, 22], [36, 88, 44], [50, 88, 44], [140, 132, 66]] as const) {
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     // at most two lines of the title, cut at a word, beside a hive that gives way in a narrow pane; the whole title a press away
     const heading = async () => (await ui.find({ type: 'Text', text: /^Normalize every input path/ }))?.text
     const hive = (await ui.findAll({ type: 'Svg' })).find(svg => /Swarm hive/.test(String(svg.props.alt)))
-    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
+    expect([hive?.props.width, hive?.props.height]).toEqual([width, height])
     if (columns === 140) {
       expect(await heading()).toBe(title)
       expect(await ui.find({ type: 'Button', key: 'title-more' })).toBeUndefined()

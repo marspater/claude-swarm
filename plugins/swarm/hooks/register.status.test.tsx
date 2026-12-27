@@ -239,11 +239,18 @@ test('the header tells an ended run and its next step, and its Details the figur
   const ended = ['Landed as 69f4fb7 in 10m · 1 of 2 goals · 2.9M of 5.0M', 'Next: /swarm-approve close, or ask for more', 'Not done: The docs are right']
   expect(await headOf(pane)).toEqual(ended)
   expect(await pane.find({ key: 'needs-you' })).toBeUndefined()
-  // The title and the hive share a row; what the run says of itself is under both, so the hive stands beside no line of it.
+  // The title and the hive share a row. In a pane wide enough for the largest hive the run's line is in that row too,
+  // beside the hive; in a narrower one it is under both, as every later line always is.
   type Row = { readonly props?: { readonly key?: string }; readonly children?: readonly Row[] }
-  const rows = ((await pane.find({ key: 'run-header' })) as Row | undefined)?.children ?? []
   const holds = (row: Row, key: string): boolean => row.props?.key === key || (row.children ?? []).some(child => holds(child, key))
-  expect([rows.findIndex(row => holds(row, 'hive')), rows.findIndex(row => holds(row, 'run-line'))]).toEqual([0, 1])
+  const placed = async (of: Pick<typeof pane, 'find'>): Promise<number[]> => {
+    const rows = ((await of.find({ key: 'run-header' })) as Row | undefined)?.children ?? []
+    return [rows.findIndex(row => holds(row, 'hive')), rows.findIndex(row => holds(row, 'run-line')), rows.findIndex(row => holds(row, 'run-next-step'))]
+  }
+  expect(await placed(pane)).toEqual([0, 0, 1])
+  await pane.redraw({ ...PANE.props, bodyColumns: 50 })
+  expect(await placed(pane)).toEqual([0, 1, 2])
+  await pane.redraw(PANE.props)
   // The figures open on a press, and close on another.
   expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
   await pane.press({ key: 'run-details' })

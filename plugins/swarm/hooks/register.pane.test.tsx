@@ -494,6 +494,60 @@ test('a draw the settle asked for names the settle, and naming it draws no more'
   await ui.unmount()
 })
 
+test('a draw only the window\'s move asked for is the tree as built, counted as the scroll\'s, and a whole draw follows the rest', async ($, on) => {
+  const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
+  let board = long
+  const { seen } = served(on, { board: () => board, roster: () => ROSTER })
+  idleHost(on)
+  let asked = 0
+  on('ui.invalidate', (_, e) => {
+    if (e.event === 'ui.render') asked++
+    return { value: undefined }
+  })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const scrolls = () => seen.commands.filter(command => command.startsWith('event render')).reduce((sum, command) => {
+    const tally: unknown = JSON.parse(command.replace(/^event render /, ''))
+    if (!isTally(tally)) throw new Error(`a render event carries no tally: ${command}`)
+    return sum + (tally.causes.scroll ?? 0)
+  }, 0)
+  // A second drawn later closes the window the draws before it were counted into.
+  const counted = async () => {
+    await clock.advance(1200)
+    await ui.redraw(PANE.props)
+    return scrolls()
+  }
+  // The first draw is a whole one whatever a poll noted before it; the wheel then moves the window three rows.
+  await ui.redraw(PANE.props)
+  const built = JSON.stringify(await ui.drawn())
+  const before = asked
+  for (const offset of [1, 2, 3]) await ui.redraw(at(offset))
+  expect(JSON.stringify(await ui.drawn())).toBe(built)
+  // No whole draw is asked for while the window moves, and one once it rested.
+  expect(asked).toBe(before)
+  await clock.advance(150)
+  expect(asked).toBe(before + 1)
+  expect(await counted()).toBe(3)
+  // The rest let the kept tree go: the next move of the window is drawn whole, and only the one after it is the scroll's.
+  await ui.redraw(PANE.props)
+  await ui.redraw(at(4))
+  await ui.redraw(at(5))
+  // A press right after a move is heard and drawn: the handlers of a kept tree are those of the draw that built it.
+  await ui.press({ key: 'more-1' })
+  expect(await ui.find({ key: 'more-1' })).toMatchObject({ props: { label: '▴ Show less' } })
+  expect(await counted()).toBe(5)
+  // A poll that reads a new post after a move draws it, with no draw asked for by hand and no press before it.
+  await ui.redraw(at(6))
+  await ui.redraw(at(7))
+  board = `${long}\n${JSON.stringify({ seq: 2, agent: 'verifier', to: ['parser'], text: '@parser posted under the wheel', ask: false, time: '2026-11-16T14:04:22+0100' })}`
+  await clock.advance(2000)
+  expect(await ui.find({ text: /posted under the wheel/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('the owning conversation retries failed wakes, acknowledges only the delivered sequence, and reports a stall once', async ($, on) => {
   const RUN = '/project/.swarm/demo-20261116-101010'
   const token = 'a'.repeat(32)

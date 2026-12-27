@@ -23,7 +23,7 @@ import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardComman
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
 import { PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
-import { countRender, forgetRenders, invalidateRender, notePressToDraw, noteRenderCause } from './render-log'
+import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { callText, EDIT_TOOLS, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
@@ -312,6 +312,22 @@ let isRestoreOwed = false
 // True while a session.end runs, and from an exit on: a poll in between would read the session that is ending.
 let isEnding = false
 let isPaneOpen = false
+// The host draws the pane again at every row its window moves to, and the window follows the wheel only as fast as those
+// draws come back: a whole draw is some 20 ms and a tree of some 200 KB, and it reads nothing of the row. So a draw only
+// the window's move asked for is answered with the tree as last built for the same seat (`face`), and one whole draw
+// follows once the window has rested, for whatever changed under the wheel meanwhile.
+let paneKept: { readonly face: string; readonly offset: number; readonly tree: JSX.Element } | undefined
+let windowMoves = 0
+const WINDOW_REST_MS = 150
+// The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
+// columns, widest first: the multiple, and the columns the hive and its gap then take. At the widest the run's line is
+// beside the hive too, so the hive fills the room beside the title and that line.
+const HIVE_ART = { width: 44, height: 22 } as const
+const HIVE_SIZES = [
+  { from: 56, scale: 3, columns: 17, isLineBeside: true },
+  { from: 36, scale: 2, columns: 11, isLineBeside: false },
+  { from: 0, scale: 1, columns: 6, isLineBeside: false },
+] as const
 // Whether the pane is up at all, minimised included: only then is a run this conversation does not drive read.
 let isWatched = false
 let poller: Timer | undefined
@@ -9067,6 +9083,13 @@ export const register: Register = on => {
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
     const now = await $.clock.now().catch(() => 0)
+    // What the tree is built for besides the run: the surface and the seat's props, the window's row left out.
+    const offset = e.props.scroll?.offset ?? 0
+    const face = JSON.stringify([e.surface, e.viewport, { ...e.props, scroll: e.props.scroll?.bodyRows }])
+    const isWindowMove = isUnasked() && paneKept?.face === face && paneKept.offset !== offset
+    if (isWindowMove) noteRenderCause('scroll')
+    // Any other draw builds the tree anew, and until it has, none is kept: a draw that returns early keeps none.
+    else paneKept = undefined
     // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
     const tally = countRender(now)
     if (tally) logEvent($, shown.dir, 'render', { ...tally })
@@ -9108,11 +9131,10 @@ export const register: Register = on => {
     const columns = Math.max(20, e.props.bodyColumns ?? 40)
     const tabView = current === 'members' && talk?.dir === shown.dir ? `members/talk/${talk.name}` : current
     const mood = shown.mood ?? 'sleep'
-    // The hive art is 44x22: a very narrow pane draws it at 1x, any other at 2x, never at a blurring fractional scale.
-    const isCompactHive = columns < 36
-    const hiveWidth = isCompactHive ? 44 : 88
-    const hiveHeight = isCompactHive ? 22 : 44
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now)
+    const hiveSize = HIVE_SIZES.find(size => columns >= size.from) ?? HIVE_SIZES[2]
+    const hiveWidth = HIVE_ART.width * hiveSize.scale
+    const hiveHeight = HIVE_ART.height * hiveSize.scale
+    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${hiveSize.scale}`, now)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
@@ -9141,6 +9163,22 @@ export const register: Register = on => {
     }
     const hiding = await read($, hideInactive)
     const hidingRetired = await read($, hideRetired)
+    // Returned only here, past the reads above: a read while drawing is what has the host draw again when its atom
+    // changes, and a draw that made none would leave a press unheard until the window rested. So the reads the tab's
+    // own branch makes while drawing are made here too: a read added to a branch below is added to its line.
+    const kept = paneKept
+    if (isWindowMove && kept) {
+      if (current === 'board') await Promise.all([read($, expanded), read($, diff), read($, latestOnly), read($, earlier), read($, query), read($, inspected), read($, history)])
+      if (current === 'graph') await Promise.all([read($, replay), read($, isPlaying), read($, livePulse), read($, expanded), read($, expandAll)])
+      paneKept = { ...kept, offset }
+      const move = ++windowMoves
+      $.clock.after(WINDOW_REST_MS, () => {
+        if (move !== windowMoves) return
+        paneKept = undefined
+        invalidateRender($, 'scroll')
+      })
+      return kept.tree
+    }
     // The rows the pane's own window shows, less the header and the tab row; the viewport only where the surface gives no window.
     const rows = Math.max(8, (e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 24) - 7)
 
@@ -10398,8 +10436,7 @@ export const register: Register = on => {
 
     // Two lines of the heading's column: the pane's width less the hive's and its gap, at a column a character. The
     // desktop's heading takes .84 of one (measured 2026-12-24), which leaves room for the word a line breaks before.
-    const hiveCols = isCompactHive ? 6 : 11
-    const titleRoom = 2 * Math.max(12, columns - (HeaderArt ? hiveCols : 0))
+    const titleRoom = 2 * Math.max(12, columns - (HeaderArt ? hiveSize.columns : 0))
     const isTitleCut = visualWidth(shown.title) > titleRoom
     // Why a paused run stays paused, said only where this conversation drives it and Resume run is not the step.
     const pauseReason = !shown.isClosed && isDriven && pause?.key !== 'other' ? pauseText : undefined
@@ -10423,11 +10460,11 @@ export const register: Register = on => {
     const dividerWidth = Math.max(120, Math.min(4096, Math.round((columns - 1) * 8.5)))
     const budgetOffset = phase(slot('budget'), shown.dir, `${budgetPercent}/${budgetTone}/${isHeaderLive}/${tabView}/${dividerWidth}`, now)
 
-    return (
+    const tree = (
       <Box flexDirection="column" minWidth={0}>
         {WaitBanner($, e, { shown, isDriven, pause: pauseReason, pauseStep: pausedAction !== 'none' && runResumes[pausedAction]('needs-you-resume'), onOpenPost: openPost })}
         {RunHeader($, e, {
-          shown, now, columns, isDriven, checks, budgetTone,
+          shown, now, columns, isDriven, checks, budgetTone, isLineBeside: Boolean(HeaderArt) && hiveSize.isLineBeside,
           // The host clamps no lines, so a title longer than two lines of its column is cut at a word.
           title: isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title,
           titleStep: isTitleCut && (
@@ -10548,5 +10585,7 @@ export const register: Register = on => {
         {body}
       </Box>
     )
+    paneKept = { face, offset, tree }
+    return tree
   })
 }
