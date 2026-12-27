@@ -548,6 +548,29 @@ test('a draw only the window\'s move asked for is the tree as built, counted as 
   await ui.unmount()
 })
 
+test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
+  const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
+  served(on, { board: () => long, roster: () => ROSTER })
+  idleHost(on)
+  let asked = 0
+  on('ui.invalidate', (_, e) => {
+    if (e.event === 'ui.render') asked++
+    return { value: undefined }
+  })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.redraw(PANE.props)
+  const before = asked
+  await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset: 1 } })
+  await ui.press({ key: 'more-1' })
+  expect(await ui.find({ key: 'more-1' })).toMatchObject({ props: { label: '▴ Show less' } })
+  await clock.advance(150)
+  expect(asked).toBe(before)
+  await ui.unmount()
+})
+
 test('the owning conversation retries failed wakes, acknowledges only the delivered sequence, and reports a stall once', async ($, on) => {
   const RUN = '/project/.swarm/demo-20261116-101010'
   const token = 'a'.repeat(32)

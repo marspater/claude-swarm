@@ -9106,8 +9106,12 @@ export const register: Register = on => {
     const face = JSON.stringify([shown.dir, e.surface, e.viewport, { ...e.props, scroll: e.props.scroll?.bodyRows }])
     const isWindowMove = isUnasked() && paneKept?.face === face && paneKept.offset !== offset
     if (isWindowMove) noteRenderCause('scroll')
-    // Any other draw builds the tree anew, and until it has, none is kept: a draw that returns early keeps none.
-    else paneKept = undefined
+    else {
+      // Any other draw builds the tree anew, and until it has, none is kept: a draw that returns early keeps none. It
+      // is also the whole draw a rest still pending would ask for, so that one is void.
+      paneKept = undefined
+      windowMoves++
+    }
     // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
     const tally = countRender(now)
     if (tally) logEvent($, shown.dir, 'render', { ...tally })
