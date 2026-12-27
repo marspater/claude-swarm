@@ -34,7 +34,7 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import candidate, commands, history, roster, triage, waiters  # noqa: E402
+from board import candidate, commands, history, metrics, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
@@ -3326,7 +3326,6 @@ class BoardRegressions(unittest.TestCase):
             return {"kind": "step", "actor": "lead", "charged": charged, "wake": "user", "time": "", **more}
         log = [step(80), step(340, end=True), {"kind": "coordinator-turn", "time": ""}, step(120),
                {"kind": "command", "tool": "verify", "command": "commit", "time": ""}, step(210), {**step(5), "actor": "coordinator"}]
-        from board import metrics
         assert metrics.conversation_phases(log, "lead", True) == {"before": 340, "starting": 80, "during": 120, "landed": 210}
         assert metrics.conversation_phases(log, "lead", False)["during"] == 330
         # Beside a coordinator's agent, whose turn may end first, the leader's own turn ends the start.
@@ -3403,6 +3402,23 @@ class BoardRegressions(unittest.TestCase):
                      "| @w | worker | wake | 1 | 100 | 0 | 0 | 0 | 100 | - |",  # a member woken by a post is woken by just that
                      "No-op turns: 4 coordinating turn(s) decided and relayed nothing, 400 tokens in all."):
             assert part in report, (part, report)
+
+    def test_every_close_is_logged_once_and_stats_counts_no_turn_after_it(self):
+        # Seen live: a turn that ended 22 minutes after the close was 44% of what `stats` gave the coordinator's turns.
+        turn = {"turn": "t", "outcome": "decided", "wake": "user", "charged": 100}
+        for how, policy in ((("close",), "close=coordinator"), (("kill",), "close=user"), (("approve", "close"), "close=user")):
+            with self.subTest(how=how):
+                d = run(os.path.join(self.swarm, how[0]), "init", "Closed", policy).strip()
+                run(d, "event", "coordinator-turn", json.dumps(turn))
+                run(d, *how)
+                run(d, "event", "coordinator-turn", json.dumps({**turn, "charged": 532_585}))
+                if how != ("approve", "close"):
+                    run(d, *how)  # typed again, it ends nothing
+                closes = [one for one in board_events(d) if one["kind"] == "transition" and one["what"] == "closed"]
+                self.assertEqual(len(closes), 1)
+                turns = metrics.run_stats(d)["turns"]
+                self.assertEqual((turns["turns"], turns["tokens"]), (1, 100))
+                self.assertEqual(turns["by_wake"]["user"]["tokens"], 100)
 
     def test_an_advisor_call_that_shared_its_response_is_no_failure(self):
         # Seen live: two calls made beside another tool, for which no advisor ran, were counted as the host's failures.
@@ -4101,7 +4117,6 @@ class BoardRegressions(unittest.TestCase):
         assert "2 more work sets are in --json" in run(self.swarm, "stats")
 
     def test_a_compaction_floor_is_read_off_the_conversation_that_was_compacted(self):
-        from board import metrics
         log = [{"kind": "compaction", "stage": "host"}, {"kind": "step", "actor": "coordinator", "held": 90000},
                {"kind": "step", "actor": "lead", "held": 40000}]
         assert [metrics.compaction_floors(log, who) for who in ("lead", "coordinator")] == [[40000], [90000]]
@@ -5312,7 +5327,6 @@ class BoardRegressions(unittest.TestCase):
                                 "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "board_names", "board_folders", "hooks_start", "plans", "edit_mark", "step_tools", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
-        from board import metrics
         for case in vectors["goals_calls"]:  # `goals` that only lists them is a read, by the name the hooks log it under
             assert (case["expect"] in metrics.TURN_READS) == case["read"], case
         for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone

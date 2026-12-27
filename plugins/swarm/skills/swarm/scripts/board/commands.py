@@ -4862,6 +4862,7 @@ def main(argv):
                 append_post(d, post)
                 del state["pending_post"]
                 save(d, state)
+                event(d, "transition", what="closed", by="user")
                 record_run(d)
             print("killed: %d member(s) retired, run closed" % len(retired))
             for name in retired:
@@ -4896,10 +4897,13 @@ def main(argv):
             stop_checks(d, "killed")  # past every refusal: a close that is refused stops nothing
             stop_gates(d, state, "killed")
             candidate, stale = judge_last_pass()
+            already = state.get("closed")
             state["closed"] = True
             state.pop("paused", None)
             state.pop("paused_by", None)
             save(d, state)
+            if not already:  # the run's end is the first one: `stats` counts no turn past it
+                event(d, "transition", what="closed", by=COORDINATOR)
             record_run(d)
             pass_notes(candidate, stale)
 
