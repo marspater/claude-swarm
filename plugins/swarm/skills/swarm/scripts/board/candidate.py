@@ -409,8 +409,9 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
         held = held | {owed["for"]}
     if by_checks or d is None or state.get("closed") or not detached(state):
         return held
-    # As `prepare --when-ready` records them: a quick check is a check of the candidate too.
-    if not any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()):
+    import verify  # late
+    given = verify.plan_arguments(planned(d) or [])[0]
+    if not (given["--check"] or given["--quick-check"]):  # a quick check is a check of the candidate too
         return held
     members, posts, table = state["members"], loaded_posts(d), table_of(d)
     ready = readiness(members, posts)

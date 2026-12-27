@@ -2184,7 +2184,7 @@ def unlink_candidate(candidate: dict) -> None:
 
 def plan_symlinks(plan: "list[str] | None") -> "list[str]":
     """The --symlink names of a recorded plan, as `prepare --when-ready` validated them."""
-    return [value for key, _, value in (argument.partition("=") for argument in (plan or [])[1:]) if key == "--symlink"]
+    return plan_arguments(plan or [])[0]["--symlink"]
 
 
 def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] | None") -> "tuple[str, ...]":

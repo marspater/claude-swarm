@@ -9388,8 +9388,9 @@ class DetachedChecks(unittest.TestCase):
         run(d, "ready", "w", "--uncovered=" + json.dumps(["the call"]), stdin="half of it")
         seq = str(last_post(d, agent="w")["seq"])
         assert offered() == ["v"], "with no plan it is the coordinator's to start"
-        put_plan(d, ["shared", "--check=sleep 30"])
-        assert offered() == [], "offered with no candidate prepared"
+        for words in (["--check", "sleep 30"], ["--quick-check", "sleep 30"], ["--quick-check=sleep 30"], ["--check=sleep 30"]):
+            put_plan(d, ["shared", *words])  # `prepare` records the last form; a plan written by hand may hold any
+            assert offered() == [], ("offered with no candidate prepared", words)
         put_table(d, {"candidate": "part", "path": project, "mode": "shared", "partial": True, "inputs": {"w": [int(seq)]}})
         assert offered() == ["v"], "a candidate that stands is work for it"
         os.remove(os.path.join(d, "verification.json"))

@@ -18,7 +18,7 @@ Prepare refuses a whole-file rewrite, a lost newline, mixed formatting, a remove
 
 ## The checks
 
-`detached_checks=on` (new runs) runs them outside any model turn as soon as the candidate is prepared; `after_checks=1` (or any verifier while it is on) waits for green, `0` opts out. Wakes to you: `check` and `route`. `gate=on` with `--when-ready` adds a `--gate=[compile:|hygiene:]CMD` per `READY` commit, posting `NOT PASSED` to that worker alone.
+`detached_checks=on` (new runs) runs them outside any model turn as soon as the candidate is prepared; `after_checks=1` (or any verifier while it is on) waits for green, `0` opts out. With no plan recorded there is no green to wait for: the verifier is offered once every worker is ready, so record the plan first. Wakes to you: `check` and `route`. `gate=on` with `--when-ready` adds a `--gate=[compile:|hygiene:]CMD` per `READY` commit, posting `NOT PASSED` to that worker alone.
 
 - Green: the board mentions the verifier in a CANDIDATE post. Start it if it is not running; post no command.
 - To end the checks that run now: `BOARD checks --stop`. It ends every process they started, keeps the candidate and wakes nobody; `BOARD checks` runs them again. Never look for their process, wait on it or `kill` it: the board then records a crash.
