@@ -9654,9 +9654,9 @@ class DetachedChecks(unittest.TestCase):
             assert not gone(first["check_pgid"]), "stopping %s ended the checks of %s" % (second, first["candidate"])
         waiter.close()
 
-    def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true"):
+    def _final_run(self, *policy, final, mode="shared", narrow: "str | list[str]" = "true", flags=()):
         """A run whose plan has one narrow and one FINAL check, its candidate's narrow checks green: (run, project). FINAL
-        and NARROW may be lists of them."""
+        and NARROW may be lists of them, and FLAGS go to an isolated plan."""
         narrows = ["--check=unit:" + one for one in ([narrow] if isinstance(narrow, str) else narrow)]
         finals = ["--final-check=unit:" + one for one in ([final] if isinstance(final, str) else final)]
         if mode == "shared":
@@ -9671,7 +9671,7 @@ class DetachedChecks(unittest.TestCase):
             d = run(os.path.join(project, ".swarm", "final"), "init", "Final", *policy).strip()
             self.addCleanup(self._settle, d)
             enroll(d, "w id=a1 isolated=1 paths=a.py", "v role=verifier id=a2")
-            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *narrows, *finals)
+            code, out, err = self._verify(d, project, "prepare", "isolated", "--when-ready", *flags, *narrows, *finals)
             assert code == 0, (out, err)
             run(d, "ready", "w", "--no-ask", "--uncovered=[]", self._commit(git, project, "w-work", ["a.py"], "two"), stdin="done")
         self._passed_once(d)
@@ -9784,6 +9784,15 @@ class DetachedChecks(unittest.TestCase):
         assert code == 0, err
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             assert "Waived as failing on the base in the same way: echo FAILED a.py::test_old" in f.read()
+
+    def test_a_final_check_red_before_the_work_lands_nothing_by_itself_with_a_baseline_diff_either(self):
+        """The base comparison waived it without saying so, and a red suite landed under `accept=preapproved`."""
+        d, _ = self._final_run("accept=preapproved", final="echo FAILED a.py::test_old; exit 1", mode="isolated", flags=["--baseline-diff"])
+        verdict(d, "v", "pass", candidate=table(d)["candidate"], unguarded=[])
+        now = self._passed_once(d, "final")
+        assert (now["check"]["state"], now["verified_by"], now.get("accepted")) == ("green", "v", None), now
+        assert now["check"]["results"][0].get("start_same") is True, now["check"]
+        assert last_post(d, agent="coordinator")["route"] == "failing-before"
 
     def test_a_final_check_runs_on_the_starting_commit_once_in_a_run(self):
         count, times = self._counted("final", ends=1)

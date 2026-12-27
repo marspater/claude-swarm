@@ -4925,10 +4925,10 @@ def detached_checks(run, project, identifier, token):
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), longest(limits), deadline, output_dir, on_start=on_start)
-                if candidate.get("baseline") else {})
+                if candidate.get("baseline") and not is_final else {})
     # A final check's failure is compared with the start itself, which says more than an old entry of the same command.
     settle(results, placed(results, verdicts), {} if is_final else started_failing(run, candidate, project))
-    if is_final and not candidate.get("baseline"):
+    if is_final:  # whatever the plan compares the others with: `start_same` is what keeps a waived one from landing
         final_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     elif not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
         # A failure no worker's change explains is run once on the start commit, so the board can say it was already
