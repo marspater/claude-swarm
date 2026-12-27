@@ -4043,7 +4043,7 @@ def main(argv):
                 sys.exit("diff is for an active explorer, investigator or architect of an open run: any other member runs git itself")
             fcntl.flock(lock, fcntl.LOCK_UN)  # it reads the repository alone, and a large one takes a while
             try:
-                print("\n".join(write_diff(d, name, args[1])))
+                print("\n".join(write_diff(d, name, args[1], claims(members[name]))))
             except (OSError, ValueError) as error:
                 sys.exit("no diff was written: %s" % error)
 

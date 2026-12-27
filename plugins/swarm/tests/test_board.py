@@ -14533,6 +14533,34 @@ class WhatWasNotCovered(unittest.TestCase):
         for wrong in ("app:--output=x", "app:", "app:HEAD~1...HEAD", "app:deps:HEAD"):
             assert "base is one branch" in engine.board(d, "diff", "probe", wrong)[2], wrong
 
+    def test_a_diff_holds_only_what_lies_under_the_readers_paths(self):
+        # Seen in a run: four investigators of four areas were each handed the same 471 KB patch.
+        project = engine.folder(self)
+        for name in ("app", "deps"):
+            git = engine.repository(os.path.join(project, name), {"ui/a.py": "one\n", "data/b.py": "one\n", "ui*/c.py": "one\n"})
+            for path in ("ui/a.py", "data/b.py", "ui*/c.py"):
+                write(os.path.join(project, name, path), "two\n")
+            git("commit", "-qam", "Change " + name)
+        d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
+        enroll(d, "every profile=investigator writes=0", "ui profile=investigator writes=0 paths=app/UI,app/none",
+               "whole profile=investigator writes=0 paths=app", "far profile=investigator writes=0 paths=deps/ui")
+
+        def files(name):
+            said = run(d, "diff", name, "app:HEAD~1")
+            with open(said.split(": ")[0], encoding="utf-8") as f:
+                return said, re.findall(r"^diff --git a/\S+ b/(\S+)$", f.read(), re.M)
+        every = ["app/data/b.py", "app/ui*/c.py", "app/ui/a.py"]
+        self.assertEqual([sorted(files(name)[1]) for name in ("every", "whole", "ui", "far")], [every, every, ["app/ui/a.py"], []])
+        self.assertIn("0 commit(s) and 0 file(s)", files("far")[0])
+        self.assertIn("Only what lies under your paths= is in it: app/UI, app/none", files("ui")[0])
+        self.assertNotIn("paths=", files("every")[0])
+        # A scope changed since writes a file of its own: the ranges given before stay right.
+        before = files("ui")[0].split(": ")[0]
+        run(d, "member", "ui", "paths=app/data")
+        after = files("ui")
+        self.assertEqual(after[1], ["app/data/b.py"])
+        self.assertNotEqual(after[0].split(": ")[0], before)
+
     def test_a_diff_of_two_clones_at_the_same_commits_goes_to_two_files(self):
         project = engine.folder(self)
         git = engine.repository(os.path.join(project, "app"), {"a.py": "one\n"})
@@ -14560,6 +14588,9 @@ class WhatWasNotCovered(unittest.TestCase):
         said = run(d, "diff", "probe", "HEAD~2")
         self.assertIn("1 commit(s) and 1 file(s) changed", said)
         self.assertIn("nor is anything outside mine/", said)
+        enroll(d, "part profile=investigator writes=0 paths=a.py", "beside profile=investigator writes=0 paths=other")
+        self.assertIn("1 commit(s) and 1 file(s) changed", run(d, "diff", "part", "HEAD~2"))
+        self.assertIn("0 commit(s) and 0 file(s) changed", run(d, "diff", "beside", "HEAD~2"))
         with open(said.split(": ")[0], encoding="utf-8") as f:
             patch = f.read()
         self.assertIn("mine/a.py", patch)
