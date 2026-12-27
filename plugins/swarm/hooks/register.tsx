@@ -8080,7 +8080,7 @@ export const register: Register = on => {
                   return { deny: 'Do not run background watcher, poll, or board commands while driving a Swarm run: Swarm hooks already monitor the board, and background completions wake the coordinator and re-read its whole conversation. A CI watch that ends by itself may run so: `gh pr checks <number> --watch` or `gh run watch <id>`.', rule: 'background' }
                 }
                 if (bgWarnedRun !== activeDir) {
-                  bgWarning = 'Swarm: Running a background Bash command while driving a Swarm run will wake the coordinator and re-read its whole conversation when it finishes.'
+                  bgWarning = 'Swarm: this background Bash command wakes you once, when it ends. That is right for a command of your own that may take over 30 seconds: end your turn now, and do not poll it. Run a shorter one in the foreground, since each wake re-reads your whole conversation, and start none to watch a member, a build or a file.'
                   bgWarnedDir = activeDir
                 }
               }

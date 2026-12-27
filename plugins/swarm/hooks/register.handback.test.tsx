@@ -791,6 +791,8 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   const bg2 = await toolCall($, { tool: 'Bash', command: 'echo build2', run_in_background: true } as never)
   expect((bg1.context ?? []).some(c => c.includes('background Bash'))).toBe(true)
   expect((bg2.context ?? []).some(c => c.includes('background Bash'))).toBe(false)
+  // It says what the coordinator's instructions say: a long command of its own belongs here, and the turn ends on it.
+  expect(bg1.context?.join('\n')).toMatch(/right for a command of your own that may take over 30 seconds: end your turn now/)
 
   // refresh() churn: coordinator turn.start / turn.complete does NOT re-run board.py attention --json
   const attentionBefore = attentionCalls

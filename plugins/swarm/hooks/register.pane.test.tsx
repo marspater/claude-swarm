@@ -4282,7 +4282,7 @@ test('hardening: runtime file edit guards, shared git commit guard, coordinator 
   expect((await toolCall($, { tool: 'Bash', command: 'sleep 10 && echo hi', run_in_background: true })).deny).toContain('background watcher')
   const bgOk = await toolCall($, { tool: 'Bash', command: 'bun test', run_in_background: true })
   expect(bgOk.deny).toBeUndefined()
-  expect(bgOk.context?.join('\n')).toContain('wake the coordinator')
+  expect(bgOk.context?.join('\n')).toContain('wakes you once')
 
   // READY with unquoted '?' is NOT delayed 10 minutes (delivered after 10s MENTION_GRACE_MS)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'coord-turn', reason: 'answer' })
