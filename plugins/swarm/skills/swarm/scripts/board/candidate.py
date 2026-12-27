@@ -594,12 +594,15 @@ def paths_said(found):
 
 def tree_note(check):
     """What CHECK's record says of the files beside the results, a line each, "" for nothing: the paths a `dirty`
-    candidate differs in, and the files its checks wrote that were set aside."""
-    lines, changed, output = [], check.get("changed"), check.get("output")
+    candidate differs in, and the files its checks wrote: those moved out of the checkout, and those set aside in it."""
+    lines, changed, output, moved = [], check.get("changed"), check.get("output"), check.get("moved")
     if changed and check.get("reason") == "dirty":
         said = "Differs from the candidate as prepared (%d): %s" % (changed["count"], paths_said(changed)) \
             if changed["count"] else "The candidate could not be matched with the files as they are"
         lines.append(said + (". Why: %s." % changed["why"] if changed.get("why") else "."))
+    if moved:
+        lines.append("The checks wrote new files in the checkout (%d): %s. They are no part of the candidate, and were removed "
+                     "from the checkout: they are in %s." % (moved["count"], paths_said(moved), moved["into"]))
     if output:
         lines.append("The checks wrote new files here (%d): %s. They were left out of the candidate, and neither its commit "
                      "nor a later candidate takes them. A member whose work one of them is runs `git add` on it and "

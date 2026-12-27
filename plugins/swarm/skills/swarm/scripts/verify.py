@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare, test and accept one candidate covering every worker in a Swarm run, or test a partial one early."""
 import argparse
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import errno
 import fcntl
 import filecmp
@@ -27,6 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
+from board.candidate import paths_said
 from board.goals import tied
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
@@ -4021,7 +4022,8 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
     candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
     check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
-    `output` when the check wrote in OUTPUT_DIR, which a later one may read and no other run has. ON_START is called
+    `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
+    read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
     KEPT holds, by index, the result an earlier run of the same files left, or None: a check that has one is not run."""
     aborted, stopped = {}, False
@@ -4145,9 +4147,10 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
         state = load_state(run)
         state["members"][verifier]["tested"] = identifier
         save(run, state)
+        start = tree_start(run, project, candidate, run / "verification.json") if candidate["checks"] else None
 
     work = Path(candidate["path"])
-    untracked_before = untracked_sources(work) if candidate["checks"] else set()
+    untracked_before = start.untracked if start else set()
     started_checks = time.monotonic()
     if timing:
         print(f"Verification setup and source validation: {started_checks - started_attempt:.2f}s")
@@ -4177,6 +4180,14 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             (waived if same else failed).append(command)
         elif returncode:
             failed.append(command)
+    if start and candidate["mode"] == "shared":
+        # Whatever the checks exited: a file left here is in the way of the next candidate too.
+        with suppress(OSError, ValueError):  # not known to be the checks' own: they stay, and are named below
+            created = untracked_sources(work) - untracked_before
+            moved = clear_output(run, project, check_output_of(run, candidate, created, start), start, moved_to(output_dir))
+            if moved:
+                print("The checks wrote new files in the checkout (%d): %s. They are no part of the candidate, and were removed from it: they are in %s"
+                      % (len(moved), paths_said(capped(moved)), moved_to(output_dir)))
     started_validation = time.monotonic()
     if timing:
         print(f"Verification checks and baseline replay: {started_validation - started_checks:.2f}s")
@@ -4315,7 +4326,8 @@ def unmark_running(run, token):
 def conclude(run, candidate, state, reason, results, **found):
     """Record how a run of CANDIDATE's checks ended, under the board's lock: STATE, or for a cause worth one more try
     on the first, the checks queued again under a fresh token. FOUND is what the board's post names: `changed`
-    (`tree_changes`) and `output` (`capped`), each left out when empty. The exit code: 0, or 4 for queued again."""
+    (`tree_changes`), `output` (`capped`) and `moved` (`capped`, and the folder `into`), each left out when empty.
+    The exit code: 0, or 4 for queued again."""
     check = candidate["check"]
     check.update({key: value for key, value in found.items() if value})
     if state == "infrastructure" and reason in RETRIED and check.get("tries", 1) < 2:
@@ -4385,6 +4397,14 @@ class TreeStart(NamedTuple):
     listed: int  # the clock's time as UNTRACKED was listed, comparable to a `turn-over` line's
     untracked: "set[bytes]"
     retired: "set[str]"  # the members already retired: one retired later may have written while the checks ran
+    recorded: "set[str] | None"  # recorded check output that was there (`output_on_record`), which UNTRACKED leaves out
+
+
+def tree_start(run: Path, project: Path, candidate: "dict[str, Any]", mark: Path) -> TreeStart:
+    """What CANDIDATE's checkout holds now that its checks start, MARK being the file just written for that start."""
+    retired = {name for name, member in load_state(run)["members"].items() if member.get("killed")}
+    return TreeStart(os.stat(mark).st_ctime_ns, time.time_ns(), untracked_sources(Path(candidate["path"])), retired,
+                     output_on_record(run, project) if candidate["mode"] == "shared" else None)
 
 
 def turns_in(run: Path, token: "str | None" = None) -> "tuple[dict[str, bool], dict[str, int]]":
@@ -4486,6 +4506,52 @@ def files_at_rest(run: Path, rested: int, start: TreeStart) -> "set[bytes]":
     raise ValueError("which files were there when a writer's last turn ended is not on record")
 
 
+def output_on_record(run: Path, project: Path) -> "set[str] | None":
+    """The recorded check output (`record_output`) that is in PROJECT's checkout now, named as `untracked_sources` names
+    a file; None when a record cannot be read, so nothing says what was there."""
+    found = repository(project)
+    root = found[0] if found is not None else project
+    names = set()
+    try:
+        for folder in ("",) if found is not None else ("", *(name + "/" for name in held_repositories(project))):
+            names |= {folder + name for name in read_leftovers(project / folder, run)["output"]
+                      if os.path.lexists(root / folder / name)}
+    except (OSError, ValueError):
+        return None
+    return names
+
+
+def clear_output(run: Path, project: Path, output: "dict[str, Any]", start: TreeStart, into: Path) -> "list[str]":
+    """Move OUTPUT, the new files a shared candidate's checks wrote (`check_output_of`), out of PROJECT's checkout to the
+    folder INTO: the names of the ones moved. One that was there before the checks (START), that is tracked by now, or that
+    is no longer as OUTPUT read it stays, and so does one that cannot be moved. Moved and not deleted: a file the user
+    put there while the checks ran is told from theirs by nothing. The caller holds PROJECT's verification lock; a
+    repository PROJECT holds has its own (`record_output`), and its files stay while that is taken."""
+    if start.recorded is None or not output:
+        return []
+    found = repository(project)
+    root = found[0] if found is not None else project
+    untracked, moved = untracked_sources(project), []
+    rest = [name for name in sorted(output) if name not in start.recorded and os.fsencode(name) in untracked]
+    for folder in ("",) if found is not None else (*(name + "/" for name in held_repositories(project)), ""):
+        names = [name for name in rest if name.startswith(folder)]
+        rest = [name for name in rest if name not in names]
+        lock = verification_lock(lock_directory(project / folder, run)) if folder and names else nullcontext()
+        with suppress(OSError, ValueError), lock:
+            for name in names:
+                with suppress(OSError):
+                    if output_entry(root / name, LeftBudget()) == output[name]:
+                        (into / name).parent.mkdir(parents=True, exist_ok=True)
+                        os.rename(root / name, into / name)
+                        moved.append(name)
+    return sorted(moved)
+
+
+def moved_to(output_dir: Path) -> Path:
+    """Where the files an attempt's checks left in the checkout go (`clear_output`): beside its own output folder."""
+    return output_dir.with_name(output_dir.name + "-from-checkout")
+
+
 def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]", start: TreeStart) -> "dict[str, Any]":
     """{path: its record} of CREATED, the untracked files that are new since START, when each is the checks' own output:
     a shared candidate's, and absent when every writer's last turn had ended. ValueError says why they are not. A file
@@ -4493,7 +4559,8 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
     writer's file moves its ctime, and one that rewrites it gives it a new inode."""
     if candidate["mode"] != "shared":
         raise ValueError("files the checks write are set aside in a shared checkout only")
-    writers, rested = writers_since(run, candidate["check"]["token"], start.retired)
+    # A verifier's `test` has no token, so no line of the log says when it started: any step without its turn's end counts.
+    writers, rested = writers_since(run, (candidate.get("check") or {}).get("token"), start.retired)
     if writers:
         raise ValueError("%s may have written there while the checks ran, so a new file is not known to be the checks' own"
                          % ", ".join("@" + shown(name) for name in writers))
@@ -4575,12 +4642,10 @@ def detached_checks(run, project, identifier, token):
                                   notice_after=int(policy["checks_notice"] or notice_after(commands, known)))
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
-        began = os.stat(run / RUNNING_FILE).st_ctime_ns
-        retired = {name for name, member in load_state(run)["members"].items() if member.get("killed")}
+        start = tree_start(run, project, candidate, run / RUNNING_FILE)
     check_event(run, candidate)
     if order != sorted(order):
         event(run, "checks-order", candidate=identifier, order=[at + 1 for at in order])
-    start = TreeStart(began, time.time_ns(), untracked_sources(Path(candidate["path"])), retired)
     logs, number, output_dir = attempt_logs(run, candidate)
 
     step = None
@@ -4615,17 +4680,22 @@ def detached_checks(run, project, identifier, token):
     changed, output = judge_tree(run, candidate, start)
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
-        written = []
+        written, moved = [], []
         if changed is None and candidate["mode"] == "shared":
             try:
+                moved = clear_output(run, project, output, start, moved_to(output_dir)) if output else []
+                output = {name: entry for name, entry in output.items() if name not in moved}
                 written = record_output(run, project, candidate, output)
             except (OSError, ValueError) as error:
                 if output:  # not on record, they are source: the next candidate would take them
                     changed = tree_changes(run, candidate, str(error))
+        for result in results if moved else ():
+            result["output"] = True  # which of them wrote the files is not known, and a rerun does not find them
         cause = "dirty" if changed else None
         if not changed and superseded(run, candidate):
             cause = "superseded"
-        return conclude(run, candidate, *outcome(results, cause), results, changed=changed, output=capped(written))
+        return conclude(run, candidate, *outcome(results, cause), results, changed=changed, output=capped(written),
+                        moved={**capped(moved), "into": str(moved_to(output_dir))} if moved else None)
 
 
 def lock_waited(run, project, identifier, token):
