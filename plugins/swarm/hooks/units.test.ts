@@ -2873,8 +2873,9 @@ test('the fine hive is every scene of the art in whole cells, under the same sty
     const paths = pathsOf(drawn)
     expect(paths.length).toBeGreaterThan(0)
     // Whole cells and straight edges: 'M15 -1h4v1h-4z' is such a path; 'M14 20.5h16' and 'M1 2a1 1 0 0 1 2 0' are not.
-    // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5BMhvz%5D%7C-%3F%5Cd%2B%7C%20%29%2B%24&flags=gm&testString=M15%20-1h4v1h-4z%0AM14%2020.5h16%0AM1%202a1%201%200%200%201%202%200
-    paths.forEach(path => expect(path).toMatch(/^(?:[Mhvz]|-?\d+| )+$/))
+    // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5BMhvz%20%5D%7C-%3F%5Cd%29%2B%24&flags=gm&testString=M15%20-1h4v1h-4z%0AM14%2020.5h16%0AM1%202a1%201%200%200%201%202%200
+    // One digit a turn: a run of digits inside the repeated group (`\d+` under `+`) can be split in exponentially many ways.
+    paths.forEach(path => expect(path).toMatch(/^(?:[Mhvz ]|-?\d)+$/))
   })
 })
 
