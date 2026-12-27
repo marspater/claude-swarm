@@ -747,11 +747,10 @@ const opensCompound = (stmt: Statement): boolean =>
  * A statement HIDES_COMMAND says runs a command it names in a variable (`T=/usr/bin/git; $T commit`) stays as typed: the
  * other guards read the line without the value, so only its being unnamed refuses it.
  * On a line that may set IFS only a quoted `"$O"` is spelled (`mayResplit`).
- * REACH widens it for a caller that writes nothing: to relative paths, and past the end of a line that holds nothing but
- * such assignments.
+ * MAY_BE_RELATIVE widens it to relative paths, for a caller that writes nothing.
  */
 export function withHeldLiterals(top: readonly Statement[], nested: readonly Statement[], isUnread: boolean, hidesCommand: (stmt: Statement) => boolean,
-  reach: { readonly mayBeRelative?: boolean; readonly isPastLine?: boolean } = {}): readonly Statement[] {
+  mayBeRelative = false): readonly Statement[] {
   if (isUnread) return top
   const compound = top.findIndex(opensCompound)
   const reached = compound < 0 ? top.length : compound
@@ -759,17 +758,15 @@ export function withHeldLiterals(top: readonly Statement[], nested: readonly Sta
   const heldAt = new Set<number>()
   let spelled: readonly Statement[] = top
   for (let at = 0; at < reached; at++) {
-    const found = literalAssignment(top[at]!, reach.mayBeRelative)
+    const found = literalAssignment(top[at]!, mayBeRelative)
     const before = top[at - 1]
     if (!found || (before && before.next !== ';' && !heldAt.has(at - 1))) continue
     if (heldAt.size >= HELD_NAMES) return top
     if ([...top.filter((_, other) => other !== at), ...nested].some(stmt => mayRebind(stmt, found.name))) continue
     heldAt.add(at)
     const lineEnd = top.findIndex((stmt, other) => other >= at && stmt.endsLine)
-    const line = top.slice(top.slice(0, at).findLastIndex(stmt => stmt.endsLine) + 1, lineEnd + 1)
-    const end = reach.isPastLine && line.every(stmt => literalAssignment(stmt, reach.mayBeRelative)) ? -1 : lineEnd
     const held = new Map([[found.name, found.path]])
-    spelled = spelled.map((stmt, other) => other > at && (end < 0 || other <= end) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
+    spelled = spelled.map((stmt, other) => other > at && (lineEnd < 0 || other <= lineEnd) && !hidesCommand(stmt) ? { ...stmt, text: spellHeld(stmt.text, held, isResplit) } : stmt)
     if (spelled.reduce((size, stmt) => size + stmt.text.length, 0) > HELD_CHARS) return top
   }
   return spelled
@@ -777,16 +774,14 @@ export function withHeldLiterals(top: readonly Statement[], nested: readonly Sta
 /**
  * COMMAND's own statements, in the order `possibleCommands` lists them first, each as `withHeldLiterals` spells it. For
  * the run and project folders alone: a script, an action or a member's name is read off the statement as typed.
- * IS_PAST_LINE is for a reader that decides no access by the folder: where the name is read-only the assignment fails, and
- * bash runs the next line with the old value.
  */
-export function heldStatements(command: string, isPastLine = false): readonly Statement[] {
+export function heldStatements(command: string): readonly Statement[] {
   const scripts = scriptsRun(command)
   const isCut = scripts.includes(UNREAD) || setsInHeredoc(command)
   const top = scanShell(command)
   const nested = isCut ? [] : scripts.slice(1).flatMap(scanShell)
   const isUnread = isCut || [...top, ...nested].some(runsUnseen)
-  return withHeldLiterals(top, nested, isUnread, () => false, { mayBeRelative: true, isPastLine })
+  return withHeldLiterals(top, nested, isUnread, () => false, true)
 }
 // What runs, in this shell, text no reader of the statement sees: it may give any name another value.
 const RUN_UNSEEN: ReadonlySet<string> = new Set(['source', '.', 'eval'])

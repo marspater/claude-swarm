@@ -4128,10 +4128,12 @@ test('runsVerifyChecks: a run or project folder held on the same line hides no a
     ['R=/r*; python3 /p/verify.py $R /p prepare', true], ['R=.swarm/r; python3 /p/verify.py "$R" /p prepare', false],
     ['V=/p/verify.py; R=/r; python3 $V "$R" /p gate', true],
   ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
-  // On an earlier line only a line of plain assignments counts, and only while nothing in the command may change the name.
+  // On an earlier line it is not read: with R read-only and holding "/run /p checks", bash fails the assignment, runs the
+  // next line all the same, and `verify.py $R` is a hand-run check. On one line the failure ends the line.
   const call = 'python3 /p/verify.py "$R" /p prepare shared'
-  for (const command of [`R=/r\n${call}`, `B='/p/board.py'; R='/r'\nls\n${call}`, `R=.swarm/r\n${call}`]) expect([command, runsVerifyChecks(command)]).toEqual([command, false])
+  expect(runsVerifyChecks(call.replace('"$R"', '/r'))).toBe(false)
   for (const command of [
+    'R=run\npython3 /engine/verify.py $R', `R=/r\n${call}`, `B='/p/board.py'; R='/r'\nls\n${call}`, `R=.swarm/r\n${call}`,
     `R=/r\n${call.replace('prepare shared', 'checks')}`, `R=/r; ls\n${call}`, `readonly R=/r\n${call}`, `declare R=/r\n${call}`, `local R=/r\n${call}`, `export -n R=/r\n${call}`,
     `R=/r\nR=/q\n${call}`, `R=/r\n${call}\nR=/q`, `R=/r\nunset R\n${call}`, `R=/r\nreadonly R\n${call}`, `R=/r\nread R < f\n${call}`, `R=/r\nprintf -v R x\n${call}`,
     `R=/r\nfor R in a b; do ${call}; done`, `R=/r\nsource ./x\n${call}`, `R=/r\neval "$X"\n${call}`, `R=$(cat f)\n${call}`, `if true; then\nR=/r\nfi\n${call}`,
