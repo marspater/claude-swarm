@@ -182,13 +182,13 @@ for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, 
     const before = { role, id: predecessor === 'parser' ? 'a1' : 'v1', model: 'opus', effort: 'medium', last_read_seq: 1, killed: '1', replaced_by: 'ui', handed_over: 'heavy' }
     led.state.members[predecessor] = before
     if (role === 'verifier') led.agents.push({ id: 'v1', description: '@check: checks', type: 'swarm:verifier', status: 'running' })
-    led.state.members.ui = { role, model: 'opus', effort: 'medium', last_read_seq: 0 }
+    led.state.members.ui = { role, paths: 'src/ui.ts', model: 'opus', effort: 'medium', last_read_seq: 0 }
     await poll(led)
     // Its predecessor still ends the turn it handed over in: a try now would be refused, and its one attempt gone.
     expect([asked, outcomes(led), spawnWakes(led)]).toEqual([[], [], 0])
     led.agents.find(one => one.id === before.id)!.status = 'completed'
     await poll(led)
-    expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model, one.description])).toEqual([[`swarm:${role}`, 'opus', '@ui: its piece']])
+    expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model, one.description])).toEqual([[`swarm:${role}`, 'opus', '@ui: src/ui.ts']])
     expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
     expect([outcomes(led), spawnWakes(led), led.stopped]).toEqual([[{ member: 'ui', started: true }], 0, []])
   })
@@ -197,7 +197,8 @@ for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, 
 for (const [name, fields] of [
   ['a specialist', { role: 'worker', profile: 'explorer' }],
   ['a verifier nobody handed over to', { role: 'verifier' }],
-  ['a worker on an exact model', { role: 'worker', model: 'claude-sonnet-5-5' }],
+  ['a worker on an exact model', { role: 'worker', paths: 'src/ui.ts', model: 'claude-sonnet-5-5' }],
+  ['a writer with no paths', { role: 'worker' }],
 ] as const) {
   test(`auto_spawn on: ${name} the report leaves to the hooks is not started by them, and the coordinator is woken`, async ($, on) => {
     let led!: Led
@@ -213,7 +214,7 @@ for (const [name, fields] of [
 async function ownRun($: Engine, on: On, isRefused: boolean) {
   const members: Record<string, Record<string, unknown>> = {
     coordinator: { role: 'coordinator', last_read_seq: 9 },
-    lexer: { role: 'worker', id: 'a1', isolated: '0', last_read_seq: 9 }, ui: { role: 'worker', last_read_seq: 0 },
+    lexer: { role: 'worker', id: 'a1', isolated: '0', last_read_seq: 9 }, ui: { role: 'worker', paths: 'src/ui.ts', last_read_seq: 0 },
   }
   const agents: unknown[] = [agent('a1', 'lexer')]
   const asked: Record<string, unknown>[] = []
