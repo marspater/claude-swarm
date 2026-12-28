@@ -169,8 +169,11 @@ def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
         if key == "done" and parts:
             raise ValueError("goal %s is settled by its parts: %s" % (goal["id"], ", ".join(parts)))
         if key == "done" and owners:
-            raise ValueError("goal %s is %s's: its report or verdict, and the candidate that lands it, settle it, not a command"
-                             % (goal["id"], ", ".join("@" + name for name in owners)))
+            # Seen 2026-12-28: a goal whose owner left it undone was finished by the coordinator, and closed as open.
+            raise ValueError("goal %s is %s's: its report or verdict, and the candidate that lands it, settle it, not a command. "
+                             "If somebody else did it, let it go first, then record it: %s"
+                             % (goal["id"], ", ".join("@" + name for name in owners), "; ".join("`member %s goals=%s`" % (
+                                 name, ",".join(one for one in tied(state["members"][name]) if one != goal["id"])) for name in owners)))
         if key == "done" and not why:
             raise ValueError("done=%s: needs what shows it, such as a commit or an address: done=%s:<evidence>" % (goal["id"], goal["id"]))
         if why:

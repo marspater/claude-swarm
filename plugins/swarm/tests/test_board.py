@@ -14881,6 +14881,21 @@ class TaskGoals(unittest.TestCase):
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
         assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
 
+    def test_a_goal_its_owner_left_undone_is_let_go_as_its_refusal_says_and_then_recorded(self):
+        d = self._run()
+        run(d, "goals", "pr=One pull request", "docs=Docs agree")
+        enroll(d, "wa paths=a.py goals=pr", "wb paths=b.py goals=docs,pr")
+        run(d, "ready", "wa", '--uncovered=["the rebase"]', stdin="refused by the guard")
+        code, _, err = engine.board(d, "goals", "done=pr:an address")
+        assert code, err
+        assert "let it go first, then record it: `member wa goals=`; `member wb goals=docs`" in err, err
+        run(d, "member", "wa", "goals=")
+        run(d, "member", "wb", "goals=docs")
+        run(d, "goals", "done=pr:an address")
+        items = json.loads(run(d, "attention", "--json"))["goals"]["items"]
+        assert [(goal["id"], goal["state"], goal["owners"], goal["why"]) for goal in items] == [
+            ("pr", "done", [], "an address"), ("docs", "todo", ["wb"], "")], items
+
     def test_a_run_with_no_goal_registered_shows_what_each_worker_owns_and_a_close_leaves_the_rest_open(self):
         d = self._run()
         enroll(d, "wa paths=a.py", "ask profile=architect consult=1", "v role=verifier")
