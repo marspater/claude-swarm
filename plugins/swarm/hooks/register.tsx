@@ -980,7 +980,7 @@ interface CommandWake { readonly dir: string | undefined; readonly agentId: stri
  * was known of it goes with a reload of these hooks, and the roster does not.
  * A message someone wrote is no such wake.
  */
-function commandWake(e: AgentSpawnInput): CommandWake | undefined {
+function commandWake(e: Pick<AgentSpawnInput, 'prompt' | 'subagentType' | 'resume'>): CommandWake | undefined {
   const agentId = e.resume?.agentId
   if (agentId === undefined) return undefined
   const named = ENDED_TASK.exec(e.prompt)?.[1]
@@ -997,10 +997,97 @@ function commandWake(e: AgentSpawnInput): CommandWake | undefined {
 /** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
 const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
 /**
- * Keeps the end of a coordinator's own command, refused to its agent for DENY, for whoever has the role: the agent that
- * holds it, the successor on its way, or this conversation. By the roster's word alone; one that went through is told.
+ * The end of an agent's background command that the agent was not woken for, as the run it was started in keeps it: a
+ * file a command, so that it outlives these hooks and a change of run, until whoever coordinates that run is told.
  */
-function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick<AgentSpawnResult, 'deny'>): void {
+const END_TEXTS = ['task', 'agentId', 'command', 'outcome', 'output', 'why'] as const
+type CommandEnd = Readonly<Record<(typeof END_TEXTS)[number], string>> & { readonly isTold: boolean }
+function isCommandEnd(value: unknown): value is CommandEnd {
+  if (typeof value !== 'object' || value === null) return false
+  const fields = new Map<string, unknown>(Object.entries(value))
+  return END_TEXTS.every(name => typeof fields.get(name) === 'string') && typeof fields.get('isTold') === 'boolean'
+}
+// A task id that may name a file. Matches "b1x-2"; rejects "../b1" and "".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%5Cw-%5D%2B%24&flags=gm&testString=b1x-2%0A..%2Fb1
+const TASK_FILE = /^[\w-]+$/
+const endsFolder = (dir: string): string => `${dir}/commands`
+const endFile = (dir: string, task: string): string => `${endsFolder(dir)}/${task}.json`
+// The notes of kept ends that were handed on in this run, each with its end: told once a turn has them.
+const endNotes = new Map<string, { readonly dir: string; readonly end: CommandEnd }>()
+const endOf = (wake: CommandWake, task: string, why: string): CommandEnd =>
+  ({ task, agentId: wake.agentId, command: clipPlain(wake.command, WHY_CHARS), outcome: wake.outcome, output: wake.output ?? '', why, isTold: false })
+const logLostEnd = ($: EngineInterface, dir: string, source: string, what: string, error: unknown): void =>
+  logEvent($, dir, 'command-end', { source, outcome: `${what}: ${error instanceof Error ? error.message : String(error)}` })
+/** Writes END to DIR's own record. False for one that is there already; undefined when it could not be kept. */
+async function keepEnd($: EngineInterface, dir: string, end: CommandEnd): Promise<boolean | undefined> {
+  try {
+    if (!TASK_FILE.test(end.task)) throw new Error('its task id names no file')
+    return (await $.fs.write(endFile(dir, end.task), JSON.stringify(end), { ifVersion: 0 })).isSet
+  } catch (error) {
+    logLostEnd($, dir, end.task, 'its record cannot be written', error)
+    return undefined
+  }
+}
+/** What whoever coordinates the driven run is told of END, by that run's roster; undefined for an agent it no longer has. */
+function noteOfEnd({ task, agentId, command, outcome, output, why }: CommandEnd): string | undefined {
+  const [name, member] = memberOfAgent(agentId) ?? []
+  const isFormers = lostRole(ownedRoster, [agentId, teammates.get(agentId)])
+  if (isFormers || name === COORDINATOR) {
+    const whose = isFormers ? 'the coordinator before you' : 'the coordinator\'s'
+    // What ended may have taken effect: with its outcome known, it is not to be run again for it.
+    const noFile = `The host named no file for its output${outcome ? '.' : ': run it again if the result matters.'}`
+    return `A background command of ${whose} (task ${task}${command && `, \`${command}\``}) ended, and nobody has read its result${outcome && `: ${outcome}, as the host gave it`}. ${output ? `Its output: ${output}` : noFile}`
+  }
+  if (!name || !member || member.killed) return undefined
+  return `A background command of @${name}'s (task ${task}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`
+}
+/** Hands TEXT to whoever has the role: the agent that holds it, the successor on its way, or this conversation. */
+function handNote($: EngineInterface, text: string): void {
+  if (holderOf(ownedRoster) !== undefined || isSuccessorDue()) roleNotes.push(text)
+  else notesOwed.push(text)
+  $.clock.after(0, () => void refresh($))
+}
+/** Hands on an end that DIR, the driven run, keeps: once, until these hooks are loaded anew or the run is taken again. */
+function handEnd($: EngineInterface, dir: string, end: CommandEnd): void {
+  const text = noteOfEnd(end)
+  if (text === undefined || [...endNotes.values()].some(one => one.end.task === end.task)) return
+  endNotes.set(text, { dir, end })
+  handNote($, text)
+}
+/** Keeps END in DIR's record, then hands it on if DIR is still the driven run: never to another's coordinator. One kept before was handed on then. */
+async function passOnEnd($: EngineInterface, dir: string, end: CommandEnd): Promise<void> {
+  const isNew = await keepEnd($, dir, end)
+  if (isNew !== false && !isEnding && ownedRoster?.dir === dir && !ownedRoster.closed) handEnd($, dir, end)
+}
+/** Marks told, in their run's record, the kept ends among NOTES, which a turn has now. */
+function tellEnds($: EngineInterface, notes: readonly string[]): void {
+  notes.flatMap(note => endNotes.get(note) ?? []).forEach(({ dir, end }) => {
+    void $.fs.write(endFile(dir, end.task), JSON.stringify({ ...end, isTold: true })).catch((error: unknown) => logLostEnd($, dir, end.task, 'told, and its record cannot be marked so', error))
+  })
+}
+/** Hands on what DIR's record holds untold, as the run is taken or taken back under OWNER. One that cannot be read tells nobody, and the log says why. */
+async function handKeptEnds($: EngineInterface, dir: string, owner: number): Promise<void> {
+  const folder = endsFolder(dir)
+  const files = await $.fs.list(folder).catch(async (error: unknown) => {
+    // Most runs have none.
+    if (await $.fs.exists(folder).catch(() => false)) logLostEnd($, dir, 'commands', 'its record cannot be read', error)
+    return []
+  })
+  const ends = await Promise.all(files.filter(file => file.name.endsWith('.json')).map(async ({ name }) => {
+    try {
+      const end: unknown = JSON.parse(await $.fs.read(`${folder}/${name}`))
+      if (!isCommandEnd(end) || name !== `${end.task}.json`) throw new Error('it is not the record of that command')
+      return end
+    } catch (error) {
+      logLostEnd($, dir, name, 'its record cannot be read', error)
+      return undefined
+    }
+  }))
+  if (owner !== generation || isEnding) return
+  ends.forEach(end => { if (end && !end.isTold) handEnd($, dir, end) })
+}
+/** Passes on the end of a coordinator's own command, refused to its agent for DENY, by the roster's word alone; one that went through is told. */
+async function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick<AgentSpawnResult, 'deny'>): Promise<void> {
   if (!wake.isOwned) return
   if (wake.task !== undefined) {
     commandOwners.delete(wake.task)
@@ -1008,27 +1095,30 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
   }
   if (deny === undefined || !ownedRoster || ownedRoster.closed) return
   logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source: wake.task ?? wake.among.join(','), outcome: 'refused: whoever has the role is told', owned: true })
+  if (wake.task !== undefined) return passOnEnd($, ownedRoster.dir, endOf(wake, wake.task, ''))
+  // shortcut: one that names no task is told from memory alone, so a reload before it is told loses it; keep it once the host names it.
   const whose = lostRole(ownedRoster, [wake.agentId, teammates.get(wake.agentId)]) ? 'the coordinator before you' : 'the coordinator\'s'
-  // What ended may have taken effect: with its outcome known, it is not to be run again for it.
-  const noFile = `The host named no file for its output${wake.outcome ? '.' : ': run it again if the result matters.'}`
-  const where = wake.output === undefined ? noFile : `Its output: ${wake.output}`
-  const text = wake.task === undefined
-    ? `A background command of ${whose} ended, and nobody has read its result. The host did not say which of tasks ${wake.among.join(', ')}: run again what matters.`
-    : `A background command of ${whose} (task ${wake.task}${wake.command && `, \`${clipPlain(wake.command, WHY_CHARS)}\``}) ended, and nobody has read its result${wake.outcome && `: ${wake.outcome}, as the host gave it`}. ${where}`
-  if (holderOf(ownedRoster) !== undefined || isSuccessorDue()) roleNotes.push(text)
-  else notesOwed.push(text)
-  $.clock.after(0, () => void refresh($))
+  handNote($, `A background command of ${whose} ended, and nobody has read its result. The host did not say which of tasks ${wake.among.join(', ')}: run again what matters.`)
+}
+/** The run WAKE's command was started in. After a reload only the board knows it, by the agent. */
+async function runOfWake($: EngineInterface, wake: CommandWake, deny: string | undefined): Promise<string | undefined> {
+  if (wake.isOwned || deny === undefined || wake.task === undefined) return wake.dir
+  return await agentRun($, wake.agentId) || wake.dir
 }
 /** Logs WAKE as its member's, or, when it was refused, tells whoever coordinates: the host drops a refused one for good. */
-function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): void {
+async function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): Promise<void> {
   try {
-    // The host may answer once this conversation drives another run: whoever coordinates that one is told nothing of this.
-    if (wake.dir !== ownedRoster?.dir) return
+    const dir = await runOfWake($, wake, deny)
+    // Another run's, whose coordinator hears of it as that run is driven again: whoever coordinates this one is told nothing.
+    if (dir !== ownedRoster?.dir) {
+      if (dir !== undefined && deny !== undefined && wake.task !== undefined) await keepEnd($, dir, endOf(wake, wake.task, 'another run was driven when it ended.'))
+      return
+    }
     if (wake.among.length && ownedRoster && !ownedRoster.closed) {
       const member = wake.isCoordinators ? COORDINATOR : memberOfAgent(wake.agentId)?.[0] ?? ''
       logEvent($, ownedRoster.dir, 'command-end', { member, source: wake.among.join(','), outcome: 'not settled: the host named none of several', owned: true })
     }
-    if (wake.isCoordinators) return settleRoleCommand($, wake, { deny })
+    if (wake.isCoordinators) return await settleRoleCommand($, wake, { deny })
     if (wake.task !== undefined && wake.isOwned) {
       commandOwners.delete(wake.task)
       if (deny === undefined || holderOf(ownedRoster) !== undefined) settledCommands.add(wake.task)
@@ -1039,12 +1129,8 @@ function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: Agen
     if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: name, trigger: 'command', source })
     logEvent($, ownedRoster.dir, 'command-end', { member: name, source, outcome: 'refused: the coordinator is told', owned: wake.isOwned })
     const why = wake.isOwned ? clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS) : 'Swarm has no record of that command as its own.'
-    const text = `A background command of @${name}'s (${wake.among.length ? `one of tasks ${wake.among.join(', ')}` : `task ${source}`}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`
-    if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
-    else {
-      roleNotes.push(text)
-      $.clock.after(0, () => void refresh($))
-    }
+    if (wake.task !== undefined) return await passOnEnd($, ownedRoster.dir, endOf(wake, wake.task, why))
+    handNote($, `A background command of @${name}'s (${wake.among.length ? `one of tasks ${wake.among.join(', ')}` : `task ${source}`}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`)
   } catch {
     // The start stands as answered: thrown on, the handler's fallback would ask the host for it again.
   }
@@ -1056,7 +1142,8 @@ function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: Agen
  */
 async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: AgentSpawnInput) => Promise<AgentSpawnResult>): Promise<AgentSpawnResult> {
   // Seen live: the host's wake of a member whose own build had ended names no parent, and was refused as the leader's.
-  if (holderOf(ownedRoster) !== undefined && !actsAsCoordinator({ agentId: e.parentAgentId }) && !commandWake(e)?.isOwned) return { deny: LEADER_DENIAL }
+  const wake = commandWake(e)
+  if (holderOf(ownedRoster) !== undefined && !actsAsCoordinator({ agentId: e.parentAgentId }) && !(wake?.isOwned && wake.dir === ownedRoster?.dir)) return { deny: LEADER_DENIAL }
   if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
     return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
   }
@@ -2448,7 +2535,7 @@ function resetMonitoring(): void {
   relayRun = relayHinted = relayPrompted = ''
   roleWake = roleTaken = undefined
   roleNotes = []
-  commandOwners.clear()
+  endNotes.clear()
   settledCommands.clear()
   memberRepeats.clear()
   turnEnds.clear()
@@ -2736,6 +2823,7 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
   if (sEpoch !== sessionEpoch || isEnding || owner !== generation) return
   const isClosed = state?.closed === true
   if (!isClosed) void logHost($, dir)
+  if (!isClosed) await handKeptEnds($, dir, owner)
   if (!isClosed) await $.ui.place({ id: openerOf(dir) }).catch(() => undefined)
   // The desktop app queues /swarm-board typed while the coordinator works, so a run opens its own pane once.
   if (!isClosed && opened !== dir && valid() && owner === generation) {
@@ -3933,8 +4021,9 @@ async function peekUnread($: EngineInterface, dir: string): Promise<CarriedPage 
   }
 }
 
-/** Marks read the page a delivered wake carried, once a turn of the agent's started on it. */
-function markRoleWake($: EngineInterface, { dir, carried, holder }: RoleWake): void {
+/** Marks read the page a delivered wake carried, and told the ends of commands in it, once a turn of the agent's started on it. */
+function markRoleWake($: EngineInterface, { dir, carried, holder, notes }: RoleWake): void {
+  if (notes) tellEnds($, notes)
   if (carried !== undefined) void markCarried($, dir, carried, () => { hinted = Math.min(hinted, carried - 1) }, holder)
 }
 /** The wake that started the coordinating agent's turn, sent or still on its way out: it is no longer kept, so no poll sends it again. */
@@ -6882,11 +6971,13 @@ async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, ca
     }
     if (dir && notesOwed.length > 0) {
       notices.push(...notesOwed.map(text => `Swarm: ${text}`))
+      tellEnds($, notesOwed)
       notesOwed = []
     }
     // Between two coordinators they are the successor's: this conversation hears of them only when none comes.
     if (dir && roleNotes.length && !isSuccessorDue()) {
       notices.push(...roleNotes)
+      tellEnds($, roleNotes)
       roleNotes = []
     }
     if (notices.length > 0 && result.deny === undefined) result = { ...result, context: [...(result.context ?? []), ...notices] }
@@ -7889,6 +7980,8 @@ export const register: Register = on => {
     sawSwarmCommand = false
     resumeAsked = undefined
     pluginBoardScript = normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`)
+    // Kept over a change of run: a command may end once another is driven.
+    commandOwners.clear()
     forgetKills()
     talk = browsed = undefined
     isStatusHeld = false
@@ -8546,15 +8639,15 @@ export const register: Register = on => {
     else if (SWARM_AGENTS.has(e.subagentType)) answer = await memberSpawn($, e, next)
     else answer = await next(e)
     logRefusal($, e.parentAgentId, SPAWN_TOOL, answer)
-    if (wake) settleCommandWake($, wake, answer)
+    if (wake) await settleCommandWake($, wake, answer)
     return answer
-  }).catch(($, e, next) => {
+  }).catch(async ($, e, next) => {
     // The roster, the limits, the budget and a pause are enforced here: a check that failed or ran out of time starts nobody.
     if (next.called || (e.subagentType !== COORDINATOR_TYPE && !SWARM_AGENTS.has(e.subagentType))) return next(e)
     const answer = { deny: 'Swarm could not check this start against the run\'s roster and limits, so the member was not started. Check the board, then start it again.' }
     logRefusal($, e.parentAgentId, SPAWN_TOOL, answer)
     const wake = commandWake(e)
-    if (wake) settleCommandWake($, wake, answer)
+    if (wake) await settleCommandWake($, wake, answer)
     return answer
   })
 
@@ -9221,7 +9314,19 @@ export const register: Register = on => {
       if (ownedRoster && !ownedRoster.closed) logEvent($, ownedRoster.dir, 'command-end', { source: sender, outcome: 'dropped: settled already', dropped: true })
       return dropped({ drop: 'Swarm: the member that started this command was told of its end.' })
     }
-    const handed = end || (sender !== undefined && commandOwners.has(sender)) ? handOn(e.text) : undefined
+    const owner = sender === undefined ? undefined : commandOwners.get(sender)
+    const ended = owner && commandWake({ prompt: e.text, subagentType: '', resume: { agentId: owner.agentId } })
+    if (ended?.dir && ended.task !== undefined && ownedRoster && !ownedRoster.closed) {
+      const isElsewhere = ended.dir !== ownedRoster.dir
+      if (isElsewhere && await keepEnd($, ended.dir, endOf(ended, ended.task, 'another run was driven when it ended.')) !== undefined) {
+        return dropped({ drop: 'Swarm: a command of another run\'s ended; whoever coordinates that run is told as it is driven again.' })
+      }
+      if (!isElsewhere && holderOf(ownedRoster) !== undefined) {
+        await passOnEnd($, ended.dir, endOf(ended, ended.task, 'its notice came to the leader\'s conversation.'))
+        return dropped({ drop: 'Swarm: a member\'s command ended; the coordinator is told.' })
+      }
+    }
+    const handed = end ? handOn(e.text) : undefined
     if (handed) return handed
     // A member's hand-back or task notification that starts the coordinator's next turn is that turn's wake, not the
     // user's. Mid-turn it starts none, and a notice the monitor just submitted keeps its own name.
