@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Prepare, test and accept one candidate covering every worker in a Swarm run, or test a partial one early."""
 import argparse
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 import errno
 import fcntl
 import filecmp
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -23,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator, List, NamedTuple, NoReturn, Tuple
+from typing import Any, Callable, Iterator, List, NamedTuple, NoReturn, TextIO, Tuple
 import uuid
 
 sys.dont_write_bytecode = True
@@ -5947,26 +5948,49 @@ def recover_index(run, project, identifier):
         # held repository's commit that could not be noted is still recoverable.
         landed = note_landing(run, candidate, revision, within, record["parent"])
         recovery.unlink(missing_ok=True)
-    print(f"RECOVERED INDEX {revision}")
+    say(f"RECOVERED INDEX {revision}")
     if landed:
         close_landed(run)
 
 
-def flush_said():
-    """Send what was printed so far. An output nobody reads any more (a closed pipe) ends nothing that is still to do."""
-    with suppress(OSError, ValueError):
-        sys.stdout.flush()
+def say(line: str, stream: "TextIO | None" = None) -> None:
+    """Print LINE on STREAM (the output when not given) at once, for a command whose work has landed: a reader that is gone
+    (a closed pipe) ends nothing still to do, and changes no exit code, or its caller would try again what is done."""
+    out: Any = stream or sys.stdout
+    try:
+        print(line, file=out, flush=True)
+    except ValueError:  # a closed stream, or a character it cannot hold
+        pass
+    except OSError:
+        # What could not be sent stays in the buffer, and Python's own flush at the end would fail on it and exit 120.
+        with suppress(OSError, ValueError):
+            nowhere = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(nowhere, out.fileno())
+            finally:
+                os.close(nowhere)
+
+
+def said(step: "Callable[..., Any]", *args: object) -> Any:
+    """STEP(*ARGS), a step of the board's after a landing, with what it prints said by `say`: a print that failed in it
+    would read as the step's own failure."""
+    printed = io.StringIO()
+    try:
+        with redirect_stdout(printed):
+            return step(*args)
+    finally:
+        if printed.getvalue():
+            say(printed.getvalue().rstrip("\n"))
 
 
 def close_landed(run):
     """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
     (a retried `commit` is refused once the sources moved past the acceptance)."""
-    flush_said()  # the close waits for the board: a command ended meanwhile has still said what landed
     try:
-        close_by_policy(run)
+        said(close_by_policy, run)
     except (OSError, ValueError) as error:
-        print(f"note: the commit landed, but the run could not be closed by its policy ({error}); close it with: "
-              f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", file=sys.stderr)
+        say(f"note: the commit landed, but the run could not be closed by its policy ({error}); close it with: "
+            f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", sys.stderr)
 
 
 def note_landing(run, candidate, revision, within=None, base=""):
@@ -5992,7 +6016,7 @@ def note_landing(run, candidate, revision, within=None, base=""):
         if within is not None:
             raise
         # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
-        print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
+        say(f"note: the commit landed, but its id could not be noted on the candidate ({error})", sys.stderr)
     try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
@@ -6002,10 +6026,10 @@ def note_landing(run, candidate, revision, within=None, base=""):
             state["start_in"] = {**(state.get("start_in") or {}), **{
                 folder: made["commit"] for folder, made in candidate["landed_in"].items()}}
         save(run, state)
-        land_milestone(run, state, posts, candidate, revision)
+        said(land_milestone, run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
-        print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
-              "its milestone when the candidate holds it", file=sys.stderr)
+        say(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
+            "its milestone when the candidate holds it", sys.stderr)
     return True
 
 
@@ -6151,14 +6175,14 @@ def commit(run, project, identifier, message, within=None):
                 landed_files_stand(candidate)
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
-                print("Nothing to commit: HEAD already holds the verified files")
+                say("Nothing to commit: HEAD already holds the verified files")
                 landed = note_landing(run, candidate, parent, within, parent)
                 nothing_to_commit = True
         if nothing_to_commit:
             if landed:
                 close_landed(run)
             else:
-                print(held_landing(run, project, identifier, candidate))
+                say(held_landing(run, project, identifier, candidate) or "")
             return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
@@ -6185,16 +6209,15 @@ def commit(run, project, identifier, message, within=None):
                                  f"Record it with: {recover_command(run, project, candidate)}") from error
             if within is not None:
                 recovery.unlink(missing_ok=True)
-        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""))
-        flush_said()  # ahead of what the hook prints
+        say(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""))
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
-            print(f"Post-commit hook failed: {error}", file=sys.stderr)
+            say(f"Post-commit hook failed: {error}", sys.stderr)
         if landed:
             close_landed(run)
         else:
-            print(held_landing(run, project, identifier, candidate))
+            say(held_landing(run, project, identifier, candidate) or "")
 
 
 def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> None:
@@ -6249,11 +6272,11 @@ def _accept_locked(run, project, identifier):
         found = repository(project) if candidate["mode"] != "isolated" else None
         if found is not None:
             landing_guards(found)
-        print(f"Already accepted {identifier}")
+        say(f"Already accepted {identifier}")
         if found is not None:
-            print(landing(run, project, identifier))
+            say(landing(run, project, identifier))
         elif candidate["mode"] != "isolated" and (owed := held_landing(run, project, identifier, candidate)):
-            print(owed)
+            say(owed)
         return candidate, None, "", True
     passing_verifier(run, candidate)
     check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too
@@ -6349,7 +6372,7 @@ def _accept_locked(run, project, identifier):
     milestone_note = ""
     if candidate.get("mode") == "isolated" and candidate.get("commit"):
         try:
-            land_milestone(run, *load(run), candidate, candidate["commit"])
+            said(land_milestone, run, *load(run), candidate, candidate["commit"])
         except (OSError, ValueError) as error:
             milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
     return candidate, guidance or aside or None, milestone_note, False
@@ -6363,18 +6386,18 @@ def accept(run, project, identifier):
         if candidate["mode"] == "isolated":
             close_landed(run)
         return
-    print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
+    say(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
     if partly:
-        print(partly)
+        say(partly)
     if milestone_note:
-        print(milestone_note, file=sys.stderr)
+        say(milestone_note, sys.stderr)
     if guidance:
-        print(guidance)
+        say(guidance)
     integration = candidate.get("worktree") or candidate["path"]
     if candidate["mode"] == "isolated":
         unlink_candidate(candidate)
     if candidate["mode"] == "isolated" and not remove_checkout(project, Path(integration), candidate["commit"]):
-        print(f"Integration checkout retained at {integration}")
+        say(f"Integration checkout retained at {integration}")
     if candidate["mode"] == "isolated":
         close_landed(run)
 
