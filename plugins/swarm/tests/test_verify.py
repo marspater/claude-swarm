@@ -5607,7 +5607,7 @@ class DetachedChecks(Folders):
     OLD_FAILURE = "echo FAILED t.py::test_old; exit 1"
 
     def _red_final(self, narrow, name, final=OLD_FAILURE):
-        """The result of a FINAL check after NARROW, which passes only on the changed file.txt, in a new repository NAME."""
+        """The result of a FINAL check after NARROW, in a new repository NAME."""
         board, _ = self._run("true", name=name)
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
         (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
@@ -5669,11 +5669,11 @@ class DetachedChecks(Folders):
                 self.assertEqual(result["reason"], reason, result)
                 self.assertEqual(result.get("start_why"), None if name == "plan" else mock.ANY, result)
 
-    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
+    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived(self):
         for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
                                  ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):
             with self.subTest(name):
-                result = self._red_final("unit:grep -qx changed file.txt", name, final)
+                result = self._red_final("unit:true", name, final)
                 self.assertEqual(result["reason"], "exit", result)
                 self.assertIn(why, result["start_why"])
 
