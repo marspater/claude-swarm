@@ -972,6 +972,8 @@ interface CommandWake { readonly dir: string | undefined; readonly agentId: stri
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
  * command's notification, or no message at all. Owned when a result of that very agent's named the command. With no
  * message and several of its commands still out, the one that ended is not known: TASK is none, and AMONG names them.
+ * A command the host names of an agent the roster lists as a former coordinator is owned too, until it is settled: what
+ * was known of it goes with a reload of these hooks, and the roster does not.
  * A message someone wrote is no such wake.
  */
 function commandWake(e: AgentSpawnInput): CommandWake | undefined {
@@ -983,7 +985,8 @@ function commandWake(e: AgentSpawnInput): CommandWake | undefined {
   const among = open.length > 1 ? open : []
   const task = named ?? (among.length ? undefined : open[0])
   const started = task === undefined ? undefined : commandOwners.get(task)
-  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
+  const isFormers = named !== undefined && !started && !settledCommands.has(named) && lostRole(ownedRoster, [agentId, teammates.get(agentId)])
+  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId || isFormers, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
 }
 /** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
 const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
@@ -1003,7 +1006,7 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
   const where = wake.output === undefined ? 'The host named no file for its output: run it again if the result matters.' : `Its output: ${wake.output}`
   const text = wake.task === undefined
     ? `A background command of ${whose} ended, and nobody has read its result. The host did not say which of tasks ${wake.among.join(', ')}: run again what matters.`
-    : `A background command of ${whose} (task ${wake.task}, \`${clipPlain(wake.command, WHY_CHARS)}\`) ended, and nobody has read its result. ${where}`
+    : `A background command of ${whose} (task ${wake.task}${wake.command && `, \`${clipPlain(wake.command, WHY_CHARS)}\``}) ended, and nobody has read its result. ${where}`
   if (holderOf(ownedRoster) !== undefined || isSuccessorDue()) roleNotes.push(text)
   else notesOwed.push(text)
   $.clock.after(0, () => void refresh($))

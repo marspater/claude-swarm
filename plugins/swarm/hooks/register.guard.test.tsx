@@ -5223,6 +5223,23 @@ test('the end of a coordinator\'s command that is refused once this conversation
   expect(led.seen.commands.filter(command => command.startsWith('event command-end'))).toEqual([])
 })
 
+test('the end of a replaced coordinator\'s command is passed on once, though the hooks were loaded anew since it was started', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  // As a reload or a respawn of the plugin's worker does: what was known of the command is gone, the run's roster is not.
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(20_000)
+  const told = led.sends.filter(send => send.text.includes('task w1'))
+  expect(told.map(send => send.to)).toEqual(['c2'])
+  expect(told[0]?.text.split('task w1')).toHaveLength(2)
+  expect(told[0]?.text).toContain('A background command of the coordinator before you (task w1) ended, and nobody has read its result. Its output: /tmp/w1.output')
+})
+
 /** The role handed over and nobody in it: c1's command ends now. */
 const endsBetween = async ($: Parameters<typeof toolCall>[0], { led, ends }: Awaited<ReturnType<typeof watched>>, more: Record<string, unknown> = {}): Promise<void> => {
   delete led.state.members.coordinator!.id
