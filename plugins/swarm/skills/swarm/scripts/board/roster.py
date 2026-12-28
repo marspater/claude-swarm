@@ -763,20 +763,43 @@ def split_at(lengths: "Iterable[int]", total: int, room: int) -> "list[str]":
     return ranges
 
 
+def range_refusal(home: str, member: dict, part: "tuple[int, int]") -> str:
+    """Why MEMBER may not be given PART, the lines of its `lines=`, or ''."""
+    try:
+        count, _ = range_size(home, member["paths"], part)
+    except Unmeasured as why:
+        return "lines=%s cannot be measured: %s. Name a range before that, or a smaller file" % (member["lines"], why)
+    if part[0] <= count:
+        return ""
+    return "lines=%s names no line of %s, which %s" % (
+        member["lines"], shown(member["paths"]), "has %d" % count if count else "is no file with lines here: lines= takes one file")
+
+
+def split_advice(home: str, member: dict, room: int) -> str:
+    """How to cut the largest files of MEMBER's paths= that are over ROOM tokens each, as the end of a refusal, or ''."""
+    said = ""
+    whole = {path: size for path, size in reading_sizes(home, claims(member)).items() if size / SCOPE_BYTES_PER_TOKEN > room}
+    for path, size in sorted(whole.items(), key=lambda one: -one[1])[:SPLITS_SHOWN]:
+        said += ". %s alone is about %dk (%s bytes)" % (shown(path), round(size / SCOPE_BYTES_PER_TOKEN / 1000), f"{size:,}")
+        try:
+            ranges = split_at(line_lengths(home, path), size, room)
+        except Unmeasured as why:
+            said += ", with no ranges to offer: %s" % why
+            continue
+        if len(ranges) > 1:
+            said += ": give it to %d members, each with paths=%s and one of %s%s" % (
+                len(ranges), shown(path), ", ".join(ranges[:SPLITS_SHOWN]), ", and so on" if len(ranges) > SPLITS_SHOWN else "")
+    return said
+
+
 def scope_refusal(home: str, state: dict, name: str, member: dict, held: "Collection[str]" = ()) -> str:
     """Why @NAME may not be registered to read what MEMBER names below the project HOME, or ''. An investigator is held to
     what leaves it room to report, and so is a writer (`writer_refusal`, which takes HELD). Seen in three runs: ten
     investigators, some given a question and no files, all ended at their context stop, and one run closed with parts
     nobody had read."""
     part = line_range(member)
-    if part:
-        try:
-            count, _ = range_size(home, member["paths"], part)
-        except Unmeasured as why:
-            return "lines=%s cannot be measured: %s. Name a range before that, or a smaller file" % (member["lines"], why)
-        if part[0] > count:
-            return "lines=%s names no line of %s, which %s" % (
-                member["lines"], shown(member["paths"]), "has %d" % count if count else "is no file with lines here: lines= takes one file")
+    if part and (refusal := range_refusal(home, member, part)):
+        return refusal
     if is_writer(member):
         return writer_refusal(home, state, name, member, held)
     if kind_of(member) != "investigator":
@@ -794,18 +817,7 @@ def scope_refusal(home: str, state: dict, name: str, member: dict, held: "Collec
     said = ("@%s would have about %dk tokens to read in its paths=%s%s. An investigator is stopped at %dk held, and past %dk of files "
             "it has no room to trace and report: split it, and register one member for each part"
             % (name, round(tokens / 1000), member["paths"], " lines=" + member["lines"] if part else "", stop // 1000, room // 1000))
-    whole = {} if part else {path: size for path, size in reading_sizes(home, claims(member)).items() if size / SCOPE_BYTES_PER_TOKEN > room}
-    for path, size in sorted(whole.items(), key=lambda one: -one[1])[:SPLITS_SHOWN]:
-        said += ". %s alone is about %dk (%s bytes)" % (shown(path), round(size / SCOPE_BYTES_PER_TOKEN / 1000), f"{size:,}")
-        try:
-            ranges = split_at(line_lengths(home, path), size, room)
-        except Unmeasured as why:
-            said += ", with no ranges to offer: %s" % why
-            continue
-        if len(ranges) > 1:
-            said += ": give it to %d members, each with paths=%s and one of %s%s" % (
-                len(ranges), shown(path), ", ".join(ranges[:SPLITS_SHOWN]), ", and so on" if len(ranges) > SPLITS_SHOWN else "")
-    return said
+    return said if part else said + split_advice(home, member, room)
 
 
 def put_on_call(member: dict, changed: "Iterable[str]" = ()) -> None:
