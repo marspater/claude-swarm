@@ -103,6 +103,33 @@ for (const [name, build, id, seq] of [['verifier with a candidate and no verdict
   })
 }
 
+// Seen live 2026-12-28: a member whose READY later ones had outdated was woken, answered that its own still stood, and
+// two more wakes went by before it reported again.
+const OWED = 'Your READY #3 no longer counts: @core\'s #4 came after it. Check your work against that and report READY again, in a line if nothing changed.'
+for (const [owes, first] of [[OWED, `${OWED}\n`], ['', ''], [undefined, '']] as const) {
+  const said = owes === undefined ? 'says nothing of its READY' : `says ${owes ? 'its READY is owed again' : 'nothing is owed'}`
+  test(`a member woken for a mention hears first what the board says it owes: the report ${said}`, async ($, on) => {
+    const run = await restingRun($, on, {
+      core: { role: 'worker', id: 'k3', last_read_seq: 2 },
+      windows: { role: 'worker', id: 'w1', last_read_seq: 1 },
+    }, [{ agent: 'core', to: ['windows'], text: '@windows look again', ask: true }],
+    { members: { core: HINT, windows: { ...HINT, ...(owes !== undefined && { owes }) } }, unread: { windows: 1 }, unread_through: { windows: 2 }, quiet: { key: '2::', waiting_on: [] } }, 2)
+    await run.endsIn('k3', RESTS[1][1])
+    await wait(run, 60)
+    const wake = run.sends.find(one => one.to === 'w1')?.text ?? ''
+    expect(wake.startsWith(`${first}New board mentions through #2. Run: python3 `)).toBe(true)
+  })
+
+  test(`a silent member hears first what the board says it owes: the report ${said}`, async ($, on) => {
+    const run = await atWorker($, on)
+    Object.assign(run.report, { members: { core: { ...HINT, ...(owes !== undefined && { owes }) } } })
+    await run.endsIn('k3', RESTS[0][1])
+    await run.clock.advance(0)
+    expect(sentTo(run)).toEqual(['k3'])
+    expect(run.sends[0]!.text.startsWith(`${first}Swarm: your turn ended and #2 still has no answer`)).toBe(true)
+  })
+}
+
 test('a silence the member answers never reaches the coordinator', async ($, on) => {
   const run = await atVerifier($, on)
   await run.endsIn('v1', RESTS[0][1])

@@ -3881,7 +3881,7 @@ async function deliver(
       }
       results.pending = true
       try {
-        const text = `New board mentions through #${seq}. Run: python3 ${shellQuote(script)} ${shellQuote(dir)} read ${name}`
+        const text = `${owesLine(report, name)}New board mentions through #${seq}. Run: python3 ${shellQuote(script)} ${shellQuote(dir)} read ${name}`
         const { isDelivered } = await $.session.send({ to: id.includes('@') ? teammateName(id) : { agentId: id }, text })
         if (isDelivered) {
           // A failure the board routed to this member is that wake's cause, by the post's `route` field.
@@ -4098,7 +4098,7 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
  * Asks each member whose turn ended with no report where it stands, once, and tells whoever coordinates only when its
  * next turn ended so too, or no wake reaches it. Gives whether one is still to be asked or to answer.
  */
-async function heedSilence($: EngineInterface, dir: string, items: readonly AttentionItem[], roster: Roster, agents: AgentInfo[], now: number, mayAsk: boolean): Promise<boolean> {
+async function heedSilence($: EngineInterface, dir: string, items: readonly AttentionItem[], roster: Roster, agents: AgentInfo[], now: number, mayAsk: boolean, report: Report | undefined): Promise<boolean> {
   const silent = new Map(items.filter(item => item.kind === 'silent').map(item => [`${item.member}#${item.seq}`, item]))
   // One asked and at work again is kept: its next silence is the second.
   silences = new Map([...silences].filter(([key, one]) => silent.has(key) || one.asked).map(([key, one]) => [key, silent.has(key) ? one : { ...one, since: undefined }]))
@@ -4133,12 +4133,17 @@ async function heedSilence($: EngineInterface, dir: string, items: readonly Atte
     const asked: Silence = { ...one, asked: { turn, at: now } }
     // Before the send: a poll that starts while it is answered asks nobody twice.
     silences.set(key, asked)
-    const { isDelivered } = await $.session.send({ to: member.id.includes('@') ? teammateName(member.id) : { agentId: member.id }, text: silentAsk(item.seq) })
+    const { isDelivered } = await $.session.send({ to: member.id.includes('@') ? teammateName(member.id) : { agentId: member.id }, text: owesLine(report, item.member) + silentAsk(item.seq) })
       .catch(() => ({ isDelivered: false }))
     if (isDelivered) logEvent($, dir, 'wake', { member: item.member, trigger: 'silent', source: `#${item.seq}` })
     else tell(key, asked, item.text)
   }
   return [...silent.keys()].some(key => !silences.get(key)?.isTold)
+}
+/** The board's word that NAME's READY is owed again, as the first line of a wake, or ''. */
+const owesLine = (report: Report | undefined, name: string): string => {
+  const owes = report?.members && Object.hasOwn(report.members, name) ? report.members[name]?.owes : undefined
+  return typeof owes === 'string' && owes ? `${owes}\n` : ''
 }
 const silentAsk = (seq: number): string =>
   `Swarm: your turn ended and #${seq} still has no answer of yours on the board. If a command of your own still runs, wait for it inside this turn. Otherwise post where you stand, or your report if the work is done.`
@@ -4376,7 +4381,7 @@ async function refresh($: EngineInterface): Promise<void> {
       seenMoods = doing
       void $.ui.invalidate('ui.render')
     }
-    const isSilenceOpen = owned !== '' && isFresh() && await heedSilence($, dir, full.attention, state.members, agents, now, !isSpent)
+    const isSilenceOpen = owned !== '' && isFresh() && await heedSilence($, dir, full.attention, state.members, agents, now, !isSpent, lastReport?.dir === dir ? lastReport.report : undefined)
     if (epoch !== generation || isEnding) return
     const openCoordStatus = coordinating ? 'coordinating' : IDLE
     const nextCoordStatus = state.closed ? 'closed' : openCoordStatus
