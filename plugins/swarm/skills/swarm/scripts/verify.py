@@ -5933,6 +5933,7 @@ def recover_index(run, project, identifier):
 def close_landed(run):
     """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
     (a retried `commit` is refused once the sources moved past the acceptance)."""
+    sys.stdout.flush()  # the close waits for the board: a command ended meanwhile has still said what landed
     try:
         close_by_policy(run)
     except (OSError, ValueError) as error:

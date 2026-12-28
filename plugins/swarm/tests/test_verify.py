@@ -7846,6 +7846,14 @@ class M4VerifyTests(Folders):
             verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
         self.assertNotEqual(git("rev-parse", "HEAD"), before)
 
+    def test_what_landed_is_out_before_the_wait_to_close_the_run(self):
+        out, seen = io.BytesIO(), []
+        with contextlib.redirect_stdout(io.TextIOWrapper(out)), \
+             mock.patch.object(verify, "close_by_policy", side_effect=lambda _run: seen.append(out.getvalue())):
+            print("ACCEPTED")
+            verify.close_landed(Path("run"))
+        assert seen == [b"ACCEPTED" + os.linesep.encode()], "a wait cut short would lose what was printed: %r" % seen
+
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
         out, err = io.StringIO(), io.StringIO()
