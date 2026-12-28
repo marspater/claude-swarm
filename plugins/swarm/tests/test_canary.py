@@ -9,13 +9,18 @@ import sys
 
 sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin folder
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import live_canary  # noqa: E402
+
+sys.path.insert(0, str(live_canary.BOARD.parent))
+import verify  # noqa: E402
 
 
 class KeptRuns(unittest.TestCase):
@@ -42,6 +47,30 @@ class MadeUpLogs(unittest.TestCase):
     def test_every_judge_owes_each_of_its_words(self) -> None:
         live_canary.self_check()
         live_canary.file_check()
+
+
+class Fixture(unittest.TestCase):
+    def test_the_slow_suite_names_the_attempt_that_runs_it(self) -> None:
+        """By the mark the engine writes once the check has started, and not by the one an attempt before it left."""
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / "project"
+            live_canary.make_fixture(project)
+            (project / "docs/usage.md").write_text("Use it.\n", encoding="utf-8")
+            run, record = project / ".swarm/run", Path(folder) / "project.suite.txt"
+            run.mkdir(parents=True)
+            verify.mark_running(run, "c", "first", None)
+            child = subprocess.Popen([sys.executable, "tools/suite.py"], cwd=str(project), start_new_session=True)  # nosec B603: this fixture's own script, no shell
+            try:
+                time.sleep(0.3)
+                verify.mark_running(run, "c", "second", child)
+                deadline = time.monotonic() + 20
+                while not record.exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.1)
+                self.assertEqual(record.read_text(encoding="utf-8").split()[:3], ["began", str(child.pid), "second"])
+            finally:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":

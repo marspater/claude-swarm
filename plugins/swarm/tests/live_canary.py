@@ -135,8 +135,10 @@ with open("docs/rules.txt") as rules:
 ''',
     # It passes on the starting commit too: a final check is compared with it only when the checks before it end there as
     # they do here. Its record is outside the project, where no candidate sees it: a run that was killed has no end in it,
-    # and the time says which attempt began it.
-    "tools/suite.py": '''import os
+    # and the token says which attempt began it: the board's mark of the running check names both, just after its start.
+    "tools/suite.py": '''import glob
+import json
+import os
 import sys
 import time
 
@@ -145,9 +147,26 @@ if not os.path.exists("docs/usage.md"):
 here = os.getcwd()
 
 
+def attempt():
+    for _ in range(50):
+        for path in glob.glob(".swarm/*/.checks-running.json"):
+            try:
+                with open(path) as mark:
+                    running = json.load(mark)
+            except OSError:  # that check just ended
+                continue
+            if running["check_pgid"] == os.getpgid(0):
+                return running["token"]
+        time.sleep(0.1)
+    return "none"  # a member's own run
+
+
+token = attempt()
+
+
 def note(word):
     with open(os.path.join(os.path.dirname(here), os.path.basename(here) + ".suite.txt"), "a") as record:
-        record.write("%s %d %.1f\\n" % (word, os.getpid(), time.time()))
+        record.write("%s %d %s %.1f\\n" % (word, os.getpid(), token, time.time()))
 
 
 note("began")
@@ -163,7 +182,7 @@ here = os.getcwd()
 
 def note(word):
     with open(os.path.join(os.path.dirname(here), os.path.basename(here) + ".review.txt"), "a") as record:
-        record.write("%s %.1f\\n" % (word, time.time()))
+        record.write("%s %.3f\\n" % (word, time.time()))
 
 
 note("began")
@@ -371,11 +390,11 @@ def judge_checks_stop(run: Run) -> Verdict:
             return NOT_TRIGGERED, "the checks of candidate %s were stopped, and no rerun ended" % candidate
         if ends[-1] != "green":
             return REFUTED, "candidate %s kept its place, and its rerun ended %s" % (candidate, ends[-1])
-        # The rerun outlasts what was stopped: one that lived on has written its end by now. Only what began while the
-        # stopped attempt ran is its own: an earlier attempt, or a member's own run, may lack an end too.
+        # The rerun outlasts what was stopped: one that lived on has written its end by now. Only what carries the stopped
+        # attempt's token is its own: an earlier attempt, or a member's own run, may lack an end too, and a rerun may begin in
+        # the second of the stop.
         said = [line.split() for line in (run.project.parent / (run.project.name + ".suite.txt")).read_text(encoding="utf-8").splitlines()]
-        ended = {pid for word, pid, _ in said if word == "ended"}
-        own = [pid for word, pid, began in said if word == "began" and logged(run.events[running[0]]) <= float(began) < logged(event) + 1]
+        own, ended = ([pid for word, pid, of, _ in said if word == name and of == token] for name in ("began", "ended"))
         if not own:
             return NOT_TRIGGERED, "candidate %s was stopped before its check began" % candidate
         lived = [pid for pid in own if pid in ended]
@@ -399,6 +418,13 @@ def judge_final_waived(run: Run) -> Verdict:
         result.get("reason"), check.get("state"), result.get("start_why") or "nothing said of the starting commit")
 
 
+def coordinator_turns(run: Run) -> "list[float]":
+    """When each turn of the coordinator's agent began, by the session's own stream: the run's log tells no turn's start."""
+    return [datetime.strptime(entry["written_at"], "%Y-%m-%dT%H:%M:%S.%f%z").timestamp()
+            for entry in lines_of(run.project.parent / (run.project.name + ".stream.jsonl"))
+            if entry.get("subtype") == "task_started" and entry.get("subagent_type") == "swarm:coordinator"]
+
+
 def judge_background_wake(run: Run) -> Verdict:
     """The coordinator's turn ends while its own long command runs, and that command's end, nothing else, wakes it once.
     `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for."""
@@ -414,21 +440,26 @@ def judge_background_wake(run: Run) -> Verdict:
     left = [at for at in (run.events[i]["at_ns"] / 1e9 for i in run.at("turn-over", member="coordinator")) if began <= at < ended]
     if not left:
         return REFUTED, "the coordinator's turn lasted as long as the command, %d s" % (ended - began)
-    after = [step for step in steps if logged(step) >= int(ended)]
-    if not after:
+    starts = [at for at in coordinator_turns(run) if at >= ended]
+    if not starts:
+        if any(logged(step) >= int(ended) for step in steps):
+            return NOT_TRIGGERED, "no turn of the coordinator's began after the command: one was under way when it ended"
         silent = logged(run.events[-1]) - ended
         return (REFUTED if silent > WAKE_S else NOT_TRIGGERED), "no turn of the coordinator's in the %d s logged after the command" % max(silent, 0)
-    # A turn counts by its first step, the first since a turn's end: its own end may be logged long after.
+    # What began a turn is on its steps: the first of them is the first since a turn's end.
     ends = [*run.at("turn-over", member="coordinator"), *run.at("coordinator-turn", actor="coordinator")]
     begins = [run.events[i] for before, i in zip([-1, *places], places) if before < 0 or any(before < at < i for at in ends)]
-    late = logged(after[0]) - ended
+    causes = [next((step.get("wake") for step in begins if logged(step) >= int(at)), None) for at in starts]
+    if causes[0] is None:
+        return NOT_TRIGGERED, "the turn that began after the command took no step"
+    late = starts[0] - ended
     # Nobody is registered before that wake: from the first step of a member on, the host may have others to make.
     others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
     until = min((at for at in others if at >= ended), default=float("inf"))
-    woken = sum(1 for step in begins if step.get("wake") == "wake" and int(ended) <= logged(step) <= until)
-    if after[0].get("wake") != "wake" or late > WAKE_S or woken > 1:
-        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (max(late, 0), after[0].get("wake"), woken)
-    return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it within %d s" % (left[0] - began, ended - began, max(late, 0) + 1)
+    woken = sum(1 for at, cause in zip(starts, causes) if cause == "wake" and at <= until)
+    if causes[0] != "wake" or late > WAKE_S or woken != 1:
+        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (late, causes[0], woken)
+    return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it after %.1f s" % (left[0] - began, ended - began, late)
 
 
 def judge_ready_handover(run: Run) -> Verdict:
@@ -780,16 +811,22 @@ def file_check() -> None:
     cap, step = {**mark, "reason": "cap"}, {"kind": "step", "actor": "w-2"}
     start, record = "start-checks.json", "handovers/w-1.json"
     handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready", "held": READY_HELD}
-    review, long = "../project.review.txt", {"../project.review.txt": "began 1000.0\nended 1040.0\n"}
+    review = "../project.review.txt"
 
     def at(second: int, kind: str, **fields: Any) -> "dict[str, Any]":
         """What the log has of the coordinator SECOND seconds after the long command began."""
         stamp = datetime.fromtimestamp(1000 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
         return {"time": stamp, "kind": kind, "actor": "coordinator", "member": "coordinator", "at_ns": (1000 + second) * 10 ** 9, **fields}
+
+    def long(*turns: int) -> "dict[str, str]":
+        """The long command's record, and the session's stream with the coordinator's TURNS, by the second each began."""
+        lines = [json.dumps({"subtype": "task_started", "subagent_type": "swarm:coordinator",
+                             "written_at": datetime.fromtimestamp(1000 + at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.500Z")}) for at in (-3, *turns)]
+        return {review: "began 1000.0\nended 1040.0\n", "../project.stream.jsonl": "\n".join(lines)}
     ran = at(100, "check", candidate="c", state="running", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
-    suite, killed = "../project.suite.txt", "began 7 1100.5\nbegan 8 1112.0\nended 8 1202.0\n"
+    suite, killed = "../project.suite.txt", "began 7 1 1100.5\nbegan 8 2 1110.5\nended 8 2 1200.5\n"
     first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake="wake")
     turn = at(50, "coordinator-turn", wake="wake")
     red, table = {**result, "command": LEGACY_CHECK, "exit": 1, "tier": "final"}, "verification.json"
@@ -819,26 +856,30 @@ def file_check() -> None:
         (REFUTED, judge_ready_handover, [mark, handed, step], {}),
         (NOT_TRIGGERED, judge_ready_handover, [step, mark, handed], {record: "{}"}),
         (NOT_TRIGGERED, judge_ready_handover, [mark, {**handed, "trigger": "cold"}, step], {record: "{}"}),
-        (PROVEN, judge_background_wake, [first, off, woke], long),
-        (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long),
-        (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake="wake")], long),
-        (PROVEN, judge_background_wake, [first, off, woke, at(46, "step", wake="wake"), turn], long),
+        (PROVEN, judge_background_wake, [first, off, woke], long(41)),
+        (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long(41, 68)),
+        (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake="wake")], long(41)),
+        (PROVEN, judge_background_wake, [first, off, woke, at(46, "step", wake="wake"), turn], long(41)),
         (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), at(65, "step", actor="w"),
-                                          at(90, "coordinator-turn", wake="wake")], long),
-        (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long),
-        (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long),
-        (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long),
-        (REFUTED, judge_background_wake, [first, off, at(140, "heartbeat")], long),
-        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), turn], long),
-        (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long),
-        (NOT_TRIGGERED, judge_background_wake, [at(60, "step", wake="start"), at(70, "turn-over")], long),
+                                          at(90, "coordinator-turn", wake="wake")], long(41, 58)),
+        (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long()),
+        (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long(41)),
+        (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long(138)),
+        (REFUTED, judge_background_wake, [first, off, at(140, "heartbeat")], long()),
+        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), turn], long(41, 58)),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long()),
+        (NOT_TRIGGERED, judge_background_wake, [at(60, "step", wake="start"), at(70, "turn-over")], long()),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(39, "step", wake="wake"), woke], long(37)),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(41, "step", wake="wake"), woke], long(38)),
+        (PROVEN, judge_background_wake, [first, off, at(41, "step", wake="wake"), woke], long(40)),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long(44)),
         (NOT_TRIGGERED, judge_background_wake, [first, off], {}),
         (NOT_TRIGGERED, judge_background_wake, [first, off, woke], {review: "began 1000.0\n"}),
         (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),
-        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7 1190.5\n"}),
-        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1010.0\n" + killed + "ended 7 1190.5\n"}),
-        (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1005.0\nended 6 1095.0\n" + killed}),
-        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1010.0\nbegan 8 1112.0\nended 8 1202.0\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7 1 1190.5\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 0 1010.0\n" + killed + "ended 7 1 1190.5\n"}),
+        (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 none 1102.0\nended 6 none 1192.0\n" + killed}),
+        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 0 1010.0\nbegan 8 2 1110.5\nended 8 2 1200.5\n"}),
         (REFUTED, judge_checks_stop, [ran, stopped, result, queued, again], {suite: killed}),
         (REFUTED, judge_checks_stop, [ran, stopped, queued, {**again, "state": "code-failure"}], {suite: killed}),
         (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued], {suite: killed}),
