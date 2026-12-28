@@ -4554,13 +4554,15 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         home = os.path.dirname(self.swarm)
         write(os.path.join(home, "short.txt"), "\n" * 2_000_000)
-        tracemalloc.start()
-        try:
-            run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
-            err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
+        # Something patched keeps both commands in this process, the one whose memory is traced (`engine.patched`).
+        with engine.patched("SCOPE_BYTES", roster.SCOPE_BYTES):
+            tracemalloc.start()
+            try:
+                run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
+                err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
         assert "one of lines=1-" in err, err
         assert peak < 8_000_000, peak
         with engine.patched("SCOPE_BYTES", 1_000_000):
