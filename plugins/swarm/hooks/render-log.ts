@@ -1,6 +1,8 @@
 // What the pane draws, and why: one line a second into the run's events.jsonl (`render`), so a recording can be read
 // against the number of draws instead of guessed at. Kept out of `register.tsx` so both it and `view.tsx` (whose
 // pills are most presses) feed one bucket; it holds no host atom.
+import type { UiFocusInput, UiScrollInput } from 'claude-code'
+
 // `scroll` is a draw the host asked for as the pane's window moved a row, answered with the tree as last built.
 export const RENDER_CAUSES = ['poll', 'press', 'clock', 'scroll', 'other'] as const
 export type RenderCause = (typeof RENDER_CAUSES)[number]
@@ -17,6 +19,28 @@ export type RenderTally = {
   /** The longest a tab's press waited for the tab's first draw, in ms, when a tab was pressed. */
   readonly pressMs?: number
 }
+/**
+ * A move of the pane's window as the host told of it, before it was made: how many of the line's draws stood before it,
+ * the row asked for, the rows it moves by, the rows the tree has, the rows the window shows, who moves it, and the
+ * window's row under the pointer when a wheel moved it. Short, for a line past 4,000 characters is cut.
+ */
+export type MoveEntry = readonly [after: number, offset: number, by: number, contentRows: number, bodyRows: number, who: string, pointerRow?: number]
+/** The focus ring moving onto the element of a key, or onto one of the host's own (''): the one element the host says it holds. */
+export type RingEntry = readonly [after: number, ring: 'ring', key: string, who: string]
+
+const whoOf = (origin: UiScrollInput['origin'] | UiFocusInput['origin']): string => origin.kind === 'plugin' ? `plugin ${origin.name}` : origin.kind
+
+/** What the log keeps of the scroll event E, after AFTER draws. */
+export function moveEntry(after: number, e: Pick<UiScrollInput, 'offset' | 'by' | 'contentRows' | 'bodyRows' | 'origin' | 'pointer'>): MoveEntry {
+  const entry = [after, e.offset, e.by, e.contentRows, e.bodyRows, whoOf(e.origin)] as const
+  return e.pointer ? [...entry, e.pointer.row] : entry
+}
+
+/** What the log keeps of the focus event E, after AFTER draws. */
+export function ringEntry(after: number, e: Pick<UiFocusInput, 'element' | 'origin'>): RingEntry {
+  return [after, 'ring', e.element ?? '', whoOf(e.origin)]
+}
+
 // The host surface an invalidate needs: `$.ui.invalidate` and nothing else.
 type Rerenderable = { readonly ui: { invalidate(event: 'ui.render'): void } }
 

@@ -23,7 +23,7 @@ import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardComman
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
 import { MEMBER_GROUPS, PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, groupOf, landingText, noticeOf, runLine, standingOf, userWaits } from './status'
-import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
+import { countRender, forgetRenders, invalidateRender, isUnasked, moveEntry, notePressToDraw, noteRenderCause, ringEntry, type MoveEntry, type RingEntry } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { callText, EDIT_TOOLS, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
@@ -326,6 +326,12 @@ let paneRows: { readonly at: number; readonly left?: number } = { at: 0 }
 // elements of the tree and whether it was the kept one. A window that moved by itself is read against them. The host
 // tells a draw nothing of its rows' count, so the elements stand for the height.
 let paneDraws: (readonly [at: number, offset: number, nodes: number, kept: 0 | 1])[] = []
+// Who moved the pane's window since the last `render` line, which carries these too, and the key the focus ring was last
+// put on. By its declarations the host tells of the person's moves and a plugin's, so a row drawn with no entry here is
+// one it moved to by itself. Bounded: a wheel turned at an edge draws nothing.
+let paneMoves: (MoveEntry | RingEntry)[] = []
+const PANE_MOVES_MOST = 60
+let paneRing: string | undefined
 let windowMoves = 0
 const WINDOW_REST_MS = 150
 // The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
@@ -9469,6 +9475,21 @@ export const register: Register = on => {
     )
   })
 
+  // Recorded for the `render` line and passed on as they came: each waits on this answer, so nothing is asked of the
+  // host or written here, and an entry that cannot be made is left out.
+  on('ui.scroll', { component: 'Pane', requestId: PANE }, (_, e, next) => {
+    try {
+      if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(moveEntry(paneDraws.length, e))
+    } catch { /* the log's loss, never the wheel's */ }
+    return next(e)
+  })
+  on('ui.focus', { component: 'Pane', requestId: PANE }, (_, e, next) => {
+    try {
+      paneRing = e.element ?? ''
+      if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(ringEntry(paneDraws.length, e))
+    } catch { /* as above */ }
+    return next(e)
+  })
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Markdown, Input, Link } = $.ui.resolve(e)
     const HeaderArt = e.surface !== 'terminal' ? $.ui.resolve(e).Svg : undefined
@@ -9488,6 +9509,7 @@ export const register: Register = on => {
       // Another run's draws are another run's count.
       forgetRenders()
       paneDraws = []
+      paneMoves = []
     }
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
@@ -9510,8 +9532,9 @@ export const register: Register = on => {
     // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
     const tally = countRender(now)
     if (tally) {
-      logEvent($, shown.dir, 'render', { ...tally, ...(paneDraws.length && { draws: paneDraws }) })
+      logEvent($, shown.dir, 'render', { ...tally, ...(paneDraws.length && { draws: paneDraws }), ...(paneMoves.length && { moves: paneMoves }), ...(paneRing !== undefined && { ring: paneRing }) })
       paneDraws = []
+      paneMoves = []
     }
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`

@@ -643,6 +643,61 @@ test('the render line says of each draw which row was asked for, how large the t
   await ui.unmount()
 })
 
+test('the render line says who moved the pane\'s window and where the focus ring is, and both go on as they came', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  let asked = 0
+  on('ui.invalidate', (_, e) => {
+    if (e.event === 'ui.render') asked++
+    return { value: undefined }
+  })
+  const passed: unknown[] = []
+  on('ui.scroll', (_, e) => { passed.push(e); return { deny: 'the host\'s own answer' } })
+  on('ui.focus', { plugin: '*' }, (_, e) => { passed.push(e); return {} })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const person = { kind: 'person' } as const
+  const site = { component: 'Pane', requestId: 'swarm' } as const
+  const wheel = (offset: number, by: number) => ({ ...site, offset, by, contentRows: 261, bodyRows: 40, origin: person, pointer: { row: 14, column: 3 } })
+  // The kit types these calls by a plugin's arguments, and raises an event given whole as the host would.
+  const scroll = (e: object) => $.ui.scroll(e as never)
+  const lines = () => seen.commands.filter(command => command.startsWith('event render '))
+    .map(command => JSON.parse(command.slice('event render '.length)) as { draws?: unknown[]; moves?: unknown[]; ring?: string })
+  // No run's pane was drawn yet: nothing is kept for a log that is not there.
+  await scroll(wheel(9, 9))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  expect(lines().flatMap(line => line.moves ?? [])).toEqual([])
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const before = { commands: seen.commands.length, asked, passed: passed.length }
+  const focus = { ...site, plugin: 'swarm', element: 'tab-goals', origin: person }
+  await $.ui.focus(focus as never)
+  const keys = { ...site, offset: 3, by: 1, contentRows: 261, bodyRows: 40, origin: { kind: 'plugin', name: 'swarm' } }
+  expect(await scroll(keys)).toEqual({ deny: 'the host\'s own answer' })
+  // Nothing written and no draw asked for, and the host gets each event as it raised it.
+  expect([seen.commands.length, asked]).toEqual([before.commands, before.asked])
+  expect(passed.slice(before.passed)).toMatchObject([focus, keys])
+  // A second of the flip seen live, were each of its moves the wheel's: the board refuses a line past 4,000 characters.
+  for (let turn = 0; turn < 60; turn++) {
+    await scroll(wheel(1 + turn % 2, turn % 2 ? 1 : -1))
+    await ui.redraw(at(1 + turn % 2))
+    await clock.advance(16)
+  }
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const told = lines().filter(line => line.moves)
+  const moves = told.flatMap(line => line.moves ?? [])
+  const base = (told[0]?.moves?.[0] as [number])[0]
+  expect(moves.slice(0, 4)).toEqual([
+    [base, 'ring', 'tab-goals', 'person'], [base, 3, 1, 261, 40, 'plugin swarm'],
+    [base, 1, -1, 261, 40, 'person', 14], [base + 1, 2, 1, 261, 40, 'person', 14],
+  ])
+  for (const line of told) expect([Array.isArray(line.moves), Array.isArray(line.draws), line.ring]).toEqual([true, true, 'tab-goals'])
+  await ui.unmount()
+})
+
 test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
   const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
   served(on, { board: () => long, roster: () => ROSTER })
