@@ -1,5 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Draft, type On } from './register.fixtures'
+import { OWNED, PANE, agent, demoPane, drives, owning, posts, statusLines, toolCall, type Draft, type On } from './register.fixtures'
 import { GOAL_VIEWS } from './goals'
 import { RESTART_AT } from './lease'
 import { toggleSwitch } from './palette'
@@ -12,10 +12,9 @@ const POLL_MS = 2000
 
 interface Notice { readonly text: string; readonly key?: string }
 interface Told { readonly status: (string | undefined)[]; readonly notices: Notice[]; readonly events: string[] }
-/** What the host was asked to show the person: the pinned line and the system's own notices. */
-function told(on: On): Told {
-  const seen: Told = { status: [], notices: [], events: [] }
-  on('ui.status', (_, e) => { seen.status.push(e.text); return { value: undefined } })
+/** What the host was asked to show the person: the pinned line, as the fixture records it in STATUS, and the system's own notices. */
+function told(on: On, status: Told['status']): Told {
+  const seen: Told = { status, notices: [], events: [] }
   on('ui.notify', (_, e) => { seen.notices.push({ text: e.text, key: e.key }); return { value: { isSent: true, channel: 'desktop' } as never } })
   return seen
 }
@@ -34,8 +33,8 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: 
       { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '' }] }, landed: null }
   const list: Draft[] = [{ agent: 'lead', to: ['coordinator'], text: '@coordinator BRIEF' }, { agent: 'coordinator', to: ['wiring'], text: '@wiring BRIEF' }]
   const agents = [agent('co-1', 'coordinator', 'running', 'coordinator'), agent('w-1', 'wiring')]
-  const seen = told(on)
   const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  const seen = told(on, engine.seen.status)
   const board = { isDown: false }
   on('process.run', (_, e) => {
     const [action, ...args] = e.argv.slice(3)
@@ -214,7 +213,7 @@ test('the pinned line follows the run through its checks and goes with it', asyn
 })
 
 test('a conversation that drives no run is shown no line and told nothing', async ($, on) => {
-  const seen = told(on)
+  const seen = told(on, statusLines(on))
   demoPane(on, () => posts({ agent: 'coordinator', to: [], text: 'started' }), () => JSON.stringify({ title: 'Theirs', members: { coordinator: { role: 'coordinator' } } }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
