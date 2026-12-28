@@ -857,7 +857,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await clock.advance(300_000)
   await endTurn('ct-refused-again')
   await clock.advance(60_000)
-  expect(seen.toasts.filter(text => text.includes('could not be compacted')).at(-1)).toMatch(/^Swarm: the coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)
+  expect(seen.toasts.filter(text => text.includes('could not be compacted')).at(-1)).toMatch(/^The coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)
   expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', route: 'command', why: noEvent, failure: 'temporary', stopped: true })
   isRefused = false
   contextTokens = 90_000
@@ -3610,7 +3610,7 @@ test('a notice the host drops is asked for again once the pause is over, with no
   await clock.advance(2000)
   await clock.advance(12_000)
   expect(['dropped', notices().length]).toEqual(['dropped', 1])
-  expect(seen.toasts).toContain('Swarm: could not notify the coordinator. Check the board for pending work.')
+  expect(seen.toasts).toContain('Could not notify the coordinator. Check the board for pending work.')
   // Nothing new is posted: only the mark the drop restores can carry the same posts again, and not at once.
   for (let i = 0; i < 5; i++) await clock.advance(5000)
   expect(['paused', notices().length]).toEqual(['paused', 1])

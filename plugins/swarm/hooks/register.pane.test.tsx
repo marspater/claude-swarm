@@ -727,11 +727,11 @@ test('a window that flips between two rows by itself is left where it is, and th
   // with the way back alone refused, every second step would pass and the window run down the pane.
   expect(await turns([[1, 145], ...Array.from({ length: 30 }, (_, idx) => [idx % 2 ? -1 : 1, 17] as const)])).toEqual([1, ...Array.from({ length: 30 }, () => 2)])
   // The wheel one way, then turned back at a hand's pace, a step of more rows, and a move of Swarm's own: all go on.
-  expect(await turns([[1, 400], [1, 17], [1, 17], [-1, 60], [-1, 17], [3, 17], [-3, 17]])).toEqual([3, 4, 5, 4, 3, 6, 3])
+  expect(await turns([[1, 400], [1, 17], [1, 17], [-1, 200], [-1, 17], [3, 17], [-3, 17]])).toEqual([3, 4, 5, 4, 3, 6, 3])
   await turn(1, 400)
   expect(await turn(-1, 17, { kind: 'plugin', name: 'swarm' })).toBe(3)
-  // One that turns back sooner loses that step alone: what follows it the same way goes on once the row is left as long.
-  expect(await turns([[1, 400], [-1, 20], [-1, 17], [-1, 17]])).toEqual([4, 4, 4, 3])
+  // One that turns back sooner stays put until the row is left as long: what follows the same way then goes on.
+  expect(await turns([[1, 400], [-1, 20], [-1, 60], [-1, 80]])).toEqual([4, 4, 4, 3])
   await clock.advance(1200)
   await ui.redraw(PANE.props)
   const told = seen.commands.filter(command => command.startsWith('event scroll ')).map(command => JSON.parse(command.slice('event scroll '.length)) as { site: string; count: number })
@@ -743,11 +743,14 @@ test('a window that flips between two rows by itself is left where it is, and th
 
 for (const [name, move, last, now, expected] of [
   ['the way back to the row just left', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 117, true],
-  ['the same way back at a hand\'s pace', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 150, false],
+  // The recorded ways back: most within 50 ms, the slowest at 145.
+  ['the way back after 60 ms', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 160, true],
+  ['the way back after 140 ms', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 240, true],
+  ['the same way back at a hand\'s pace', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 300, false],
   ['the wheel going on', { by: 1, offset: 3 }, { left: 1, leftAt: 100 }, 117, false],
   ['a step of two rows back', { by: -2, offset: 1 }, { left: 1, leftAt: 100 }, 117, false],
   ['the step that answers a refused one', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 117, true],
-  ['the same answer at a hand\'s pace', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 150, false],
+  ['the same answer at a hand\'s pace', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 300, false],
   ['a clock that failed', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, Number.NaN, false],
   ['the first move', { by: 1, offset: 1 }, undefined, 117, false],
 ] as const) {
@@ -2420,7 +2423,7 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   await ui.press({ key: 'talk-back' })
   said = { deny: 'agent a1 has ended and the session saved no transcript for it.' }
   await ui.press({ key: 'view-parser' })
-  expect(seen.toasts).toEqual(['Swarm: could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
+  expect(seen.toasts).toEqual(['Could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
   expect(await ui.find({ type: 'Markdown', text: /date\.ts is ready/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /^Clear filter \(3 of 3\)$/ })).toBeDefined()
   await ui.unmount()
@@ -3214,7 +3217,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   // a command the board refuses is told in the person's words: the board's are the coordinator's
   refusal = 'token budget spent (1200 of 1000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
   await ui.press({ key: 'run-pause' })
-  expect(seen.toasts).toEqual(['Swarm: the run could not be resumed. Ask the coordinator why.'])
+  expect(seen.toasts).toEqual(['The run could not be resumed. Ask the coordinator why.'])
   refusal = ''
   await ui.press({ key: 'run-pause' })
   expect(ran().at(-1)).toBe('resume')
@@ -3237,12 +3240,12 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   await clock.advance(2000)
   refusal = 'token budget spent (1200000 of 1001000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: the budget is now 1.0M, but the run has used 1.2M: still over by 199k, so it stays paused.')
+  expect(seen.toasts.at(-1)).toBe('The budget is now 1.0M, but the run has used 1.2M: still over by 199k, so it stays paused.')
   // under its budget now, but paused for another reason too: the board's reason is told, and the pause stands
   refusal = 'the run is paused for another reason (user), which a budget raise does not lift'
   await clock.advance(2000)
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: the budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
+  expect(seen.toasts.at(-1)).toBe('The budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
   expect(state.paused).toBe('token budget of 501000 spent')
   refusal = ''
   await ui.press({ key: 'attention-retry-ignored-parser-2' })
@@ -3319,7 +3322,7 @@ test('an Attention request that is not taken names no turn, and takes no other w
   const { seen, held, clock, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
   seen.isDropped = true
   await ask()
-  expect(seen.toasts).toEqual(['Swarm: could not send that request to the coordinator.'])
+  expect(seen.toasts).toEqual(['Could not send that request to the coordinator.'])
   expect(await wakeOf('t1')).toEqual(['t1', 'user', ''])
   // a second press that fails leaves the first one's turn its name
   seen.isDropped = false

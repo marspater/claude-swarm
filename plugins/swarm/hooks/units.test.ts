@@ -3401,11 +3401,11 @@ test('every toast speaks in one voice, and a milestone that could not start is t
   const fixed = Object.values(TOASTS).flatMap(entry => typeof entry === 'string' ? [entry] : [])
   const said = [...fixed, ...Object.values(TOASTS.returned), TOASTS.said('x'), TOASTS.noConversation('w', 'it ended'), TOASTS.pausedUntold('a member'), TOASTS.diffFailed('abc', ''),
     TOASTS.exported('/r/summary.md'), TOASTS.exportFailed(''), TOASTS.postUnread(3), TOASTS.postFailed('')]
-  expect(said.filter(text => !text.startsWith('Swarm: ') || text.includes('unable to'))).toEqual([])
-  expect(TOASTS.coordinatorUntold).toBe('Swarm: could not notify the coordinator. Check the board for pending work.')
-  expect(TOASTS.checksRunning('')).toBe('Swarm: the candidate\'s checks are running. The run goes on by itself when they end.')
+  expect(said.filter(text => /^(?:[a-z]|Swarm\b)/.test(text) || text.includes('unable to'))).toEqual([])
+  expect(TOASTS.coordinatorUntold).toBe('Could not notify the coordinator. Check the board for pending work.')
+  expect(TOASTS.checksRunning('')).toBe('The candidate\'s checks are running. The run goes on by itself when they end.')
   expect(TOASTS.checksRunning('3m')).toBe(`${TOASTS.checksRunning('')} The last run took 3m.`)
-  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Swarm: milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
+  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
 })
 
 test('the minimised pane and the band take where a run stands from one order, and only the words for whose it is differ', () => {

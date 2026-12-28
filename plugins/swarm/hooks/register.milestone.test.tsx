@@ -753,11 +753,11 @@ test('while the checks work, every poll asks the board for its attention report 
   // The person is told once per check run that the run still works, and how long the run before it took: with no
   // member's turn running, a run waiting on its checks read as finished (seen 2026-12-23).
   const said = () => seen.toasts.filter(text => text.includes('checks are running'))
-  expect(said()).toEqual(["Swarm: the candidate's checks are running. The run goes on by itself when they end."])
+  expect(said()).toEqual(["The candidate's checks are running. The run goes on by itself when they end."])
   files.check = { ...CHECKED, token: 't2', state: 'running', queued: 4, started: 5, finished: null, reason: null, class: null, tries: 1 }
   files.verification = '{"check":"running again"}'
   for (let i = 0; i < 3; i++) await clock.advance(2000)
-  expect(said().slice(1)).toEqual(["Swarm: the candidate's checks are running. The run goes on by itself when they end. The last run took 1 s."])
+  expect(said().slice(1)).toEqual(["The candidate's checks are running. The run goes on by itself when they end. The last run took 1 s."])
 })
 
 // Nothing on disk changes while a long suite runs: the mounted pane's age still moves with the clock.
@@ -927,13 +927,13 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
 
   // with no candidate shown ready to accept, nothing is approved unseen
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
-  expect(seen.toasts.at(-1)).toContain('Swarm: no candidate is shown ready to accept')
+  expect(seen.toasts.at(-1)).toContain('No candidate is shown ready to accept')
   // /swarm-approve accept runs approve accept for the candidate the pane shows
   readyToAccept = 'c1'
   state.title = 'M2 wakes ready'
   await clock.advance(2000)
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
-  expect(seen.toasts).toContain('Swarm: approved accept c1 · landed c1: commit 0123456789ab')
+  expect(seen.toasts).toContain('Approved accept c1 · landed c1: commit 0123456789ab')
   readyToAccept = null
 
   // Board tool grant & needs (needs denied without ask)
@@ -1559,7 +1559,7 @@ test('M4: a milestone compaction that ends with the conversation key unreadable 
   compacting.open()
   for (let i = 0; i < 6; i++) await clock.advance(2000)
   expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
-  expect(seen.toasts.some(t => t.includes("milestone --next failed (this conversation's key could not be read)"))).toBe(true)
+  expect(seen.toasts.some(t => t.includes("Milestone --next failed (this conversation's key could not be read)"))).toBe(true)
 })
 
 // Bound by another conversation while this one's turn runs: the boundary's compaction it owed is not asked at that turn's end.
@@ -1679,7 +1679,7 @@ test('the pane names the candidate ready to accept and offers /swarm-approve onl
   await ui.unmount()
   // the approval names the candidate shown for the driven run, never the browsed one
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
-  expect(seen.toasts).toContain('Swarm: approved accept c-live · landed c-live: commit 0123456789ab')
+  expect(seen.toasts).toContain('Approved accept c-live · landed c-live: commit 0123456789ab')
 })
 
 test('a wake claim that runs out with no file changed lets the run be seen idle', async ($, on) => {
@@ -2826,13 +2826,13 @@ test('/swarm-approve tells a landing that failed as that failure, never as appro
   const notLanded = 'approved accept c1, but it did not land: verification: the checks failed. The approval stays recorded and the coordinator was told why: it accepts c1 once that is resolved, or brings you a new candidate to approve'
   refused = { action: 'approve', stdout: 'approved accept c1\n', stderr: `${notLanded}\n` }
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
-  expect(['accept that did not land', seen.toasts.at(-1)]).toEqual(['accept that did not land', `Swarm: ${notLanded}`])
+  expect(['accept that did not land', seen.toasts.at(-1)]).toEqual(['accept that did not land', notLanded.replace('approved', 'Approved')])
   refused = { action: 'approve', stderr: 'close is not the user\'s under this run\'s policy\n' }
   await $.command.run({ command: 'swarm-approve', args: 'close' } as never)
-  expect(['refused close', seen.toasts.at(-1)]).toEqual(['refused close', 'Swarm: the run was not closed: close is not the user\'s under this run\'s policy'])
+  expect(['refused close', seen.toasts.at(-1)]).toEqual(['refused close', 'The run was not closed: close is not the user\'s under this run\'s policy'])
   refused = { action: 'approve', stderr: '' }
   await $.command.run({ command: 'swarm-approve', args: 'close' } as never)
-  expect(['close refused with no reason', seen.toasts.at(-1)]).toEqual(['close refused with no reason', 'Swarm: the run was not closed, and the board gave no reason. Ask the coordinator why.'])
+  expect(['close refused with no reason', seen.toasts.at(-1)]).toEqual(['close refused with no reason', 'The run was not closed, and the board gave no reason. Ask the coordinator why.'])
 })
 
 test('Resume run is offered only where the board resumes the run; elsewhere it is disabled and the header says what moves the run on', async ($, on) => {
@@ -2879,7 +2879,7 @@ test('the Attention tab and a refused pane step speak to the person, and an unkn
   expect(['no coordinator step', Boolean(await ui.find({ type: 'Text', text: /Run retry parser/ }))]).toEqual(['no coordinator step', false])
   expect(['unknown kind', Boolean(await ui.find({ type: 'Text', text: /^a kind from a newer board$/ }))]).toEqual(['unknown kind', true])
   await ui.press({ key: 'attention-retry-ignored-parser-2' })
-  expect(['refused retry', seen.toasts.at(-1)]).toEqual(['refused retry', 'Swarm: the member could not be retried. Ask the coordinator why.'])
+  expect(['refused retry', seen.toasts.at(-1)]).toEqual(['refused retry', 'The member could not be retried. Ask the coordinator why.'])
   await ui.unmount()
 })
 

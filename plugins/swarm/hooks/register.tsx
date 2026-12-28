@@ -359,8 +359,8 @@ let sessionEpoch = 0
 let browseGen = 0
 const agentRuns = new Map<string, string>()
 const agentModels = new Map<string, string>()
-// The background commands agents of the run started, by the host's task id, each with the agent that waits for its end.
-const commandOwners = new Map<string, { readonly agentId: string; readonly command: string }>()
+// The background commands agents of the run started, by the host's task id, each with the agent that waits for its end and that agent's run.
+const commandOwners = new Map<string, { readonly agentId: string; readonly command: string; readonly dir: string | undefined }>()
 // Those whose end was settled: their member was woken, or the agent that coordinates was told.
 const settledCommands = new Set<string>()
 const pathsLogged = new Set<string>()
@@ -967,11 +967,13 @@ const ENDED_TASK = /<task-notification>\s*<task-id>([^<\s]+)<\/task-id>/
 // Where the host keeps what the command printed. Matches "<output-file>/tmp/b1.output</output-file>" → "/tmp/b1.output"; rejects "<output-file></output-file>".
 // https://regex101.com/?flavor=javascript&regex=%3Coutput-file%3E%28%5B%5E%3C%5Cn%5D%2B%29%3C%5C%2Foutput-file%3E&flags=g&testString=%3Coutput-file%3E%2Ftmp%2Fb1.output%3C%2Foutput-file%3E%0A%3Coutput-file%3E%3C%2Foutput-file%3E
 const TASK_OUTPUT = /<output-file>([^<\n]+)<\/output-file>/
-interface CommandWake { readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
+interface CommandWake { readonly dir: string | undefined; readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
 /**
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
  * command's notification, or no message at all. Owned when a result of that very agent's named the command. With no
  * message and several of its commands still out, the one that ended is not known: TASK is none, and AMONG names them.
+ * A command the host names of an agent the roster lists as a former coordinator is owned too, until it is settled: what
+ * was known of it goes with a reload of these hooks, and the roster does not.
  * A message someone wrote is no such wake.
  */
 function commandWake(e: AgentSpawnInput): CommandWake | undefined {
@@ -983,7 +985,8 @@ function commandWake(e: AgentSpawnInput): CommandWake | undefined {
   const among = open.length > 1 ? open : []
   const task = named ?? (among.length ? undefined : open[0])
   const started = task === undefined ? undefined : commandOwners.get(task)
-  return { agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
+  const isFormers = named !== undefined && !started && !settledCommands.has(named) && lostRole(ownedRoster, [agentId, teammates.get(agentId)])
+  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId || isFormers, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
 }
 /** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
 const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
@@ -1003,7 +1006,7 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
   const where = wake.output === undefined ? 'The host named no file for its output: run it again if the result matters.' : `Its output: ${wake.output}`
   const text = wake.task === undefined
     ? `A background command of ${whose} ended, and nobody has read its result. The host did not say which of tasks ${wake.among.join(', ')}: run again what matters.`
-    : `A background command of ${whose} (task ${wake.task}, \`${clipPlain(wake.command, WHY_CHARS)}\`) ended, and nobody has read its result. ${where}`
+    : `A background command of ${whose} (task ${wake.task}${wake.command && `, \`${clipPlain(wake.command, WHY_CHARS)}\``}) ended, and nobody has read its result. ${where}`
   if (holderOf(ownedRoster) !== undefined || isSuccessorDue()) roleNotes.push(text)
   else notesOwed.push(text)
   $.clock.after(0, () => void refresh($))
@@ -1011,6 +1014,8 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
 /** Logs WAKE as its member's, or, when it was refused, tells whoever coordinates: the host drops a refused one for good. */
 function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): void {
   try {
+    // The host may answer once this conversation drives another run: whoever coordinates that one is told nothing of this.
+    if (wake.dir !== ownedRoster?.dir) return
     if (wake.among.length && ownedRoster && !ownedRoster.closed) {
       const member = wake.isCoordinators ? COORDINATOR : memberOfAgent(wake.agentId)?.[0] ?? ''
       logEvent($, ownedRoster.dir, 'command-end', { member, source: wake.among.join(','), outcome: 'not settled: the host named none of several', owned: true })
@@ -2243,6 +2248,17 @@ function nodeCount(tree: unknown): number {
   const held = 'children' in tree ? tree.children : undefined
   const inProps = typeof props === 'object' && props !== null && 'children' in props ? props.children : undefined
   return 1 + nodeCount(held ?? inProps)
+}
+
+/** Says in the owned run's log that a client joined or left the session (MOVE), and whether the pane was open then: by Swarm's own record and by the host's. */
+async function logSurface($: EngineInterface, move: { readonly attached: string } | { readonly detached: string; readonly reason: string }): Promise<void> {
+  const dir = ownedRoster?.dir
+  if (!dir) return
+  const isOpen = isPaneOpen
+  const panes = await $.ui.panes().catch(() => undefined)
+  const pane = panes?.find(one => one.id === PANE)
+  const hosted = pane ? { shown: pane.isShown, placed: pane.isPlaced } : 'none'
+  logEvent($, dir, 'pane', { ...move, open: isOpen, host: panes ? hosted : 'unread' })
 }
 
 /** The start of the pane, where a move of its window goes unless a site names another place. */
@@ -8258,7 +8274,7 @@ export const register: Register = on => {
       const printedOut = typeof stdout === 'string' ? stdout : ''
       // Set too for a command the host moved to the background by itself, at its timeout.
       const task = (raw.result as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId
-      if (e.agentId !== undefined && typeof task === 'string') commandOwners.set(task, { agentId: e.agentId, command })
+      if (e.agentId !== undefined && typeof task === 'string') commandOwners.set(task, { agentId: e.agentId, command, dir: agentRuns.get(e.agentId) || ownedRoster?.dir })
       if (memberId !== undefined && raw.deny === undefined && e.tool !== BOARD_TOOL) {
         // The order of a member's tool calls says whether its turn closed on its own report (see `closingWrite`). A
         // command that is nothing but board commands is a write when one of them writes, and no work when all of them
@@ -9303,6 +9319,17 @@ export const register: Register = on => {
     invalidateRender($, 'close')
     return result
   })
+
+  // Whether either comes at a switch of chats, where the pane was seen to vanish. Only told, and not waited for: a
+  // detach at the session's end runs inside that end's short bound.
+  on('session.attach', ($, e, next) => {
+    void logSurface($, { attached: e.surface })
+    return next(e)
+  }).catch((_, e, next) => next(e))
+  on('session.detach', ($, e, next) => {
+    void logSurface($, { detached: e.surface, reason: e.reason })
+    return next(e)
+  }).catch((_, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || e.props.maxRows < 1) return next(e)

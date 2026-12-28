@@ -734,7 +734,7 @@ test('a READY with a commit opens its diff, the run exports to Markdown, and the
   expect(await ui.find({ type: 'Markdown', text: /diff --git/ })).toBeUndefined()
 
   await ui.press({ key: 'run-export' })
-  expect(seen.toasts.at(-1)).toBe(`Swarm: wrote ${OWNED}/summary.md`)
+  expect(seen.toasts.at(-1)).toBe(`Wrote ${OWNED}/summary.md`)
 
   await ui.input({ key: 'board-compose', text: 'Please also cover leap years @alice' })
   // the person asks nothing of the team by posting: no toggle, `--no-ask`
@@ -2347,7 +2347,7 @@ test('the run row places the live run through a symlinked project folder, and st
   await clock.advance(0)
   await again.press({ key: 'run-prev' })
   expect(await again.find({ type: 'Text', text: /Not the live run/ })).toBeUndefined()
-  expect(seen.toasts.join(' ')).toContain('could not find this run')
+  expect(seen.toasts.join(' ')).toContain('Could not find this run')
   await again.unmount()
 })
 
@@ -5192,6 +5192,52 @@ test('the end of a replaced coordinator\'s own command reaches the agent that ha
   await led.clock.advance(20_000)
   expect(led.sends.filter(send => send.text.includes(LEFT)).map(send => send.to)).toEqual(['c2'])
   expect(led.seen.prompts.join('\n')).not.toContain('task w1')
+})
+
+test('the end of a coordinator\'s command that is refused once this conversation drives another run is told to nobody there', async ($, on) => {
+  const NEXT = '/project/.swarm/next-20261228-100000'
+  const answered = gate()
+  on('agent.spawn', async (_, e) => {
+    if (e.resume?.agentId !== 'c1') return { model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }
+    await answered.wait()
+    return { deny: 'the agent is gone' }
+  })
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  const next = { ...led.state, title: 'Next', members: { coordinator: { role: 'coordinator', id: 'n1', last_read_seq: 1 } } }
+  led.reach.fileOf = path => path === `${NEXT}/members.json` ? JSON.stringify(next) : undefined
+  led.agents.push({ ...led.agents[0], id: 'n1' })
+  // Still c1's to hear as the host is asked, and refused only after the switch.
+  const refused = ends()
+  led.state.closed = true
+  await led.clock.advance(4000)
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${NEXT}" read coordinator` })
+  await led.clock.advance(4000)
+  expect(led.seen.restore).toBe(NEXT)
+  // The board answers for the next run from here on, whose coordinator is at rest and can be woken.
+  led.state.members.coordinator = next.members.coordinator
+  await turnOf($, 'n1-first', 'n1')
+  answered.open()
+  expect(await refused).toBe('the agent is gone')
+  await led.clock.advance(20_000)
+  expect([...led.sends, ...led.seen.prompts.map(text => ({ to: 'here', text })), { to: 'here', text: await saidHere($) }].filter(one => one.text.includes('task w1'))).toEqual([])
+  expect(led.seen.commands.filter(command => command.startsWith('event command-end'))).toEqual([])
+})
+
+test('the end of a replaced coordinator\'s command is passed on once, though the hooks were loaded anew since it was started', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  // As a reload or a respawn of the plugin's worker does: what was known of the command is gone, the run's roster is not.
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(20_000)
+  const told = led.sends.filter(send => send.text.includes('task w1'))
+  expect(told.map(send => send.to)).toEqual(['c2'])
+  expect(told[0]?.text.split('task w1')).toHaveLength(2)
+  expect(told[0]?.text).toContain('A background command of the coordinator before you (task w1) ended, and nobody has read its result. Its output: /tmp/w1.output')
 })
 
 /** The role handed over and nobody in it: c1's command ends now. */

@@ -104,6 +104,48 @@ test('the run logs the pane opening', async ($, on) => {
   expect(run.seen.commands.filter(command => command.includes('event pane')).at(-1)).toContain('"opened":true')
 })
 
+test('the run logs each client that joins or leaves the session, and whether the pane was open then', async ($, on) => {
+  const run = ledRun(on)
+  let host: 'none' | 'shown' | 'fails' = 'none'
+  let looks = 0
+  on('ui.panes', () => {
+    looks++
+    if (host === 'fails') throw new Error('no panes')
+    return { value: host === 'shown' ? [{ id: 'swarm', title: 'Swarm Board', isShown: true, isPlaced: false, isFocused: false }] : [] }
+  })
+  const passed: unknown[] = []
+  on('session.attach', (_, e) => { passed.push(e); return { clientId: e.clientId } })
+  on('session.detach', (_, e) => { passed.push(e); return { clientId: e.clientId } })
+  const joins = { surface: 'desktop', clientId: 'the-client' } as const
+  const leaves = { ...joins, reason: 'detach' } as const
+  const told = (): unknown[] => run.seen.commands.filter(command => command.startsWith('event pane ')).map(command => JSON.parse(command.slice('event pane '.length)))
+  // With no run of this conversation's there is no log, and the host is not even asked for its panes.
+  await $.session.attach(joins)
+  await $.session.detach(leaves)
+  expect([looks, told()]).toEqual([0, []])
+  // The pane opens with the run.
+  await opened($, run)
+  const before = told().length
+  host = 'shown'
+  expect(await $.session.detach(leaves)).toEqual({ clientId: 'the-client' })
+  await run.clock.settle()
+  // Minimised, nothing of the pane is in view: Swarm's own record says it is not open.
+  await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
+  host = 'none'
+  expect(await $.session.attach(joins)).toEqual({ clientId: 'the-client' })
+  await run.clock.settle()
+  host = 'fails'
+  await $.session.detach({ ...leaves, reason: 'end' })
+  await run.clock.settle()
+  expect(told().slice(before)).toEqual([
+    { detached: 'desktop', reason: 'detach', open: true, host: { shown: true, placed: false } },
+    { attached: 'desktop', open: false, host: 'none' },
+    { detached: 'desktop', reason: 'end', open: false, host: 'unread' },
+  ])
+  expect(passed).toMatchObject([joins, leaves, leaves, joins, { ...leaves, reason: 'end' }])
+  expect(run.seen.commands.join()).not.toContain('the-client')
+})
+
 // Seen 2026-12-25: 42 lines "A hook blocked a background message" in one run, one for every closing report stopped
 // at `prompt.submit`. What the sender alone settles is taken where the message arrives, which shows the person nothing.
 test("the coordinator's own closing words are taken as they arrive, and a member's go on", async ($, on) => {
@@ -141,7 +183,7 @@ test('a landing that no post announces is told once by the plugin, with no promp
       { id: 'parser', label: 'Dates parse', state: 'landed', owners: ['wiring'], seq: 2, why: '' },
       { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '' }] }
   })
-  const words = 'Swarm: the work landed as 69f4fb7. Next: /swarm-approve close, or ask for more. 1 of 2 goals done. Not done: Pushed to the PR.'
+  const words = 'The work landed as 69f4fb7. Next: /swarm-approve close, or ask for more. 1 of 2 goals done. Not done: Pushed to the PR.'
   expect(run.seen.toasts.filter(text => text.includes('landed'))).toEqual([words])
   expect(run.told.notices).toEqual([{ text: words, key: 'swarm-close' }])
   expect(run.told.status.at(-1)).toContain('needs you: the work landed as 69f4fb7 · 1 of 2 goals done')
@@ -353,7 +395,7 @@ test('a run with nothing to land ends as finished, though the board holds it pau
   await pane.press({ key: 'tab-attention' })
   expect(await pane.find({ type: 'Text', text: /READY TO CLOSE/ })).toBeDefined()
   expect(await pane.find({ key: 'attention-resume-run-paused-coordinator-0' })).toBeUndefined()
-  expect(run.told.notices.map(notice => notice.text)).toEqual(['Swarm: the work is finished. Next: /swarm-approve close, or ask for more. 1 of 1 goals done. 1 part not covered.'])
+  expect(run.told.notices.map(notice => notice.text)).toEqual(['The work is finished. Next: /swarm-approve close, or ask for more. 1 of 1 goals done. 1 part not covered.'])
   expect(run.told.status.at(-1)).toBe('needs you: the work is finished · 1 of 1 goals done · 2.9M of 5.0M tokens · 10m')
   // The same run with its end not reached is a paused one.
   await run.next(() => { delete run.report.finished })
@@ -400,7 +442,7 @@ test('a press of Accept or Close run gives the board what /swarm-approve gives i
   await pane.press({ key: 'approve-close' })
   expect(approved()).toEqual(['approve accept c1', 'approve close'])
   // The board's answer is told as the command tells it.
-  expect(run.seen.toasts).toEqual(expect.arrayContaining(['Swarm: the acceptance was approved.', 'Swarm: the run was closed.']))
+  expect(run.seen.toasts).toEqual(expect.arrayContaining(['The acceptance was approved.', 'The run was closed.']))
   await pane.unmount()
 })
 
