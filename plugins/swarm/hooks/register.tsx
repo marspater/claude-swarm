@@ -23,7 +23,7 @@ import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardComman
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
 import { MEMBER_GROUPS, PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, groupOf, landingText, noticeOf, runLine, standingOf, userWaits } from './status'
-import { countRender, forgetRenders, invalidateRender, isUnasked, notePressToDraw, noteRenderCause } from './render-log'
+import { countRender, forgetRenders, invalidateRender, isFlip, isUnasked, moveEntry, notePressToDraw, noteRenderCause, ringEntry, type LastMove, type MoveEntry, type RingEntry } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { callText, EDIT_TOOLS, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
@@ -326,6 +326,15 @@ let paneRows: { readonly at: number; readonly left?: number } = { at: 0 }
 // elements of the tree and whether it was the kept one. A window that moved by itself is read against them. The host
 // tells a draw nothing of its rows' count, so the elements stand for the height.
 let paneDraws: (readonly [at: number, offset: number, nodes: number, kept: 0 | 1])[] = []
+// Who moved the pane's window since the last `render` line, which carries these too, and the key the focus ring was last
+// put on. By its declarations the host tells of the person's moves and a plugin's, so a row drawn with no entry here is
+// one it moved to by itself. Bounded: a wheel turned at an edge draws nothing.
+let paneMoves: (MoveEntry | RingEntry)[] = []
+const PANE_MOVES_MOST = 60
+let paneRing: string | undefined
+let paneMoved: (Omit<LastMove, 'leftAt'> & { readonly leftAt: Promise<number> }) | undefined
+// The moves refused since the last `render` line, told in one `scroll` line beside it: a process each would be 60 a second.
+let paneFlips: { readonly count: number; readonly by: number; readonly offset: number; readonly pointer?: { readonly row: number; readonly column: number } } | undefined
 let windowMoves = 0
 const WINDOW_REST_MS = 150
 // The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
@@ -7909,14 +7918,13 @@ export const register: Register = on => {
   on('agent.offer', (_, e, next) => isInvoked || !SWARM_AGENTS.has(e.agent) ? next(e) : { isOffered: false })
     .catch((_, e, next) => next.called || !SWARM_AGENTS.has(e.agent) ? next(e) : { isOffered: false })
   // A tool once registered stays registered: after a kill or /clear it is the list that leaves it out.
-  on('tool.list', async (_, e, next) => {
-    const listed = await next(e)
-    return isInvoked || listed.value === undefined ? listed : { value: listed.value.filter(tool => tool.name !== BOARD_TOOL) }
-  })
-  on('command.describe', async (_, e, next) => {
-    const shown = await next(e)
-    return isInvoked || !SWARM_COMMANDS.test(e.command) ? shown : { ...shown, isHidden: true }
-  })
+  // Both lists are answered again in the fallback, from what `next` settled to: a hook that failed is otherwise skipped,
+  // and the tool and the commands stand in the lists before /swarm:swarm.
+  const withoutBoard = <T extends { readonly name: string }, L extends { readonly value?: readonly T[] }>(listed: L) =>
+    isInvoked || listed.value === undefined ? listed : { value: listed.value.filter(tool => tool.name !== BOARD_TOOL) }
+  on('tool.list', async (_, e, next) => withoutBoard(await next(e))).catch(async (_, e, next) => withoutBoard(await next(e)))
+  const hiddenCommand = <S extends object>(command: string, shown: S) => isInvoked || !SWARM_COMMANDS.test(command) ? shown : { ...shown, isHidden: true }
+  on('command.describe', async (_, e, next) => hiddenCommand(e.command, await next(e))).catch(async (_, e, next) => hiddenCommand(e.command, await next(e)))
 
   // The board tool has a hook of its own, as the engine asks of a registered tool. Seen live: served
   // from the general hook below, a specialist resumed by a wake got "no tool.call hook answered".
@@ -9469,6 +9477,31 @@ export const register: Register = on => {
     )
   })
 
+  // Each move of the window waits on this answer, so nothing is written here and the time is waited for only where a move
+  // may be a flip (`isFlip`), which is not passed on: the window stays, and no draw is asked for. A clock that fails
+  // reads NaN, which no flip is measured by. Any other move goes on as it came.
+  on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const clock = () => $.clock.now().catch(() => Number.NaN)
+    const was = paneMoved
+    const mayFlip = was !== undefined && (e.offset === was.left || was.refused !== undefined)
+    const [now, leftAt] = mayFlip ? await Promise.all([clock(), was.leftAt]) : [Number.NaN, Number.NaN]
+    const isRefused = was !== undefined && isFlip({ ...was, leftAt }, e, now)
+    if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(moveEntry(paneDraws.length, e, isRefused))
+    if (isRefused) {
+      paneMoved = { ...was, refused: { by: e.by, at: now } }
+      paneFlips = { count: (paneFlips?.count ?? 0) + 1, by: e.by, offset: e.offset, ...(e.pointer && { pointer: { row: e.pointer.row, column: e.pointer.column } }) }
+      return {}
+    }
+    // A wheel turned at an edge leaves no row.
+    paneMoved = e.origin.kind === 'person' && e.offset !== paneRows.at ? { left: e.offset - e.by, leftAt: clock() } : undefined
+    return next(e)
+  }).catch((_, e, next) => next(e))
+  // Recorded and passed on as it came.
+  on('ui.focus', { component: 'Pane', requestId: PANE }, (_, e, next) => {
+    paneRing = e.element ?? ''
+    if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(ringEntry(paneDraws.length, e))
+    return next(e)
+  }).catch((_, e, next) => next(e))
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Markdown, Input, Link } = $.ui.resolve(e)
     const HeaderArt = e.surface !== 'terminal' ? $.ui.resolve(e).Svg : undefined
@@ -9488,6 +9521,8 @@ export const register: Register = on => {
       // Another run's draws are another run's count.
       forgetRenders()
       paneDraws = []
+      paneMoves = []
+      paneFlips = undefined
     }
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
@@ -9510,8 +9545,11 @@ export const register: Register = on => {
     // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
     const tally = countRender(now)
     if (tally) {
-      logEvent($, shown.dir, 'render', { ...tally, ...(paneDraws.length && { draws: paneDraws }) })
+      logEvent($, shown.dir, 'render', { ...tally, ...(paneDraws.length && { draws: paneDraws }), ...(paneMoves.length && { moves: paneMoves }), ...(paneRing !== undefined && { ring: paneRing }) })
+      if (paneFlips) logEvent($, shown.dir, 'scroll', { site: 'flip', ...paneFlips })
       paneDraws = []
+      paneMoves = []
+      paneFlips = undefined
     }
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`
@@ -11035,5 +11073,17 @@ export const register: Register = on => {
     paneDraws.push([now, offset, nodes, 0])
     paneKept = { face, offset, tree, nodes, builtAt: now }
     return tree
+  }).catch(($, e) => {
+    // The tree threw while built, or the surface refused it, which closes the pane with a word in the debug log alone. A
+    // refused tree is not kept for the window's next move, and a rest still pending asks for no draw of it.
+    paneKept = undefined
+    windowMoves++
+    const { Box, Button, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        <Text>Swarm could not draw the board on this surface.</Text>
+        <Button key="pane-close" label="Close" onPress={() => void $.ui.close({ id: PANE }).catch(() => undefined)} />
+      </Box>
+    )
   })
 }

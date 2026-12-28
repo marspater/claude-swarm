@@ -1,6 +1,8 @@
 // What the pane draws, and why: one line a second into the run's events.jsonl (`render`), so a recording can be read
 // against the number of draws instead of guessed at. Kept out of `register.tsx` so both it and `view.tsx` (whose
 // pills are most presses) feed one bucket; it holds no host atom.
+import type { UiFocusInput, UiScrollInput } from 'claude-code'
+
 // `scroll` is a draw the host asked for as the pane's window moved a row, answered with the tree as last built.
 export const RENDER_CAUSES = ['poll', 'press', 'clock', 'scroll', 'other'] as const
 export type RenderCause = (typeof RENDER_CAUSES)[number]
@@ -17,6 +19,48 @@ export type RenderTally = {
   /** The longest a tab's press waited for the tab's first draw, in ms, when a tab was pressed. */
   readonly pressMs?: number
 }
+/**
+ * A move of the pane's window as the host told of it, before it was made: how many of the line's draws stood before it,
+ * the row asked for, the rows it moves by, the rows the tree has, the rows the window shows, who moves it, and the
+ * window's row under the pointer when a wheel moved it; WHO ends in `refused` where Swarm left the window where it was. Short, for a line past 4,000 characters is cut.
+ */
+export type MoveEntry = readonly [after: number, offset: number, by: number, contentRows: number, bodyRows: number, who: string, pointerRow?: number]
+/** The focus ring moving onto the element of a key, or onto one of the host's own (''): the one element the host says it holds. */
+export type RingEntry = readonly [after: number, ring: 'ring', key: string, who: string]
+
+const whoOf = (origin: UiScrollInput['origin'] | UiFocusInput['origin']): string => origin.kind === 'plugin' ? `plugin ${origin.name}` : origin.kind
+
+/** What the log keeps of the scroll event E, after AFTER draws. */
+export function moveEntry(after: number, e: Pick<UiScrollInput, 'offset' | 'by' | 'contentRows' | 'bodyRows' | 'origin' | 'pointer'>, isRefused = false): MoveEntry {
+  const entry = [after, e.offset, e.by, e.contentRows, e.bodyRows, `${whoOf(e.origin)}${isRefused ? ' refused' : ''}`] as const
+  return e.pointer ? [...entry, e.pointer.row] : entry
+}
+
+/** What the log keeps of the focus event E, after AFTER draws. */
+export function ringEntry(after: number, e: Pick<UiFocusInput, 'element' | 'origin'>): RingEntry {
+  return [after, 'ring', e.element ?? '', whoOf(e.origin)]
+}
+
+// No hand turns a wheel back this fast, and momentum never turns back.
+export const FLIP_MS = 50
+/** The person's last move of the window that went on: the row it left, and when; and the last one refused since. */
+export interface LastMove {
+  readonly left: number
+  readonly leftAt: number
+  readonly refused?: { readonly by: number; readonly at: number }
+}
+/**
+ * Whether the move E at NOW is a window flipping between two rows by itself, seen live at every frame: a step of one row
+ * back to the row just left. The step that answers a refused one is refused with it: a source that goes one up and one
+ * down whatever row the window is at would otherwise pass every second step, and the window run off that way.
+ */
+export function isFlip(last: LastMove | undefined, e: Pick<UiScrollInput, 'offset' | 'by' | 'origin'>, now: number): boolean {
+  if (!last || e.origin.kind !== 'person' || Math.abs(e.by) !== 1) return false
+  const isReturn = e.offset === last.left && now - last.leftAt < FLIP_MS
+  const isAnswer = last.refused?.by === -e.by && now - last.refused.at < FLIP_MS
+  return isReturn || isAnswer
+}
+
 // The host surface an invalidate needs: `$.ui.invalidate` and nothing else.
 type Rerenderable = { readonly ui: { invalidate(event: 'ui.render'): void } }
 
