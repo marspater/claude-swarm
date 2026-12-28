@@ -23,7 +23,7 @@ import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardComman
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
 import { MEMBER_GROUPS, PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, groupOf, landingText, noticeOf, runLine, standingOf, userWaits } from './status'
-import { countRender, forgetRenders, invalidateRender, isUnasked, moveEntry, notePressToDraw, noteRenderCause, ringEntry, type MoveEntry, type RingEntry } from './render-log'
+import { countRender, forgetRenders, invalidateRender, isFlip, isUnasked, moveEntry, notePressToDraw, noteRenderCause, ringEntry, type LastMove, type MoveEntry, type RingEntry } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { callText, EDIT_TOOLS, Repeats, SAME_REFUSALS, SAME_RESULTS } from './repeats'
@@ -332,6 +332,9 @@ let paneDraws: (readonly [at: number, offset: number, nodes: number, kept: 0 | 1
 let paneMoves: (MoveEntry | RingEntry)[] = []
 const PANE_MOVES_MOST = 60
 let paneRing: string | undefined
+let paneMoved: (Omit<LastMove, 'leftAt'> & { readonly leftAt: Promise<number> }) | undefined
+// The moves refused since the last `render` line, told in one `scroll` line beside it: a process each would be 60 a second.
+let paneFlips: { readonly count: number; readonly by: number; readonly offset: number; readonly pointer?: { readonly row: number; readonly column: number } } | undefined
 let windowMoves = 0
 const WINDOW_REST_MS = 150
 // The hive art, drawn at a whole multiple of its size and never at a blurring fractional scale. By the pane's width in
@@ -9475,19 +9478,31 @@ export const register: Register = on => {
     )
   })
 
-  // Recorded for the `render` line and passed on as they came: each waits on this answer, so nothing is asked of the
-  // host or written here, and an entry that cannot be made is left out.
-  on('ui.scroll', { component: 'Pane', requestId: PANE }, (_, e, next) => {
-    try {
-      if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(moveEntry(paneDraws.length, e))
-    } catch { /* the log's loss, never the wheel's */ }
+  // Each move of the window waits on this answer, so nothing is written here and the time is waited for only where a move
+  // may be a flip (`isFlip`), which is not passed on: the window stays, and no draw is asked for. A clock that fails
+  // reads NaN, which no flip is measured by. Any other move goes on as it came.
+  on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const clock = () => $.clock.now().catch(() => Number.NaN)
+    const was = paneMoved
+    const mayFlip = was !== undefined && (e.offset === was.left || was.refused !== undefined)
+    const [now, leftAt] = mayFlip ? await Promise.all([clock(), was.leftAt]) : [Number.NaN, Number.NaN]
+    const isRefused = was !== undefined && isFlip({ ...was, leftAt }, e, now)
+    if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(moveEntry(paneDraws.length, e, isRefused))
+    if (isRefused) {
+      paneMoved = { ...was, refused: { by: e.by, at: now } }
+      paneFlips = { count: (paneFlips?.count ?? 0) + 1, by: e.by, offset: e.offset, ...(e.pointer && { pointer: { row: e.pointer.row, column: e.pointer.column } }) }
+      return {}
+    }
+    // A wheel turned at an edge leaves no row.
+    paneMoved = e.origin.kind === 'person' && e.offset !== paneRows.at ? { left: e.offset - e.by, leftAt: clock() } : undefined
     return next(e)
-  })
+  }).catch((_, e, next) => next(e))
+  // Recorded and passed on as it came: an entry that cannot be made is left out.
   on('ui.focus', { component: 'Pane', requestId: PANE }, (_, e, next) => {
     try {
       paneRing = e.element ?? ''
       if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(ringEntry(paneDraws.length, e))
-    } catch { /* as above */ }
+    } catch { /* the log's loss, never the ring's */ }
     return next(e)
   })
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -9510,6 +9525,7 @@ export const register: Register = on => {
       forgetRenders()
       paneDraws = []
       paneMoves = []
+      paneFlips = undefined
     }
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
@@ -9533,8 +9549,10 @@ export const register: Register = on => {
     const tally = countRender(now)
     if (tally) {
       logEvent($, shown.dir, 'render', { ...tally, ...(paneDraws.length && { draws: paneDraws }), ...(paneMoves.length && { moves: paneMoves }), ...(paneRing !== undefined && { ring: paneRing }) })
+      if (paneFlips) logEvent($, shown.dir, 'scroll', { site: 'flip', ...paneFlips })
       paneDraws = []
       paneMoves = []
+      paneFlips = undefined
     }
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`

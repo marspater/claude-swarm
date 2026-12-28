@@ -1,7 +1,7 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
-import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
+import { INVALIDATE_SITES, RENDER_CAUSES, isFlip, type RenderCause, type RenderTally } from './render-log'
 import { CHECK_PLAN, isPlanFile, BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
@@ -692,11 +692,70 @@ test('the render line says who moved the pane\'s window and where the focus ring
   const base = (told[0]?.moves?.[0] as [number])[0]
   expect(moves.slice(0, 4)).toEqual([
     [base, 'ring', 'tab-goals', 'person'], [base, 3, 1, 261, 40, 'plugin swarm'],
-    [base, 1, -1, 261, 40, 'person', 14], [base + 1, 2, 1, 261, 40, 'person', 14],
+    [base, 1, -1, 261, 40, 'person', 14], [base + 1, 2, 1, 261, 40, 'person refused', 14],
   ])
   for (const line of told) expect([Array.isArray(line.moves), Array.isArray(line.draws), line.ring]).toEqual([true, true, 'tab-goals'])
   await ui.unmount()
 })
+
+test('a window that flips between two rows by itself is left where it is, and the wheel turned back by hand moves it', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  // The host as declared: a move that goes on is where the window then stands, and the pane is drawn there.
+  let row = 0
+  let hasMoved = false
+  on('ui.scroll', (_, e) => { row = e.offset; hasMoved = true; return {} })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.redraw(PANE.props)
+  const turn = async (by: number, waited: number, kind: object = { kind: 'person' }) => {
+    await clock.advance(waited)
+    hasMoved = false
+    const event = { component: 'Pane', requestId: 'swarm', offset: row + by, by, contentRows: 261, bodyRows: 40, origin: kind, pointer: { row: 14, column: 3 } }
+    await $.ui.scroll(event as never)
+    if (hasMoved) await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset: row } })
+    return row
+  }
+  const turns = async (steps: readonly (readonly [by: number, waited: number])[]) => {
+    const rows: number[] = []
+    for (const [by, waited] of steps) rows.push(await turn(by, waited))
+    return rows
+  }
+  // Seen live 2026-12-28 02:02:00: rows 1, 2, 1, 2 by turns at 17 ms. The first two moves go on, and none after them:
+  // with the way back alone refused, every second step would pass and the window run down the pane.
+  expect(await turns([[1, 145], ...Array.from({ length: 30 }, (_, idx) => [idx % 2 ? -1 : 1, 17] as const)])).toEqual([1, ...Array.from({ length: 30 }, () => 2)])
+  // The wheel one way, then turned back at a hand's pace, a step of more rows, and a move of Swarm's own: all go on.
+  expect(await turns([[1, 400], [1, 17], [1, 17], [-1, 60], [-1, 17], [3, 17], [-3, 17]])).toEqual([3, 4, 5, 4, 3, 6, 3])
+  await turn(1, 400)
+  expect(await turn(-1, 17, { kind: 'plugin', name: 'swarm' })).toBe(3)
+  // One that turns back sooner loses that step alone: what follows it the same way goes on once the row is left as long.
+  expect(await turns([[1, 400], [-1, 20], [-1, 17], [-1, 17]])).toEqual([4, 4, 4, 3])
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const told = seen.commands.filter(command => command.startsWith('event scroll ')).map(command => JSON.parse(command.slice('event scroll '.length)) as { site: string; count: number })
+  expect(told.every(line => line.site === 'flip')).toBe(true)
+  expect(told[0]).toMatchObject({ count: 29, by: -1, offset: 1, pointer: { row: 14, column: 3 } })
+  expect(told.reduce((sum, line) => sum + line.count, 0)).toBe(31)
+  await ui.unmount()
+})
+
+for (const [name, move, last, now, expected] of [
+  ['the way back to the row just left', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 117, true],
+  ['the same way back at a hand\'s pace', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 150, false],
+  ['the wheel going on', { by: 1, offset: 3 }, { left: 1, leftAt: 100 }, 117, false],
+  ['a step of two rows back', { by: -2, offset: 1 }, { left: 1, leftAt: 100 }, 117, false],
+  ['the step that answers a refused one', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 117, true],
+  ['the same answer at a hand\'s pace', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 150, false],
+  ['a clock that failed', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, Number.NaN, false],
+  ['the first move', { by: 1, offset: 1 }, undefined, 117, false],
+] as const) {
+  test(`a window's move is a flip or not: ${name}`, () => {
+    expect(isFlip(last, { ...move, origin: { kind: 'person' } }, now)).toBe(expected)
+    expect(isFlip(last, { ...move, origin: { kind: 'plugin', name: 'swarm' } }, now)).toBe(false)
+  })
+}
 
 test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
   const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
