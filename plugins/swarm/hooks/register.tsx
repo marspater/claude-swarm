@@ -1510,7 +1510,7 @@ async function endLaunch($: EngineInterface, launch: Launch, launching: Promise<
   const asked = new Set<string>()
   let answer: AgentSpawnResult | undefined
   for (let looks = 0; ; looks++) {
-    const pause = $.clock.sleep(looks < LAUNCH_LOOKS ? RELIST_MS : START_ANSWER_MS)
+    const pause = $.clock.sleep(looks <= LAUNCH_LOOKS ? RELIST_MS : START_ANSWER_MS)
     if (answer) await pause
     else {
       answer = await Promise.race([settling, pause]) || undefined
