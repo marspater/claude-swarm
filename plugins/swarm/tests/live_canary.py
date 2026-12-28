@@ -13,8 +13,11 @@ whose READY leaves work over, and the hooks starting its successor. Each runs un
 doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
 or MCP servers.
 
-Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, so the run says nothing), judged from the
+Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, or the record cannot tell), judged from the
 run's log, roster, ids and exit codes, never from what a post says. Exit code: 0 all proven, 1 one refuted, 2 neither.
+A few situations no scenario brings about on purpose (`ANYWHERE`): each run is judged on them all the same, and one refuted
+counts. Those that never arose, and those no record can judge (`UNJUDGED`), end the report under "Not judged", and leave
+the exit code as it is.
 
 The session is `claude -p` with its input held open. With the prompt as an argument, or as a `claude plugin eval` case,
 it ends when its last background agent does: the hooks then wake nobody, and the verifier never starts (seen on 2.1.358).
@@ -25,6 +28,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -418,28 +422,45 @@ def judge_final_waived(run: Run) -> Verdict:
         result.get("reason"), check.get("state"), result.get("start_why") or "nothing said of the starting commit")
 
 
-def coordinator_turns(run: Run) -> "list[float]":
-    """When each turn of the coordinator's agent began, by the session's own stream: the run's log tells no turn's start.
-    Claude Code 2.1.358 gives every `task_started` its `written_at`, but no kept run has a turn a command's end began."""
-    return [datetime.strptime(entry["written_at"], "%Y-%m-%dT%H:%M:%S.%f%z").timestamp()
+def coordinator_starts(run: Run) -> "list[tuple[float, str]]":
+    """When each turn of the coordinator's agent began and the prompt it began with, by the session's own stream: the run's
+    log tells no turn's start. Claude Code 2.1.358 gives every `task_started` its `written_at`, but no kept run has a turn a
+    command's end began."""
+    return [(datetime.strptime(entry["written_at"], "%Y-%m-%dT%H:%M:%S.%f%z").timestamp(), entry.get("prompt") or "")
             for entry in lines_of(run.project.parent / (run.project.name + ".stream.jsonl"))
             if entry.get("subtype") == "task_started" and entry.get("subagent_type") == "swarm:coordinator"]
 
 
-def begun_by(turns: "list[float]", begins: "list[dict[str, Any]]") -> "list[Any]":
-    """What began each of TURNS, by its own first step among BEGINS. A step is logged to the second, so one that two turns
-    could claim is the earlier's: the pairs are made in order, and a turn with no step before the next has none."""
-    causes, left = [], list(begins)
-    for at, following in zip(turns, [*turns[1:], float("inf")]):
-        place = next((i for i, step in enumerate(left) if int(at) <= logged(step) <= following), None)
-        causes.append(None if place is None else left[place].get("wake"))
-        left = left if place is None else left[place + 1:]
+def coordinator_turns(run: Run) -> "list[float]":
+    return [at for at, _ in coordinator_starts(run)]
+
+
+def begun_by(turns: "list[float]", begins: "list[dict[str, Any]]") -> "list[set[Any]]":
+    """What may have begun each of TURNS: the `wake` of its first step, one of BEGINS, or None for a turn that took no step.
+    A step is logged to the second and names no turn, so one that fits two turns may be either's. Each turn gets the cause
+    it has in every way to give all of BEGINS, in order, to turns they fit: more than one is no answer, and so is none."""
+    ends = [*turns[1:], float("inf")]
+
+    def fits(turn: int, step: int) -> bool:
+        return step < len(begins) and int(turns[turn]) <= logged(begins[step]) <= ends[turn]
+    # By turn, how many steps the turns before it may have taken for the rest to find a turn each.
+    rest = [set() for _ in turns] + [{len(begins)}]  # type: list[set[int]]
+    for turn in reversed(range(len(turns))):
+        rest[turn] = {taken for taken in range(len(begins) + 1)
+                      if taken in rest[turn + 1] or fits(turn, taken) and taken + 1 in rest[turn + 1]}
+    causes, reached = [], {0} & rest[0]
+    for turn in range(len(turns)):
+        without = reached & rest[turn + 1]
+        took = {taken for taken in reached if fits(turn, taken) and taken + 1 in rest[turn + 1]}
+        causes.append({begins[taken].get("wake") for taken in took} | ({None} if without else set()))
+        reached = without | {taken + 1 for taken in took}
     return causes
 
 
 def judge_background_wake(run: Run) -> Verdict:
     """The coordinator's turn ends while its own long command runs, and that command's end, nothing else, wakes it once.
-    `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for."""
+    `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for. Where a step may be of
+    either of two turns the verdict is "cannot tell", never the likelier one."""
     record = run.project.parent / (run.project.name + ".review.txt")
     said = [line.split() for line in record.read_text(encoding="utf-8").splitlines()] if record.is_file() else []
     began, ended = (next((float(at) for word, at in said if word == name), None) for name in ("began", "ended"))
@@ -464,15 +485,21 @@ def judge_background_wake(run: Run) -> Verdict:
     ends = [*run.at("turn-over", member="coordinator"), *run.at("coordinator-turn", actor="coordinator")]
     begins = [run.events[i] for before, i in zip([-1, *places], places) if before < 0 or any(before < at < i for at in ends)]
     causes = begun_by(turns, begins)[-len(starts):]
-    if causes[0] is None:
+    if len(causes[0]) != 1:
+        return NOT_TRIGGERED, "cannot tell what began the turn after the command: by the second it is logged to, a step fits another turn too, or none"
+    cause = next(iter(causes[0]))
+    if cause is None:
         return NOT_TRIGGERED, "the turn that began after the command took no step"
     late = starts[0] - ended
     # Nobody is registered before that wake: from the first step of a member on, the host may have others to make.
     others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
     until = min((at for at in others if at >= ended), default=float("inf"))
-    woken = sum(1 for at, cause in zip(starts, causes) if cause == "wake" and at <= until)
-    if causes[0] != "wake" or late > WAKE_S or woken != 1:
-        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (late, causes[0], woken)
+    early = [may for at, may in zip(starts, causes) if at <= until]
+    woken = early.count({"wake"})
+    if cause != "wake" or late > WAKE_S or woken > 1:
+        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (late, cause, woken)
+    if any(len(may) != 1 for may in early):
+        return NOT_TRIGGERED, "cannot tell whether the command woke the coordinator again: a step may be of either of two turns"
     return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it after %.1f s" % (left[0] - began, ended - began, late)
 
 
@@ -523,6 +550,102 @@ def judge_hooks_start_successor(run: Run) -> Verdict:
             return REFUTED, "the coordinator's own Agent call started @%s, with no auto-spawn of it" % new
         return NOT_TRIGGERED, "@%s took steps, and the log does not say who started it" % new
     return NOT_TRIGGERED, "no READY handed a piece on"
+
+
+# The hooks' own words (`settleRoleCommand` of hooks/register.tsx), with the task, the status, the exit code and the file.
+ROLE_COMMAND_KEPT = "refused: whoever has the role is told"
+FORMERS_COMMAND = "A background command of the coordinator before you "
+HOW_IT_ENDED = re.compile(r"nobody has read its result: \w+, exit code \d+, as the host gave it\. Its output: /")
+
+
+def judge_successor_told(run: Run) -> Verdict:
+    """The end of a command its coordinator is no longer there to read opens a turn of the successor's, which is told how
+    it ended and where its output is."""
+    seen = "no command of a replaced coordinator ended"
+    starts = coordinator_starts(run)
+    for i in run.at("command-end", member="coordinator", owned=True, outcome=ROLE_COMMAND_KEPT):
+        event = run.events[i]
+        task, at = event["source"], logged(event)
+        if "," in task:
+            seen = "the host did not say which of tasks %s ended" % task
+            continue
+        since = [(began, prompt) for began, prompt in starts if began >= at]
+        lines = [line for _, prompt in since for line in prompt.splitlines() if re.search(r"\(task %s[,)]" % re.escape(task), line)]
+        told = next((line for line in lines if FORMERS_COMMAND in line), None)
+        if told is not None:
+            if HOW_IT_ENDED.search(told):
+                return PROVEN, "the successor's turn began with the status, exit code and output file of task %s" % task
+            seen = "the successor was told of task %s without all three, and the log does not say what the host gave" % task
+        elif lines:
+            seen = "task %s was told to the coordinator that started it" % task
+        elif since and logged(run.events[-1]) - since[0][0] > WAKE_S:
+            return REFUTED, "task %s ended, and no turn of the coordinator's since was told" % task
+        else:
+            seen = "task %s ended, and the run was over before a turn could be told" % task
+    return NOT_TRIGGERED, seen
+
+
+def judge_verifier_successor(run: Run) -> Verdict:
+    """A verifier's successor is a verifier on the same goals, runs on the model it is registered with, and gives the
+    verdicts from its first step on. Its model is its predecessor's unless the log says who chose another."""
+    seen = "no verifier was replaced"
+    for i in run.at("handover", reason="replace"):
+        old, new = run.events[i]["member"], run.events[i]["successor"]
+        before, heir = run.state["members"][old], run.state["members"].get(new) or {}
+        if before.get("role") != "verifier":
+            continue
+        if heir.get("role") != "verifier" or heir.get("goals") != before.get("goals"):
+            return REFUTED, "@%s is %s on %s, @%s was a verifier on %s" % (new, heir.get("role"), heir.get("goals"), old, before.get("goals"))
+        model = heir.get("model")
+        chosen = run.at("verifier-tier", member=new) or [
+            at for at in run.at("command", command="replace") if new in run.events[at]["args"] and any(arg.startswith("model=") for arg in run.events[at]["args"])]
+        if model != before.get("model") and not chosen:
+            return REFUTED, "@%s is registered on %s, @%s was on %s, and nobody chose that" % (new, model, old, before.get("model"))
+        steps = [at for at in run.at("step", actor=new) if at > i and run.events[at].get("wake") != "advisor"]
+        if not steps:
+            seen = "@%s took no step after it was registered" % new
+            continue
+        ran = {str(run.events[at]["model"]) for at in steps if run.events[at].get("model")}
+        if model and model != "inherit" and any(model not in one for one in ran):
+            return REFUTED, "@%s is registered on %s and ran on %s" % (new, model, ", ".join(sorted(ran)))
+        given = [run.events[at] for at in run.at("post") if at > steps[0] and run.events[at].get("outcome")]
+        late = [post["seq"] for post in given if post.get("sender") == old]
+        if late:
+            return REFUTED, "@%s gave verdict #%d after @%s was at work" % (old, late[0], new)
+        own = [post["seq"] for post in given if post.get("sender") == new]
+        if own and ran and model and model != "inherit":
+            return PROVEN, "@%s took over from @%s on %s and gave verdict #%d" % (new, old, ", ".join(sorted(ran)), own[0])
+        seen = "@%s %s" % (new, "gave no verdict" if not own else "gave verdict #%d, and the log does not say on which model it should run" % own[0])
+    return NOT_TRIGGERED, seen
+
+
+def judge_no_waiver_past_other_state(run: Run) -> Verdict:
+    """A final check that fails after a check that ended otherwise on the starting commit is not waived: the two runs did not
+    leave it the same state. Only another exit code tells that here; one that fails there in other words is not looked at."""
+    table, base = (json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+                   for path in (run.folder / "verification.json", run.folder / "final-start.json"))
+    check = table.get("check") or {}
+    if check.get("tier") != "final" or check.get("state") in ("queued", "running") or not base:
+        return NOT_TRIGGERED, "no failed final check on the table was compared with the starting commit"
+    ran = sorted((one for one in (*((table.get("first_check") or {}).get("results") or ()), *(check.get("results") or ()))
+                  if one.get("exit") is not None), key=lambda one: one.get("ran_at") or 0)  # as they ran, or as given
+    apart = next((i for i, one in enumerate(ran) if one["command"] in base and base[one["command"]]["exit"] != one["exit"]), len(ran))
+    failed = [one for one in ran[apart + 1:] if one["exit"] and one in check["results"]]
+    waived = [one["command"] for one in failed if one.get("reason") == "waived"]
+    if waived:
+        return REFUTED, "`%s` is waived after `%s` ended otherwise on the starting commit" % (waived[0], ran[apart]["command"])
+    if not any(one.get("start_why") for one in failed):
+        return NOT_TRIGGERED, "no final check failed after one that ended otherwise on the starting commit"
+    return PROVEN, "`%s` ended otherwise on the starting commit, and %d failed final check(s) after it kept their failure" % (
+        ran[apart]["command"], len(failed))
+
+
+# Judged on every run, and no scenario sets out to bring one about: none may wait for them, nor owe them.
+ANYWHERE = {"command's end reaches successor": judge_successor_told, "verifier's successor owns it": judge_verifier_successor,
+            "no waiver past other state": judge_no_waiver_past_other_state}
+UNJUDGED = {
+    "run switched during a command": "the hooks settle nothing for a run they left, and neither run's log has a line of it",
+    "hooks reloaded during a completion": "a reload logs the `host` line a resume logs too, and none says a completion was under way"}
 
 
 class Scenario(NamedTuple):
@@ -639,8 +762,8 @@ def make_fixture(project: Path) -> None:
         subprocess.run([*git, *command], check=True, env=clean_env())  # nosec B603 B607: git with the fixture's own words, no shell
 
 
-def verdicts(scenario: Scenario, run: "Run | None") -> "dict[str, Verdict]":
-    return {claim: judged(judge, run) if run else (NOT_TRIGGERED, "no run was made") for claim, judge in scenario.claims.items()}
+def verdicts(claims: "dict[str, Any]", run: "Run | None") -> "dict[str, Verdict]":
+    return {claim: judged(judge, run) if run else (NOT_TRIGGERED, "no run was made") for claim, judge in claims.items()}
 
 
 def judged(judge: Any, run: Run) -> Verdict:
@@ -674,7 +797,7 @@ def ended(scenario: Scenario, child: "subprocess.Popen[bytes]", project: Path, s
         return "the session ended by itself, exit %d" % child.returncode
     if (stats.get("tokens") or 0) >= scenario.tokens:
         return "token ceiling"
-    if run and all(result == PROVEN for result, _ in verdicts(scenario, run).values()):
+    if run and all(result == PROVEN for result, _ in verdicts(scenario.claims, run).values()):
         return "every claim proven"
     if run and (run.state.get("closed") or run.state.get("paused")):
         return "run closed" if run.state.get("closed") else "run paused: %s" % run.state["paused"]
@@ -729,11 +852,11 @@ def play(claude: str, name: str, scenario: Scenario, home: Path) -> "dict[str, A
                 STOP.wait(SETTLE_S)
         finally:
             end(child)
-    results, stats = results_of(stream), stats_of(project)
+    results, stats, run = results_of(stream), stats_of(project), read_run(project)
     return {"why": why, "seconds": time.monotonic() - began, "tokens": stats.get("tokens", 0),  # None: the board did not say
             "usd": cost_of(results),
             "denied": sum(len(entry.get("permission_denials") or ()) for entry in results),
-            "verdicts": verdicts(scenario, read_run(project))}
+            "verdicts": verdicts(scenario.claims, run), "anywhere": verdicts(ANYWHERE, run)}
 
 
 def self_check() -> None:
@@ -760,6 +883,9 @@ def self_check() -> None:
     handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready"}
     begun, heir, by_hooks = {"kind": "command", "command": "started"}, {"kind": "step", "actor": "w-2"}, {**spawn, "member": "w-2", "started": True}
     called = {"kind": "step", "actor": "coordinator", "tools": {"Agent": {"calls": 1}}}
+    checker, swapped = {"role": "verifier", "model": "sonnet"}, {"kind": "handover", "member": "v", "successor": "v-2", "reason": "replace"}
+    checks, tier = {"kind": "step", "actor": "v-2", "model": "claude-sonnet-5-6"}, {"kind": "verifier-tier", "member": "v-2"}
+    passed, verdict = ({"kind": "post", "seq": seq, "sender": name, "outcome": "pass"} for seq, name in ((6, "v"), (7, "v-2")))
     for want, got in (
             (PROVEN, said(judge_auto_spawn, [{**spawn, "started": True}, step], w=writer)),
             (REFUTED, said(judge_auto_spawn, [{**spawn, "started": False}], w=writer)),
@@ -811,7 +937,18 @@ def self_check() -> None:
             (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, {**by_hooks, "member": "x"}, heir])),
             (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, heir, by_hooks])),
             (NOT_TRIGGERED, said(judge_hooks_start_successor, [handed, begun, called])),
-            (NOT_TRIGGERED, said(judge_hooks_start_successor, [{**handed, "trigger": "cold"}, begun, by_hooks, heir]))):
+            (NOT_TRIGGERED, said(judge_hooks_start_successor, [{**handed, "trigger": "cold"}, begun, by_hooks, heir])),
+            (PROVEN, said(judge_verifier_successor, [passed, swapped, checks, verdict], v=checker, **{"v-2": checker})),
+            (PROVEN, said(judge_verifier_successor, [swapped, {**checks, "wake": "advisor", "model": "claude-opus-5-6"}, checks, verdict], v=checker, **{"v-2": checker})),
+            (PROVEN, said(judge_verifier_successor, [tier, swapped, {**checks, "model": "claude-opus-5-6"}, verdict], v=checker, **{"v-2": {**checker, "model": "opus"}})),
+            (REFUTED, said(judge_verifier_successor, [swapped, {**checks, "model": "claude-opus-5-6"}, verdict], v=checker, **{"v-2": {**checker, "model": "opus"}})),
+            (REFUTED, said(judge_verifier_successor, [swapped, {**checks, "model": "claude-opus-5-6"}, verdict], v=checker, **{"v-2": checker})),
+            (REFUTED, said(judge_verifier_successor, [swapped, checks, verdict], v=checker, **{"v-2": {**checker, "role": "worker"}})),
+            (REFUTED, said(judge_verifier_successor, [swapped, checks, verdict], v={**checker, "goals": "suite"}, **{"v-2": checker})),
+            (REFUTED, said(judge_verifier_successor, [swapped, checks, passed, verdict], v=checker, **{"v-2": checker})),
+            (NOT_TRIGGERED, said(judge_verifier_successor, [swapped, passed, checks], v=checker, **{"v-2": checker})),
+            (NOT_TRIGGERED, said(judge_verifier_successor, [swapped, verdict], v=checker, **{"v-2": checker})),
+            (NOT_TRIGGERED, said(judge_verifier_successor, [{**swapped, "member": "w", "successor": "w-2"}, heir], w=gone, **{"w-2": writer}))):
         if want != got:
             raise SystemExit("live_canary: a judge says %s where it owes %s: nothing was started" % (got, want))
 
@@ -833,9 +970,10 @@ def file_check() -> None:
         stamp = datetime.fromtimestamp(1000 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
         return {"time": stamp, "kind": kind, "actor": "coordinator", "member": "coordinator", "at_ns": (1000 + second) * 10 ** 9, **fields}
 
-    def long(*turns: float) -> "dict[str, str]":
-        """The long command's record, and the session's stream with the coordinator's TURNS, by the second each began."""
-        lines = [json.dumps({"subtype": "task_started", "subagent_type": "swarm:coordinator",
+    def long(*turns: float, prompt: str = "") -> "dict[str, str]":
+        """The long command's record, and the session's stream with the coordinator's TURNS, by the second each began, and
+        the PROMPT each began with."""
+        lines = [json.dumps({"subtype": "task_started", "subagent_type": "swarm:coordinator", "prompt": prompt,
                              "written_at": datetime.fromtimestamp(1000 + at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}) for at in (-3, *turns)]
         return {review: "began 1000.0\nended 1040.0\n", "../project.stream.jsonl": "\n".join(lines)}
     ran = at(100, "check", candidate="c", state="running", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
@@ -851,6 +989,16 @@ def file_check() -> None:
 
     def final(state: str, **entry: Any) -> "dict[str, str]":
         return {table: json.dumps({"check": {"state": state, "results": [{"command": LEGACY_CHECK, "exit": 1, **entry}]}})}
+
+    def apart(here: int, **entry: Any) -> "dict[str, str]":
+        """A quick check that ended HERE and passed on the starting commit, then a red final check with ENTRY."""
+        last = {"command": LEGACY_CHECK, "exit": 1, "reason": "exit", "ran_at": 2, **entry}
+        return {table: json.dumps({"first_check": {"results": [{"command": "a", "exit": here, "ran_at": 1}]},
+                                   "check": {"state": "red", "tier": "final", "results": [last]}}),
+                "final-start.json": json.dumps({"a": {"exit": 0}})}
+    kept = at(40, "command-end", source="b1", outcome=ROLE_COMMAND_KEPT, owned=True)
+    told = "Swarm: A note for you\n" + FORMERS_COMMAND + "(task b1, `make`) ended, and nobody has read its result: "
+    whole, later = told + "failed, exit code 2, as the host gave it. Its output: /tmp/b1.output", at(140, "heartbeat")
     cases: "list[tuple[str, Any, list[dict[str, Any]], dict[str, str]]]" = [
         (NOT_TRIGGERED, judge_start_output, [], {}),
         (NOT_TRIGGERED, judge_start_output, [], {start: started({"skipped": "no time"}), "verification-plan.json": plan}),
@@ -909,7 +1057,23 @@ def file_check() -> None:
         (NOT_TRIGGERED, judge_final_waived, [red], final("running", reason="exit")),
         (NOT_TRIGGERED, judge_final_waived, [red], {}),
         (NOT_TRIGGERED, judge_final_waived, [{**red, "exit": 0}], final("green")),
-        (NOT_TRIGGERED, judge_final_waived, [{**red, "tier": None}], final("green", reason="waived", start_same=True))]
+        (NOT_TRIGGERED, judge_final_waived, [{**red, "tier": None}], final("green", reason="waived", start_same=True)),
+        (PROVEN, judge_successor_told, [kept, later], long(43, prompt=whole)),
+        (REFUTED, judge_successor_told, [kept, later], long(43, prompt="another note")),
+        (REFUTED, judge_successor_told, [kept, later], long(43, prompt=whole.replace("b1", "b12"))),
+        (NOT_TRIGGERED, judge_successor_told, [kept, later], long(43, prompt=told + "killed, as the host gave it. Its output: /tmp/b1.output")),
+        (NOT_TRIGGERED, judge_successor_told, [kept, later], long(43, prompt=whole.replace("the coordinator before you", "the coordinator's"))),
+        (NOT_TRIGGERED, judge_successor_told, [kept, at(50, "heartbeat")], long(43)),
+        (NOT_TRIGGERED, judge_successor_told, [kept, later], long()),
+        (NOT_TRIGGERED, judge_successor_told, [{**kept, "source": "b1,b2"}, later], long(43)),
+        (NOT_TRIGGERED, judge_successor_told, [{**kept, "outcome": "dropped: settled already"}, later], long(43)),
+        (PROVEN, judge_no_waiver_past_other_state, [], apart(1, start_why="not set up alike")),
+        (REFUTED, judge_no_waiver_past_other_state, [], apart(1, reason="waived", start_same=True)),
+        (NOT_TRIGGERED, judge_no_waiver_past_other_state, [], apart(0, reason="waived", start_same=True)),
+        (NOT_TRIGGERED, judge_no_waiver_past_other_state, [], apart(1, reason="waived", start_same=True, ran_at=0)),
+        (NOT_TRIGGERED, judge_no_waiver_past_other_state, [], apart(1)),
+        (NOT_TRIGGERED, judge_no_waiver_past_other_state, [], apart(1, exit=0, reason=None)),
+        (NOT_TRIGGERED, judge_no_waiver_past_other_state, [], {})]
     with tempfile.TemporaryDirectory(prefix="swarm-canary-check-") as home:
         for number, (want, judge, events, files) in enumerate(cases):
             folder = Path(home) / str(number) / "run"
@@ -1065,9 +1229,17 @@ def report(played: "dict[str, dict[str, Any]]") -> int:
     for name, got in played.items():
         print("\n%s: %s after %d s, %s tokens, $%.2f, %d permission(s) denied" % (
             name, got["why"], got["seconds"], "unknown" if got["tokens"] is None else format(got["tokens"], ","), got["usd"], got["denied"]))
-        for claim, (word, evidence) in got["verdicts"].items():
+        arose = {claim: verdict for claim, verdict in got["anywhere"].items() if verdict[0] != NOT_TRIGGERED}
+        for claim, (word, evidence) in {**got["verdicts"], **arose}.items():
             words.append(word)
             print("  %-13s  %-28s  %s" % (word, claim, evidence))
+    print("\nNot judged:")
+    for claim in ANYWHERE:
+        said = {name: got["anywhere"][claim] for name, got in played.items()}
+        if all(word == NOT_TRIGGERED for word, _ in said.values()):
+            print("  %-34s  %s" % (claim, "; ".join("%s: %s" % (name, evidence) for name, (_, evidence) in said.items())))
+    for situation, why in UNJUDGED.items():
+        print("  %-34s  %s" % (situation, why))
     print("\nTotal: %s tokens, $%.2f (as of each session's last finished turn)" % (
         format(sum(got["tokens"] or 0 for got in played.values()), ","), sum(got["usd"] for got in played.values())))
     return 1 if REFUTED in words else 2 if NOT_TRIGGERED in words else 0
