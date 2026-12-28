@@ -2949,11 +2949,20 @@ TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}  # 
 NO_SETUP = ("unit", "hygiene")  # a `compile` check builds what others read, and an `integration` one may start or fill anything
 
 
+def file_behind(link: str) -> "tuple[int, ...]":
+    """What tells the file LINK leads to, wherever that is, from another one or from itself once written; () for none."""
+    try:
+        info = os.stat(link)
+    except FileNotFoundError:
+        return ()
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns
+
+
 def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
     """What is under ROOTS, ignored files included: two of them differ once a check left, changed or removed something
     there. Left out are Git's own folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change
     meanwhile. None when it cannot be read whole, which says nothing: a link to a folder outside ROOTS too, since what
-    is written behind it is not seen."""
+    is written behind it is not seen. The one file behind a link to a file is read with it, wherever it is."""
     def unreadable(error):
         raise error
 
@@ -2980,6 +2989,8 @@ def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
                 for name in (*files, *links):
                     info = os.lstat(os.path.join(home, name))
                     found.add((os.path.join(home, name), info.st_mode, info.st_size, info.st_ctime_ns))
+                    if name not in links and stat.S_ISLNK(info.st_mode):  # a write through it changes that file alone
+                        found.add((os.path.join(home, name), "to", *file_behind(os.path.join(home, name))))
     except (OSError, ValueError):
         return None
     return found

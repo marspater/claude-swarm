@@ -4325,6 +4325,17 @@ class FolderState(Folders):
         (root / "current").symlink_to(outside)
         assert verify.folder_state(root) is None, "what is written behind it is not seen"
 
+    def test_what_is_written_through_a_file_link_is_something_left(self):
+        root, outside = self._folder(), self._folder()
+        (outside / "state").write_text("new")
+        (root / "state").symlink_to(outside / "state")
+        (root / "none").symlink_to(outside / "none")  # it leads to nothing yet
+        for name in ("state", "none"):
+            before = verify.folder_state(root)
+            assert not verify.left_something(before, verify.folder_state(root)), name
+            (root / name).write_text("bad")
+            assert verify.left_something(before, verify.folder_state(root)), name
+
 
 class AnalysisGaps(Folders):
     """Cases the diff analysis and the check runner once got wrong."""
