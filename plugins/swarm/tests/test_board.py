@@ -13852,6 +13852,19 @@ class M4BoardTests(unittest.TestCase):
         run(d, "close")  # the way the note names
         assert saved(d).get("closed")
 
+    def test_a_started_milestone_names_only_the_members_the_coordinator_starts(self):
+        d, _ = self._git_init("detached_checks=off auto_spawn=on")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        enroll(d, "wa milestone=a isolated=0", "vb role=verifier milestone=b", "wb milestone=b paths=b.txt")
+        cand = self._accepted_shared(d)
+        from pathlib import Path
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
+        run(d, "milestone", "--next")
+        text = next(p["text"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started" and p["milestone"]["name"] == "b")
+        assert "Start its members: @vb. The hooks start @wb once briefed (auto_spawn=on)." in text, text
+
     def test_a_landing_verify_did_not_settle_is_settled_once_by_the_next_command(self):
         d, git = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=first")

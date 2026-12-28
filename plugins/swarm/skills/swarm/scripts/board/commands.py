@@ -2977,12 +2977,15 @@ def main(argv):
                 unstarted = [n for n, m in members.items()
                              if n != COORDINATOR and not m.get("killed") and m.get("milestone") == nxt_name and not m.get("id")]
                 m_list_str = " ".join("@" + n for n in unstarted) or "none"
+                by_hooks = [n for n in unstarted if hooks_start(state, n)]
+                starts = "Start its members: %s." % (" ".join("@" + n for n in unstarted if n not in by_hooks) or "none")
+                if by_hooks:
+                    starts += " The hooks start %s once briefed (auto_spawn=on)." % " ".join("@" + n for n in by_hooks)
                 rec_part = (" Handover record: %s." % rec_rel) if rec_rel else ""
                 post = {
                     "seq": seq_next,
                     "agent": COORDINATOR,
-                    "text": "MILESTONE %s started (%s). Start its members: %s.%s" % (
-                        nxt_name, nxt.get("scope", ""), m_list_str, rec_part),
+                    "text": "MILESTONE %s started (%s). %s%s" % (nxt_name, nxt.get("scope", ""), starts, rec_part),
                     "time": time.strftime(STAMP),
                     "to": [COORDINATOR],
                     "ask": False,
