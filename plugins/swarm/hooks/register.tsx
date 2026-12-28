@@ -953,20 +953,23 @@ const ENDED_TASK = /<task-notification>\s*<task-id>([^<\s]+)<\/task-id>/
 // Where the host keeps what the command printed. Matches "<output-file>/tmp/b1.output</output-file>" → "/tmp/b1.output"; rejects "<output-file></output-file>".
 // https://regex101.com/?flavor=javascript&regex=%3Coutput-file%3E%28%5B%5E%3C%5Cn%5D%2B%29%3C%5C%2Foutput-file%3E&flags=g&testString=%3Coutput-file%3E%2Ftmp%2Fb1.output%3C%2Foutput-file%3E%0A%3Coutput-file%3E%3C%2Foutput-file%3E
 const TASK_OUTPUT = /<output-file>([^<\n]+)<\/output-file>/
-interface CommandWake { readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
+interface CommandWake { readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
 /**
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
- * command's notification, or no message at all. Owned when a result of that very agent's named the command. A message
- * someone wrote is no such wake.
+ * command's notification, or no message at all. Owned when a result of that very agent's named the command. With no
+ * message and several of its commands still out, the one that ended is not known: TASK is none, and AMONG names them.
+ * A message someone wrote is no such wake.
  */
 function commandWake(e: AgentSpawnInput): CommandWake | undefined {
   const agentId = e.resume?.agentId
   if (agentId === undefined) return undefined
   const named = ENDED_TASK.exec(e.prompt)?.[1]
   if (named === undefined && e.prompt.trim()) return undefined
-  const task = named ?? [...commandOwners].find(([, owner]) => owner.agentId === agentId)?.[0]
+  const open = named === undefined ? [...commandOwners].flatMap(([id, owner]) => owner.agentId === agentId ? [id] : []) : []
+  const among = open.length > 1 ? open : []
+  const task = named ?? (among.length ? undefined : open[0])
   const started = task === undefined ? undefined : commandOwners.get(task)
-  return { agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, isOwned: started?.agentId === agentId, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
+  return { agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
 }
 /** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
 const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
@@ -975,14 +978,18 @@ const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && own
  * holds it, the successor on its way, or this conversation. By the roster's word alone; one that went through is told.
  */
 function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick<AgentSpawnResult, 'deny'>): void {
-  if (wake.task === undefined || !wake.isOwned) return
-  commandOwners.delete(wake.task)
-  settledCommands.add(wake.task)
+  if (!wake.isOwned) return
+  if (wake.task !== undefined) {
+    commandOwners.delete(wake.task)
+    settledCommands.add(wake.task)
+  }
   if (deny === undefined || !ownedRoster || ownedRoster.closed) return
-  logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source: wake.task, outcome: 'refused: whoever has the role is told', owned: true })
+  logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source: wake.task ?? wake.among.join(','), outcome: 'refused: whoever has the role is told', owned: true })
   const whose = lostRole(ownedRoster, [wake.agentId, teammates.get(wake.agentId)]) ? 'the coordinator before you' : 'the coordinator\'s'
   const where = wake.output === undefined ? 'The host named no file for its output: run it again if the result matters.' : `Its output: ${wake.output}`
-  const text = `A background command of ${whose} (task ${wake.task}, \`${clipPlain(wake.command, WHY_CHARS)}\`) ended, and nobody has read its result. ${where}`
+  const text = wake.task === undefined
+    ? `A background command of ${whose} ended, and nobody has read its result. The host did not say which of tasks ${wake.among.join(', ')}: run again what matters.`
+    : `A background command of ${whose} (task ${wake.task}, \`${clipPlain(wake.command, WHY_CHARS)}\`) ended, and nobody has read its result. ${where}`
   if (holderOf(ownedRoster) !== undefined || isSuccessorDue()) roleNotes.push(text)
   else notesOwed.push(text)
   $.clock.after(0, () => void refresh($))
@@ -990,6 +997,10 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
 /** Logs WAKE as its member's, or, when it was refused, tells whoever coordinates: the host drops a refused one for good. */
 function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): void {
   try {
+    if (wake.among.length && ownedRoster && !ownedRoster.closed) {
+      const member = wake.isCoordinators ? COORDINATOR : memberOfAgent(wake.agentId)?.[0] ?? ''
+      logEvent($, ownedRoster.dir, 'command-end', { member, source: wake.among.join(','), outcome: 'not settled: the host named none of several', owned: true })
+    }
     if (wake.isCoordinators) return settleRoleCommand($, wake, { deny })
     if (wake.task !== undefined && wake.isOwned) {
       commandOwners.delete(wake.task)
@@ -997,11 +1008,11 @@ function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: Agen
     }
     const [name, member] = memberOfAgent(wake.agentId) ?? []
     if (!ownedRoster || ownedRoster.closed || !name || !member || member.killed) return
-    const source = wake.task ?? 'unnamed'
+    const source = wake.task ?? (wake.among.join(',') || 'unnamed')
     if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: name, trigger: 'command', source })
     logEvent($, ownedRoster.dir, 'command-end', { member: name, source, outcome: 'refused: the coordinator is told', owned: wake.isOwned })
     const why = wake.isOwned ? clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS) : 'Swarm has no record of that command as its own.'
-    const text = `A background command of @${name}'s (task ${source}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`
+    const text = `A background command of @${name}'s (${wake.among.length ? `one of tasks ${wake.among.join(', ')}` : `task ${source}`}) ended, and @${name} was not woken for it: ${why} It does not know. If its work waits for that result, mention it in a post.`
     if (holderOf(ownedRoster) === undefined) notesOwed.push(text)
     else {
       roleNotes.push(text)
@@ -1911,7 +1922,7 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
 }
 let heldNamed = 0
 /** A wake on its way to the agent that coordinates, kept until a turn of its starts: only then is the board page it carries marked read, and are the NOTES in it told. */
-interface RoleWake { readonly notes?: readonly string[];  readonly dir: string; readonly holder: string; readonly text: string; readonly through: number; readonly carried?: number; readonly trigger: string; readonly source: string; readonly stage: 'kept' | 'sending' | 'sent' }
+interface RoleWake { readonly notes?: readonly string[]; readonly dir: string; readonly holder: string; readonly text: string; readonly through: number; readonly carried?: number; readonly trigger: string; readonly source: string; readonly stage: 'kept' | 'sending' | 'sent' }
 let roleWake: RoleWake | undefined
 // The wake a turn of the agent's started on while its send was still unanswered: the host starts that turn inside the call
 // (seen live: each wake went out twice). The answer settles it: its page is read once delivered, and one that failed is kept again.

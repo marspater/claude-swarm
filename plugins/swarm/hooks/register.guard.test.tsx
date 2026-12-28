@@ -4135,6 +4135,49 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(await brought('b4')).toContain('the coordinator is told')
 })
 
+for (const [agentId, name, type, refusal, told] of [
+  ['a1', 'parser', 'worker', 'is paused', 'A background command of @parser\'s (one of tasks b1, b2) ended, and @parser was not woken for it'],
+  ['c1', 'coordinator', 'coordinator', 'does not hold the coordinator', 'A background command of the coordinator before you ended, and nobody has read its result. The host did not say which of tasks b1, b2'],
+] as const) {
+  test(`the host's wake of @${name} that names no command settles none of two, and is logged and passed on as such`, async ($, on) => {
+    const printed = { value: { stdout: '' } as Record<string, unknown> }
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const led = await ledRun($, on, undefined, {}, () => printed.value)
+    for (const one of led.agents) one.status = 'completed'
+    for (const task of ['b1', 'b2']) {
+      printed.value = { stdout: '', backgroundTaskId: task }
+      await toolCall($, { tool: 'Bash', command: 'echo build', run_in_background: true, agentId })
+    }
+    printed.value = { stdout: '' }
+    const wake = async (prompt = ''): Promise<string | undefined> => (await $.agent.spawn({
+      tool_use_id: '', prompt, description: `@${name}: x`, subagentType: `swarm:${type}`,
+      provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
+    } as never)).deny
+    const dropOf = async (task: string): Promise<string | undefined> =>
+      (await $.prompt.submit({ text: `<task-notification>\n<task-id>${task}</task-id>\n</task-notification>`, origin: { kind: 'task-notification' } } as never)).drop
+    const ends = (): string[] => led.seen.commands.filter(command => command.startsWith('event command-end '))
+    expect(await wake()).toBeUndefined()
+    expect(ends()).toEqual([`event command-end {"member":"${name}","source":"b1,b2","outcome":"not settled: the host named none of several","owned":true}`])
+    // Refused, the end is said without a guess at whose it was.
+    if (name === 'coordinator') {
+      Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+      led.agents.push({ ...led.agents[0], id: 'c2' })
+    } else led.state.members.parser!.paused = 'spent its budget'
+    await led.clock.advance(4000)
+    expect(await wake()).toContain(refusal)
+    await led.clock.advance(20_000)
+    expect(led.sends.map(send => send.text).join('\n')).toContain(told)
+    // Neither was settled: the end the host does name is told as that one's, and the other is then the only one left.
+    expect([await dropOf('b1'), await dropOf('b2')].join()).not.toContain('was told of its end')
+    delete led.state.members.parser!.paused
+    Object.assign(led.state.members.coordinator!, { id: 'c1', former: [] })
+    await led.clock.advance(4000)
+    expect(await wake('<task-notification>\n<task-id>b2</task-id>\n</task-notification>')).toBeUndefined()
+    expect(await wake()).toBeUndefined()
+    expect(await dropOf('b1')).toContain('was told of its end')
+  })
+}
+
 // Seen live: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
 // command in the background was refused as a watcher.
 test('a CI watch that ends by itself runs in the coordinator\'s background and wakes it once, and every other watcher is refused', async ($, on) => {
