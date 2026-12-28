@@ -13601,6 +13601,44 @@ class M4BoardTests(unittest.TestCase):
         verdict(d, "v", "pass", candidate=again, rulings={"F1": "resolved", "F2": "resolved"})
         assert table(d)["verified_by"] == "v"
 
+    def _failed(self, *steps, rejects):
+        """The run a fail of REJECTS was posted in, and the post: a milestone started, @w's work on the table, then STEPS."""
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=phase a")
+        enroll(d, "w id=w-1 paths=a.py milestone=a", "v role=verifier id=v-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        for step in steps:
+            run(d, *step)
+        run(d, "read", "coordinator")
+        fail(d, "v", [rejects], "broken", candidate=cand)
+        return d, last_post(d, outcome="fail")
+
+    def test_a_fail_of_a_worker_nobody_runs_reaches_the_coordinator(self):
+        # Seen live: a fail of a successor retired before it ever started went to nobody, and its verifier had to ask who takes it.
+        replaced, gone = ("replace", "w", "w2", "paths=a.py"), ("member", "w2", "killed=1")
+        waits = (("member", "u", "id=u-1", "paths=b.py", "milestone=a"), (*replaced, "depends=u"))
+        for name, steps, rejects, trigger in (
+                ("retired unstarted", (replaced, gone), "w2", "unread"),
+                ("retired, its successor too", (replaced, gone), "w", "unread"),
+                ("retired, with a successor", (replaced, ("member", "w2", "id=w2-1")), "w", "unread"),
+                ("never started, nothing can start it", waits, "w2", "unread"),
+                ("never started, its start is the wake", (replaced,), "w2", None)):
+            with self.subTest(name):
+                d, post = self._failed(*steps, rejects=rejects)
+                assert post["rejects"] == [rejects], post
+                assert "coordinator" in post["to"], post
+                seen = json.loads(run(d, "attention", "--json"))
+                assert (seen["coordinator_wake"] or {}).get("trigger") == trigger, seen["coordinator_wake"]
+                assert seen["unread"]["coordinator"] == 1, seen["unread"]
+                if trigger is None:
+                    assert ("unstarted", rejects) in {(item["kind"], item["member"]) for item in seen["items"]}, seen["items"]
+        # A worker that runs takes the fail itself, and its next READY tells the coordinator.
+        d, post = self._failed(rejects="w")
+        assert post["to"] == ["w"], post
+
     def test_a_verifier_survives_a_landing_and_serves_the_next_milestone(self):
         d, _ = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=phase a")

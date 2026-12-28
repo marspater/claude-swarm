@@ -3609,6 +3609,12 @@ def main(argv):
                     recipients = [name for name in recipients if name not in unmoved]
                 if any(entry.get("missed") for entry in given["raised"]) and COORDINATOR not in recipients:
                     recipients.append(COORDINATOR)
+            # A rejected worker that is retired, or has neither an agent nor a post, acts on no verdict: whose the rework
+            # is now is the coordinator's to say. Seen live: a fail of a successor retired unstarted went to nobody.
+            if given and COORDINATOR not in recipients and any(
+                    members[name].get("killed") or "id" not in members[name] and all(post["agent"] != name for post in posts)
+                    for name in given["rejects"]):
+                recipients.append(COORDINATOR)
             # The verifier's verdict on the candidate it was testing: a later verdict naming none no longer answers it.
             done = members[sender].get("tested") if members[sender].get("role") == "verifier" else None
             done = bool(done) and done in (answer, passed and passed.get("candidate"))
