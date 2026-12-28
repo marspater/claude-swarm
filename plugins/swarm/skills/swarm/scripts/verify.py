@@ -32,7 +32,7 @@ from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, fi
 from board.goals import tied
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
-from board.roster import briefed, own_claim, put_on_call
+from board.roster import PROBE_FILE, briefed, own_claim, put_on_call
 from board.waiters import stop_checks
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
@@ -2952,9 +2952,16 @@ NO_SETUP = ("unit", "hygiene")  # a `compile` check builds what others read, and
 def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
     """What is under ROOTS, ignored files included: two of them differ once a check left, changed or removed something
     there. Left out are Git's own folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change
-    meanwhile. None when it cannot be read whole, which says nothing."""
+    meanwhile. None when it cannot be read whole, which says nothing: a link to a folder outside ROOTS too, since what
+    is written behind it is not seen."""
     def unreadable(error):
         raise error
+
+    tops = [os.path.realpath(root) for root in filter(None, roots)]
+
+    def inside(link):
+        target = os.path.realpath(link)
+        return any(os.path.commonpath((top, target)) == top for top in tops)
 
     found: "set[tuple[Any, ...]]" = set()
     try:
@@ -2965,8 +2972,12 @@ def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
                 folders[:] = [name for name in folders if name not in TEST_CACHES and name != ".git"
                               and os.path.join(home, name) not in apart
                               and not (in_swarm and os.path.exists(os.path.join(home, name, "members.json")))]
+                links = [name for name in folders if os.path.islink(os.path.join(home, name))]
+                if not all(inside(os.path.join(home, name)) for name in links):
+                    return None
+                found.update((os.path.join(home, name), os.readlink(os.path.join(home, name))) for name in links)
                 found.update((os.path.join(home, name),) for name in folders)  # by name: its times change with a cache in it
-                for name in files:
+                for name in (*files, *links):
                     info = os.lstat(os.path.join(home, name))
                     found.add((os.path.join(home, name), info.st_mode, info.st_size, info.st_ctime_ns))
     except (OSError, ValueError):
@@ -3169,12 +3180,15 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
     """CANDIDATE's `revert_probe` record after its --revert-probe command ran once on the commit its work began from, with
     the test files it changes laid over that commit; None when none was asked for or it has its answer. The tests should
     fail there. When they pass, the record gets `passes` with the `base`, the `tests` (`capped`) and the `log`; when
-    nothing can be said, `skipped` with why. When they fail it is left as it was. A checkout whose dependencies are
+    nothing can be said, `skipped` with why; when they fail, `fails` and the `log`, which nobody is told. A record with
+    none of the three has no answer yet: the probe never ran, or was cut short. A checkout whose dependencies are
     missing fails too: only the failures `environment_failure` knows are told from a test's own."""
     asked = candidate.get("revert_probe")
-    if not asked or "passes" in asked or "skipped" in asked:
+    if not asked or any(answer in asked for answer in ("passes", "fails", "skipped")):
         return None
     command = asked["command"]
+    if candidate.get("symlinks"):
+        return {**asked, "skipped": LINKED_PROBE}
     try:
         found = repository(project)
         if found is None:
@@ -3202,9 +3216,9 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
         if code in (126, 127) or code and environment_failure(log.read_bytes().decode(errors="replace")):
             return {"skipped": "it could not run there (a missing module, tool or network), or the tests need a module the "
                                "change adds", "log": str(log)}
-        return {} if code else {"passes": True, "base": base, "tests": capped(tests), "log": str(log)}
+        return {"fails": True, "log": str(log)} if code else {"passes": True, "base": base, "tests": capped(tests), "log": str(log)}
 
-    ended = start_apart(run, project, base, [command], measure, candidate.get("symlinks") or ())[command]
+    ended = start_apart(run, project, base, [command], measure)[command]
     ended.pop("changed", None)  # what it did to a checkout that is gone
     return {**asked, **ended}
 
@@ -3329,6 +3343,9 @@ LINKED_FULL = ("not measured on the starting commit: it would run with the --sym
 # throwaway checkout nor `links_gone` sees a change inside the link's target (found in review: a `touch` there).
 LINKED_GATE = ("not measured on the starting commit: it would run with the --symlink links into the project's own "
                "folders, and what it wrote through them would land there unseen")
+# Nor a revert probe: private copies of dependency folders cost gigabytes and minutes, for what is advice only.
+LINKED_PROBE = ("it would run with the --symlink links into the project's own folders, and what it wrote through them "
+                "would land there unseen")
 # A full check measured without what the plan's quick checks leave for it, since one of them did not run in this plan:
 # a candidate runs them first in one output folder, so its exit says nothing of the starting commit.
 QUICK_ABSENT = ("its exit is not judged: a quick check before it did not run in this plan, and it may need what that "
@@ -5916,6 +5933,7 @@ def recover_index(run, project, identifier):
 def close_landed(run):
     """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
     (a retried `commit` is refused once the sources moved past the acceptance)."""
+    sys.stdout.flush()  # the close waits for the board: a command ended meanwhile has still said what landed
     try:
         close_by_policy(run)
     except (OSError, ValueError) as error:
@@ -6438,8 +6456,19 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
         if args.baseline_diff:
             plan.append("--baseline-diff")
         if args.revert_probe is not None:
-            plan.append("--revert-probe=" + args.revert_probe)
+            plan.append("--revert-probe=" + args.revert_probe)  # last, as `planned` gives it back
     return Preparation(quick, raw, commands, classes, finals, subset, allowed, symlinks, gates, args.revert_probe, plan)
+
+
+def record_plan(run: Path, plan: "list[str]", probe: "str | None") -> None:
+    """Record PLAN as the run's, its --revert-probe command PROBE apart from it, where `planned` reads both.
+    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only."""
+    if probe is None:
+        (run / PROBE_FILE).unlink(missing_ok=True)
+    else:
+        plan = plan[:-1]
+        atomic_write(run / PROBE_FILE, json.dumps({"plan": plan, "probe": probe}))
+    atomic_write(run / PLAN_FILE, json.dumps(plan))
 
 
 def own_checks(run: Path) -> "dict[str, Any] | None":
@@ -6645,7 +6674,7 @@ def act():
                             "`%s` changes files %s (%s)" % (command, "Git tracks" if args.mode == "shared" else "Git does not ignore",
                                                             ", ".join(names)) for command, names in rewriting.items()),
                             "The earlier plan still stands" if planned(str(run)) is not None else "No plan is recorded"))
-                atomic_write(run / PLAN_FILE, json.dumps(asked.plan))  # only now: a refused plan leaves the earlier one
+                record_plan(run, asked.plan, asked.probe)  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:
                 if asked.subset is None:  # no plan can hold a partial candidate, which is never accepted

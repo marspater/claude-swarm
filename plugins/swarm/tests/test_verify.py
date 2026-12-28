@@ -4210,12 +4210,14 @@ class RevertProbe(Folders):
         assert record["check"]["state"] == "green", record["check"]
         assert record["revert_probe"]["passes"] is True, record["revert_probe"]
 
-    def test_a_new_test_that_fails_without_the_change_records_nothing(self):
+    def test_a_new_test_that_fails_without_the_change_is_recorded_and_not_said(self):
         options: typing.Any
         # The last: the change is in the shared checkout's HEAD already, and the run's start is still without it.
         for options in ({}, {"mode": "isolated"}, {"folder": "app"}, {"detached": True}, {"commits": True}):
             record, printed = self._run(self.GUARDS, **options)
-            assert record["revert_probe"] == {"command": self.COMMAND}, (options, record["revert_probe"])
+            log = record["revert_probe"].pop("log")
+            assert record["revert_probe"] == {"command": self.COMMAND, "fails": True}, (options, record["revert_probe"])
+            assert Path(log).is_file(), log
             assert "Revert probe" not in printed, printed
 
     def test_a_probe_that_says_nothing_says_why(self):
@@ -4224,6 +4226,44 @@ class RevertProbe(Folders):
         assert "Revert probe not judged" in printed, printed
         record, _ = self._run("", checks=("true",), command="true")
         assert record["revert_probe"]["skipped"] == "the candidate adds or changes no test file", record["revert_probe"]
+
+    def test_a_probe_that_failed_as_it_should_is_not_run_again_and_a_cut_short_one_is(self):
+        root = self._folder()
+        engine.repository(root, {"value.txt": "v1\n"})
+        board, post, gate = team(root, "Probe")
+        (root / "value.txt").write_text("v2\n")
+        (root / "value_test.sh").write_text(self.GUARDS)
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh value_test.sh"))["candidate"]
+
+        def logs():
+            return sorted(path.name for path in (Path(board) / "checks").glob("*-revert-probe.log"))
+        with mock.patch.object(verify, "run_on_base", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            verify.test_candidate(Path(board), root, cand, "v")
+        assert json.loads((Path(board) / "verification.json").read_text())["revert_probe"] == {"command": "sh value_test.sh"}
+        for _ in range(2):
+            assert "Revert probe" not in run(*gate, "test", cand, "v")
+            assert len(logs()) == 1, logs()
+
+    def test_a_probe_never_runs_with_links_into_the_users_folders(self):
+        root = self._folder()
+        g = engine.repository(root, {"value.txt": "v1\n", ".gitignore": "deps\n"})
+        (root / "deps").mkdir()
+        board, post, gate = team(root, "Probe")
+        g("switch", "-q", "-c", "work")
+        (root / "value_test.sh").write_text(self.WEAK)
+        g("add", "value_test.sh")
+        g("commit", "-q", "-m", "work")
+        revision = g("rev-parse", "HEAD")
+        g("switch", "-q", "main")
+        run(*post, "ready", "w", revision, text="done")
+        cand = json.loads(run(*gate, "prepare", "isolated", "--symlink", "deps", "--check", "true",
+                              "--revert-probe", "echo probe > deps/written"))["candidate"]
+        printed = run(*gate, "test", cand, "v")
+        assert not (root / "deps" / "written").exists(), "the probe wrote in the user's own folder"
+        assert "--symlink" in json.loads((Path(board) / "verification.json").read_text())["revert_probe"]["skipped"], printed
+        assert "Revert probe not judged" in printed, printed
 
     def test_the_test_files_are_never_written_through_a_link_out_of_the_checkout(self):
         source, checkout, outside = self._folder(), self._folder(), self._folder()
@@ -4242,17 +4282,48 @@ class RevertProbe(Folders):
         proj, _ = self._repo()
         board, _, gate = team(proj, "Probe")
         run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
-        plan = json.loads((Path(board) / "verification-plan.json").read_text())
+        plan_file = Path(board) / "verification-plan.json"
+        # A version from before the option refuses a plan that names it: it is kept where such a one never looks.
+        assert json.loads(plan_file.read_text()) == ["shared", "--check=true"], plan_file.read_text()
+        plan = verify.planned(board)
         assert plan == ["shared", "--check=true", "--revert-probe=sh t.sh"], plan
         candidate = {"mode": "shared", "checks": ["true"], "classes": ["integration"]}
         assert not verify.same_plan(plan, candidate)
         assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
+        plan_file.write_text(json.dumps(["shared", "--check=false"]))  # by such a version, after a roll back
+        assert verify.planned(board) == ["shared", "--check=false"], "a probe kept with another plan is not this one's"
+        for broken in ("{", "[]", '{"plan": ["shared"]}'):
+            (Path(board) / verify.PROBE_FILE).write_text(broken)
+            assert verify.planned(board) is None, broken
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+        assert verify.planned(board) == ["shared", "--check=true"], "the same plan recorded without the probe has none"
         for flags, why in ((("--check", "true", "--revert-probe", "sh %s/t.sh" % proj), "absolute path"),
                            (("--check", "true", "--revert-probe", " "), "it needs one and a --check"),
                            (("--no-checks", "--revert-probe", "sh t.sh"), "it needs one and a --check")):
             refused = attempt(*gate, "prepare", "shared", *flags)
             assert refused.returncode, flags
             assert why in refused.stderr, refused.stderr
+
+
+class FolderState(Folders):
+    """What a check left behind, as two readings of the folder tell it."""
+
+    def test_a_replaced_folder_link_is_something_left_and_one_out_of_the_folder_is_not_judged(self):
+        root, outside = self._folder(), self._folder()
+        (root / "one").mkdir()
+        (root / "two").mkdir()
+        (root / "current").symlink_to("one")
+        before = verify.folder_state(root)
+        assert not verify.left_something(before, verify.folder_state(root))
+        (root / "one" / "__pycache__").mkdir()  # a folder's own times say nothing
+        assert not verify.left_something(before, verify.folder_state(root))
+        (root / "current").unlink()
+        (root / "current").symlink_to("two")
+        assert verify.left_something(before, verify.folder_state(root)), "the link names another folder"
+        (root / "current").unlink()
+        (root / "current").symlink_to(outside)
+        assert verify.folder_state(root) is None, "what is written behind it is not seen"
 
 
 class AnalysisGaps(Folders):
@@ -7785,6 +7856,14 @@ class M4VerifyTests(Folders):
         with self._board_held_past_the_limit(Path(d), "pending_commit_hooks"):
             verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
         self.assertNotEqual(git("rev-parse", "HEAD"), before)
+
+    def test_what_landed_is_out_before_the_wait_to_close_the_run(self):
+        out, seen = io.BytesIO(), []
+        with contextlib.redirect_stdout(io.TextIOWrapper(out)), \
+             mock.patch.object(verify, "close_by_policy", side_effect=lambda _run: seen.append(out.getvalue())):
+            print("ACCEPTED")
+            verify.close_landed(Path("run"))
+        assert seen == [b"ACCEPTED" + os.linesep.encode()], "a wait cut short would lose what was printed: %r" % seen
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)

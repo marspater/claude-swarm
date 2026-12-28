@@ -450,14 +450,30 @@ def gate_on(state):
     return policy_of(state)["gate"] == "on"
 
 
+PROBE_FILE = "verification-plan-probe.json"  # {"plan", "probe"}: the --revert-probe command of the recorded plan
+
+
 def planned(d):
-    """The `prepare` arguments the coordinator recorded with `verify.py ... prepare ... --when-ready`, or None."""
+    """The `prepare` arguments the coordinator recorded with `verify.py ... prepare ... --when-ready`, or None. Its
+    --revert-probe is kept in PROBE_FILE, with the plan it belongs to: a version from before that option refuses a whole
+    plan that names it, and never opens that file. One kept with another plan is an earlier plan's."""
     try:
         with open(os.path.join(d, "verification-plan.json"), encoding="utf-8") as f:
             plan = json.load(f)
     except (OSError, ValueError):
         return None
-    return plan if isinstance(plan, list) and plan and all(isinstance(arg, str) for arg in plan) else None
+    if not (isinstance(plan, list) and plan and all(isinstance(arg, str) for arg in plan)):
+        return None
+    try:
+        with open(os.path.join(d, PROBE_FILE), encoding="utf-8") as f:
+            kept = json.load(f)
+    except FileNotFoundError:
+        return plan
+    except (OSError, ValueError):  # as a plan that cannot be read
+        return None
+    if not (isinstance(kept, dict) and isinstance(kept.get("plan"), list) and isinstance(kept.get("probe"), str)):
+        return None
+    return [*plan, "--revert-probe=" + kept["probe"]] if kept["plan"] == plan else plan
 
 
 def dependencies(member):
