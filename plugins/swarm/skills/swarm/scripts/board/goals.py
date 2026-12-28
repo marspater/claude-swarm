@@ -24,7 +24,7 @@ RECORDS = ("done", "open")  # what a command records of a goal, so no goal's own
 # How far one owner's piece is, least first. A goal several members share is as far as the least of them.
 STEPS = ("todo", "work", "reported", "verified", "landed", "done")
 SETTLED = ("landed", "done")
-PASS_GAPS = "its pass has gaps, listed under Run closeout"
+GAPS_ABOVE = "its pass has gaps, listed under Run closeout"
 CLOSED_WHY = "the run closed before this was finished"
 # What a pass says its verifier could not vouch for, by the verdict's own field.
 CAVEATS = {"unread": "the verifier did not read", "unguarded": "no test was confirmed to guard"}
@@ -448,7 +448,7 @@ def goals_section(view: dict[str, Any], cell: Callable[[object], str]) -> list[s
             "| Goal | State | What | Owners | Why |", "| --- | --- | --- | --- | --- |",
             *("| %s |" % " | ".join(cell(value) for value in (
                 row["id"], row["state"], row["label"], ", ".join("@" + name for name in row["owners"]),
-                PASS_GAPS if row["why"] and row["state"] in ("verified", "landed") else row["why"])) for row in rows), ""]
+                GAPS_ABOVE if row["why"] and row["state"] in ("verified", "landed") else row["why"])) for row in rows), ""]
 
 
 def goals_text(view: dict[str, Any]) -> str:
