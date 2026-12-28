@@ -985,6 +985,8 @@ export type Report = {
     owns: string
     ready: boolean
     blocked_on: string[]
+    /** Its READY stopped counting because work it depends on came after it: the board's own sentence, or ''. */
+    owes?: string
     asked: number
     unreachable: boolean
     /** It spent its own token budget. */
