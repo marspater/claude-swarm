@@ -718,8 +718,9 @@ def reading_room(state: dict, member: dict) -> "tuple[int, int]":
 
 def writer_refusal(home: str, state: dict, name: str, member: dict, held: "Collection[str]" = ()) -> str:
     """Why the writer @NAME may not claim what MEMBER does, or '': files that leave it no room in its context. Nothing it
-    HELD already is refused it. Seen live: a writer of 27 files stopped at its ceiling after 34 steps with nothing compiled."""
-    if all(any(path_covers(own, path) for own in held) for path in claims(member)):
+    HELD already is refused it, nor anything where the policy gives a writer no stop. Seen live: a writer of 27 files
+    stopped at its ceiling after 34 steps with nothing compiled."""
+    if context_stop(kind_of(member), policy_of(state)) is None or all(any(path_covers(own, path) for own in held) for path in claims(member)):
         return ""
     stop, room = reading_room(state, member)
     try:

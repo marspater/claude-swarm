@@ -4545,6 +4545,20 @@ class BoardRegressions(unittest.TestCase):
         run(d, "grant", "w2", "paths=made.md")  # weighs nothing yet
         run(d, "grant", "w2", "paths=small", ok=False)
 
+    def test_a_writer_the_policy_gives_no_stop_is_refused_no_piece(self):
+        self._files(big__a=200, big__b=200, more__a=200)
+        for name, policy, accepted in (("default", (), False), ("off", ("context_cap=off",), True), ("kept", ("auto_handover=off",), True),
+                                       ("named", ("auto_handover=off", "context_cap=200000"), False)):
+            with self.subTest(policy=policy):
+                d = run(os.path.join(self.swarm, name), "init", "Regression", *policy).strip()
+                code, _, err = engine.board(d, "member", "w", "paths=big")
+                assert (code == 0) == accepted, err
+                assert accepted or "A writer is stopped at 200k held" in err, err
+                if accepted:
+                    run(d, "grant", "w", "paths=more")
+                # A reader has a stop under every policy.
+                assert engine.board(d, "member", "r", "profile=investigator", "paths=big")[0] == 1
+
     def test_a_file_too_big_for_one_investigator_is_read_by_ranges_of_its_lines(self):
         # Seen live: three investigators read one file of 470,689 bytes in turn, eight minutes for what ranges read at once.
         d = self.init_run()
