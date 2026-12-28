@@ -41,8 +41,10 @@ export function ringEntry(after: number, e: Pick<UiFocusInput, 'element' | 'orig
   return [after, 'ring', e.element ?? '', whoOf(e.origin)]
 }
 
-// No hand turns a wheel back this fast, and momentum never turns back.
-export const FLIP_MS = 50
+// Measured by the draws of a run of 2026-12-28 whose window flipped: of its one-row ways back, 271 came within 145 ms
+// (median 27) and the next after 502. A wheel turned back by hand sooner than this stays put until this long after the
+// last move that went on.
+export const FLIP_MS = 150
 /** The person's last move of the window that went on: the row it left, and when; and the last one refused since. */
 export interface LastMove {
   readonly left: number

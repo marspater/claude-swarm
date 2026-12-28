@@ -727,11 +727,11 @@ test('a window that flips between two rows by itself is left where it is, and th
   // with the way back alone refused, every second step would pass and the window run down the pane.
   expect(await turns([[1, 145], ...Array.from({ length: 30 }, (_, idx) => [idx % 2 ? -1 : 1, 17] as const)])).toEqual([1, ...Array.from({ length: 30 }, () => 2)])
   // The wheel one way, then turned back at a hand's pace, a step of more rows, and a move of Swarm's own: all go on.
-  expect(await turns([[1, 400], [1, 17], [1, 17], [-1, 60], [-1, 17], [3, 17], [-3, 17]])).toEqual([3, 4, 5, 4, 3, 6, 3])
+  expect(await turns([[1, 400], [1, 17], [1, 17], [-1, 200], [-1, 17], [3, 17], [-3, 17]])).toEqual([3, 4, 5, 4, 3, 6, 3])
   await turn(1, 400)
   expect(await turn(-1, 17, { kind: 'plugin', name: 'swarm' })).toBe(3)
-  // One that turns back sooner loses that step alone: what follows it the same way goes on once the row is left as long.
-  expect(await turns([[1, 400], [-1, 20], [-1, 17], [-1, 17]])).toEqual([4, 4, 4, 3])
+  // One that turns back sooner stays put until the row is left as long: what follows the same way then goes on.
+  expect(await turns([[1, 400], [-1, 20], [-1, 60], [-1, 80]])).toEqual([4, 4, 4, 3])
   await clock.advance(1200)
   await ui.redraw(PANE.props)
   const told = seen.commands.filter(command => command.startsWith('event scroll ')).map(command => JSON.parse(command.slice('event scroll '.length)) as { site: string; count: number })
@@ -743,11 +743,14 @@ test('a window that flips between two rows by itself is left where it is, and th
 
 for (const [name, move, last, now, expected] of [
   ['the way back to the row just left', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 117, true],
-  ['the same way back at a hand\'s pace', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 150, false],
+  // The recorded ways back: most within 50 ms, the slowest at 145.
+  ['the way back after 60 ms', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 160, true],
+  ['the way back after 140 ms', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 240, true],
+  ['the same way back at a hand\'s pace', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 300, false],
   ['the wheel going on', { by: 1, offset: 3 }, { left: 1, leftAt: 100 }, 117, false],
   ['a step of two rows back', { by: -2, offset: 1 }, { left: 1, leftAt: 100 }, 117, false],
   ['the step that answers a refused one', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 117, true],
-  ['the same answer at a hand\'s pace', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 150, false],
+  ['the same answer at a hand\'s pace', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 300, false],
   ['a clock that failed', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, Number.NaN, false],
   ['the first move', { by: 1, offset: 1 }, undefined, 117, false],
 ] as const) {
