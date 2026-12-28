@@ -8,6 +8,8 @@ from __future__ import annotations  # CI runs Python 3.8
 import sys
 
 sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin folder
+import contextlib
+import io
 import json
 import shutil
 import subprocess  # nosec B404: the test runs the canary's own script and git, with fixed arguments
@@ -94,6 +96,36 @@ class MadeUpLogs(unittest.TestCase):
         self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "wake"), (41.8, "unread")])[0], live_canary.PROVEN)
         self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "unread"), (41.8, "wake")])[0], live_canary.REFUTED)
         self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "wake"), (41.8, "wake")])[0], live_canary.REFUTED)
+
+    def test_a_report_lists_what_was_not_judged_and_only_a_refuted_one_of_those_counts(self) -> None:
+        def said(**anywhere: "live_canary.Verdict") -> "tuple[int, str, str]":
+            quiet = {claim: (live_canary.NOT_TRIGGERED, "it never arose") for claim in live_canary.ANYWHERE}
+            played = {name: {"why": "over", "seconds": 1, "tokens": 1, "usd": 0, "denied": 0, "verdicts": {"a claim": (live_canary.PROVEN, "seen")},
+                             "anywhere": {**quiet, **(anywhere if name == "team" else {})}} for name in ("team", "cap")}
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = live_canary.report(played)
+            judged, _, rest = out.getvalue().partition("Not judged:")
+            return code, judged, rest
+        code, _, rest = said()
+        self.assertEqual(code, 0)
+        for one in (*live_canary.ANYWHERE, *live_canary.UNJUDGED):
+            self.assertIn(one, rest)
+        claim = next(iter(live_canary.ANYWHERE))
+        for word, owed in ((live_canary.PROVEN, 0), (live_canary.REFUTED, 1)):
+            with self.subTest(word=word):
+                code, judged, rest = said(**{claim: (word, "it arose")})
+                self.assertEqual(code, owed)
+                self.assertIn("it arose", judged)
+                self.assertNotIn(claim, rest)
+
+    def test_the_hooks_say_what_the_canary_looks_for(self) -> None:
+        """`judge_successor_told` reads the hooks' own sentence: reworded there alone, it would refute a run that is right."""
+        hooks = (HERE.parent / "hooks/register.tsx").read_text(encoding="utf-8")
+        for words in (live_canary.ROLE_COMMAND_KEPT, "'the coordinator before you'", "A background command of ${whose} (task ${wake.task}",
+                      "nobody has read its result${wake.outcome && `: ${wake.outcome}, as the host gave it`}. ${where}",
+                      "Its output: ${wake.output}", ", exit code ${code}"):
+            with self.subTest(words=words):
+                self.assertIn(words, hooks)
 
 
 class Fixture(unittest.TestCase):
