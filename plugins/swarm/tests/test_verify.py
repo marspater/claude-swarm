@@ -4292,6 +4292,9 @@ class RevertProbe(Folders):
         assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
         plan_file.write_text(json.dumps(["shared", "--check=false"]))  # by such a version, after a roll back
         assert verify.planned(board) == ["shared", "--check=false"], "a probe kept with another plan is not this one's"
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        plan_file.write_text(json.dumps(["shared", "--check=true"]))  # the same words, saved by such a version
+        assert verify.planned(board) == ["shared", "--check=true"], "a probe is of the save it was written with alone"
         for broken in ("{", "[]", '{"plan": ["shared"]}'):
             (Path(board) / verify.PROBE_FILE).write_text(broken)
             assert verify.planned(board) is None, broken

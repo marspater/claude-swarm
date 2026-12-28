@@ -6486,13 +6486,14 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
 
 def record_plan(run: Path, plan: "list[str]", probe: "str | None") -> None:
     """Record PLAN as the run's, its --revert-probe command PROBE apart from it, where `planned` reads both.
-    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only."""
+    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only.
+    The plan ends in a newline, which no version from before the option writes: the same plan saved by one is another text."""
     if probe is None:
         (run / PROBE_FILE).unlink(missing_ok=True)
     else:
         plan = plan[:-1]
-        atomic_write(run / PROBE_FILE, json.dumps({"plan": plan, "probe": probe}))
-    atomic_write(run / PLAN_FILE, json.dumps(plan))
+        atomic_write(run / PROBE_FILE, json.dumps({"plan": json.dumps(plan) + "\n", "probe": probe}))
+    atomic_write(run / PLAN_FILE, json.dumps(plan) + "\n")
 
 
 def own_checks(run: Path) -> "dict[str, Any] | None":
