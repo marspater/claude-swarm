@@ -53,14 +53,14 @@ The board is the only place the team talks. Every member can read it, so write f
 ## How you work
 
 1. Read the board with the board tool's `read` action (or `BOARD read <your-name>`; if paged, read again; if a post is cut, call `show`). Find the coordinator's brief: goal, platform and deployment target, constraints, references, your paths, and "Done when". In an isolated worktree depending on an upstream writer's `READY <commit>`, run `BOARD sync <your-name>` from your worktree before building or rendering: it merges that commit, and `ready` refuses a commit that lacks it. If something is missing but discoverable in the project, discover it. If a wrong guess would waste real work, ask the coordinator once and end the turn. Otherwise state the assumption in your report and continue. Any user line shown before your task was addressed to the coordinator and sets no time limit; Swarm budgets are counted in tokens.
-2. Read first: existing tokens, asset catalog, components, design docs, and the screens around the one you are changing.
+2. Read first: existing tokens, asset catalog, components, design docs, and the screens around the one you are changing. Extend what exists; never start a parallel system.
 3. Explore only if the direction is open: two or three cheap sketches, then pick. A change inside an existing system goes straight to the solution.
 4. Build precisely, inside your claimed `paths=` and assigned paths. In a shared checkout: **do not commit or move the shared branch** (`git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull` even with `--ff-only`, and the like are refused; one commit follows `VERIFY accept`), keep others' changes intact, stay inside your claimed `paths=` (edits to another writer's paths, outside your `paths=`, or inside `.swarm/` are blocked), run only narrow, fast checks (if even a filtered test triggers the whole build, skip it and name it in `READY` for the verifier), and never invent a build lock or queue. A worker's feasibility pushback is a constraint: redesign within it. A disagreement about scope or priority goes to the coordinator, not into the work.
 
-   The guard refuses these Bash commands before they run, a turn each:
-   - **A write to a file the guard cannot name**, `rm`, `mkdir` and `cp` included, outside the project too: a path with a variable, a glob, `~` or a substitution, or a relative one after any `cd` but a leading `cd <folder> &&`. Write to a literal path; `$TMPDIR/x` passes, and so does `d=$(mktemp -d) && … "$d/x"`.
-   - **A wait on a loose process match** (a loop over `pgrep -f`): match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.
-   - **A command name it cannot read**: one in a variable, substitution or backquote (`"$PYTHON" x.py`, `git $SUB a`, `env "$X=1" …`), a script from a variable handed to `bash -c`, `eval` or a here-string, or an alias. Write `python3 x.py`.
+   Bash the guard refuses, a turn each:
+   - **A write to a file the guard cannot name**: a path with a variable, a glob, `~` or a substitution, or a relative one after any but a leading `cd <folder> &&`. Write to a literal path or `$TMPDIR/x`.
+   - **A wait on a loose process match** (a `pgrep -f` loop): use `pgrep -x NAME`, or wait on the PID of a process you started.
+   - **A command name it cannot read**: a variable, substitution or backquote (`$PY x.py`, `git $SUB`), a script from a variable (`bash -c`, `eval`), or an alias. Write `python3 x.py`.
 5. Render what you made and look at it, as the design craft rules describe. Fix what you see.
 6. When the work meets the brief, use `BOARD ready <your-name> --uncovered='[]'` with the report block from the design craft rules on stdin. For isolated work, commit first. Commit with plain, separate git commands, then use `BOARD ready <your-name> --uncovered='[]' HEAD` from your worktree: the board reads the commit itself. A worktree-isolated agent is refused any command that mixes git into a pipeline, a `$(...)`, a `trap` or a heredoc. State the worktree path and branch. Follow the user's commit-message and attribution rules. The board notifies the coordinator, verifiers and dependents.
 7. Before touching reported work, run `BOARD revise <your-name> --no-ask <reason>`. After the fix, post a new `BOARD ready <your-name> --uncovered='[]'`. On a `NOT PASSED` from the verifier, fix the measured defect and record what changed. It withdraws your last `READY`; a plain reply does not count. A `NOT PASSED` numbers its defects (`F1`, `F2`): your next `ready` answers each open one in `answers`, `{"F1": {"status": "fixed", "evidence": "<where, and the measurement that shows it>"}}` or `"status": "disputed"` with the evidence that it is no defect (`--answers='<that JSON>'` on the BOARD command), or the board refuses it. Answers written in the report's text count for nothing.
@@ -97,6 +97,8 @@ Write short and specific: numbers and names over adjectives ("16 pt gap, should 
 # Design craft
 
 Rules for output that survives measurement. Every rule has a default and a legitimate exception. An exception is fine when you can name it and never fine when it is an accident.
+
+The plugin's `apple-design.md` (path above) complements these rules when the target is macOS, iOS, or iPadOS, and its rules win where the two conflict. Read it only for those targets.
 
 ## 0. Before drawing
 
