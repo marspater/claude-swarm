@@ -4308,6 +4308,30 @@ class RevertProbe(Folders):
             assert refused.returncode, flags
             assert why in refused.stderr, refused.stderr
 
+    def test_a_plan_cut_short_as_it_is_recorded_is_the_earlier_one_or_the_new_one(self):
+        old, new, other = ["shared", "--check=a"], ["shared", "--check=b"], "--revert-probe=q"
+        for name, before, after, left in (("the probe alone", [*old, "--revert-probe=p"], [*old, other], [*old, other]),
+                                          ("a first probe", old, [*old, other], [*old, other]),
+                                          ("no probe any more", [*old, "--revert-probe=p"], old, old),
+                                          ("the checks too", [*old, "--revert-probe=p"], [*new, other], old),
+                                          ("the checks alone", [*old, other], [*new, other], old)):
+            with self.subTest(name):
+                board, write = self._folder(), verify.atomic_write
+
+                def record(plan):
+                    verify.record_plan(board, plan, plan[-1].split("=", 1)[1] if "--revert-probe" in plan[-1] else None)
+
+                def interrupted(path, text):
+                    if path.name == verify.PLAN_FILE:
+                        raise KeyboardInterrupt
+                    write(path, text)
+                record(before)
+                with mock.patch.object(verify, "atomic_write", interrupted), self.assertRaises(KeyboardInterrupt):
+                    record(after)
+                self.assertEqual(verify.planned(str(board)), left)
+                record(after)
+                self.assertEqual(verify.planned(str(board)), after)
+
 
 class AnalysisGaps(Folders):
     """Cases the diff analysis and the check runner once got wrong."""

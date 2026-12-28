@@ -6437,7 +6437,8 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
 
 def record_plan(run: Path, plan: "list[str]", probe: "str | None") -> None:
     """Record PLAN as the run's, its --revert-probe command PROBE apart from it, where `planned` reads both.
-    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only.
+    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only. Where
+    the other arguments are the earlier plan's, the plan file has nothing left to change and the new plan stands whole.
     The plan ends in a newline, which no version from before the option writes: the same plan saved by one is another text."""
     if probe is None:
         (run / PROBE_FILE).unlink(missing_ok=True)
