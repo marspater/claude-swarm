@@ -2952,9 +2952,16 @@ NO_SETUP = ("unit", "hygiene")  # a `compile` check builds what others read, and
 def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
     """What is under ROOTS, ignored files included: two of them differ once a check left, changed or removed something
     there. Left out are Git's own folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change
-    meanwhile. None when it cannot be read whole, which says nothing."""
+    meanwhile. None when it cannot be read whole, which says nothing: a link to a folder outside ROOTS too, since what
+    is written behind it is not seen."""
     def unreadable(error):
         raise error
+
+    tops = [os.path.realpath(root) for root in filter(None, roots)]
+
+    def inside(link):
+        target = os.path.realpath(link)
+        return any(os.path.commonpath((top, target)) == top for top in tops)
 
     found: "set[tuple[Any, ...]]" = set()
     try:
@@ -2965,8 +2972,12 @@ def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
                 folders[:] = [name for name in folders if name not in TEST_CACHES and name != ".git"
                               and os.path.join(home, name) not in apart
                               and not (in_swarm and os.path.exists(os.path.join(home, name, "members.json")))]
+                links = [name for name in folders if os.path.islink(os.path.join(home, name))]
+                if not all(inside(os.path.join(home, name)) for name in links):
+                    return None
+                found.update((os.path.join(home, name), os.readlink(os.path.join(home, name))) for name in links)
                 found.update((os.path.join(home, name),) for name in folders)  # by name: its times change with a cache in it
-                for name in files:
+                for name in (*files, *links):
                     info = os.lstat(os.path.join(home, name))
                     found.add((os.path.join(home, name), info.st_mode, info.st_size, info.st_ctime_ns))
     except (OSError, ValueError):

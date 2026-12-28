@@ -4274,6 +4274,26 @@ class RevertProbe(Folders):
             assert why in refused.stderr, refused.stderr
 
 
+class FolderState(Folders):
+    """What a check left behind, as two readings of the folder tell it."""
+
+    def test_a_replaced_folder_link_is_something_left_and_one_out_of_the_folder_is_not_judged(self):
+        root, outside = self._folder(), self._folder()
+        (root / "one").mkdir()
+        (root / "two").mkdir()
+        (root / "current").symlink_to("one")
+        before = verify.folder_state(root)
+        assert not verify.left_something(before, verify.folder_state(root))
+        (root / "one" / "__pycache__").mkdir()  # a folder's own times say nothing
+        assert not verify.left_something(before, verify.folder_state(root))
+        (root / "current").unlink()
+        (root / "current").symlink_to("two")
+        assert verify.left_something(before, verify.folder_state(root)), "the link names another folder"
+        (root / "current").unlink()
+        (root / "current").symlink_to(outside)
+        assert verify.folder_state(root) is None, "what is written behind it is not seen"
+
+
 class AnalysisGaps(Folders):
     """Cases the diff analysis and the check runner once got wrong."""
 
