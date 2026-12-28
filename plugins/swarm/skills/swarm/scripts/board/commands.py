@@ -880,7 +880,8 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
     if entry.get("role") != "verifier" and "after_checks" not in given:
         entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
     validate_member(new, entry, given, members)
-    if refusal := scope_refusal(project_of(d), state, new, entry):
+    # A writer's successor is never refused what it inherits: a refused handover leaves the work without an owner, which is worse.
+    if refusal := scope_refusal(project_of(d), state, new, entry, claims(members[old])):
         sys.exit(refusal + NOTHING_CHANGED)
     why = tie_refusal(state, entry) if {"goals", "role"} & given.keys() else None
     if why:
@@ -2486,8 +2487,8 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
-            if (created or {"paths", "lines", "profile"} & changes.keys()) and not member.get("killed"):
-                if refusal := scope_refusal(project_of(d), state, name, member):
+            if (created or {"paths", "lines", "profile", "writes", "consult"} & changes.keys()) and not member.get("killed"):
+                if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) else ()):
                     sys.exit(refusal + NOTHING_CHANGED)
             if previous.get("id") and "paths" in changes:
                 keep_handled(member, claims(previous))
@@ -3206,6 +3207,8 @@ def main(argv):
             if clash:
                 sys.exit("@%s and @%s both claim %s. Only one writer may claim a path; give it to one of them"
                          % (name, clash[0], clash[1]))
+            if refusal := scope_refusal(project_of(d), state, name, dict(member, paths=probe["paths"]), existing):
+                sys.exit(refusal + ". Nothing was granted")
             over = given.get("takeover", "").strip()
             refusal, notice = cold_takeover(d, state, posts, name, added, over)
             if refusal:
@@ -3699,8 +3702,13 @@ def main(argv):
                 pol = policy_of(state)
                 if pol["auto_grant"] == "on":
                     grant_added, grant_refused = auto_grant(os.path.dirname(os.path.dirname(os.path.abspath(d))), sender, needs, members, pol)
+                    wider = ",".join(dict.fromkeys([*claims(members[sender]), *grant_added]))
+                    if grant_added and (too_large := scope_refusal(project_of(d), state, sender, dict(members[sender], paths=wider),
+                                                                   claims(members[sender]))):
+                        grant_added, grant_refused = [], (grant_added[0], "too-large")
+                        text += "\n\nNot granted by the engine: %s." % too_large  # the coordinator, woken by the request, reads why
                     if grant_added:
-                        members[sender]["paths"] = ",".join(dict.fromkeys([*claims(members[sender]), *grant_added]))
+                        members[sender]["paths"] = wider
                         members[sender]["files"] = ",".join(dict.fromkeys([*file_claims(members[sender]), *grant_added]))
                         question["granted"] = True
             # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and

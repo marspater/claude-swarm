@@ -4505,6 +4505,46 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "context_cap=120000")  # the line follows the stop in force
         assert "stopped at 120k held, and past 90k" in engine.board(d, "member", "x", "profile=investigator", "paths=core/a.src")[2]
 
+    def test_a_writers_piece_fits_its_context_when_registered_and_at_every_grant(self):
+        # The pieces of a run seen live, in tokens as the board counts a whole file. @ui took both grants in its first
+        # three minutes and stopped at its ceiling after 34 steps with nothing compiled; @epic finished.
+        d = self.init_run()
+        self._files(ui__a=234, more__a=143, last__a=39, epic__a=145, plus__a=97, small__a=1)
+        enroll(d, "ui size=l paths=ui,new/a.md id=ui-1", "epic paths=epic id=epic-1")
+        refused = "@ui has about 117k tokens of files in its paths= and would have about 18"
+        code, _, err = engine.board(d, "grant", "ui", "paths=more/a.src")
+        assert code == 1 and refused + "8k with these" in err, err
+        assert "give them to another member, or register one for them. Nothing was granted" in err, err
+        # The engine refuses the same, and the request that wakes the coordinator says why.
+        run(d, "post", "ui", "--ask", "--needs=more/a.src", stdin="need it")
+        asked = board_posts(d)[-1]
+        assert "granted" not in asked and asked["to"] == ["coordinator"], asked
+        assert "Not granted by the engine: " + refused in asked["text"], asked
+        assert [e["why"] for e in board_events(d) if e.get("what") == "grant-refused"] == ["too-large"]
+        assert saved(d)["members"]["ui"]["paths"] == "ui,new/a.md"
+        run(d, "post", "ui", "--ask", "--needs=last/a.src", stdin="this one fits")
+        run(d, "post", "epic", "--ask", "--needs=plus/a.src", stdin="so does this")
+        assert [saved(d)["members"][name]["paths"] for name in ("ui", "epic")] == ["ui,new/a.md,last/a.src", "epic,plus/a.src"]
+
+    def test_a_writer_is_refused_a_piece_over_its_line_and_its_successor_never(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200, one__a=400, small__a=1)
+        code, _, err = engine.board(d, "member", "w", "paths=big")
+        assert code == 1 and "@w would have about 200k tokens of files in its paths=big. A writer is stopped at 200k held, and " \
+                             "has room for 150k of files: split it" in err, err
+        assert list(saved(d)["members"]) == ["coordinator"]
+        enroll(d, "w paths=big/a.src", "alone paths=one", "reader writes=0 paths=big")  # one file is no smaller for a split
+        run(d, "member", "w", "paths=big", ok=False)
+        # Its files outgrew the line since: its successor takes them all the same, and any of them, but no more.
+        write(os.path.join(os.path.dirname(self.swarm), "big", "a.src"), "x" * 700_000)
+        run(d, "member", "w", "paths=big/a.src,new.md")
+        run(d, "replace", "w", "w2", "paths=big/a.src,new.md,small", ok=False)
+        assert "w2" not in saved(d)["members"]
+        run(d, "replace", "w", "w2")
+        run(d, "member", "w2", "paths=big/a.src")
+        run(d, "grant", "w2", "paths=made.md")  # weighs nothing yet
+        run(d, "grant", "w2", "paths=small", ok=False)
+
     def test_a_file_too_big_for_one_investigator_is_read_by_ranges_of_its_lines(self):
         # Seen live: three investigators read one file of 470,689 bytes in turn, eight minutes for what ranges read at once.
         d = self.init_run()
