@@ -601,8 +601,8 @@ export function fitParts(parts: readonly string[], limit: number): string {
   return said.slice(0, Math.max(1, fits + 1)).join(JOINT)
 }
 
-/** The one voice every toast speaks in: who says it, then what is so. */
-const told = (said: string): string => `Swarm: ${said}`
+/** The one voice every toast speaks in: what is so, as a sentence. The host puts the plugin's name on a toast and heads a notification with it. */
+const told = (said: string): string => said.charAt(0).toUpperCase() + said.slice(1)
 // Every toast Swarm shows, but the notice of a wait, which `status.ts` builds from the wait. A figure, a path or a reason
 // comes in as the words the site already has.
 export const TOASTS = Object.freeze({

@@ -183,7 +183,7 @@ test('a landing that no post announces is told once by the plugin, with no promp
       { id: 'parser', label: 'Dates parse', state: 'landed', owners: ['wiring'], seq: 2, why: '' },
       { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '' }] }
   })
-  const words = 'Swarm: the work landed as 69f4fb7. Next: /swarm-approve close, or ask for more. 1 of 2 goals done. Not done: Pushed to the PR.'
+  const words = 'The work landed as 69f4fb7. Next: /swarm-approve close, or ask for more. 1 of 2 goals done. Not done: Pushed to the PR.'
   expect(run.seen.toasts.filter(text => text.includes('landed'))).toEqual([words])
   expect(run.told.notices).toEqual([{ text: words, key: 'swarm-close' }])
   expect(run.told.status.at(-1)).toContain('needs you: the work landed as 69f4fb7 · 1 of 2 goals done')
@@ -395,7 +395,7 @@ test('a run with nothing to land ends as finished, though the board holds it pau
   await pane.press({ key: 'tab-attention' })
   expect(await pane.find({ type: 'Text', text: /READY TO CLOSE/ })).toBeDefined()
   expect(await pane.find({ key: 'attention-resume-run-paused-coordinator-0' })).toBeUndefined()
-  expect(run.told.notices.map(notice => notice.text)).toEqual(['Swarm: the work is finished. Next: /swarm-approve close, or ask for more. 1 of 1 goals done. 1 part not covered.'])
+  expect(run.told.notices.map(notice => notice.text)).toEqual(['The work is finished. Next: /swarm-approve close, or ask for more. 1 of 1 goals done. 1 part not covered.'])
   expect(run.told.status.at(-1)).toBe('needs you: the work is finished · 1 of 1 goals done · 2.9M of 5.0M tokens · 10m')
   // The same run with its end not reached is a paused one.
   await run.next(() => { delete run.report.finished })
@@ -442,7 +442,7 @@ test('a press of Accept or Close run gives the board what /swarm-approve gives i
   await pane.press({ key: 'approve-close' })
   expect(approved()).toEqual(['approve accept c1', 'approve close'])
   // The board's answer is told as the command tells it.
-  expect(run.seen.toasts).toEqual(expect.arrayContaining(['Swarm: the acceptance was approved.', 'Swarm: the run was closed.']))
+  expect(run.seen.toasts).toEqual(expect.arrayContaining(['The acceptance was approved.', 'The run was closed.']))
   await pane.unmount()
 })
 

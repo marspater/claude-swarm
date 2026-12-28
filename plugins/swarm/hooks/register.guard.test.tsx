@@ -734,7 +734,7 @@ test('a READY with a commit opens its diff, the run exports to Markdown, and the
   expect(await ui.find({ type: 'Markdown', text: /diff --git/ })).toBeUndefined()
 
   await ui.press({ key: 'run-export' })
-  expect(seen.toasts.at(-1)).toBe(`Swarm: wrote ${OWNED}/summary.md`)
+  expect(seen.toasts.at(-1)).toBe(`Wrote ${OWNED}/summary.md`)
 
   await ui.input({ key: 'board-compose', text: 'Please also cover leap years @alice' })
   // the person asks nothing of the team by posting: no toggle, `--no-ask`
@@ -2347,7 +2347,7 @@ test('the run row places the live run through a symlinked project folder, and st
   await clock.advance(0)
   await again.press({ key: 'run-prev' })
   expect(await again.find({ type: 'Text', text: /Not the live run/ })).toBeUndefined()
-  expect(seen.toasts.join(' ')).toContain('could not find this run')
+  expect(seen.toasts.join(' ')).toContain('Could not find this run')
   await again.unmount()
 })
 

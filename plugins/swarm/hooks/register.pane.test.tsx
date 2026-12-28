@@ -2423,7 +2423,7 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   await ui.press({ key: 'talk-back' })
   said = { deny: 'agent a1 has ended and the session saved no transcript for it.' }
   await ui.press({ key: 'view-parser' })
-  expect(seen.toasts).toEqual(['Swarm: could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
+  expect(seen.toasts).toEqual(['Could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
   expect(await ui.find({ type: 'Markdown', text: /date\.ts is ready/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /^Clear filter \(3 of 3\)$/ })).toBeDefined()
   await ui.unmount()
@@ -3217,7 +3217,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   // a command the board refuses is told in the person's words: the board's are the coordinator's
   refusal = 'token budget spent (1200 of 1000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
   await ui.press({ key: 'run-pause' })
-  expect(seen.toasts).toEqual(['Swarm: the run could not be resumed. Ask the coordinator why.'])
+  expect(seen.toasts).toEqual(['The run could not be resumed. Ask the coordinator why.'])
   refusal = ''
   await ui.press({ key: 'run-pause' })
   expect(ran().at(-1)).toBe('resume')
@@ -3240,12 +3240,12 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   await clock.advance(2000)
   refusal = 'token budget spent (1200000 of 1001000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: the budget is now 1.0M, but the run has used 1.2M: still over by 199k, so it stays paused.')
+  expect(seen.toasts.at(-1)).toBe('The budget is now 1.0M, but the run has used 1.2M: still over by 199k, so it stays paused.')
   // under its budget now, but paused for another reason too: the board's reason is told, and the pause stands
   refusal = 'the run is paused for another reason (user), which a budget raise does not lift'
   await clock.advance(2000)
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: the budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
+  expect(seen.toasts.at(-1)).toBe('The budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
   expect(state.paused).toBe('token budget of 501000 spent')
   refusal = ''
   await ui.press({ key: 'attention-retry-ignored-parser-2' })
@@ -3322,7 +3322,7 @@ test('an Attention request that is not taken names no turn, and takes no other w
   const { seen, held, clock, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
   seen.isDropped = true
   await ask()
-  expect(seen.toasts).toEqual(['Swarm: could not send that request to the coordinator.'])
+  expect(seen.toasts).toEqual(['Could not send that request to the coordinator.'])
   expect(await wakeOf('t1')).toEqual(['t1', 'user', ''])
   // a second press that fails leaves the first one's turn its name
   seen.isDropped = false
