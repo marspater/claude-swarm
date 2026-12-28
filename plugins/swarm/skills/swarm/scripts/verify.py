@@ -5941,10 +5941,16 @@ def recover_index(run, project, identifier):
         close_landed(run)
 
 
+def flush_said():
+    """Send what was printed so far. An output nobody reads any more (a closed pipe) ends nothing that is still to do."""
+    with suppress(OSError, ValueError):
+        sys.stdout.flush()
+
+
 def close_landed(run):
     """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
     (a retried `commit` is refused once the sources moved past the acceptance)."""
-    sys.stdout.flush()  # the close waits for the board: a command ended meanwhile has still said what landed
+    flush_said()  # the close waits for the board: a command ended meanwhile has still said what landed
     try:
         close_by_policy(run)
     except (OSError, ValueError) as error:
@@ -6168,7 +6174,8 @@ def commit(run, project, identifier, message, within=None):
                                  f"Record it with: {recover_command(run, project, candidate)}") from error
             if within is not None:
                 recovery.unlink(missing_ok=True)
-        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)
+        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""))
+        flush_said()  # ahead of what the hook prints
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:

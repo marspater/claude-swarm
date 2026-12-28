@@ -7876,6 +7876,21 @@ class M4VerifyTests(Folders):
             verify.close_landed(Path("run"))
         assert seen == [b"ACCEPTED" + os.linesep.encode()], "a wait cut short would lose what was printed: %r" % seen
 
+    def test_a_closed_output_pipe_leaves_no_landed_run_open(self):
+        proj, d, git, cand = self._shared_milestone_accepted(policy="detached_checks=off close=preapproved", milestones=False)
+        before = git("rev-parse", "HEAD")
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        subprocess.run([sys.executable, "-B", str(SCRIPTS / "verify.py"), str(d), str(proj), "commit", cand, "-m", "land a"],
+                       stdout=writer, stderr=subprocess.DEVNULL)
+        assert git("rev-parse", "HEAD") != before
+        assert json.loads((Path(d) / "members.json").read_text()).get("closed") is True
+        with mock.patch.object(sys, "stdout", mock.Mock(flush=mock.Mock(side_effect=BrokenPipeError))), \
+             mock.patch.object(verify, "close_by_policy") as close:
+            verify.close_landed(Path(d))
+        close.assert_called_once_with(Path(d))
+
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
         out, err = io.StringIO(), io.StringIO()
