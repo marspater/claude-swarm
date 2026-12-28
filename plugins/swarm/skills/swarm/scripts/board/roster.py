@@ -1,6 +1,5 @@
 """The members and what the roster says of them: policy, profiles, paths, dependencies, milestones, assignments."""
 import contextlib
-import itertools
 import json
 import math
 import os
@@ -579,8 +578,9 @@ def only_reads(member: dict) -> bool:
     return member.get("role") == "worker" and (member.get("writes") == "0" or kind_of(member) in READ_ONLY)
 
 
-SCOPE_FILES = 20_000  # the most files `reading_size` counts
+SCOPE_FILES = 20_000  # the most files `reading_sizes` measures: a scope with more is not measured at all
 SCOPE_BYTES_PER_TOKEN = 2.0  # hooks/roster.ts BYTES_PER_TOKEN
+SCOPE_BYTES = 8_000_000  # the most of one file `line_lengths` reads: 1.5 s when every line is empty, under the board's lock
 SCOPE_TOKENS = 60_000  # what one member reads in full and still has room to trace and report
 
 
@@ -592,12 +592,12 @@ LINE_RANGE = re.compile(r"[1-9][0-9]{0,8}-[1-9][0-9]{0,8}")
 
 
 def files_below(top: str) -> "Iterator[str]":
-    """The files in folder TOP and below it, or TOP itself when it is one, with every hidden name left out."""
+    """The files in folder TOP and below it, or TOP itself when it is one, by name, with every hidden one left out."""
     if not os.path.isdir(top):
         yield top
     for folder, folders, files in os.walk(top):  # follows no link
-        folders[:] = [name for name in folders if not name.startswith(".")]
-        yield from (os.path.join(folder, name) for name in files if not name.startswith("."))
+        folders[:] = sorted(name for name in folders if not name.startswith("."))
+        yield from (os.path.join(folder, name) for name in sorted(files) if not name.startswith("."))
 
 
 def is_binary(path: str) -> bool:
@@ -608,13 +608,17 @@ def is_binary(path: str) -> bool:
 
 def reading_sizes(home: str, paths: "list[str]") -> "dict[str, int]":
     """{path from HOME: bytes} of the regular files PATHS name below the project HOME, each once and no link followed. A
-    large file that is no text counts nothing: nobody reads an image or a library in full."""
+    large file that is no text counts nothing: nobody reads an image or a library in full. Raises Unmeasured past
+    SCOPE_FILES files: a size of the first ones would let the rest through unseen."""
     root = os.path.realpath(home)
     tops = [os.path.join(root, path) for path in paths]
     # A link on the way may lead out of the project.
     inside = (name for top in tops if os.path.realpath(top) == os.path.normpath(top) for name in files_below(top))
-    sizes = {}
-    for name in itertools.islice(inside, SCOPE_FILES):
+    sizes, seen = {}, set()
+    for name in inside:
+        seen.add(name)
+        if len(seen) > SCOPE_FILES:
+            raise Unmeasured("paths=%s hold over %s files, more than the board measures" % (shown(",".join(paths)), f"{SCOPE_FILES:,}"))
         with contextlib.suppress(OSError):  # gone since it was listed, or never there
             status = os.lstat(name)
             if stat.S_ISREG(status.st_mode) and not (status.st_size > BINARY_SNIFF and is_binary(name)):
@@ -622,13 +626,39 @@ def reading_sizes(home: str, paths: "list[str]") -> "dict[str, int]":
     return sizes
 
 
-def line_lengths(home: str, path: str) -> "list[int]":
-    """The bytes of each line of the project file PATH; [] when it is no regular file below HOME, or a link leads there."""
+class Unmeasured(ValueError):
+    """More to read than the board measures. The words say what, for a refusal."""
+
+
+def line_lengths(home: str, path: str) -> "Iterator[int]":
+    """The bytes of each line of the project file PATH, one at a time; none when it is no regular file below HOME, or a
+    link leads there. Raises Unmeasured past SCOPE_BYTES."""
     name = os.path.join(os.path.realpath(home), path)
     if os.path.realpath(name) != os.path.normpath(name) or not os.path.isfile(name):
-        return []
+        return
+    left = SCOPE_BYTES
     with open(name, "rb") as f:  # NOSONAR pythonsecurity:S8707: a regular file below the project folder, no link on the way (checked above)
-        return [len(line) for line in f]
+        while True:
+            length = len(f.readline(left + 1))  # one line may be the whole file
+            if length > left:
+                raise Unmeasured("the board reads no more than the first %d MB of a file to measure its lines, and %s goes on past that"
+                                 % (SCOPE_BYTES // 1_000_000, shown(path)))
+            if not length:
+                return
+            left -= length
+            yield length
+
+
+def range_size(home: str, path: str, part: "tuple[int, int]") -> "tuple[int, int]":
+    """(the lines of the project file PATH up to the last of PART, the bytes of those in PART). Reads no further."""
+    first, last = part
+    count = size = 0
+    for count, length in enumerate(line_lengths(home, path), 1):
+        if count >= first:
+            size += length
+        if count >= last:
+            break
+    return count, size
 
 
 def line_range(member: dict) -> "tuple[int, int] | None":
@@ -646,26 +676,28 @@ def range_said(member: dict) -> str:
 def reading_size(home: str, member: dict) -> int:
     """The tokens MEMBER has to read: its lines=, else the files of its paths=, below the project HOME."""
     part = line_range(member)
-    total = sum(line_lengths(home, member["paths"])[part[0] - 1:part[1]]) if part else sum(reading_sizes(home, claims(member)).values())
+    total = range_size(home, member["paths"], part)[1] if part else sum(reading_sizes(home, claims(member)).values())
     return int(total / SCOPE_BYTES_PER_TOKEN)
 
 
-def split_at(lengths: "list[int]", room: int) -> "list[str]":
-    """The `lines=` ranges that cut a file of these line LENGTHS into parts of about SCOPE_TOKENS each, none over the ROOM
-    of tokens its reader has; [] when one line alone is over it, which no range makes smaller."""
+def split_at(lengths: "Iterable[int]", total: int, room: int) -> "list[str]":
+    """The `lines=` ranges that cut a file of these line LENGTHS, TOTAL bytes in all, into parts of about SCOPE_TOKENS
+    each, none over the ROOM of tokens its reader has; [] when one line alone is over it, which no range makes smaller."""
     most = room * SCOPE_BYTES_PER_TOKEN
-    if max(lengths, default=0) > most:
-        return []
-    total, ranges, first, read, part = sum(lengths), [], 1, 0, 0
+    ranges, first, read, part, number = [], 1, 0, 0, 0
     parts = math.ceil(total / SCOPE_BYTES_PER_TOKEN / min(SCOPE_TOKENS, room))
     for number, length in enumerate(lengths, 1):
+        if length > most:
+            return []
         if part + length > most:
             ranges.append("lines=%d-%d" % (first, number - 1))
             first, part = number, 0
         read, part = read + length, part + length
-        if read >= total * (len(ranges) + 1) / parts or number == len(lengths):
+        if read * parts >= total * (len(ranges) + 1):
             ranges.append("lines=%d-%d" % (first, number))
             first, part = number + 1, 0
+    if first <= number:
+        ranges.append("lines=%d-%d" % (first, number))
     return ranges
 
 
@@ -675,7 +707,10 @@ def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
     at their context stop, and one run closed with parts nobody had read."""
     part = line_range(member)
     if part:
-        count = len(line_lengths(home, member["paths"]))
+        try:
+            count, _ = range_size(home, member["paths"], part)
+        except Unmeasured as why:
+            return "lines=%s cannot be measured: %s. Name a range before that, or a smaller file" % (member["lines"], why)
         if part[0] > count:
             return "lines=%s names no line of %s, which %s" % (
                 member["lines"], shown(member["paths"]), "has %d" % count if count else "is no file with lines here: lines= takes one file")
@@ -685,7 +720,10 @@ def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
         return ("@%s is an investigator with no paths=: name the files and folders it has to read, paths=src/a.ts,src/net, so that "
                 "the board can tell whether they fit its context. owns= keeps the question" % name)
     stop = context_stop("investigator", policy_of(state)) or CONTEXT_STOP
-    room, tokens = int(ROOM_SHARE * stop), reading_size(home, member)
+    try:
+        room, tokens = int(ROOM_SHARE * stop), reading_size(home, member)
+    except Unmeasured as why:
+        return "@%s cannot be registered: %s, so it cannot tell whether they fit its context. Name fewer files or smaller folders" % (name, why)
     if tokens <= room:
         return ""
     said = ("@%s would have about %dk tokens to read in its paths=%s%s. An investigator is stopped at %dk held, and past %dk of files "
@@ -693,8 +731,12 @@ def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
             % (name, round(tokens / 1000), member["paths"], " lines=" + member["lines"] if part else "", stop // 1000, room // 1000))
     whole = {} if part else {path: size for path, size in reading_sizes(home, claims(member)).items() if size / SCOPE_BYTES_PER_TOKEN > room}
     for path, size in sorted(whole.items(), key=lambda one: -one[1])[:SPLITS_SHOWN]:
-        ranges = split_at(line_lengths(home, path), room)
         said += ". %s alone is about %dk (%s bytes)" % (shown(path), round(size / SCOPE_BYTES_PER_TOKEN / 1000), f"{size:,}")
+        try:
+            ranges = split_at(line_lengths(home, path), size, room)
+        except Unmeasured as why:
+            said += ", with no ranges to offer: %s" % why
+            continue
         if len(ranges) > 1:
             said += ": give it to %d members, each with paths=%s and one of %s%s" % (
                 len(ranges), shown(path), ", ".join(ranges[:SPLITS_SHOWN]), ", and so on" if len(ranges) > SPLITS_SHOWN else "")

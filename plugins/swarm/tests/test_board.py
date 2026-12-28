@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tracemalloc
 import typing
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -4524,10 +4525,55 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", "part%d" % number, "profile=investigator", "paths=src/big.src", "lines=%s-%s" % (first, last))
         # Lines of any length: no part is over the room, every line is in one, and a line over it alone gets no advice.
         for lengths in ([30, 30, 30, 30, 90, 5], [90] * 7, [1, 99, 1, 99, 1], [100]):
-            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, 50)]
+            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, sum(lengths), 50)]
             assert all(0 < sum(lengths[first - 1:last]) <= 100 for first, last in cuts), (lengths, cuts)
             assert [n for first, last in cuts for n in range(first, last + 1)] == list(range(1, len(lengths) + 1)), (lengths, cuts)
-        assert roster.split_at([10, 101], 50) == []
+        assert roster.split_at([10, 101], 111, 50) == []
+
+    def test_the_lines_of_a_file_are_measured_one_at_a_time_and_up_to_a_bound(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        write(os.path.join(home, "short.txt"), "\n" * 2_000_000)
+        tracemalloc.start()
+        try:
+            run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
+            err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert "one of lines=1-" in err, err
+        assert peak < 8_000_000, peak
+        with engine.patched("SCOPE_BYTES", 1_000_000):
+            run(d, "member", "c", "writes=0", "paths=short.txt", "lines=999001-1000000")  # reads no further than it has to
+            for late in ("999001-1000001", "1500000-1500001"):
+                code, _, err = engine.board(d, "member", "e", "writes=0", "paths=short.txt", "lines=" + late)
+                assert (code, "cannot be measured: the board reads no more than the first 1 MB" in err) == (1, True), err
+            code, _, err = engine.board(d, "member", "e", "profile=investigator", "paths=short.txt")
+            assert (code, "short.txt alone is about 1000k" in err, "with no ranges to offer" in err) == (1, True, True), err
+            write(os.path.join(home, "one-line.txt"), "x" * 1_000_001)
+            assert "cannot be measured" in engine.board(d, "member", "e", "writes=0", "paths=one-line.txt", "lines=1-1")[2]
+        assert "e" not in saved(d)["members"]
+
+    def test_a_scope_of_more_files_than_are_measured_is_refused(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        os.makedirs(os.path.join(home, "many"))
+        for n in range(20_000):
+            write(os.path.join(home, "many", "f%05d" % n), "")
+        assert "about 0k tokens to read" in run(d, "member", "a", "profile=investigator", "paths=many,many/f00001")  # one file named twice is one
+        write(os.path.join(home, "many", "z"), "x" * 900_000)  # the 20,001st, and far over the room
+        for args in (("member", "b", "profile=investigator", "paths=many"), ("replace", "a", "b", "paths=many")):
+            code, _, err = engine.board(d, *args)
+            assert (code, "@b cannot be registered: paths=many hold over 20,000 files" in err) == (1, True), err
+        assert "b" not in saved(d)["members"]
+        said = run(d, "member", "arch", "profile=architect", "paths=many")  # it reads no scope whole
+        assert "not measured: paths=many hold over 20,000 files" in said, said
+
+    def test_the_files_of_a_scope_are_read_in_one_order(self):
+        home, folders = os.path.dirname(self.swarm), ["b", ".git", "a"]
+        with mock.patch("os.walk", lambda top: iter([(top, folders, ["z", "y"])])):
+            assert list(roster.files_below(home)) == [os.path.join(home, name) for name in "yz"]
+        assert folders == ["a", "b"]  # what os.walk goes on with
 
     def test_a_picture_is_nothing_to_read(self):
         d = self.init_run()

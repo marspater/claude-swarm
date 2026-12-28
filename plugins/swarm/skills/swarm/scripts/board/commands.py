@@ -151,7 +151,7 @@ from .roster import (
     has_pending_milestones, held_refusal, hold_milestones, hooks_start, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
-    back_to_work, is_writer, keep_handled, range_said, reading_size, roster_counts, scope_refusal, set_reviews, soft, started_as, stranded, successor, targets, team_of, figure_policy_value,
+    back_to_work, is_writer, keep_handled, range_said, reading_size, roster_counts, scope_refusal, set_reviews, soft, started_as, stranded, successor, targets, team_of, figure_policy_value, Unmeasured,
     usable_name, validate_member, widens, writes,
 )
 from .slices import LEAN_TESTS, NOTE_LIMIT, SLICE_FLAG, SLICE_USAGE, add_note, file_map, notes_line, notes_path, write_slice
@@ -2625,10 +2625,14 @@ def main(argv):
             if created and (short := outgrown(state)):
                 print("note: " + short)
             if {"paths", "lines", "writes", "profile"} & changes.keys() and claims(member) and only_reads(member) and not member.get("killed"):
-                tokens = reading_size(project_of(d), member)
-                print("@%s has about %dk tokens to read in its paths=%s%s%s" % (name, round(tokens / 1000), ",".join(claims(member)), " lines=" + member["lines"] if member.get("lines") else "", (
-                    ". One member reads about %dk and still has room to report: split the scope, or tell the user what will be left out"
-                    % (SCOPE_TOKENS // 1000)) if tokens > SCOPE_TOKENS else ""))
+                try:
+                    tokens = reading_size(project_of(d), member)
+                except Unmeasured as why:  # an investigator was refused before the roster was saved: the others read no scope whole
+                    print("What @%s has to read is not measured: %s" % (name, why))
+                else:
+                    print("@%s has about %dk tokens to read in its paths=%s%s%s" % (name, round(tokens / 1000), ",".join(claims(member)), " lines=" + member["lines"] if member.get("lines") else "", (
+                        ". One member reads about %dk and still has room to report: split the scope, or tell the user what will be left out"
+                        % (SCOPE_TOKENS // 1000)) if tokens > SCOPE_TOKENS else ""))
             if changes.get("killed"):
                 dispatch_plan(COORDINATOR)  # so may a retirement, of the last worker that was not ready
 
