@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tracemalloc
 import typing
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -2351,8 +2352,6 @@ class BoardRegressions(unittest.TestCase):
                     code, _, err = engine.board(d, *args)
                     assert code, args
                     assert err.startswith("The board is busy: process %d (-c .lock slow) has held its lock %s " % (holder.pid, lock)), err
-                with self.assertRaisesRegex(ValueError, "^The board is busy: "):  # verify.py makes a note of it: the commit landed
-                    board.close_by_policy(d)
                 assert os.path.isfile(lock + ".holder"), "a refused command leaves the holder's record"
                 for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
                     write(lock + ".holder", text)
@@ -2363,6 +2362,28 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w", "paths=src")
         assert not os.path.exists(lock + ".holder")
         self.assertEqual(journal.BOARD_WAIT, 30)
+
+    def test_the_policy_close_of_a_landing_waits_for_a_busy_board_and_judges_it_anew(self):
+        """Given up after BOARD_WAIT, it left an unattended run open for good: the commit is not made again."""
+        for closed_meanwhile in (False, True):
+            with self.subTest(closed_meanwhile=closed_meanwhile):
+                d = run(os.path.join(self.swarm, "busy%d" % closed_meanwhile), "init", "T close=preapproved").strip()
+                said, err = io.StringIO(), io.StringIO()
+                with open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(err), ThreadPoolExecutor(1) as pool:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    try:
+                        closing = pool.submit(verify.close_landed, d)
+                        time.sleep(0.5)
+                        assert not closing.done(), err.getvalue()
+                        if closed_meanwhile:
+                            put_saved(d, {**saved(d), "closed": True, "closed_by": "user"})
+                    finally:
+                        fcntl.flock(held, fcntl.LOCK_UN)
+                    closing.result(timeout=20)
+                assert err.getvalue() == "", err.getvalue()
+                assert saved(d)["closed_by"] == ("user" if closed_meanwhile else "engine"), saved(d)
+                assert ("closed: by the run's policy" in said.getvalue()) is not closed_meanwhile, said.getvalue()
 
     def test_prune_leaves_a_run_whose_lock_is_held(self):
         d = self.init_run()
@@ -4524,10 +4545,55 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", "part%d" % number, "profile=investigator", "paths=src/big.src", "lines=%s-%s" % (first, last))
         # Lines of any length: no part is over the room, every line is in one, and a line over it alone gets no advice.
         for lengths in ([30, 30, 30, 30, 90, 5], [90] * 7, [1, 99, 1, 99, 1], [100]):
-            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, 50)]
+            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, sum(lengths), 50)]
             assert all(0 < sum(lengths[first - 1:last]) <= 100 for first, last in cuts), (lengths, cuts)
             assert [n for first, last in cuts for n in range(first, last + 1)] == list(range(1, len(lengths) + 1)), (lengths, cuts)
-        assert roster.split_at([10, 101], 50) == []
+        assert roster.split_at([10, 101], 111, 50) == []
+
+    def test_the_lines_of_a_file_are_measured_one_at_a_time_and_up_to_a_bound(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        write(os.path.join(home, "short.txt"), "\n" * 2_000_000)
+        tracemalloc.start()
+        try:
+            run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
+            err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert "one of lines=1-" in err, err
+        assert peak < 8_000_000, peak
+        with engine.patched("SCOPE_BYTES", 1_000_000):
+            run(d, "member", "c", "writes=0", "paths=short.txt", "lines=999001-1000000")  # reads no further than it has to
+            for late in ("999001-1000001", "1500000-1500001"):
+                code, _, err = engine.board(d, "member", "e", "writes=0", "paths=short.txt", "lines=" + late)
+                assert (code, "cannot be measured: the board reads no more than the first 1 MB" in err) == (1, True), err
+            code, _, err = engine.board(d, "member", "e", "profile=investigator", "paths=short.txt")
+            assert (code, "short.txt alone is about 1000k" in err, "with no ranges to offer" in err) == (1, True, True), err
+            write(os.path.join(home, "one-line.txt"), "x" * 1_000_001)
+            assert "cannot be measured" in engine.board(d, "member", "e", "writes=0", "paths=one-line.txt", "lines=1-1")[2]
+        assert "e" not in saved(d)["members"]
+
+    def test_a_scope_of_more_files_than_are_measured_is_refused(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        os.makedirs(os.path.join(home, "many"))
+        for n in range(20_000):
+            write(os.path.join(home, "many", "f%05d" % n), "")
+        assert "about 0k tokens to read" in run(d, "member", "a", "profile=investigator", "paths=many,many/f00001")  # one file named twice is one
+        write(os.path.join(home, "many", "z"), "x" * 900_000)  # the 20,001st, and far over the room
+        for args in (("member", "b", "profile=investigator", "paths=many"), ("replace", "a", "b", "paths=many")):
+            code, _, err = engine.board(d, *args)
+            assert (code, "@b cannot be registered: paths=many hold over 20,000 files" in err) == (1, True), err
+        assert "b" not in saved(d)["members"]
+        said = run(d, "member", "arch", "profile=architect", "paths=many")  # it reads no scope whole
+        assert "not measured: paths=many hold over 20,000 files" in said, said
+
+    def test_the_files_of_a_scope_are_read_in_one_order(self):
+        home, folders = os.path.dirname(self.swarm), ["b", ".git", "a"]
+        with mock.patch("os.walk", lambda top: iter([(top, folders, ["z", "y"])])):
+            assert list(roster.files_below(home)) == [os.path.join(home, name) for name in "yz"]
+        assert folders == ["a", "b"]  # what os.walk goes on with
 
     def test_a_picture_is_nothing_to_read(self):
         d = self.init_run()
@@ -5297,7 +5363,7 @@ class BoardRegressions(unittest.TestCase):
         assert "--raise" in refused("budget_envelope=5000000")
         assert "under the run's budget" in refused("--raise", "budget_envelope=2999999")
         assert "limits are" in refused("--raise", "budget_envelope=5M")
-        assert "limits are" in refused("--raise", "budget_envelope=+5")
+        assert "the run has none: give the figure, budget_envelope=<tokens>" in refused("--raise", "budget_envelope=+5")
         assert "budget_envelope" not in saved(d)["limits"]
         assert "budget_envelope=5000000" in run(d, "limit", "--raise", "budget_envelope=5000000")
         assert saved(d)["auto_budget"] is True  # the budget still follows the team
@@ -5329,6 +5395,20 @@ class BoardRegressions(unittest.TestCase):
         assert "--raise" in err, err  # the cut ended the one that stood, so this one is new
         run(d, "limit", "--raise", "budget=2000000", "budget_envelope=6000000")
         assert saved(d)["limits"] == {"budget": "2000000", "budget_envelope": "6000000"}
+
+    def test_an_envelope_takes_an_increment_on_what_is_saved_now(self):
+        d = self.enveloped()
+        with ThreadPoolExecutor(4) as pool:  # four at once: a total read before the lock would lose some
+            done = list(pool.map(lambda _: subprocess.run([sys.executable, BOARD, d, "limit", "--raise", "budget_envelope=+250000"],
+                                                          capture_output=True, text=True), range(4)))
+        assert [one.returncode for one in done] == [0] * 4, done
+        assert saved(d)["limits"] == {"budget": "3000000", "budget_envelope": "6000000"}, saved(d)["limits"]
+        code, _, err = engine.board(d, "limit", "budget_envelope=+1")
+        assert (code, "--raise" in err) == (1, True), err
+        assert self.charge(d, 1, 6_000_000)["paused"]
+        assert "rose to the envelope of 6,250,000. Run resume to lift its pause" in run(d, "limit", "--raise", "budget_envelope=+250000")
+        run(d, "resume", "--budget")
+        assert not saved(d).get("paused")
 
     def test_an_envelope_named_after_the_budget_was_spent_raises_it_for_the_resume(self):
         d = self.init_run()
@@ -13771,6 +13851,19 @@ class M4BoardTests(unittest.TestCase):
         run(d, "read", "coordinator")
         run(d, "close")  # the way the note names
         assert saved(d).get("closed")
+
+    def test_a_started_milestone_names_only_the_members_the_coordinator_starts(self):
+        d, _ = self._git_init("detached_checks=off auto_spawn=on")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        enroll(d, "wa milestone=a isolated=0", "vb role=verifier milestone=b", "wb milestone=b paths=b.txt")
+        cand = self._accepted_shared(d)
+        from pathlib import Path
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
+        run(d, "milestone", "--next")
+        text = next(p["text"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started" and p["milestone"]["name"] == "b")
+        assert "Start its members: @vb. The hooks start @wb once briefed (auto_spawn=on)." in text, text
 
     def test_a_landing_verify_did_not_settle_is_settled_once_by_the_next_command(self):
         d, git = self._git_init("detached_checks=off")
