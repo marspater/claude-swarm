@@ -14881,6 +14881,21 @@ class TaskGoals(unittest.TestCase):
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
         assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
 
+    def test_a_goals_call_names_every_entry_it_refuses_and_records_none(self):
+        d = self._run()
+        run(d, "goals", "a=One", "b=Two", "c=Three")
+        enroll(d, "wa paths=a.py goals=a")
+        before = saved(d)["goals"]
+        code, _, err = engine.board(d, "goals", "done=a:x", "open=b:waits on a review", "done=c")
+        assert code, err
+        for said in ("None of the 3 entries was recorded", "goal a is @wa's", "done=c: needs what shows it"):
+            assert said in err, (said, err)
+        assert saved(d)["goals"] == before, saved(d)["goals"]
+        # A goal refused for its label is known to the part after it, which is not refused for want of it.
+        err = engine.board(d, "goals", "e=" + "x" * 49, "e.one=Part")[2]
+        assert "the label of e" in err and "part of no goal" not in err, err
+        assert "None of" not in engine.board(d, "goals", "done=a:x")[2]
+
     def test_a_goal_its_owner_left_undone_is_let_go_as_its_refusal_says_and_then_recorded(self):
         d = self._run()
         run(d, "goals", "pr=One pull request", "docs=Docs agree")
