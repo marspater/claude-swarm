@@ -5674,6 +5674,22 @@ class DetachedChecks(Folders):
             self.assertEqual(result["reason"], "exit", result)
             self.assertIn(why, result["start_why"])
 
+    def test_a_failure_is_the_starts_own_only_in_the_order_the_checks_ran(self):
+        # The last check fails on the change alone after a wrote the state, and at the start too after b did.
+        checks = [*("mkdir -p build; echo %s > build/state" % name for name in "ab"),
+                  "grep -qx a build/state && ! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }"]
+        for name, order, reason in (("ran", [1, 0, 2], "exit"), ("plan", [0, 1, 2], "failing-before")):
+            with self.subTest(name):
+                board, _ = self._run("true", name=name)
+                (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+                (self.proj / "file.txt").write_text("changed\n")
+                cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in checks for arg in ("--check", "unit:" + one))))["candidate"]
+                with mock.patch.object(verify, "cheap_first", return_value=order), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verify.detached_checks(board, self.proj, cand, self._queue(board)), 0)
+                result = self._check(board)["results"][2]
+                self.assertEqual(result["reason"], reason, result)
+                self.assertEqual(result.get("start_why"), None if name == "plan" else mock.ANY, result)
+
     def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
         for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
                                  ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):

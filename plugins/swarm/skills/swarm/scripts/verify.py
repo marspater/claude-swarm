@@ -3158,6 +3158,7 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not candidate.get("base") and (base := work_base(project, load_state(run).get("start"))) != "HEAD":
         candidate = {**candidate, "base": base}  # a shared checkout's HEAD may hold what a member committed
+    results, _ = as_ran(results)  # not on record, nothing changes: no check is passed over here that ended otherwise there
     verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
                                             on_start=on_start))
     for index, result in enumerate(results):
@@ -3283,12 +3284,7 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
         for result in failed:
             result["start_why"] = "how the checks before the final ones ended here is not on record, so the start was not set up alike"
         return
-    # In the order they ran here, which need not be the plan's (`cheap_first`, a result kept from an earlier run): what
-    # one wrote last is what the next one reads. A result of a version that kept no time leaves the order unknown.
-    both = [*first, *results]
-    timed = all("ran_at" in result for result in both if result["reason"] not in NOT_RUN)
-    if timed:
-        both.sort(key=lambda result: result.get("ran_at", math.inf))
+    both, timed = as_ran([*first, *results])
     ran = ran_of(both)
     needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
     measured = final_start(run, needed)
@@ -4448,8 +4444,8 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
                on_result=None, kept=(), order=None, stop=False):
     """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
     candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
-    check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
-    a candidate with final checks `left`, whether it left anything in the checkout or OUTPUT_DIR (`folder_state`), `ran_at`, when it started, and
+    check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, ran_at (when it started), seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    a candidate with final checks `left`, whether it left anything in the checkout or OUTPUT_DIR (`folder_state`), and
     `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
     read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
@@ -4488,7 +4484,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
             aborted[index] = note
         if not detached:
             show_check(log, returncode, note, elapsed)
-        result = results[index] = {"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
+        result = results[index] = {"command": command, "class": classes[index], "exit": returncode, "ran_at": ran_at, "seconds": round(elapsed, 3),
                                    "log": str(log) if log.exists() else None, "reason": reason}
         if reason == "timeout" and timeout <= remaining:  # at its own limit, not at the attempt's end
             result.update(limit=round(timeout, 3), limit_from=limit_from)
@@ -4496,11 +4492,20 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
             result["output"], held = True, now
         if checkout:
             earlier, around = around, folder_state(checkout, output_dir)
-            result["left"], result["ran_at"] = left_something(earlier, around), ran_at
+            result["left"] = left_something(earlier, around)
         if on_result is not None:
             on_result(result)
         stopped = stop and reason in STOPS
     return results, aborted
+
+
+def as_ran(results: "list[dict[str, Any]]") -> "tuple[list[dict[str, Any]], bool]":
+    """(RESULTS in the order their checks ran, True), or (RESULTS as given, False) when that is not on record: one that a
+    version which kept no time left has no `ran_at`. It need not be the plan's order (`cheap_first`, a result kept from an
+    earlier run), and what one check wrote last is what the next one reads."""
+    if not all("ran_at" in result for result in results if result["reason"] not in NOT_RUN):
+        return results, False
+    return sorted(results, key=lambda result: result.get("ran_at", math.inf)), True
 
 
 def ran_of(results):
