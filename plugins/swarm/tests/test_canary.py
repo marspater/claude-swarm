@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin
 import contextlib
 import io
 import json
+import re
 import shutil
 import subprocess  # nosec B404: the test runs the canary's own script and git, with fixed arguments
 import tempfile
@@ -119,13 +120,22 @@ class MadeUpLogs(unittest.TestCase):
                 self.assertNotIn(claim, rest)
 
     def test_the_hooks_say_what_the_canary_looks_for(self) -> None:
-        """`judge_successor_told` reads the hooks' own sentence: reworded there alone, it would refute a run that is right."""
+        """`judge_successor_told` reads the hooks' own sentence: reworded there alone, it would refute a run that is right. The
+        words around each value are held to the template, not the names of its variables, and the canary to the whole."""
         hooks = (HERE.parent / "hooks/register.tsx").read_text(encoding="utf-8")
-        for words in (live_canary.ROLE_COMMAND_KEPT, "'the coordinator before you'", "A background command of ${whose} (task ${wake.task}",
-                      "nobody has read its result${wake.outcome && `: ${wake.outcome}, as the host gave it`}. ${where}",
-                      "Its output: ${wake.output}", ", exit code ${code}"):
+        whose = "the coordinator before you"
+        # The template between its values, `${` and `}` included, each with the value that follows it in a prompt.
+        sentence = (("`A background command of ${", whose), ("} (task ${", "b1"), ("}) ended, and nobody has read its result${", ""),
+                    ("`: ${", "failed, exit code 2"), ("}, as the host gave it`}. ${", ""), ("`Its output: ${", "/tmp/b1.output"), ("}`", ""))
+        self.assertRegex(hooks, "[^\\n]*?".join(re.escape(words) for words, _ in sentence))
+        for words in (live_canary.ROLE_COMMAND_KEPT, "'%s'" % whose, "`, exit code ${"):
             with self.subTest(words=words):
                 self.assertIn(words, hooks)
+        said = "".join(re.sub(r"[`{}$]", "", words) + value for words, value in sentence)
+        self.assertEqual(said, "A background command of the coordinator before you (task b1) ended, and nobody has read its result: "
+                               "failed, exit code 2, as the host gave it. Its output: /tmp/b1.output")
+        self.assertIn(live_canary.FORMERS_COMMAND, said)
+        self.assertRegex(said, live_canary.HOW_IT_ENDED)
 
 
 class Fixture(unittest.TestCase):

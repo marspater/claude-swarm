@@ -552,7 +552,7 @@ def judge_hooks_start_successor(run: Run) -> Verdict:
     return NOT_TRIGGERED, "no READY handed a piece on"
 
 
-# The hooks' own words (`settleRoleCommand` of hooks/register.tsx), with the task, the status, the exit code and the file.
+# The hooks' own words (`settleRoleCommand` and `noteOfEnd` of hooks/register.tsx), with the task, the status, the exit code and the file.
 ROLE_COMMAND_KEPT = "refused: whoever has the role is told"
 FORMERS_COMMAND = "A background command of the coordinator before you "
 HOW_IT_ENDED = re.compile(r"nobody has read its result: \w+, exit code \d+, as the host gave it\. Its output: /")
@@ -644,7 +644,7 @@ def judge_no_waiver_past_other_state(run: Run) -> Verdict:
 ANYWHERE = {"command's end reaches successor": judge_successor_told, "verifier's successor owns it": judge_verifier_successor,
             "no waiver past other state": judge_no_waiver_past_other_state}
 UNJUDGED = {
-    "run switched during a command": "the hooks settle nothing for a run they left, and neither run's log has a line of it",
+    "run switched during a command": "the hooks keep its end in the run they left, as commands/<task>.json, and the canary reads one run alone",
     "hooks reloaded during a completion": "a reload logs the `host` line a resume logs too, and none says a completion was under way"}
 
 
