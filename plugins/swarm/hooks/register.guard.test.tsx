@@ -5168,19 +5168,19 @@ for (const { name, lost, turn } of HANDOFFS) {
 }
 
 // Found by reading, 2026-12-27: the end of a CI watch resumed a coordinator that had handed over, was refused, and nobody heard.
-const watched = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1], entry: Record<string, unknown>): Promise<{ led: Led; ends: () => Promise<string | undefined> }> => {
+const watched = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1], entry: Record<string, unknown>): Promise<{ led: Led; ends: (fields?: string) => Promise<string | undefined> }> => {
   const printed = { value: { stdout: '', backgroundTaskId: 'w1' } as Record<string, unknown> }
   const led = await ledRun($, on, entry, {}, () => printed.value)
   await asked($, { tool: 'Bash', command: 'gh pr checks 685 --watch', run_in_background: true, agentId: 'c1' })
   printed.value = { stdout: '' }
   await restRole($, led)
-  const ends = async (): Promise<string | undefined> => (await $.agent.spawn({
-    tool_use_id: '', prompt: '<task-notification>\n<task-id>w1</task-id>\n<output-file>/tmp/w1.output</output-file>\n<status>completed</status>\n</task-notification>',
+  const ends = async (fields = '<output-file>/tmp/w1.output</output-file>\n<status>completed</status>'): Promise<string | undefined> => (await $.agent.spawn({
+    tool_use_id: '', prompt: `<task-notification>\n<task-id>w1</task-id>\n${fields}\n</task-notification>`,
     description: '@coordinator: runs the board', subagentType: 'swarm:coordinator', provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'c1' },
   } as never)).deny
   return { led, ends }
 }
-const LEFT = 'A background command of the coordinator before you (task w1, `gh pr checks 685 --watch`) ended, and nobody has read its result. Its output: /tmp/w1.output'
+const LEFT = 'A background command of the coordinator before you (task w1, `gh pr checks 685 --watch`) ended, and nobody has read its result: completed, as the host gave it. Its output: /tmp/w1.output'
 
 test('the end of a replaced coordinator\'s own command reaches the agent that has the role now, once', async ($, on) => {
   on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
@@ -5193,6 +5193,27 @@ test('the end of a replaced coordinator\'s own command reaches the agent that ha
   expect(led.sends.filter(send => send.text.includes(LEFT)).map(send => send.to)).toEqual(['c2'])
   expect(led.seen.prompts.join('\n')).not.toContain('task w1')
 })
+
+const OUTPUT = '<output-file>/tmp/w1.output</output-file>'
+for (const [name, fields, said] of [
+  ['that failed', `${OUTPUT}\n<status>failed</status>\n<summary>Background command "Watch the checks" failed with exit code 8</summary>`, ': failed, exit code 8, as the host gave it. Its output: /tmp/w1.output'],
+  ['that succeeded', `${OUTPUT}\n<status>completed</status>\n<summary>Background command "Watch for exit code 3" completed (exit code 0)</summary>`, ': completed, exit code 0, as the host gave it. Its output: /tmp/w1.output'],
+  ['that was stopped, with no output', '<status>stopped</status>\n<summary>Background command "Watch for exit code 3" was stopped by main session</summary>', ': stopped, as the host gave it. The host named no file for its output.'],
+  ['of no known outcome', OUTPUT, '. Its output: /tmp/w1.output'],
+  ['of no known outcome and no output', '<summary>Background command "Watch the checks"</summary>', '. The host named no file for its output: run it again if the result matters.'],
+] as const) {
+  test(`the successor is told how a command of the coordinator before it ended: one ${name}`, async ($, on) => {
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const { led, ends } = await watched($, on, { id: 'c1' })
+    Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+    led.agents.push({ ...led.agents[0], id: 'c2' })
+    await led.clock.advance(4000)
+    expect(await ends(fields)).toContain('does not hold the coordinator')
+    await led.clock.advance(20_000)
+    const told = led.sends.filter(send => send.to === 'c2').flatMap(send => send.text.split('\n')).filter(line => line.includes('task w1'))
+    expect(told).toEqual([`A background command of the coordinator before you (task w1, \`gh pr checks 685 --watch\`) ended, and nobody has read its result${said}`])
+  })
+}
 
 test('the end of a coordinator\'s command that is refused once this conversation drives another run is told to nobody there', async ($, on) => {
   const NEXT = '/project/.swarm/next-20261228-100000'
@@ -5237,7 +5258,7 @@ test('the end of a replaced coordinator\'s command is passed on once, though the
   const told = led.sends.filter(send => send.text.includes('task w1'))
   expect(told.map(send => send.to)).toEqual(['c2'])
   expect(told[0]?.text.split('task w1')).toHaveLength(2)
-  expect(told[0]?.text).toContain('A background command of the coordinator before you (task w1) ended, and nobody has read its result. Its output: /tmp/w1.output')
+  expect(told[0]?.text).toContain('A background command of the coordinator before you (task w1) ended, and nobody has read its result: completed, as the host gave it. Its output: /tmp/w1.output')
 })
 
 /** The role handed over and nobody in it: c1's command ends now. */

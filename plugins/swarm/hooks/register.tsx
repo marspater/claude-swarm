@@ -967,7 +967,11 @@ const ENDED_TASK = /<task-notification>\s*<task-id>([^<\s]+)<\/task-id>/
 // Where the host keeps what the command printed. Matches "<output-file>/tmp/b1.output</output-file>" → "/tmp/b1.output"; rejects "<output-file></output-file>".
 // https://regex101.com/?flavor=javascript&regex=%3Coutput-file%3E%28%5B%5E%3C%5Cn%5D%2B%29%3C%5C%2Foutput-file%3E&flags=g&testString=%3Coutput-file%3E%2Ftmp%2Fb1.output%3C%2Foutput-file%3E%0A%3Coutput-file%3E%3C%2Foutput-file%3E
 const TASK_OUTPUT = /<output-file>([^<\n]+)<\/output-file>/
-interface CommandWake { readonly dir: string | undefined; readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
+// The code the command ended with: the host's own last words of the summary, past the command's description. Matches
+// "failed with exit code 1</summary>" → "1" and "completed (exit code 0)</summary>" → "0"; rejects "\"exit code 1\" was stopped</summary>".
+// https://regex101.com/?flavor=javascript&regex=exit%20code%20%28%5Cd%2B%29%5C%29%3F%3C%5C%2Fsummary%3E&flags=g&testString=%22x%22%20failed%20with%20exit%20code%201%3C%2Fsummary%3E%0A%22x%22%20completed%20%28exit%20code%200%29%3C%2Fsummary%3E%0A%22exit%20code%201%22%20was%20stopped%3C%2Fsummary%3E
+const TASK_EXIT = /exit code (\d+)\)?<\/summary>/
+interface CommandWake { readonly dir: string | undefined; readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined; readonly outcome: string }
 /**
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
  * command's notification, or no message at all. Owned when a result of that very agent's named the command. With no
@@ -985,8 +989,10 @@ function commandWake(e: AgentSpawnInput): CommandWake | undefined {
   const among = open.length > 1 ? open : []
   const task = named ?? (among.length ? undefined : open[0])
   const started = task === undefined ? undefined : commandOwners.get(task)
+  const status = STATUS_TAG.exec(e.prompt)?.[1]?.trim()
+  const code = TASK_EXIT.exec(e.prompt)?.[1]
   const isFormers = named !== undefined && !started && !settledCommands.has(named) && lostRole(ownedRoster, [agentId, teammates.get(agentId)])
-  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId || isFormers, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
+  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId || isFormers, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1], outcome: status ? `${status}${code === undefined ? '' : `, exit code ${code}`}` : '' }
 }
 /** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
 const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
@@ -1003,10 +1009,12 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
   if (deny === undefined || !ownedRoster || ownedRoster.closed) return
   logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source: wake.task ?? wake.among.join(','), outcome: 'refused: whoever has the role is told', owned: true })
   const whose = lostRole(ownedRoster, [wake.agentId, teammates.get(wake.agentId)]) ? 'the coordinator before you' : 'the coordinator\'s'
-  const where = wake.output === undefined ? 'The host named no file for its output: run it again if the result matters.' : `Its output: ${wake.output}`
+  // What ended may have taken effect: with its outcome known, it is not to be run again for it.
+  const noFile = `The host named no file for its output${wake.outcome ? '.' : ': run it again if the result matters.'}`
+  const where = wake.output === undefined ? noFile : `Its output: ${wake.output}`
   const text = wake.task === undefined
     ? `A background command of ${whose} ended, and nobody has read its result. The host did not say which of tasks ${wake.among.join(', ')}: run again what matters.`
-    : `A background command of ${whose} (task ${wake.task}${wake.command && `, \`${clipPlain(wake.command, WHY_CHARS)}\``}) ended, and nobody has read its result. ${where}`
+    : `A background command of ${whose} (task ${wake.task}${wake.command && `, \`${clipPlain(wake.command, WHY_CHARS)}\``}) ended, and nobody has read its result${wake.outcome && `: ${wake.outcome}, as the host gave it`}. ${where}`
   if (holderOf(ownedRoster) !== undefined || isSuccessorDue()) roleNotes.push(text)
   else notesOwed.push(text)
   $.clock.after(0, () => void refresh($))
