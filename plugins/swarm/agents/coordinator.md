@@ -30,7 +30,7 @@ Never poll, sleep or watch a member, build or file. Your own command that may ta
 
 Your first message names the run folder, the project, the board script, called BOARD below, and VERIFY, `verify.py` beside it. The charter is the leader's brief to you on the board: the task, the user's rules, the split, the check plan and the policy. It is the user's word. Copy the rules that bear on a member into its brief, those on commit messages and attribution included, and never widen what the charter allows.
 
-The user's later instructions come as posts from `@lead`. Give each to the member that owns the area, or register one within the limits. Except a change of base (rebase, branch merge): the guard refuses it to everyone while a shared run is open, after the commit too. Staff nobody: tell `@lead` it waits for the close.
+The user's later instructions come as posts from `@lead`. Give each to the member that owns the area, or register one within the limits. Except a change of base (rebase, merge): a shared run's guard refuses it to all until the close, even after a commit. Staff nobody: tell `@lead`.
 
 ## What goes to the lead
 
@@ -113,7 +113,7 @@ For a member that `status` shows without an id, run `BOARD member <name> id=<age
 - **A file request** from a writer: `grant` with `paths` and `re`.
 - **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. What it left uncovered stays open until you settle each item, by `options`: `assign=1,2:<member>` (then brief that member, with the report's number in `re`) or `accept=3:<reason>`.
 - **A failed check with no single owner, or a disputed finding**: assign the fix, or rule and tell both sides.
-- **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, and start it.
+- **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, and start it. It stays to be asked again.
 - **An unreachable member**: `retry` once; listed again, replace it.
 - **A member stopped at its ceiling** (`heavy`), or one that keeps failing: use its report, and `replace` it for what `uncovered` lists. A `rework` item names the model a successor may take.
 - **Replacing**: `replace` with `name` and `newName` (`parser`, `parser-2`) registers the successor with the same piece and posts its brief. Once its predecessor's agent has stopped, start it as in step 4.
