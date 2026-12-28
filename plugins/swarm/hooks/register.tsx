@@ -7918,14 +7918,13 @@ export const register: Register = on => {
   on('agent.offer', (_, e, next) => isInvoked || !SWARM_AGENTS.has(e.agent) ? next(e) : { isOffered: false })
     .catch((_, e, next) => next.called || !SWARM_AGENTS.has(e.agent) ? next(e) : { isOffered: false })
   // A tool once registered stays registered: after a kill or /clear it is the list that leaves it out.
-  on('tool.list', async (_, e, next) => {
-    const listed = await next(e)
-    return isInvoked || listed.value === undefined ? listed : { value: listed.value.filter(tool => tool.name !== BOARD_TOOL) }
-  })
-  on('command.describe', async (_, e, next) => {
-    const shown = await next(e)
-    return isInvoked || !SWARM_COMMANDS.test(e.command) ? shown : { ...shown, isHidden: true }
-  })
+  // Both lists are answered again in the fallback, from what `next` settled to: a hook that failed is otherwise skipped,
+  // and the tool and the commands stand in the lists before /swarm:swarm.
+  const withoutBoard = <T extends { readonly name: string }, L extends { readonly value?: readonly T[] }>(listed: L) =>
+    isInvoked || listed.value === undefined ? listed : { value: listed.value.filter(tool => tool.name !== BOARD_TOOL) }
+  on('tool.list', async (_, e, next) => withoutBoard(await next(e))).catch(async (_, e, next) => withoutBoard(await next(e)))
+  const hiddenCommand = <S extends object>(command: string, shown: S) => isInvoked || !SWARM_COMMANDS.test(command) ? shown : { ...shown, isHidden: true }
+  on('command.describe', async (_, e, next) => hiddenCommand(e.command, await next(e))).catch(async (_, e, next) => hiddenCommand(e.command, await next(e)))
 
   // The board tool has a hook of its own, as the engine asks of a registered tool. Seen live: served
   // from the general hook below, a specialist resumed by a wake got "no tool.call hook answered".
