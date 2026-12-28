@@ -4282,11 +4282,22 @@ class RevertProbe(Folders):
         proj, _ = self._repo()
         board, _, gate = team(proj, "Probe")
         run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
-        plan = json.loads((Path(board) / "verification-plan.json").read_text())
+        plan_file = Path(board) / "verification-plan.json"
+        # A version from before the option refuses a plan that names it: it is kept where such a one never looks.
+        assert json.loads(plan_file.read_text()) == ["shared", "--check=true"], plan_file.read_text()
+        plan = verify.planned(board)
         assert plan == ["shared", "--check=true", "--revert-probe=sh t.sh"], plan
         candidate = {"mode": "shared", "checks": ["true"], "classes": ["integration"]}
         assert not verify.same_plan(plan, candidate)
         assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
+        plan_file.write_text(json.dumps(["shared", "--check=false"]))  # by such a version, after a roll back
+        assert verify.planned(board) == ["shared", "--check=false"], "a probe kept with another plan is not this one's"
+        for broken in ("{", "[]", '{"plan": ["shared"]}'):
+            (Path(board) / verify.PROBE_FILE).write_text(broken)
+            assert verify.planned(board) is None, broken
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+        assert verify.planned(board) == ["shared", "--check=true"], "the same plan recorded without the probe has none"
         for flags, why in ((("--check", "true", "--revert-probe", "sh %s/t.sh" % proj), "absolute path"),
                            (("--check", "true", "--revert-probe", " "), "it needs one and a --check"),
                            (("--no-checks", "--revert-probe", "sh t.sh"), "it needs one and a --check")):

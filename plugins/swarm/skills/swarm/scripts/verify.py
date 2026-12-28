@@ -32,7 +32,7 @@ from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, fi
 from board.goals import tied
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
-from board.roster import briefed, own_claim, put_on_call
+from board.roster import PROBE_FILE, briefed, own_claim, put_on_call
 from board.waiters import stop_checks
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
@@ -6456,8 +6456,19 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
         if args.baseline_diff:
             plan.append("--baseline-diff")
         if args.revert_probe is not None:
-            plan.append("--revert-probe=" + args.revert_probe)
+            plan.append("--revert-probe=" + args.revert_probe)  # last, as `planned` gives it back
     return Preparation(quick, raw, commands, classes, finals, subset, allowed, symlinks, gates, args.revert_probe, plan)
+
+
+def record_plan(run: Path, plan: "list[str]", probe: "str | None") -> None:
+    """Record PLAN as the run's, its --revert-probe command PROBE apart from it, where `planned` reads both.
+    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only."""
+    if probe is None:
+        (run / PROBE_FILE).unlink(missing_ok=True)
+    else:
+        plan = plan[:-1]
+        atomic_write(run / PROBE_FILE, json.dumps({"plan": plan, "probe": probe}))
+    atomic_write(run / PLAN_FILE, json.dumps(plan))
 
 
 def own_checks(run: Path) -> "dict[str, Any] | None":
@@ -6663,7 +6674,7 @@ def act():
                             "`%s` changes files %s (%s)" % (command, "Git tracks" if args.mode == "shared" else "Git does not ignore",
                                                             ", ".join(names)) for command, names in rewriting.items()),
                             "The earlier plan still stands" if planned(str(run)) is not None else "No plan is recorded"))
-                atomic_write(run / PLAN_FILE, json.dumps(asked.plan))  # only now: a refused plan leaves the earlier one
+                record_plan(run, asked.plan, asked.probe)  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:
                 if asked.subset is None:  # no plan can hold a partial candidate, which is never accepted
