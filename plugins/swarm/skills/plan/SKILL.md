@@ -3,7 +3,7 @@ name: plan
 description: "Preview the smallest Swarm team for a task before any run exists: the split, file ownership, dependencies, models, checks and a rough cost, or that one agent is enough. Starts no run. Usage: /swarm:plan <task>."
 argument-hint: "<task>"
 disable-model-invocation: true
-model: opus
+model: claude-opus-5-6
 effort: medium
 allowed-tools: Read, Grep, Glob, Bash(git ls-files *), Bash(git status *)
 ---

@@ -5681,6 +5681,9 @@ class BoardRegressions(unittest.TestCase):
                 head = f.read().split("---")[1]
             front = dict(line.split(": ", 1) for line in head.strip().splitlines() if ": " in line)
             assert (front["model"], front["effort"]) == (board.LATEST[family], effort), (kind, front)
+        # `/swarm:plan` sizes a team on the model the architect runs on, never on whatever the `opus` alias names.
+        with open(os.path.join(os.path.dirname(agents), "skills/plan/SKILL.md"), encoding="utf-8") as f:
+            assert "\nmodel: %s\n" % board.LATEST["opus"] in f.read().split("---")[1]
         for case in vectors["targets"]:
             assert board.targets(case["text"], case["members"], sender=case["sender"]) == case["expect"], case
         for case in vectors["quoted"]:
