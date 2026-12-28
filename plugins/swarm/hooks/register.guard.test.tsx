@@ -5194,6 +5194,35 @@ test('the end of a replaced coordinator\'s own command reaches the agent that ha
   expect(led.seen.prompts.join('\n')).not.toContain('task w1')
 })
 
+test('the end of a coordinator\'s command that is refused once this conversation drives another run is told to nobody there', async ($, on) => {
+  const NEXT = '/project/.swarm/next-20261228-100000'
+  const answered = gate()
+  on('agent.spawn', async (_, e) => {
+    if (e.resume?.agentId !== 'c1') return { model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }
+    await answered.wait()
+    return { deny: 'the agent is gone' }
+  })
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  const next = { ...led.state, title: 'Next', members: { coordinator: { role: 'coordinator', id: 'n1', last_read_seq: 1 } } }
+  led.reach.fileOf = path => path === `${NEXT}/members.json` ? JSON.stringify(next) : undefined
+  led.agents.push({ ...led.agents[0], id: 'n1' })
+  // Still c1's to hear as the host is asked, and refused only after the switch.
+  const refused = ends()
+  led.state.closed = true
+  await led.clock.advance(4000)
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${NEXT}" read coordinator` })
+  await led.clock.advance(4000)
+  expect(led.seen.restore).toBe(NEXT)
+  // The board answers for the next run from here on, whose coordinator is at rest and can be woken.
+  led.state.members.coordinator = next.members.coordinator
+  await turnOf($, 'n1-first', 'n1')
+  answered.open()
+  expect(await refused).toBe('the agent is gone')
+  await led.clock.advance(20_000)
+  expect([...led.sends, ...led.seen.prompts.map(text => ({ to: 'here', text })), { to: 'here', text: await saidHere($) }].filter(one => one.text.includes('task w1'))).toEqual([])
+  expect(led.seen.commands.filter(command => command.startsWith('event command-end'))).toEqual([])
+})
+
 /** The role handed over and nobody in it: c1's command ends now. */
 const endsBetween = async ($: Parameters<typeof toolCall>[0], { led, ends }: Awaited<ReturnType<typeof watched>>, more: Record<string, unknown> = {}): Promise<void> => {
   delete led.state.members.coordinator!.id

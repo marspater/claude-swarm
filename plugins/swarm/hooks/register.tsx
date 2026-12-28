@@ -359,8 +359,8 @@ let sessionEpoch = 0
 let browseGen = 0
 const agentRuns = new Map<string, string>()
 const agentModels = new Map<string, string>()
-// The background commands agents of the run started, by the host's task id, each with the agent that waits for its end.
-const commandOwners = new Map<string, { readonly agentId: string; readonly command: string }>()
+// The background commands agents of the run started, by the host's task id, each with the agent that waits for its end and that agent's run.
+const commandOwners = new Map<string, { readonly agentId: string; readonly command: string; readonly dir: string | undefined }>()
 // Those whose end was settled: their member was woken, or the agent that coordinates was told.
 const settledCommands = new Set<string>()
 const pathsLogged = new Set<string>()
@@ -967,7 +967,7 @@ const ENDED_TASK = /<task-notification>\s*<task-id>([^<\s]+)<\/task-id>/
 // Where the host keeps what the command printed. Matches "<output-file>/tmp/b1.output</output-file>" → "/tmp/b1.output"; rejects "<output-file></output-file>".
 // https://regex101.com/?flavor=javascript&regex=%3Coutput-file%3E%28%5B%5E%3C%5Cn%5D%2B%29%3C%5C%2Foutput-file%3E&flags=g&testString=%3Coutput-file%3E%2Ftmp%2Fb1.output%3C%2Foutput-file%3E%0A%3Coutput-file%3E%3C%2Foutput-file%3E
 const TASK_OUTPUT = /<output-file>([^<\n]+)<\/output-file>/
-interface CommandWake { readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
+interface CommandWake { readonly dir: string | undefined; readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined }
 /**
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
  * command's notification, or no message at all. Owned when a result of that very agent's named the command. With no
@@ -983,7 +983,7 @@ function commandWake(e: AgentSpawnInput): CommandWake | undefined {
   const among = open.length > 1 ? open : []
   const task = named ?? (among.length ? undefined : open[0])
   const started = task === undefined ? undefined : commandOwners.get(task)
-  return { agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
+  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1] }
 }
 /** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
 const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
@@ -1011,6 +1011,8 @@ function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }: Pick
 /** Logs WAKE as its member's, or, when it was refused, tells whoever coordinates: the host drops a refused one for good. */
 function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): void {
   try {
+    // The host may answer once this conversation drives another run: whoever coordinates that one is told nothing of this.
+    if (wake.dir !== ownedRoster?.dir) return
     if (wake.among.length && ownedRoster && !ownedRoster.closed) {
       const member = wake.isCoordinators ? COORDINATOR : memberOfAgent(wake.agentId)?.[0] ?? ''
       logEvent($, ownedRoster.dir, 'command-end', { member, source: wake.among.join(','), outcome: 'not settled: the host named none of several', owned: true })
@@ -8269,7 +8271,7 @@ export const register: Register = on => {
       const printedOut = typeof stdout === 'string' ? stdout : ''
       // Set too for a command the host moved to the background by itself, at its timeout.
       const task = (raw.result as { backgroundTaskId?: unknown } | undefined)?.backgroundTaskId
-      if (e.agentId !== undefined && typeof task === 'string') commandOwners.set(task, { agentId: e.agentId, command })
+      if (e.agentId !== undefined && typeof task === 'string') commandOwners.set(task, { agentId: e.agentId, command, dir: agentRuns.get(e.agentId) || ownedRoster?.dir })
       if (memberId !== undefined && raw.deny === undefined && e.tool !== BOARD_TOOL) {
         // The order of a member's tool calls says whether its turn closed on its own report (see `closingWrite`). A
         // command that is nothing but board commands is a write when one of them writes, and no work when all of them
