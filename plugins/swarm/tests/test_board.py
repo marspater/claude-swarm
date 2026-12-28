@@ -4554,13 +4554,15 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         home = os.path.dirname(self.swarm)
         write(os.path.join(home, "short.txt"), "\n" * 2_000_000)
-        tracemalloc.start()
-        try:
-            run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
-            err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
+        # Something patched keeps both commands in this process, the one whose memory is traced (`engine.patched`).
+        with engine.patched("SCOPE_BYTES", roster.SCOPE_BYTES):
+            tracemalloc.start()
+            try:
+                run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
+                err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
         assert "one of lines=1-" in err, err
         assert peak < 8_000_000, peak
         with engine.patched("SCOPE_BYTES", 1_000_000):
@@ -4588,6 +4590,29 @@ class BoardRegressions(unittest.TestCase):
         assert "b" not in saved(d)["members"]
         said = run(d, "member", "arch", "profile=architect", "paths=many")  # it reads no scope whole
         assert "not measured: paths=many hold over 20,000 files" in said, said
+
+    def test_paths_that_overlap_are_walked_once(self):
+        home = os.path.join(os.path.dirname(self.swarm), "overlap")
+        deep = "/".join(["d"] * 20)
+        os.makedirs(os.path.join(home, deep))
+        os.makedirs(os.path.join(home, "d", ".cache", "in"))
+        os.makedirs(os.path.join(home, "dd"))
+        for name in (deep + "/deep", "d/top", "d/.cache/in/kept", "dd/other"):
+            write(os.path.join(home, name), "x" * 10)
+        os.symlink(os.path.join(home, "d"), os.path.join(home, "linked"))
+        walked, real = [], roster.files_below
+
+        def below(top):
+            for name in real(top):
+                walked.append(name)
+                yield name
+
+        nested = ["/".join(["d"] * n) for n in range(20, 0, -1)]
+        with engine.patched("files_below", below):
+            # Named itself, a hidden folder is read, which the walk of the one it is in leaves out; a link never is.
+            sizes = roster.reading_sizes(home, [*nested, "d/top", "d", "d/.cache", "d/.cache/in", "dd", "linked", "linked/top"])
+        assert sizes == dict.fromkeys((deep + "/deep", "d/top", "d/.cache/in/kept", "dd/other"), 10), sizes
+        assert len(walked) == 4, walked
 
     def test_the_files_of_a_scope_are_read_in_one_order(self):
         home, folders = os.path.dirname(self.swarm), ["b", ".git", "a"]
