@@ -2,7 +2,7 @@
 
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
        board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= lines=<from-to> goals=<id,id.part> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
-       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
+       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (budget_envelope=+<tokens> adds to the saved one; the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure, or its final checks that nobody started; checks --stop ends the ones queued or running, with every process they started, and keeps the candidate; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own; the kind touched goes to touched.jsonl, the index of files read and changed)
        board.py DIR goals [ID=LABEL ...] [ID.PART=LABEL ...] [done=ID:EVIDENCE] [open=ID:REASON]  register what the user asked for, a label of at most 48 characters each, a goal's own subtasks as its parts, and print where each stands (an empty label drops one). member NAME goals=ID[,ID.PART] ties the members whose work settles it, and the board derives its state; done= records an outward action no member owns, with what shows it; open= says why one is left open (open=ID: takes that back)
@@ -2755,14 +2755,15 @@ def main(argv):
                 if asked_auto is None and eff_handover != "on" and cur_pol["auto_handover"] == "on":
                     policy.append(("auto_handover", "off"))  # it goes with the records it needs
             changes = assignments([arg for arg in args if arg != "--raise" and not POLICY_ARG.fullmatch(arg)], LIMITS)
-            if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
-                # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out
-                # from an older view could lower a budget raised since.
-                standing = int(state.get("limits", {}).get("budget") or 0)
-                if not standing:
-                    sys.exit("budget=%s raises the run's budget, and the run has none: give the figure, budget=<tokens>"
-                             % changes["budget"])
-                changes["budget"] = str(standing + int(changes["budget"][1:]))
+            for key, what in (("budget", "budget"), ("budget_envelope", "envelope")):
+                if re.fullmatch(r"\+[0-9]{1,15}", changes.get(key, "")):
+                    # An increment, applied here under the lock to the figure as saved now: a total the pane worked out
+                    # from an older view could lower one raised since.
+                    standing = int(state.get("limits", {}).get(key) or 0)
+                    if not standing:
+                        sys.exit("%s=%s raises the run's %s, and the run has none: give the figure, %s=<tokens>"
+                                 % (key, changes[key], what, key))
+                    changes[key] = str(standing + int(changes[key][1:]))
             if any(changes[k] != "" and not re.fullmatch(r"[0-9]{1,15}", changes[k])
                    for k in changes if k in ("max_workers", "max_members", "budget", "budget_envelope", "member_budget", "advisor_calls")):
                 sys.exit("limits are max_workers=N max_members=N budget=TOKENS budget_envelope=TOKENS member_budget=TOKENS advisor_calls=N and <model>=<types>, "

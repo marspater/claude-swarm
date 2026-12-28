@@ -5363,7 +5363,7 @@ class BoardRegressions(unittest.TestCase):
         assert "--raise" in refused("budget_envelope=5000000")
         assert "under the run's budget" in refused("--raise", "budget_envelope=2999999")
         assert "limits are" in refused("--raise", "budget_envelope=5M")
-        assert "limits are" in refused("--raise", "budget_envelope=+5")
+        assert "the run has none: give the figure, budget_envelope=<tokens>" in refused("--raise", "budget_envelope=+5")
         assert "budget_envelope" not in saved(d)["limits"]
         assert "budget_envelope=5000000" in run(d, "limit", "--raise", "budget_envelope=5000000")
         assert saved(d)["auto_budget"] is True  # the budget still follows the team
@@ -5395,6 +5395,20 @@ class BoardRegressions(unittest.TestCase):
         assert "--raise" in err, err  # the cut ended the one that stood, so this one is new
         run(d, "limit", "--raise", "budget=2000000", "budget_envelope=6000000")
         assert saved(d)["limits"] == {"budget": "2000000", "budget_envelope": "6000000"}
+
+    def test_an_envelope_takes_an_increment_on_what_is_saved_now(self):
+        d = self.enveloped()
+        with ThreadPoolExecutor(4) as pool:  # four at once: a total read before the lock would lose some
+            done = list(pool.map(lambda _: subprocess.run([sys.executable, BOARD, d, "limit", "--raise", "budget_envelope=+250000"],
+                                                          capture_output=True, text=True), range(4)))
+        assert [one.returncode for one in done] == [0] * 4, done
+        assert saved(d)["limits"] == {"budget": "3000000", "budget_envelope": "6000000"}, saved(d)["limits"]
+        code, _, err = engine.board(d, "limit", "budget_envelope=+1")
+        assert (code, "--raise" in err) == (1, True), err
+        assert self.charge(d, 1, 6_000_000)["paused"]
+        assert "rose to the envelope of 6,250,000. Run resume to lift its pause" in run(d, "limit", "--raise", "budget_envelope=+250000")
+        run(d, "resume", "--budget")
+        assert not saved(d).get("paused")
 
     def test_an_envelope_named_after_the_budget_was_spent_raises_it_for_the_resume(self):
         d = self.init_run()
