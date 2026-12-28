@@ -598,6 +598,7 @@ def only_reads(member: dict) -> bool:
 SCOPE_FILES = 20_000  # the most files `reading_sizes` measures: a scope with more is not measured at all
 SCOPE_BYTES_PER_TOKEN = 2.0  # hooks/roster.ts BYTES_PER_TOKEN
 SCOPE_BYTES = 8_000_000  # the most of one file `line_lengths` reads: 1.5 s when every line is empty, under the board's lock
+WRITER_READS = 0.5  # of its files a writer reads: of 32 writers in six runs to 2026-12-28 one hit its stop, and counted whole 15 were over
 SCOPE_TOKENS = 60_000  # what one member reads in full and still has room to trace and report
 
 
@@ -702,10 +703,42 @@ def range_said(member: dict) -> str:
 
 
 def reading_size(home: str, member: dict) -> int:
-    """The tokens MEMBER has to read: its lines=, else the files of its paths=, below the project HOME."""
+    """The tokens MEMBER has to read: its lines=, else the files of its paths=, below the project HOME, and of a writer's the
+    WRITER_READS it opens."""
     part = line_range(member)
     total = range_size(home, member["paths"], part)[1] if part else sum(reading_sizes(home, claims(member)).values())
-    return int(total / SCOPE_BYTES_PER_TOKEN)
+    return int(total * (WRITER_READS if is_writer(member) else 1) / SCOPE_BYTES_PER_TOKEN)
+
+
+def reading_room(state: dict, member: dict) -> "tuple[int, int]":
+    """(the context stop of MEMBER's kind, the most tokens of files it may be given under it)."""
+    stop = context_stop(kind_of(member), policy_of(state)) or CONTEXT_STOP
+    return stop, int(ROOM_SHARE * stop)
+
+
+def writer_refusal(home: str, state: dict, name: str, member: dict, held: "Collection[str]" = ()) -> str:
+    """Why the writer @NAME may not claim what MEMBER does, or '': files that leave it no room in its context. Nothing it
+    HELD already is refused it. Seen live: a writer of 27 files stopped at its ceiling after 34 steps with nothing compiled."""
+    if all(any(path_covers(own, path) for own in held) for path in claims(member)):
+        return ""
+    stop, room = reading_room(state, member)
+    try:
+        tokens = reading_size(home, member)
+        if tokens <= room:
+            return ""
+        had = reading_size(home, dict(member, paths=",".join(held)))
+        files = len(reading_sizes(home, claims(member)))
+    except Unmeasured as why:
+        return "@%s cannot be given these files: %s, so it cannot tell whether they fit its context. Name fewer files or smaller folders" % (name, why)
+    # No split makes a single file smaller, and files still to be made weigh nothing.
+    if tokens <= had or files == 1:
+        return ""
+    line = "A writer is stopped at %dk held, and has room for %dk of files" % (stop // 1000, room // 1000)
+    if held:
+        return ("@%s has about %dk tokens of files in its paths= and would have about %dk with these. %s: give them to another member, "
+                "or register one for them" % (name, round(had / 1000), round(tokens / 1000), line))
+    return ("@%s would have about %dk tokens of files in its paths=%s. %s: split it, and register one member for each part. Where a "
+            "folder holds more than the member edits, name the files" % (name, round(tokens / 1000), member["paths"], line))
 
 
 def split_at(lengths: "Iterable[int]", total: int, room: int) -> "list[str]":
@@ -729,10 +762,11 @@ def split_at(lengths: "Iterable[int]", total: int, room: int) -> "list[str]":
     return ranges
 
 
-def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
+def scope_refusal(home: str, state: dict, name: str, member: dict, held: "Collection[str]" = ()) -> str:
     """Why @NAME may not be registered to read what MEMBER names below the project HOME, or ''. An investigator is held to
-    what leaves it room to report. Seen in three runs: ten investigators, some given a question and no files, all ended
-    at their context stop, and one run closed with parts nobody had read."""
+    what leaves it room to report, and so is a writer (`writer_refusal`, which takes HELD). Seen in three runs: ten
+    investigators, some given a question and no files, all ended at their context stop, and one run closed with parts
+    nobody had read."""
     part = line_range(member)
     if part:
         try:
@@ -742,14 +776,16 @@ def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
         if part[0] > count:
             return "lines=%s names no line of %s, which %s" % (
                 member["lines"], shown(member["paths"]), "has %d" % count if count else "is no file with lines here: lines= takes one file")
+    if is_writer(member):
+        return writer_refusal(home, state, name, member, held)
     if kind_of(member) != "investigator":
         return ""
     if not claims(member):
         return ("@%s is an investigator with no paths=: name the files and folders it has to read, paths=src/a.ts,src/net, so that "
                 "the board can tell whether they fit its context. owns= keeps the question" % name)
-    stop = context_stop("investigator", policy_of(state)) or CONTEXT_STOP
+    stop, room = reading_room(state, member)
     try:
-        room, tokens = int(ROOM_SHARE * stop), reading_size(home, member)
+        tokens = reading_size(home, member)
     except Unmeasured as why:
         return "@%s cannot be registered: %s, so it cannot tell whether they fit its context. Name fewer files or smaller folders" % (name, why)
     if tokens <= room:

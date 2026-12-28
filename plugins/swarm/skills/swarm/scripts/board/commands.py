@@ -120,7 +120,7 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, project_is_repo, repeats_work, run_start, work_apart, write_diff,
 )
-from .goals import change_goals, goals_text, tie_refusal, tied
+from .goals import change_goals, goals_section, goals_text, tie_refusal, tied
 from .handover import (
     HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, is_plain_note, is_spent, land_milestone,
     record_of, write_handover,
@@ -140,7 +140,7 @@ from .posts import (
     NOT_PASSED,
     ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
     disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, last_judged, latest_reports, ledger,
-    question_flags, readiness, rejected, replies_in, report_label, rulings_in, runnable, show, unanswered,
+    judged_reports, owed_again, question_flags, readiness, rejected, replies_in, report_label, rulings_in, runnable, show, unanswered,
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
@@ -880,7 +880,8 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
     if entry.get("role") != "verifier" and "after_checks" not in given:
         entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
     validate_member(new, entry, given, members)
-    if refusal := scope_refusal(project_of(d), state, new, entry):
+    # A writer's successor is never refused what it inherits: a refused handover leaves the work without an owner, which is worse.
+    if refusal := scope_refusal(project_of(d), state, new, entry, claims(members[old])):
         sys.exit(refusal + NOTHING_CHANGED)
     why = tie_refusal(state, entry) if {"goals", "role"} & given.keys() else None
     if why:
@@ -2486,8 +2487,8 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
-            if (created or {"paths", "lines", "profile"} & changes.keys()) and not member.get("killed"):
-                if refusal := scope_refusal(project_of(d), state, name, member):
+            if (created or {"paths", "lines", "profile", "writes", "consult"} & changes.keys()) and not member.get("killed"):
+                if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) else ()):
                     sys.exit(refusal + NOTHING_CHANGED)
             if previous.get("id") and "paths" in changes:
                 keep_handled(member, claims(previous))
@@ -3206,6 +3207,8 @@ def main(argv):
             if clash:
                 sys.exit("@%s and @%s both claim %s. Only one writer may claim a path; give it to one of them"
                          % (name, clash[0], clash[1]))
+            if refusal := scope_refusal(project_of(d), state, name, dict(member, paths=probe["paths"]), existing):
+                sys.exit(refusal + ". Nothing was granted")
             over = given.get("takeover", "").strip()
             refusal, notice = cold_takeover(d, state, posts, name, added, over)
             if refusal:
@@ -3609,6 +3612,12 @@ def main(argv):
                     recipients = [name for name in recipients if name not in unmoved]
                 if any(entry.get("missed") for entry in given["raised"]) and COORDINATOR not in recipients:
                     recipients.append(COORDINATOR)
+            # A rejected worker that is retired, or has neither an agent nor a post, acts on no verdict: whose the rework
+            # is now is the coordinator's to say. Seen live: a fail of a successor retired unstarted went to nobody.
+            if given and COORDINATOR not in recipients and any(
+                    members[name].get("killed") or "id" not in members[name] and all(post["agent"] != name for post in posts)
+                    for name in given["rejects"]):
+                recipients.append(COORDINATOR)
             # The verifier's verdict on the candidate it was testing: a later verdict naming none no longer answers it.
             done = members[sender].get("tested") if members[sender].get("role") == "verifier" else None
             done = bool(done) and done in (answer, passed and passed.get("candidate"))
@@ -3693,8 +3702,13 @@ def main(argv):
                 pol = policy_of(state)
                 if pol["auto_grant"] == "on":
                     grant_added, grant_refused = auto_grant(os.path.dirname(os.path.dirname(os.path.abspath(d))), sender, needs, members, pol)
+                    wider = ",".join(dict.fromkeys([*claims(members[sender]), *grant_added]))
+                    if grant_added and (too_large := scope_refusal(project_of(d), state, sender, dict(members[sender], paths=wider),
+                                                                   claims(members[sender]))):
+                        grant_added, grant_refused = [], (grant_added[0], "too-large")
+                        text += "\n\nNot granted by the engine: %s." % too_large  # the coordinator, woken by the request, reads why
                     if grant_added:
-                        members[sender]["paths"] = ",".join(dict.fromkeys([*claims(members[sender]), *grant_added]))
+                        members[sender]["paths"] = wider
                         members[sender]["files"] = ",".join(dict.fromkeys([*file_claims(members[sender]), *grant_added]))
                         question["granted"] = True
             # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
@@ -4488,6 +4502,8 @@ def main(argv):
                 size += len(line.encode("utf-8")) + 1
                 print(line)
 
+            if not headers and (again := owed_again(me, *judged_reports(members, posts))):
+                say(again)  # first: the posts below are what it reads next, and none of them says so
             for p in replay:
                 whole = show(p)
                 output = fit(whole, p["seq"])
@@ -4994,7 +5010,7 @@ def main(argv):
             if state.get("closed"):
                 cut = state.get("partial")
                 run_status = "closed, partial: " + cell(cut.get("reason", "")) if isinstance(cut, dict) else "closed"
-            lines = ["# " + state["title"], "", "Status: %s. %d posts." % (run_status, len(posts)), ""] + closeout(state, posts, log, bool(landed_commit(table_of(d)))) + ["## Team", "",
+            lines = ["# " + state["title"], "", "Status: %s. %d posts." % (run_status, len(posts)), ""] + closeout(state, posts, log, bool(landed_commit(table_of(d)))) + goals_section(attention(state, posts, d)["goals"], cell) + ["## Team", "",
                      "| Member | Type | Model | Effort | Owns | Ready | Tokens |", "| --- | --- | --- | --- | --- | --- | --- |"]
             authors = {post["agent"] for post in posts}
             usage = state.get("usage", {})
