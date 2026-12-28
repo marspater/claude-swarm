@@ -220,23 +220,41 @@ test('auto_spawn on: a start given up is looked for until its agent is seen to e
 
 test('auto_spawn on: an agent listed without its start\'s mark is not stopped, and the coordinator is told once that it may be at work', async ($, on) => {
   const { led, answer, replace } = await givenUp($, on, () => '@ui: src/ui.ts')
-  // Its coordinator starts another, and takes a turn for each wake as a live one does.
+  // Its coordinator starts another, which reads its brief: unread, it would be woken for it at every poll.
   replace('accepted')
-  led.state.members.ui!.id = 'accepted'
-  // The host answers after more than the minute it is watched closely.
-  for (let i = 0, seen = led.sends.length; i < 150; i++) {
-    if (i === 75) answer()
-    await poll(led, 1)
-    if (led.sends.length === seen) continue
-    seen = led.sends.length
-    await $.turn.start({ text: '', turnId: `c1-${seen}`, agentId: 'c1' } as never)
-    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: `c1-${seen}`, reason: 'answer', agentId: 'c1' } as never)
-    delete led.state.members.coordinator!.told
+  Object.assign(led.state.members.ui!, { id: 'accepted', last_read_seq: led.list.length })
+  let seen = 0
+  // The coordinator takes a turn for each wake, as a live one does.
+  const pass = async (steps: number, ms = 1000): Promise<void> => {
+    for (let i = 0; i < steps; i++) {
+      await led.clock.advance(ms)
+      if (led.sends.length === seen) continue
+      seen = led.sends.length
+      await $.turn.start({ text: '', turnId: `c1-${seen}`, agentId: 'c1' } as never)
+      await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: `c1-${seen}`, reason: 'answer', agentId: 'c1' } as never)
+      delete led.state.members.coordinator!.told
+    }
   }
+  const told = (): Led['sends'] => led.sends.filter(one => one.text.includes('One may be at work outside the roster'))
+  // Unanswered, it is looked for by the second for a minute, then once a minute, and nothing is told.
+  await pass(65)
+  await pass(1, 60_000)
+  await pass(3)
+  expect(told()).toEqual([])
+  // The answer gives it another minute of close looks.
+  answer()
+  await pass(55)
+  expect(told()).toEqual([])
+  // The first slow look after them tells, the next does not.
+  await pass(10)
+  await pass(1, 60_000)
+  await pass(5)
+  expect(told()).toHaveLength(1)
+  await pass(1, 60_000)
+  await pass(5)
   expect(led.stopped).toEqual([])
-  const told = led.sends.filter(one => one.text.includes('One may be at work outside the roster'))
-  expect(told).toHaveLength(1)
-  expect(told[0]!.text).toContain('Swarm\'s own start of @ui')
+  expect(told()).toHaveLength(1)
+  expect(told()[0]!.text).toContain('Swarm\'s own start of @ui')
 })
 
 test('auto_spawn on: once another run is taken up, a start given up in the one before is stopped and that run\'s member of its name is not', async ($, on) => {
