@@ -13,7 +13,7 @@ whose READY leaves work over, and the hooks starting its successor. Each runs un
 doubts a verdict, on this checkout's plugin and the `claude` login of the user, with none of the user's settings, plugins
 or MCP servers.
 
-Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, so the run says nothing), judged from the
+Every claim ends PROVEN, REFUTED or NOT TRIGGERED (its situation never arose, or the record cannot tell), judged from the
 run's log, roster, ids and exit codes, never from what a post says. Exit code: 0 all proven, 1 one refuted, 2 neither.
 
 The session is `claude -p` with its input held open. With the prompt as an argument, or as a `claude plugin eval` case,
@@ -426,20 +426,32 @@ def coordinator_turns(run: Run) -> "list[float]":
             if entry.get("subtype") == "task_started" and entry.get("subagent_type") == "swarm:coordinator"]
 
 
-def begun_by(turns: "list[float]", begins: "list[dict[str, Any]]") -> "list[Any]":
-    """What began each of TURNS, by its own first step among BEGINS. A step is logged to the second, so one that two turns
-    could claim is the earlier's: the pairs are made in order, and a turn with no step before the next has none."""
-    causes, left = [], list(begins)
-    for at, following in zip(turns, [*turns[1:], float("inf")]):
-        place = next((i for i, step in enumerate(left) if int(at) <= logged(step) <= following), None)
-        causes.append(None if place is None else left[place].get("wake"))
-        left = left if place is None else left[place + 1:]
+def begun_by(turns: "list[float]", begins: "list[dict[str, Any]]") -> "list[set[Any]]":
+    """What may have begun each of TURNS: the `wake` of its first step, one of BEGINS, or None for a turn that took no step.
+    A step is logged to the second and names no turn, so one that fits two turns may be either's. Each turn gets the cause
+    it has in every way to give all of BEGINS, in order, to turns they fit: more than one is no answer, and so is none."""
+    ends = [*turns[1:], float("inf")]
+
+    def fits(turn: int, step: int) -> bool:
+        return step < len(begins) and int(turns[turn]) <= logged(begins[step]) <= ends[turn]
+    # By turn, how many steps the turns before it may have taken for the rest to find a turn each.
+    rest = [set() for _ in turns] + [{len(begins)}]  # type: list[set[int]]
+    for turn in reversed(range(len(turns))):
+        rest[turn] = {taken for taken in range(len(begins) + 1)
+                      if taken in rest[turn + 1] or fits(turn, taken) and taken + 1 in rest[turn + 1]}
+    causes, reached = [], {0} & rest[0]
+    for turn in range(len(turns)):
+        without = reached & rest[turn + 1]
+        took = {taken for taken in reached if fits(turn, taken) and taken + 1 in rest[turn + 1]}
+        causes.append({begins[taken].get("wake") for taken in took} | ({None} if without else set()))
+        reached = without | {taken + 1 for taken in took}
     return causes
 
 
 def judge_background_wake(run: Run) -> Verdict:
     """The coordinator's turn ends while its own long command runs, and that command's end, nothing else, wakes it once.
-    `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for."""
+    `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for. Where a step may be of
+    either of two turns the verdict is "cannot tell", never the likelier one."""
     record = run.project.parent / (run.project.name + ".review.txt")
     said = [line.split() for line in record.read_text(encoding="utf-8").splitlines()] if record.is_file() else []
     began, ended = (next((float(at) for word, at in said if word == name), None) for name in ("began", "ended"))
@@ -464,15 +476,21 @@ def judge_background_wake(run: Run) -> Verdict:
     ends = [*run.at("turn-over", member="coordinator"), *run.at("coordinator-turn", actor="coordinator")]
     begins = [run.events[i] for before, i in zip([-1, *places], places) if before < 0 or any(before < at < i for at in ends)]
     causes = begun_by(turns, begins)[-len(starts):]
-    if causes[0] is None:
+    if len(causes[0]) != 1:
+        return NOT_TRIGGERED, "cannot tell what began the turn after the command: by the second it is logged to, a step fits another turn too, or none"
+    cause = next(iter(causes[0]))
+    if cause is None:
         return NOT_TRIGGERED, "the turn that began after the command took no step"
     late = starts[0] - ended
     # Nobody is registered before that wake: from the first step of a member on, the host may have others to make.
     others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
     until = min((at for at in others if at >= ended), default=float("inf"))
-    woken = sum(1 for at, cause in zip(starts, causes) if cause == "wake" and at <= until)
-    if causes[0] != "wake" or late > WAKE_S or woken != 1:
-        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (late, causes[0], woken)
+    early = [may for at, may in zip(starts, causes) if at <= until]
+    woken = early.count({"wake"})
+    if cause != "wake" or late > WAKE_S or woken > 1:
+        return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (late, cause, woken)
+    if any(len(may) != 1 for may in early):
+        return NOT_TRIGGERED, "cannot tell whether the command woke the coordinator again: a step may be of either of two turns"
     return PROVEN, "the turn ended %d s into a command of %d s, whose end woke it after %.1f s" % (left[0] - began, ended - began, late)
 
 
