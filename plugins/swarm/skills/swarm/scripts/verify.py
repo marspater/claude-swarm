@@ -3175,6 +3175,8 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
     if not asked or "passes" in asked or "skipped" in asked:
         return None
     command = asked["command"]
+    if candidate.get("symlinks"):
+        return {**asked, "skipped": LINKED_PROBE}
     try:
         found = repository(project)
         if found is None:
@@ -3204,7 +3206,7 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
                                "change adds", "log": str(log)}
         return {} if code else {"passes": True, "base": base, "tests": capped(tests), "log": str(log)}
 
-    ended = start_apart(run, project, base, [command], measure, candidate.get("symlinks") or ())[command]
+    ended = start_apart(run, project, base, [command], measure)[command]
     ended.pop("changed", None)  # what it did to a checkout that is gone
     return {**asked, **ended}
 
@@ -3329,6 +3331,9 @@ LINKED_FULL = ("not measured on the starting commit: it would run with the --sym
 # throwaway checkout nor `links_gone` sees a change inside the link's target (found in review: a `touch` there).
 LINKED_GATE = ("not measured on the starting commit: it would run with the --symlink links into the project's own "
                "folders, and what it wrote through them would land there unseen")
+# Nor a revert probe: private copies of dependency folders cost gigabytes and minutes, for what is advice only.
+LINKED_PROBE = ("it would run with the --symlink links into the project's own folders, and what it wrote through them "
+                "would land there unseen")
 # A full check measured without what the plan's quick checks leave for it, since one of them did not run in this plan:
 # a candidate runs them first in one output folder, so its exit says nothing of the starting commit.
 QUICK_ABSENT = ("its exit is not judged: a quick check before it did not run in this plan, and it may need what that "

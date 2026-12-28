@@ -4225,6 +4225,25 @@ class RevertProbe(Folders):
         record, _ = self._run("", checks=("true",), command="true")
         assert record["revert_probe"]["skipped"] == "the candidate adds or changes no test file", record["revert_probe"]
 
+    def test_a_probe_never_runs_with_links_into_the_users_folders(self):
+        root = self._folder()
+        g = engine.repository(root, {"value.txt": "v1\n", ".gitignore": "deps\n"})
+        (root / "deps").mkdir()
+        board, post, gate = team(root, "Probe")
+        g("switch", "-q", "-c", "work")
+        (root / "value_test.sh").write_text(self.WEAK)
+        g("add", "value_test.sh")
+        g("commit", "-q", "-m", "work")
+        revision = g("rev-parse", "HEAD")
+        g("switch", "-q", "main")
+        run(*post, "ready", "w", revision, text="done")
+        cand = json.loads(run(*gate, "prepare", "isolated", "--symlink", "deps", "--check", "true",
+                              "--revert-probe", "echo probe > deps/written"))["candidate"]
+        printed = run(*gate, "test", cand, "v")
+        assert not (root / "deps" / "written").exists(), "the probe wrote in the user's own folder"
+        assert "--symlink" in json.loads((Path(board) / "verification.json").read_text())["revert_probe"]["skipped"], printed
+        assert "Revert probe not judged" in printed, printed
+
     def test_the_test_files_are_never_written_through_a_link_out_of_the_checkout(self):
         source, checkout, outside = self._folder(), self._folder(), self._folder()
         (source / "tests").mkdir()
