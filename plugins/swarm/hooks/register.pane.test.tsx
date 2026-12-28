@@ -548,6 +548,68 @@ test('a draw only the window\'s move asked for is the tree as built, counted as 
   await ui.unmount()
 })
 
+test('the pane is built alike whatever row its window stands at', async ($, on) => {
+  served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const trees: string[] = []
+  await ui.press({ key: 'tab-goals' })
+  for (const offset of [1, 2]) {
+    await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+    // The rest lets the kept tree go, so the draw that follows it is built at this row.
+    await clock.advance(200)
+    await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+    trees.push(JSON.stringify(await ui.drawn()))
+  }
+  expect(trees[0]?.length).toBeGreaterThan(1000)
+  expect(trees[1]).toBe(trees[0])
+  await ui.unmount()
+})
+
+test('a window that goes back and forth between two rows gets a whole draw as often as one at rest, and the wheel keeps the tree', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const draws = () => seen.commands.filter(command => command.startsWith('event render '))
+    .flatMap(command => (JSON.parse(command.slice('event render '.length)) as { draws?: [number, number, number, number][] }).draws ?? [])
+  await ui.press({ key: 'tab-goals' })
+  await clock.advance(200)
+  await ui.redraw(at(0))
+  // Seen live 2026-12-28 02:02:00: 145 ms after a whole draw at row 0, a row asked for every 17 ms, 1 and 2 by turns.
+  await clock.advance(145)
+  await ui.redraw(at(1))
+  for (let turn = 1; turn < 32; turn++) {
+    await clock.advance(17)
+    await ui.redraw(at(1 + turn % 2))
+  }
+  // Then the wheel, a row at a time and past what a rest takes: none of its rows is one the window just left.
+  for (let row = 3; row < 15; row++) {
+    await clock.advance(17)
+    await ui.redraw(at(row))
+  }
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const all = draws()
+  const first = all.findLastIndex(([, row], idx) => row === 1 && all[idx - 1]?.[1] === 0)
+  const flips = all.slice(first, first + 32)
+  expect(flips.map(([, row]) => row)).toEqual(Array.from({ length: 32 }, (_, turn) => 1 + turn % 2))
+  const built = flips.filter(([, , , isKept]) => !isKept).map(([time]) => time)
+  // The first move back is drawn whole, then one in each rest's time: not none, as seen live, and not one a frame.
+  expect(built[0]).toBe(flips[2]?.[0])
+  expect(built.length).toBe(4)
+  expect(built.slice(1).every((time, idx) => time - (built[idx] ?? 0) === 153)).toBe(true)
+  const wheel = all.slice(first + 32, first + 44)
+  expect(wheel.map(([, row, , isKept]) => [row, isKept])).toEqual(Array.from({ length: 12 }, (_, idx) => [3 + idx, 1]))
+  await ui.unmount()
+})
+
 test('the render line says of each draw which row was asked for, how large the tree was and whether it was kept, and a move of Swarm\'s own is logged', async ($, on) => {
   const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   idleHost(on)
