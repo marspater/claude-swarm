@@ -881,7 +881,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
     validate_member(new, entry, given, members)
     # A writer's successor is never refused what it inherits: a refused handover leaves the work without an owner, which is worse.
-    if refusal := scope_refusal(project_of(d), state, new, entry, claims(members[old])):
+    if refusal := scope_refusal(project_of(d), state, new, entry, claims(members[old]) if is_writer(members[old]) else ()):
         sys.exit(refusal + NOTHING_CHANGED)
     why = tie_refusal(state, entry) if {"goals", "role"} & given.keys() else None
     if why:

@@ -4545,6 +4545,17 @@ class BoardRegressions(unittest.TestCase):
         run(d, "grant", "w2", "paths=made.md")  # weighs nothing yet
         run(d, "grant", "w2", "paths=small", ok=False)
 
+    def test_a_writer_that_takes_over_from_a_reader_inherits_no_exemption(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200, own__a=200, own__b=1)
+        enroll(d, "reader writes=0 paths=big", "w paths=own")
+        code, _, err = engine.board(d, "replace", "reader", "writer", "writes=1")
+        assert code == 1 and "@writer would have about 200k tokens of files in its paths=big" in err, err
+        assert "writer" not in saved(d)["members"] and "killed" not in saved(d)["members"]["reader"]
+        # A writer's own successor takes what outgrew the line since.
+        write(os.path.join(os.path.dirname(self.swarm), "own", "a.src"), "x" * 700_000)
+        run(d, "replace", "w", "w2")
+
     def test_a_writer_the_policy_gives_no_stop_is_refused_no_piece(self):
         self._files(big__a=200, big__b=200, more__a=200)
         for name, policy, accepted in (("default", (), False), ("off", ("context_cap=off",), True), ("kept", ("auto_handover=off",), True),
