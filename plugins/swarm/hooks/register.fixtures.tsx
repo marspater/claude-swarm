@@ -77,10 +77,23 @@ export const CHECK_PLAN = '["shared", "--check=true"]'
 export const isPlanFile = (path: string): boolean => path.endsWith('/verification-plan.json')
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
+/** The lists the host was asked to read anew. By name: the kit answers `ui.render` itself, and a handler of every event would take its redraw away. */
+export function relistings(on: On): string[] {
+  const asked: string[] = []
+  for (const event of ['tool.list', 'command.describe'] as const) on('ui.invalidate', { event }, () => { asked.push(event); return { value: undefined } })
+  return asked
+}
+/** The status lines the host was asked to pin, undefined for one taken away. */
+export function statusLines(on: On): (string | undefined)[] {
+  const lines: (string | undefined)[] = []
+  on('ui.status', (_, e) => { lines.push(e.text); return { value: undefined } })
+  return lines
+}
 export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean); stat?: (path: string) => object | undefined }) {
-  const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
+  const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '',
+    relisted: relistings(on), status: statusLines(on), registered: [] as string[] }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  on('tool.register', (_, spec) => { seen.registered.push(spec.name); return { value: { tool: `mcp__swarm__${spec.name}` } } })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: files.session?.() ?? 'fixture-conversation' }))
@@ -455,6 +468,7 @@ export const served = (on: On, files: Parameters<typeof owning>[1]): ReturnType<
 }
 /** A session's plainest host: every command and tool registers, and the project is /project. */
 export const projectHost = (on: On): void => {
+  relistings(on)
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))

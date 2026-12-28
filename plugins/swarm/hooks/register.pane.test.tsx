@@ -1067,6 +1067,25 @@ test('nothing of Swarm is offered before /swarm:swarm, and nothing after a /clea
   expect(registered).toEqual(['board', 'board'])
 })
 
+test('typing /swarm:swarm has the host read its tools and its commands anew, and nothing asks for that or is listed before', async ($, on) => {
+  const { seen } = owning(on, { board: () => '', roster: () => '' })
+  idleHost(on)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('command.run', () => ({ text: '' }))
+  on('command.describe', (_, e) => ({ description: e.description, isHidden: e.isHidden }))
+  mock.clock(on)
+  const provider = { plugin: 'swarm@swarm-local', tier: 'user' } as const
+  const listed = async (): Promise<string[]> => {
+    const commands = ['swarm-board', 'swarm-kill', 'swarm-approve']
+    const shown = await Promise.all(commands.map(command => $.command.describe({ command, description: '', isHidden: false, immediate: false, provider })))
+    return [...seen.registered, ...commands.filter((_, idx) => !shown[idx]?.isHidden)]
+  }
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  expect([seen.relisted, await listed()]).toEqual([[], []])
+  await swarmCommand($, 'fix the parser')
+  expect([seen.relisted, await listed()]).toEqual([['tool.list', 'command.describe'], ['board', 'swarm-board', 'swarm-kill', 'swarm-approve']])
+})
+
 test('a /clear while the board tool is being registered leaves the cleared conversation without Swarm', async ($, on) => {
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
