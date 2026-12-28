@@ -7915,24 +7915,68 @@ class M4VerifyTests(Folders):
         out, seen = io.BytesIO(), []
         with contextlib.redirect_stdout(io.TextIOWrapper(out)), \
              mock.patch.object(verify, "close_by_policy", side_effect=lambda _run: seen.append(out.getvalue())):
-            print("ACCEPTED")
+            verify.say("ACCEPTED")
             verify.close_landed(Path("run"))
         assert seen == [b"ACCEPTED" + os.linesep.encode()], "a wait cut short would lose what was printed: %r" % seen
 
-    def test_a_closed_output_pipe_leaves_no_landed_run_open(self):
-        proj, d, git, cand = self._shared_milestone_accepted(policy="detached_checks=off close=preapproved", milestones=False)
+    def _lands_unheard(self, d, proj, *action, buffered=False, deaf=False):
+        """ACTION of verify.py with nobody reading its output, nor its errors when DEAF: it lands, closes the run and says so
+        by its exit code, since a caller told otherwise would try again and be refused."""
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            done = subprocess.run([sys.executable, "-B", *(() if buffered else ("-u",)), str(SCRIPTS / "verify.py"), str(d), str(proj), *action],
+                                  stdout=writer, stderr=writer if deaf else subprocess.PIPE, text=True)
+        finally:
+            os.close(writer)
+        self.assertEqual((done.returncode, done.stderr), (0, None if deaf else ""), action)
+        self.assertIs(json.loads((Path(d) / "members.json").read_text()).get("closed"), True, action)
+
+    def test_a_commit_nobody_reads_the_output_of_closes_its_run(self):
+        policy = "detached_checks=off close=preapproved"
+        for name in ("unbuffered", "buffered", "deaf", "nothing", "recovered"):
+            with self.subTest(name):
+                proj, d, git, cand = self._shared_milestone_accepted(policy=policy, milestones=False, commit_first=name == "nothing")
+                before, action = git("rev-parse", "HEAD"), ("commit", cand, "-m", "land a")
+                if name == "deaf":  # what it says of the hook goes to its errors
+                    hook = Path(proj) / ".git" / "hooks" / "post-commit"
+                    hook.parent.mkdir(exist_ok=True)
+                    hook.write_text("#!/bin/sh\nexit 1\n")
+                    hook.chmod(0o755)
+                elif name == "recovered":
+                    self._commit_stopped_at_index(proj, d, cand)
+                    action = ("recover-index", cand)
+                self._lands_unheard(d, proj, *action, buffered=name == "buffered", deaf=name == "deaf")
+                self.assertEqual(git("rev-parse", "HEAD") == before, name == "nothing")
+
+    def test_an_acceptance_nobody_reads_the_output_of_closes_its_run(self):
+        proj, d, git = self._git_project("detached_checks=off close=preapproved")
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        b("member", "wa")
+        b("member", "v", "role=verifier")
+        git("switch", "-q", "-c", "work")
+        (Path(proj) / "src" / "a.py").write_text("one\n")
+        git("commit", "-q", "-am", "work")
+        revision = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        b("ready", "wa", revision, text="done")
+        cand = verified(d, proj, "isolated")
         before = git("rev-parse", "HEAD")
+        self._lands_unheard(d, proj, "accept", cand)
+        self.assertNotEqual(git("rev-parse", "HEAD"), before)
+        state = json.loads((Path(d) / "members.json").read_text())  # accepted, and stopped before the close
+        (Path(d) / "members.json").write_text(json.dumps({**state, "closed": False}))
+        self._lands_unheard(d, proj, "accept", cand)
+
+    def test_a_milestone_nobody_hears_of_lands(self):
+        proj, d, _, cand = self._shared_milestone_accepted()
         reader, writer = os.pipe()
         os.close(reader)
         self.addCleanup(os.close, writer)
-        subprocess.run([sys.executable, "-B", str(SCRIPTS / "verify.py"), str(d), str(proj), "commit", cand, "-m", "land a"],
-                       stdout=writer, stderr=subprocess.DEVNULL)
-        assert git("rev-parse", "HEAD") != before
-        assert json.loads((Path(d) / "members.json").read_text()).get("closed") is True
-        with mock.patch.object(sys, "stdout", mock.Mock(flush=mock.Mock(side_effect=BrokenPipeError))), \
-             mock.patch.object(verify, "close_by_policy") as close:
-            verify.close_landed(Path(d))
-        close.assert_called_once_with(Path(d))
+        done = subprocess.run([sys.executable, "-B", "-u", str(SCRIPTS / "verify.py"), str(d), str(proj), "commit", cand, "-m", "land a"],
+                              stdout=writer, stderr=subprocess.PIPE, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""), "no note that the run could not record what it did")
+        self.assertEqual(json.loads((Path(d) / "members.json").read_text())["milestones"][0]["stage"], "accepted")
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
