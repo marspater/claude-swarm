@@ -4308,36 +4308,29 @@ class RevertProbe(Folders):
             assert refused.returncode, flags
             assert why in refused.stderr, refused.stderr
 
+    def test_a_plan_cut_short_as_it_is_recorded_is_the_earlier_one_or_the_new_one(self):
+        old, new, other = ["shared", "--check=a"], ["shared", "--check=b"], "--revert-probe=q"
+        for name, before, after, left in (("the probe alone", [*old, "--revert-probe=p"], [*old, other], [*old, other]),
+                                          ("a first probe", old, [*old, other], [*old, other]),
+                                          ("no probe any more", [*old, "--revert-probe=p"], old, old),
+                                          ("the checks too", [*old, "--revert-probe=p"], [*new, other], old),
+                                          ("the checks alone", [*old, other], [*new, other], old)):
+            with self.subTest(name):
+                board, write = self._folder(), verify.atomic_write
 
-class FolderState(Folders):
-    """What a check left behind, as two readings of the folder tell it."""
+                def record(plan):
+                    verify.record_plan(board, plan, plan[-1].split("=", 1)[1] if "--revert-probe" in plan[-1] else None)
 
-    def test_a_replaced_folder_link_is_something_left_and_one_out_of_the_folder_is_not_judged(self):
-        root, outside = self._folder(), self._folder()
-        (root / "one").mkdir()
-        (root / "two").mkdir()
-        (root / "current").symlink_to("one")
-        before = verify.folder_state(root)
-        assert not verify.left_something(before, verify.folder_state(root))
-        (root / "one" / "__pycache__").mkdir()  # a folder's own times say nothing
-        assert not verify.left_something(before, verify.folder_state(root))
-        (root / "current").unlink()
-        (root / "current").symlink_to("two")
-        assert verify.left_something(before, verify.folder_state(root)), "the link names another folder"
-        (root / "current").unlink()
-        (root / "current").symlink_to(outside)
-        assert verify.folder_state(root) is None, "what is written behind it is not seen"
-
-    def test_what_is_written_through_a_file_link_is_something_left(self):
-        root, outside = self._folder(), self._folder()
-        (outside / "state").write_text("new")
-        (root / "state").symlink_to(outside / "state")
-        (root / "none").symlink_to(outside / "none")  # it leads to nothing yet
-        for name in ("state", "none"):
-            before = verify.folder_state(root)
-            assert not verify.left_something(before, verify.folder_state(root)), name
-            (root / name).write_text("bad")
-            assert verify.left_something(before, verify.folder_state(root)), name
+                def interrupted(path, text):
+                    if path.name == verify.PLAN_FILE:
+                        raise KeyboardInterrupt
+                    write(path, text)
+                record(before)
+                with mock.patch.object(verify, "atomic_write", interrupted), self.assertRaises(KeyboardInterrupt):
+                    record(after)
+                self.assertEqual(verify.planned(str(board)), left)
+                record(after)
+                self.assertEqual(verify.planned(str(board)), after)
 
 
 class AnalysisGaps(Folders):
@@ -5614,7 +5607,7 @@ class DetachedChecks(Folders):
     OLD_FAILURE = "echo FAILED t.py::test_old; exit 1"
 
     def _red_final(self, narrow, name, final=OLD_FAILURE):
-        """The result of a FINAL check after NARROW, which passes only on the changed file.txt, in a new repository NAME."""
+        """The result of a FINAL check after NARROW, in a new repository NAME."""
         board, _ = self._run("true", name=name)
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
         (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
@@ -5627,28 +5620,18 @@ class DetachedChecks(Folders):
         self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
         return self._check(board)["results"][0]
 
-    def test_a_final_check_red_before_the_work_is_waived_past_a_test_the_work_turned_green(self):
-        # What a test runner leaves of its own on either side is no setup.
-        for name, narrow in (("plain", "unit:grep -qx changed file.txt"),
-                             ("cache", "hygiene:mkdir -p __pycache__; date > __pycache__/a; grep -qx changed file.txt")):
-            with self.subTest(name):
-                result = self._red_final(narrow, name)
-                self.assertEqual(result["reason"], "waived", result)
-                self.assertIs(result["start_same"], True)
+    def test_a_final_check_red_before_the_work_is_not_waived_past_a_test_the_work_turned_green(self):
+        result = self._red_final("unit:grep -qx changed file.txt", "plain")
+        self.assertEqual(result["reason"], "exit", result)
+        self.assertIn("not set up alike", result["start_why"])
 
-    def test_a_final_check_is_not_waived_past_one_that_may_have_set_it_up(self):
-        green = "grep -qx changed file.txt"
-        for name, narrow in (("ignored", "unit:mkdir -p build; echo x > build/a; " + green),
-                             ("output", 'unit:echo x > "$SWARM_VERIFY_OUTPUT_DIR/a"; ' + green),
-                             ("here", "unit:%s && mkdir -p build" % green),
-                             ("base", "unit:%s || { mkdir -p build; exit 1; }" % green),
-                             ("swarm", "unit:echo x > .swarm/a; " + green),
-                             ("compile", "compile:" + green),
-                             ("bare", green)):
-            with self.subTest(name):
-                result = self._red_final(narrow, name)
-                self.assertEqual(result["reason"], "exit", result)
-                self.assertIn("not set up alike", result["start_why"])
+    def test_a_final_check_is_not_waived_on_what_an_earlier_one_left_outside_the_checkout(self):
+        # The start alone passes it: there the earlier check fails and writes nothing, so the final one reads the candidate's state.
+        state = self._folder() / "state"
+        result = self._red_final("unit:grep -qx changed file.txt && echo new > %s" % state, "outside",
+                                 "! grep -qx new %s || { echo FAILED t.py::test_new; exit 1; }" % state)
+        self.assertEqual(result["reason"], "exit", result)
+        self.assertIn("not set up alike", result["start_why"])
 
     def test_the_start_runs_the_checks_in_the_order_they_ran_on_the_candidate(self):
         board, _ = self._run("true")
@@ -5658,21 +5641,17 @@ class DetachedChecks(Folders):
         writes = ["mkdir -p build; echo %s > build/state" % name for name in "ab"]
         # It fails on the change alone, but at the start too after the check that writes b: the plan's order, not the one they ran in.
         final = "grep -qx a build/state && ! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }"
-        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in (*writes, "grep -qx changed file.txt")
-                                                                 for arg in ("--check", "unit:" + one)),
+        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in writes for arg in ("--check", "unit:" + one)),
                               "--final-check", "unit:" + final))["candidate"]
-        with mock.patch.object(verify, "cheap_first", return_value=[1, 0, 2]), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(verify, "cheap_first", return_value=[1, 0]), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(verify.detached_checks(board, self.proj, cand, self._queue(board)), 0)
         record = json.loads((board / "verification.json").read_text())
         self.assertEqual(record["check"]["state"], "green", record["check"])
-        for timed, why in ((True, "it passes on the base"), (False, "not set up alike")):
-            for one in () if timed else record["check"]["results"]:  # as a version that recorded no times left them
-                del one["ran_at"]
-            (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
-            self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
-            result = self._check(board)["results"][0]
-            self.assertEqual(result["reason"], "exit", result)
-            self.assertIn(why, result["start_why"])
+        (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+        self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        result = self._check(board)["results"][0]
+        self.assertEqual(result["reason"], "exit", result)
+        self.assertIn("it passes on the base", result["start_why"])
 
     def test_a_failure_is_the_starts_own_only_in_the_order_the_checks_ran(self):
         # The last check fails on the change alone after a wrote the state, and at the start too after b did.
@@ -5690,11 +5669,11 @@ class DetachedChecks(Folders):
                 self.assertEqual(result["reason"], reason, result)
                 self.assertEqual(result.get("start_why"), None if name == "plan" else mock.ANY, result)
 
-    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
+    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived(self):
         for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
                                  ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):
             with self.subTest(name):
-                result = self._red_final("unit:grep -qx changed file.txt", name, final)
+                result = self._red_final("unit:true", name, final)
                 self.assertEqual(result["reason"], "exit", result)
                 self.assertIn(why, result["start_why"])
 
