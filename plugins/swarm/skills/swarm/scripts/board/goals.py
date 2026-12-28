@@ -166,21 +166,31 @@ def change_goal(by_id: dict[str, dict[str, Any]], members: dict[str, Any], entry
     value = " ".join(value.split())
     if not sep:
         raise ValueError("goals takes <id>=<label>, done=<id>:<what shows it> or open=<id>:<reason>, not %r" % entry)
-    if key not in RECORDS:
-        if not GOAL_ID.fullmatch(key):
-            raise ValueError("a goal's id is lowercase letters, digits and underscores, starting with a letter, "
-                             "at most 24, and a part's is its goal's, a dot and its own: not %r" % key)
-        if goal_of(key) and goal_of(key) not in by_id:
-            raise ValueError("%s is a part of no goal of this run: register %s=<label> before it" % (key, goal_of(key)))
-        if not value:  # registered by mistake: a goal takes its parts with it
-            for name in [name for name in by_id if key in (name, goal_of(name))]:
-                del by_id[name]
-        elif key in by_id:
-            by_id[key]["label"] = value
-        else:
-            by_id[key] = {"id": key, "label": value}
-        plain(value, "the label of " + key, LABEL_CHARS)  # last, so that its parts are not refused for want of it
-        return
+    if key in RECORDS:
+        record_goal(by_id, members, key, value, seq)
+    else:
+        label_goal(by_id, key, value)
+
+
+def label_goal(by_id: dict[str, dict[str, Any]], key: str, label: str) -> None:
+    """Register the goal or part KEY in BY_ID under LABEL, rename it, or with no LABEL take it off."""
+    if not GOAL_ID.fullmatch(key):
+        raise ValueError("a goal's id is lowercase letters, digits and underscores, starting with a letter, "
+                         "at most 24, and a part's is its goal's, a dot and its own: not %r" % key)
+    if goal_of(key) and goal_of(key) not in by_id:
+        raise ValueError("%s is a part of no goal of this run: register %s=<label> before it" % (key, goal_of(key)))
+    if not label:  # registered by mistake: a goal takes its parts with it
+        for name in [name for name in by_id if key in (name, goal_of(name))]:
+            del by_id[name]
+    elif key in by_id:
+        by_id[key]["label"] = label
+    else:
+        by_id[key] = {"id": key, "label": label}
+    plain(label, "the label of " + key, LABEL_CHARS)  # last, so that its parts are not refused for want of it
+
+
+def record_goal(by_id: dict[str, dict[str, Any]], members: dict[str, Any], key: str, value: str, seq: int) -> None:
+    """Record what the entry KEY=VALUE, a `done=` or an `open=`, says of a goal in BY_ID."""
     goal_id, _, why = value.partition(":")
     goal, why = by_id.get(goal_id.strip()), why.strip()
     if goal is None:
