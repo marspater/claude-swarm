@@ -4556,6 +4556,15 @@ class BoardRegressions(unittest.TestCase):
         write(os.path.join(os.path.dirname(self.swarm), "own", "a.src"), "x" * 700_000)
         run(d, "replace", "w", "w2")
 
+    def test_a_verifier_made_a_writer_is_held_to_what_a_writer_may_claim(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200)
+        enroll(d, "v role=verifier paths=big")
+        code, _, err = engine.board(d, "member", "v", "role=worker")
+        assert code == 1 and "@v would have about 200k tokens of files in its paths=big" in err, err
+        assert saved(d)["members"]["v"]["role"] == "verifier"
+        run(d, "member", "v", "role=worker", "paths=big/a.src")
+
     def test_a_writer_the_policy_gives_no_stop_is_refused_no_piece(self):
         self._files(big__a=200, big__b=200, more__a=200)
         for name, policy, accepted in (("default", (), False), ("off", ("context_cap=off",), True), ("kept", ("auto_handover=off",), True),

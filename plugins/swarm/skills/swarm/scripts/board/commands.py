@@ -2487,7 +2487,7 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
-            if (created or {"paths", "lines", "profile", "writes", "consult"} & changes.keys()) and not member.get("killed"):
+            if (created or {"paths", "lines", "profile", "role", "writes", "consult"} & changes.keys()) and not member.get("killed"):
                 if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) else ()):
                     sys.exit(refusal + NOTHING_CHANGED)
             if previous.get("id") and "paths" in changes:
