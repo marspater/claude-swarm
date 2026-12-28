@@ -3180,10 +3180,11 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
     """CANDIDATE's `revert_probe` record after its --revert-probe command ran once on the commit its work began from, with
     the test files it changes laid over that commit; None when none was asked for or it has its answer. The tests should
     fail there. When they pass, the record gets `passes` with the `base`, the `tests` (`capped`) and the `log`; when
-    nothing can be said, `skipped` with why. When they fail it is left as it was. A checkout whose dependencies are
+    nothing can be said, `skipped` with why; when they fail, `fails` and the `log`, which nobody is told. A record with
+    none of the three has no answer yet: the probe never ran, or was cut short. A checkout whose dependencies are
     missing fails too: only the failures `environment_failure` knows are told from a test's own."""
     asked = candidate.get("revert_probe")
-    if not asked or "passes" in asked or "skipped" in asked:
+    if not asked or any(answer in asked for answer in ("passes", "fails", "skipped")):
         return None
     command = asked["command"]
     if candidate.get("symlinks"):
@@ -3215,7 +3216,7 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
         if code in (126, 127) or code and environment_failure(log.read_bytes().decode(errors="replace")):
             return {"skipped": "it could not run there (a missing module, tool or network), or the tests need a module the "
                                "change adds", "log": str(log)}
-        return {} if code else {"passes": True, "base": base, "tests": capped(tests), "log": str(log)}
+        return {"fails": True, "log": str(log)} if code else {"passes": True, "base": base, "tests": capped(tests), "log": str(log)}
 
     ended = start_apart(run, project, base, [command], measure)[command]
     ended.pop("changed", None)  # what it did to a checkout that is gone

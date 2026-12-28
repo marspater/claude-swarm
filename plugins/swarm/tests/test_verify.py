@@ -4210,12 +4210,14 @@ class RevertProbe(Folders):
         assert record["check"]["state"] == "green", record["check"]
         assert record["revert_probe"]["passes"] is True, record["revert_probe"]
 
-    def test_a_new_test_that_fails_without_the_change_records_nothing(self):
+    def test_a_new_test_that_fails_without_the_change_is_recorded_and_not_said(self):
         options: typing.Any
         # The last: the change is in the shared checkout's HEAD already, and the run's start is still without it.
         for options in ({}, {"mode": "isolated"}, {"folder": "app"}, {"detached": True}, {"commits": True}):
             record, printed = self._run(self.GUARDS, **options)
-            assert record["revert_probe"] == {"command": self.COMMAND}, (options, record["revert_probe"])
+            log = record["revert_probe"].pop("log")
+            assert record["revert_probe"] == {"command": self.COMMAND, "fails": True}, (options, record["revert_probe"])
+            assert Path(log).is_file(), log
             assert "Revert probe" not in printed, printed
 
     def test_a_probe_that_says_nothing_says_why(self):
@@ -4224,6 +4226,25 @@ class RevertProbe(Folders):
         assert "Revert probe not judged" in printed, printed
         record, _ = self._run("", checks=("true",), command="true")
         assert record["revert_probe"]["skipped"] == "the candidate adds or changes no test file", record["revert_probe"]
+
+    def test_a_probe_that_failed_as_it_should_is_not_run_again_and_a_cut_short_one_is(self):
+        root = self._folder()
+        engine.repository(root, {"value.txt": "v1\n"})
+        board, post, gate = team(root, "Probe")
+        (root / "value.txt").write_text("v2\n")
+        (root / "value_test.sh").write_text(self.GUARDS)
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh value_test.sh"))["candidate"]
+
+        def logs():
+            return sorted(path.name for path in (Path(board) / "checks").glob("*-revert-probe.log"))
+        with mock.patch.object(verify, "run_on_base", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            verify.test_candidate(Path(board), root, cand, "v")
+        assert json.loads((Path(board) / "verification.json").read_text())["revert_probe"] == {"command": "sh value_test.sh"}
+        for _ in range(2):
+            assert "Revert probe" not in run(*gate, "test", cand, "v")
+            assert len(logs()) == 1, logs()
 
     def test_a_probe_never_runs_with_links_into_the_users_folders(self):
         root = self._folder()
