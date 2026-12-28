@@ -10847,11 +10847,12 @@ export const register: Register = on => {
     } as const
     const estimate = shown.budget > 0 ? shown.estimate : undefined
     // Offered before the pause: the run goes on under the new budget, with no word to anyone. An envelope is what such a
-    // run pauses at, and the board takes no increment for one.
+    // run pauses at. The board adds either to the figure saved as it writes: a total worked out here from an older view
+    // could lower one raised since.
     const raiseBy = (tokens: number): ReturnType<typeof pillButton> => pillButton($, e, {
       key: `run-raise-${tokens}`, label: `+${compact(tokens)}`,
       onPress: () => pressOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise',
-        shown.budgetEnvelope ? `budget_envelope=${shown.budgetEnvelope + tokens}` : `budget=+${tokens}`])),
+        shown.budgetEnvelope ? `budget_envelope=+${tokens}` : `budget=+${tokens}`])),
     })
     const isShort = isDriven && !shown.isPaused && !shown.finished && estimate !== undefined && estimate > boundOf(shown)
     const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? 'other']

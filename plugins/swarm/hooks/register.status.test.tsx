@@ -39,7 +39,7 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: 
   const board = { isDown: false }
   on('process.run', (_, e) => {
     const [action, ...args] = e.argv.slice(3)
-    // As the board raises: an increment onto the budget as saved then, or the envelope's own figure.
+    // As the board raises: an increment onto the budget or the envelope as saved then, or the figure itself.
     const raise = action === 'limit' ? /^(budget|budget_envelope)=(\+?)(\d+)$/.exec(args.at(-1) ?? '') : null
     if (raise) state.limits[raise[1]!] = String(Number(raise[3]) + (raise[2] ? Number(state.limits[raise[1]!]) : 0))
     if (e.argv[3] !== 'attention') return engine.answer(engine.board(e))
@@ -452,8 +452,10 @@ test('an estimate over the unspent budget offers its raises at once, and a press
   expect([told() - before, await raises()]).toEqual([0, [undefined, undefined]])
   // An envelope is what such a run pauses at: it is the figure raised.
   await run.next(() => { run.state.limits.budget_envelope = '6000000'; run.state.estimate = 6_200_000 })
+  // Raised since the pane last read the board: the press adds to what stands, and lowers nothing.
+  run.state.limits.budget_envelope = '7000000'
   await pane.press({ key: 'run-raise-250000' })
-  expect(steps().at(-1)).toBe('limit --raise budget_envelope=6250000')
+  expect([steps().at(-1), run.state.limits.budget_envelope]).toEqual(['limit --raise budget_envelope=+250000', '7250000'])
   // A run already paused for its budget has the raise that resumes it, and one only looked at has none.
   await run.next(() => { run.state.estimate = 9_000_000; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget' }) })
   expect(await raises()).toEqual([undefined, undefined])
