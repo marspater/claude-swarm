@@ -7,7 +7,8 @@ goal a member owns refuses. A goal's own subtasks are its parts, `ID.PART=LABEL`
 from __future__ import annotations
 
 import re
-from typing import Any, Container, Iterable, Tuple
+from collections import Counter
+from typing import Any, Callable, Container, Iterable, Tuple
 
 from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
 from .posts import latest_reports, verdict_word
@@ -23,6 +24,7 @@ RECORDS = ("done", "open")  # what a command records of a goal, so no goal's own
 # How far one owner's piece is, least first. A goal several members share is as far as the least of them.
 STEPS = ("todo", "work", "reported", "verified", "landed", "done")
 SETTLED = ("landed", "done")
+PASS_GAPS = "its pass has gaps, listed under Run closeout"
 CLOSED_WHY = "the run closed before this was finished"
 # What a pass says its verifier could not vouch for, by the verdict's own field.
 CAVEATS = {"unread": "the verifier did not read", "unguarded": "no test was confirmed to guard"}
@@ -137,51 +139,69 @@ def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dic
 
 def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
     """Apply `goals ID=LABEL … [ID.PART=LABEL …] [done=ID:EVIDENCE] [open=ID:REASON]` to STATE at post SEQ; ValueError
-    changes nothing."""
-    goals = [dict(goal) for goal in goals_of(state)]
-    by_id = {goal["id"]: goal for goal in goals}
-    for arg in args:
-        key, sep, value = arg.partition("=")
-        value = " ".join(value.split())
-        if not sep:
-            raise ValueError("goals takes <id>=<label>, done=<id>:<what shows it> or open=<id>:<reason>, not %r" % arg)
-        if key not in RECORDS:
-            if not GOAL_ID.fullmatch(key):
-                raise ValueError("a goal's id is lowercase letters, digits and underscores, starting with a letter, "
-                                 "at most 24, and a part's is its goal's, a dot and its own: not %r" % key)
-            plain(value, "the label of " + key, LABEL_CHARS)
-            if goal_of(key) and goal_of(key) not in by_id:
-                raise ValueError("%s is a part of no goal of this run: register %s=<label> before it" % (key, goal_of(key)))
-            if not value:  # registered by mistake: a goal takes its parts with it
-                by_id = {name: goal for name, goal in by_id.items() if key not in (name, goal_of(name))}
-            elif key in by_id:
-                by_id[key]["label"] = value
-            else:
-                by_id[key] = {"id": key, "label": value}
-            continue
-        goal_id, _, why = value.partition(":")
-        goal, why = by_id.get(goal_id.strip()), why.strip()
-        if goal is None:
-            raise ValueError("%s= names no goal of this run: %r. Its goals are: %s" % (key, goal_id.strip(), ", ".join(by_id) or "none"))
-        plain(why, key + "=" + goal["id"], WHY_CHARS)
-        owners = owners_of(goal["id"], state["members"])
-        parts = [name for name in by_id if goal_of(name) == goal["id"]]
-        if key == "done" and parts:
-            raise ValueError("goal %s is settled by its parts: %s" % (goal["id"], ", ".join(parts)))
-        if key == "done" and owners:
-            raise ValueError("goal %s is %s's: its report or verdict, and the candidate that lands it, settle it, not a command"
-                             % (goal["id"], ", ".join("@" + name for name in owners)))
-        if key == "done" and not why:
-            raise ValueError("done=%s: needs what shows it, such as a commit or an address: done=%s:<evidence>" % (goal["id"], goal["id"]))
-        if why:
-            goal["record"] = {"state": key, "why": why, "seq": seq}
-        else:  # `open=ID:` takes the mark off again
-            goal.pop("record", None)
+    names every entry refused and changes nothing. Seen 2026-12-28: told of one entry a call, the coordinator dropped
+    three others from its retries, and a goal it meant to leave open closed as landed."""
+    by_id = {goal["id"]: dict(goal) for goal in goals_of(state)}
+    entries, refused = list(args), []
+    for entry in entries:
+        try:
+            change_goal(by_id, state["members"], entry, seq)
+        except ValueError as error:
+            refused.append(str(error))
     count = sum(not goal_of(name) for name in by_id)
     if count > GOALS_MOST or len(by_id) - count > PARTS_MOST:
-        raise ValueError("a run has at most %d goals, with %d parts among them: name what the user would check off, not every step"
-                         % (GOALS_MOST, PARTS_MOST))
+        refused.append("a run has at most %d goals, with %d parts among them: name what the user would check off, not every step"
+                       % (GOALS_MOST, PARTS_MOST))
+    if refused and len(entries) > 1:
+        raise ValueError("None of the %d entries was recorded. Send them all again with this put right:\n%s" % (
+            len(entries), "\n".join("- " + why for why in refused)))
+    if refused:
+        raise ValueError(refused[0])
     state["goals"] = list(by_id.values())
+
+
+def change_goal(by_id: dict[str, dict[str, Any]], members: dict[str, Any], entry: str, seq: int) -> None:
+    """Apply one ENTRY of `change_goals` to BY_ID, the goals by id; ValueError says why it is refused."""
+    key, sep, value = entry.partition("=")
+    value = " ".join(value.split())
+    if not sep:
+        raise ValueError("goals takes <id>=<label>, done=<id>:<what shows it> or open=<id>:<reason>, not %r" % entry)
+    if key not in RECORDS:
+        if not GOAL_ID.fullmatch(key):
+            raise ValueError("a goal's id is lowercase letters, digits and underscores, starting with a letter, "
+                             "at most 24, and a part's is its goal's, a dot and its own: not %r" % key)
+        if goal_of(key) and goal_of(key) not in by_id:
+            raise ValueError("%s is a part of no goal of this run: register %s=<label> before it" % (key, goal_of(key)))
+        if not value:  # registered by mistake: a goal takes its parts with it
+            for name in [name for name in by_id if key in (name, goal_of(name))]:
+                del by_id[name]
+        elif key in by_id:
+            by_id[key]["label"] = value
+        else:
+            by_id[key] = {"id": key, "label": value}
+        plain(value, "the label of " + key, LABEL_CHARS)  # last, so that its parts are not refused for want of it
+        return
+    goal_id, _, why = value.partition(":")
+    goal, why = by_id.get(goal_id.strip()), why.strip()
+    if goal is None:
+        raise ValueError("%s= names no goal of this run: %r. Its goals are: %s" % (key, goal_id.strip(), ", ".join(by_id) or "none"))
+    plain(why, key + "=" + goal["id"], WHY_CHARS)
+    owners = owners_of(goal["id"], members)
+    parts = [name for name in by_id if goal_of(name) == goal["id"]]
+    if key == "done" and parts:
+        raise ValueError("goal %s is settled by its parts: %s" % (goal["id"], ", ".join(parts)))
+    if key == "done" and owners:
+        # Seen 2026-12-28: a goal whose owner left it undone was finished by the coordinator, and closed as open.
+        raise ValueError("goal %s is %s's: its report or verdict, and the candidate that lands it, settle it, not a command. "
+                         "If somebody else did it, let it go first, then record it: %s"
+                         % (goal["id"], ", ".join("@" + name for name in owners), "; ".join("`member %s goals=%s`" % (
+                             name, ",".join(one for one in tied(members[name]) if one != goal["id"])) for name in owners)))
+    if key == "done" and not why:
+        raise ValueError("done=%s: needs what shows it, such as a commit or an address: done=%s:<evidence>" % (goal["id"], goal["id"]))
+    if why:
+        goal["record"] = {"state": key, "why": why, "seq": seq}
+    else:  # `open=ID:` takes the mark off again
+        goal.pop("record", None)
 
 
 def ready_seqs(candidate: dict[str, Any]) -> dict[str, Any]:
@@ -410,6 +430,25 @@ def finished_view(state: dict[str, Any], posts: list[dict[str, Any]], items: lis
     if not is_reported or is_followed_up(members, posts, team[-1]["seq"], startable):
         return None
     return {"at": stamp_of(team[-1].get("time"))}
+
+
+def goals_by_state(view: dict[str, Any]) -> dict[str, int]:
+    """{state: how many of VIEW's registered goals stand there}, a goal's parts not counted; {} with none registered."""
+    return dict(Counter(goal["state"] for goal in view["items"])) if view["registered"] else {}
+
+
+def goals_section(view: dict[str, Any], cell: Callable[[object], str]) -> list[str]:
+    """The summary's `Goals` section: a row for each goal and each part registered for it, CELL making a table's cell.
+    What a pass did not vouch for is one text for all it landed, and the closeout above has it: the row points there.
+    Nothing when no goal is registered: the team's table names what each member owns."""
+    if not view["registered"]:
+        return []
+    rows = [row for goal in view["items"] for row in (goal, *(part for part in goal["parts"] if goal_of(part["id"])))]
+    return ["## Goals", "", ", ".join("%d %s" % (count, state) for state, count in goals_by_state(view).items()) + ".", "",
+            "| Goal | State | What | Owners | Why |", "| --- | --- | --- | --- | --- |",
+            *("| %s |" % " | ".join(cell(value) for value in (
+                row["id"], row["state"], row["label"], ", ".join("@" + name for name in row["owners"]),
+                PASS_GAPS if row["why"] and row["state"] in ("verified", "landed") else row["why"])) for row in rows), ""]
 
 
 def goals_text(view: dict[str, Any]) -> str:

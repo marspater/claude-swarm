@@ -4505,6 +4505,46 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "context_cap=120000")  # the line follows the stop in force
         assert "stopped at 120k held, and past 90k" in engine.board(d, "member", "x", "profile=investigator", "paths=core/a.src")[2]
 
+    def test_a_writers_piece_fits_its_context_when_registered_and_at_every_grant(self):
+        # The pieces of a run seen live, in tokens as the board counts a whole file. @ui took both grants in its first
+        # three minutes and stopped at its ceiling after 34 steps with nothing compiled; @epic finished.
+        d = self.init_run()
+        self._files(ui__a=234, more__a=143, last__a=39, epic__a=145, plus__a=97, small__a=1)
+        enroll(d, "ui size=l paths=ui,new/a.md id=ui-1", "epic paths=epic id=epic-1")
+        refused = "@ui has about 117k tokens of files in its paths= and would have about 18"
+        code, _, err = engine.board(d, "grant", "ui", "paths=more/a.src")
+        assert code == 1 and refused + "8k with these" in err, err
+        assert "give them to another member, or register one for them. Nothing was granted" in err, err
+        # The engine refuses the same, and the request that wakes the coordinator says why.
+        run(d, "post", "ui", "--ask", "--needs=more/a.src", stdin="need it")
+        asked = board_posts(d)[-1]
+        assert "granted" not in asked and asked["to"] == ["coordinator"], asked
+        assert "Not granted by the engine: " + refused in asked["text"], asked
+        assert [e["why"] for e in board_events(d) if e.get("what") == "grant-refused"] == ["too-large"]
+        assert saved(d)["members"]["ui"]["paths"] == "ui,new/a.md"
+        run(d, "post", "ui", "--ask", "--needs=last/a.src", stdin="this one fits")
+        run(d, "post", "epic", "--ask", "--needs=plus/a.src", stdin="so does this")
+        assert [saved(d)["members"][name]["paths"] for name in ("ui", "epic")] == ["ui,new/a.md,last/a.src", "epic,plus/a.src"]
+
+    def test_a_writer_is_refused_a_piece_over_its_line_and_its_successor_never(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200, one__a=400, small__a=1)
+        code, _, err = engine.board(d, "member", "w", "paths=big")
+        assert code == 1 and "@w would have about 200k tokens of files in its paths=big. A writer is stopped at 200k held, and " \
+                             "has room for 150k of files: split it" in err, err
+        assert list(saved(d)["members"]) == ["coordinator"]
+        enroll(d, "w paths=big/a.src", "alone paths=one", "reader writes=0 paths=big")  # one file is no smaller for a split
+        run(d, "member", "w", "paths=big", ok=False)
+        # Its files outgrew the line since: its successor takes them all the same, and any of them, but no more.
+        write(os.path.join(os.path.dirname(self.swarm), "big", "a.src"), "x" * 700_000)
+        run(d, "member", "w", "paths=big/a.src,new.md")
+        run(d, "replace", "w", "w2", "paths=big/a.src,new.md,small", ok=False)
+        assert "w2" not in saved(d)["members"]
+        run(d, "replace", "w", "w2")
+        run(d, "member", "w2", "paths=big/a.src")
+        run(d, "grant", "w2", "paths=made.md")  # weighs nothing yet
+        run(d, "grant", "w2", "paths=small", ok=False)
+
     def test_a_file_too_big_for_one_investigator_is_read_by_ranges_of_its_lines(self):
         # Seen live: three investigators read one file of 470,689 bytes in turn, eight minutes for what ranges read at once.
         d = self.init_run()
@@ -13601,6 +13641,75 @@ class M4BoardTests(unittest.TestCase):
         verdict(d, "v", "pass", candidate=again, rulings={"F1": "resolved", "F2": "resolved"})
         assert table(d)["verified_by"] == "v"
 
+    def _failed(self, *steps, rejects):
+        """The run a fail of REJECTS was posted in, and the post: a milestone started, @w's work on the table, then STEPS."""
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=phase a")
+        enroll(d, "w id=w-1 paths=a.py milestone=a", "v role=verifier id=v-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        for step in steps:
+            run(d, *step)
+        run(d, "read", "coordinator")
+        fail(d, "v", [rejects], "broken", candidate=cand)
+        return d, last_post(d, outcome="fail")
+
+    def test_a_fail_of_a_worker_nobody_runs_reaches_the_coordinator(self):
+        # Seen live: a fail of a successor retired before it ever started went to nobody, and its verifier had to ask who takes it.
+        replaced, gone = ("replace", "w", "w2", "paths=a.py"), ("member", "w2", "killed=1")
+        waits = (("member", "u", "id=u-1", "paths=b.py", "milestone=a"), (*replaced, "depends=u"))
+        for name, steps, rejects, trigger in (
+                ("retired unstarted", (replaced, gone), "w2", "unread"),
+                ("retired, its successor too", (replaced, gone), "w", "unread"),
+                ("retired, with a successor", (replaced, ("member", "w2", "id=w2-1")), "w", "unread"),
+                ("never started, nothing can start it", waits, "w2", "unread"),
+                ("never started, its start is the wake", (replaced,), "w2", None)):
+            with self.subTest(name):
+                d, post = self._failed(*steps, rejects=rejects)
+                assert post["rejects"] == [rejects], post
+                assert "coordinator" in post["to"], post
+                seen = json.loads(run(d, "attention", "--json"))
+                assert (seen["coordinator_wake"] or {}).get("trigger") == trigger, seen["coordinator_wake"]
+                assert seen["unread"]["coordinator"] == 1, seen["unread"]
+                if trigger is None:
+                    assert ("unstarted", rejects) in {(item["kind"], item["member"]) for item in seen["items"]}, seen["items"]
+        # A worker that runs takes the fail itself, and its next READY tells the coordinator.
+        d, post = self._failed(rejects="w")
+        assert post["to"] == ["w"], post
+
+    def test_a_member_whose_ready_a_later_one_outdated_is_told_so_by_its_next_read(self):
+        # Seen live: a fail rejected others, a dependency's next READY woke @perf, and it answered that its own still stood.
+        d, _ = self._git_init("detached_checks=off")
+        enroll(d, "ui id=ui-1 paths=a.py", "epic id=epic-1 paths=b.py", "perf id=perf-1 paths=c.py depends=ui,epic", "v role=verifier id=v-1")
+
+        def owed(name="perf"):
+            return json.loads(run(d, "attention", "--json"))["members"][name]["owes"]
+
+        write(os.path.join(self.project, "a.py"), "one\n")
+        for worker in ("ui", "epic", "perf"):
+            run(d, "ready", worker, stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        run(d, "read", "perf")
+        assert owed() == "", owed()
+        fail(d, "v", ["ui"], "broken", candidate=cand)
+        assert owed() == ("Your READY #3 no longer counts: @ui must report again. Check your work against that and report READY again "
+                          "once they are READY, in a line if nothing changed."), owed()
+        assert owed("ui") == "", owed("ui")  # its fail says what it owes
+        run(d, "ready", "ui", answers(F1=("fixed", "a.py:1")), stdin="fixed")
+        again = last_post(d, agent="ui")
+        assert "perf" in again["to"], again
+        line = ("Your READY #3 no longer counts: @ui's #%d came after it. Check your work against that and report READY again, "
+                "in a line if nothing changed." % again["seq"])
+        assert owed() == line, owed()
+        assert run(d, "read", "perf").splitlines()[0] == line
+        assert run(d, "read", "perf").splitlines()[0] == line  # nothing new to read, and still owed
+        assert "no longer counts" not in run(d, "read", "epic")
+        run(d, "ready", "perf", stdin="the same")
+        assert owed() == "" and "no longer counts" not in run(d, "read", "perf")
+
     def test_a_verifier_survives_a_landing_and_serves_the_next_milestone(self):
         d, _ = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=phase a")
@@ -14771,6 +14880,63 @@ class TaskGoals(unittest.TestCase):
         run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
         assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
+
+    def test_a_closed_runs_summary_and_ledger_line_say_where_each_goal_stands(self):
+        d = self._run("close=coordinator")
+        run(d, "goals", "parser=Dates | parse", "parser.iso=ISO", "audit=Costs read", "push=Pushed")
+        enroll(d, "wa paths=a.py goals=parser.iso", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {},
+                                                 "unguarded": ["the retry"]}))
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "work")
+        run(d, "goals", "done=push:an address", "open=audit:needs an idle machine")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        gaps = "its pass has gaps, listed under Run closeout"
+        section = text.partition("## Goals\n")[2].partition("\n## ")[0].strip().splitlines()
+        assert section == [
+            "1 landed, 1 open, 1 done.", "", "| Goal | State | What | Owners | Why |", "| --- | --- | --- | --- | --- |",
+            "| parser | landed | Dates \\| parse | @wa | %s |" % gaps, "| parser.iso | landed | ISO | @wa | %s |" % gaps,
+            "| audit | open | Costs read | - | needs an idle machine |", "| push | done | Pushed | - | an address |"], section
+        assert "the retry" in text.partition("## Run closeout")[2].partition("## Goals")[0], text
+        with open(os.path.join(os.path.dirname(d), "ledger.jsonl"), encoding="utf-8") as f:
+            assert json.loads(f.read())["goals"] == {"landed": 1, "open": 1, "done": 1}
+
+    def test_a_goals_call_names_every_entry_it_refuses_and_records_none(self):
+        d = self._run()
+        run(d, "goals", "a=One", "b=Two", "c=Three")
+        enroll(d, "wa paths=a.py goals=a")
+        before = saved(d)["goals"]
+        code, _, err = engine.board(d, "goals", "done=a:x", "open=b:waits on a review", "done=c")
+        assert code, err
+        for said in ("None of the 3 entries was recorded", "goal a is @wa's", "done=c: needs what shows it"):
+            assert said in err, (said, err)
+        assert saved(d)["goals"] == before, saved(d)["goals"]
+        # A goal refused for its label is known to the part after it, which is not refused for want of it.
+        err = engine.board(d, "goals", "e=" + "x" * 49, "e.one=Part")[2]
+        assert "the label of e" in err and "part of no goal" not in err, err
+        assert "None of" not in engine.board(d, "goals", "done=a:x")[2]
+
+    def test_a_goal_its_owner_left_undone_is_let_go_as_its_refusal_says_and_then_recorded(self):
+        d = self._run()
+        run(d, "goals", "pr=One pull request", "docs=Docs agree")
+        enroll(d, "wa paths=a.py goals=pr", "wb paths=b.py goals=docs,pr")
+        run(d, "ready", "wa", '--uncovered=["the rebase"]', stdin="refused by the guard")
+        code, _, err = engine.board(d, "goals", "done=pr:an address")
+        assert code, err
+        assert "let it go first, then record it: `member wa goals=`; `member wb goals=docs`" in err, err
+        run(d, "member", "wa", "goals=")
+        run(d, "member", "wb", "goals=docs")
+        run(d, "goals", "done=pr:an address")
+        items = json.loads(run(d, "attention", "--json"))["goals"]["items"]
+        assert [(goal["id"], goal["state"], goal["owners"], goal["why"]) for goal in items] == [
+            ("pr", "done", [], "an address"), ("docs", "todo", ["wb"], "")], items
 
     def test_a_run_with_no_goal_registered_shows_what_each_worker_owns_and_a_close_leaves_the_rest_open(self):
         d = self._run()

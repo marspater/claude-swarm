@@ -10,11 +10,13 @@ from collections import Counter
 
 from common import git
 
+from .goals import goals_by_state
 from .journal import COORDINATOR, STAMP, SWARM_DIR, events_of
 from .metrics import printed, run_stats
 from .posts import rejected
 from .roster import claims, successor
 from .store import load
+from .triage import attention
 
 LEDGER_FILE = "ledger.jsonl"
 MANIFEST = os.path.join(".claude-plugin", "plugin.json")
@@ -131,6 +133,8 @@ def run_record(d: str) -> dict:
             "status", "elapsed_seconds", "tokens", "roles", "members", "candidates", "failed_verdicts", "ceiling_stops",
             "causes", "gate_failures", "check_failures", "checks", "reconstruction",
             "bare_reads")},
+        # How many of the user's goals the run left in each state, as its summary says it.
+        "goals": goals_by_state(attention(state, posts, d)["goals"]),
         # What the team was expected to spend, and the budget when its first member started and at the close: null where
         # the run had none.
         "estimate": state.get("estimate"), "budget_start": state.get("budget_start"), "budget_close": figures["budget"],
