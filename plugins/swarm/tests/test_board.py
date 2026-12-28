@@ -2352,8 +2352,6 @@ class BoardRegressions(unittest.TestCase):
                     code, _, err = engine.board(d, *args)
                     assert code, args
                     assert err.startswith("The board is busy: process %d (-c .lock slow) has held its lock %s " % (holder.pid, lock)), err
-                with self.assertRaisesRegex(ValueError, "^The board is busy: "):  # verify.py makes a note of it: the commit landed
-                    board.close_by_policy(d)
                 assert os.path.isfile(lock + ".holder"), "a refused command leaves the holder's record"
                 for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
                     write(lock + ".holder", text)
@@ -2364,6 +2362,28 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w", "paths=src")
         assert not os.path.exists(lock + ".holder")
         self.assertEqual(journal.BOARD_WAIT, 30)
+
+    def test_the_policy_close_of_a_landing_waits_for_a_busy_board_and_judges_it_anew(self):
+        """Given up after BOARD_WAIT, it left an unattended run open for good: the commit is not made again."""
+        for closed_meanwhile in (False, True):
+            with self.subTest(closed_meanwhile=closed_meanwhile):
+                d = run(os.path.join(self.swarm, "busy%d" % closed_meanwhile), "init", "T close=preapproved").strip()
+                said, err = io.StringIO(), io.StringIO()
+                with open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(err), ThreadPoolExecutor(1) as pool:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    try:
+                        closing = pool.submit(verify.close_landed, d)
+                        time.sleep(0.5)
+                        assert not closing.done(), err.getvalue()
+                        if closed_meanwhile:
+                            put_saved(d, {**saved(d), "closed": True, "closed_by": "user"})
+                    finally:
+                        fcntl.flock(held, fcntl.LOCK_UN)
+                    closing.result(timeout=20)
+                assert err.getvalue() == "", err.getvalue()
+                assert saved(d)["closed_by"] == ("user" if closed_meanwhile else "engine"), saved(d)
+                assert ("closed: by the run's policy" in said.getvalue()) is not closed_meanwhile, said.getvalue()
 
     def test_prune_leaves_a_run_whose_lock_is_held(self):
         d = self.init_run()

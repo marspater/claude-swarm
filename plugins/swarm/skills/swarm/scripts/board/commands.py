@@ -740,10 +740,11 @@ def project_of(d: str) -> str:
 
 
 def close_by_policy(d):
-    """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
+    """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'. Waits for the board's
+    lock without a limit: the landing is not repeated, so a close given up here is one nothing makes later."""
     d = os.path.abspath(d)
     with BoardLock(open(os.path.join(d, LOCK_FILE), "a")) as lock:
-        lock.take()
+        lock.take(patient=True)
         state, posts = load(d)
         if state.get("closed") or has_pending_milestones(state) or policy_of(state)["close"] != "preapproved":
             return False
