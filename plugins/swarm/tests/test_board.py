@@ -4554,6 +4554,27 @@ class BoardRegressions(unittest.TestCase):
             assert "cannot be measured" in engine.board(d, "member", "e", "writes=0", "paths=one-line.txt", "lines=1-1")[2]
         assert "e" not in saved(d)["members"]
 
+    def test_a_scope_of_more_files_than_are_measured_is_refused(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        os.makedirs(os.path.join(home, "many"))
+        for n in range(20_000):
+            write(os.path.join(home, "many", "f%05d" % n), "")
+        assert "about 0k tokens to read" in run(d, "member", "a", "profile=investigator", "paths=many,many/f00001")  # one file named twice is one
+        write(os.path.join(home, "many", "z"), "x" * 900_000)  # the 20,001st, and far over the room
+        for args in (("member", "b", "profile=investigator", "paths=many"), ("replace", "a", "b", "paths=many")):
+            code, _, err = engine.board(d, *args)
+            assert (code, "@b cannot be registered: paths=many hold over 20,000 files" in err) == (1, True), err
+        assert "b" not in saved(d)["members"]
+        said = run(d, "member", "arch", "profile=architect", "paths=many")  # it reads no scope whole
+        assert "not measured: paths=many hold over 20,000 files" in said, said
+
+    def test_the_files_of_a_scope_are_read_in_one_order(self):
+        home, folders = os.path.dirname(self.swarm), ["b", ".git", "a"]
+        with mock.patch("os.walk", lambda top: iter([(top, folders, ["z", "y"])])):
+            assert list(roster.files_below(home)) == [os.path.join(home, name) for name in "yz"]
+        assert folders == ["a", "b"]  # what os.walk goes on with
+
     def test_a_picture_is_nothing_to_read(self):
         d = self.init_run()
         self._files(app__a=10)

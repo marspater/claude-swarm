@@ -1,6 +1,5 @@
 """The members and what the roster says of them: policy, profiles, paths, dependencies, milestones, assignments."""
 import contextlib
-import itertools
 import json
 import math
 import os
@@ -579,7 +578,7 @@ def only_reads(member: dict) -> bool:
     return member.get("role") == "worker" and (member.get("writes") == "0" or kind_of(member) in READ_ONLY)
 
 
-SCOPE_FILES = 20_000  # the most files `reading_size` counts
+SCOPE_FILES = 20_000  # the most files `reading_sizes` measures: a scope with more is not measured at all
 SCOPE_BYTES_PER_TOKEN = 2.0  # hooks/roster.ts BYTES_PER_TOKEN
 SCOPE_BYTES = 8_000_000  # the most of one file `line_lengths` reads: 1.5 s when every line is empty, under the board's lock
 SCOPE_TOKENS = 60_000  # what one member reads in full and still has room to trace and report
@@ -593,12 +592,12 @@ LINE_RANGE = re.compile(r"[1-9][0-9]{0,8}-[1-9][0-9]{0,8}")
 
 
 def files_below(top: str) -> "Iterator[str]":
-    """The files in folder TOP and below it, or TOP itself when it is one, with every hidden name left out."""
+    """The files in folder TOP and below it, or TOP itself when it is one, by name, with every hidden one left out."""
     if not os.path.isdir(top):
         yield top
     for folder, folders, files in os.walk(top):  # follows no link
-        folders[:] = [name for name in folders if not name.startswith(".")]
-        yield from (os.path.join(folder, name) for name in files if not name.startswith("."))
+        folders[:] = sorted(name for name in folders if not name.startswith("."))
+        yield from (os.path.join(folder, name) for name in sorted(files) if not name.startswith("."))
 
 
 def is_binary(path: str) -> bool:
@@ -609,13 +608,17 @@ def is_binary(path: str) -> bool:
 
 def reading_sizes(home: str, paths: "list[str]") -> "dict[str, int]":
     """{path from HOME: bytes} of the regular files PATHS name below the project HOME, each once and no link followed. A
-    large file that is no text counts nothing: nobody reads an image or a library in full."""
+    large file that is no text counts nothing: nobody reads an image or a library in full. Raises Unmeasured past
+    SCOPE_FILES files: a size of the first ones would let the rest through unseen."""
     root = os.path.realpath(home)
     tops = [os.path.join(root, path) for path in paths]
     # A link on the way may lead out of the project.
     inside = (name for top in tops if os.path.realpath(top) == os.path.normpath(top) for name in files_below(top))
-    sizes = {}
-    for name in itertools.islice(inside, SCOPE_FILES):
+    sizes, seen = {}, set()
+    for name in inside:
+        seen.add(name)
+        if len(seen) > SCOPE_FILES:
+            raise Unmeasured("paths=%s hold over %s files, more than the board measures" % (shown(",".join(paths)), f"{SCOPE_FILES:,}"))
         with contextlib.suppress(OSError):  # gone since it was listed, or never there
             status = os.lstat(name)
             if stat.S_ISREG(status.st_mode) and not (status.st_size > BINARY_SNIFF and is_binary(name)):
@@ -717,7 +720,10 @@ def scope_refusal(home: str, state: dict, name: str, member: dict) -> str:
         return ("@%s is an investigator with no paths=: name the files and folders it has to read, paths=src/a.ts,src/net, so that "
                 "the board can tell whether they fit its context. owns= keeps the question" % name)
     stop = context_stop("investigator", policy_of(state)) or CONTEXT_STOP
-    room, tokens = int(ROOM_SHARE * stop), reading_size(home, member)
+    try:
+        room, tokens = int(ROOM_SHARE * stop), reading_size(home, member)
+    except Unmeasured as why:
+        return "@%s cannot be registered: %s, so it cannot tell whether they fit its context. Name fewer files or smaller folders" % (name, why)
     if tokens <= room:
         return ""
     said = ("@%s would have about %dk tokens to read in its paths=%s%s. An investigator is stopped at %dk held, and past %dk of files "
