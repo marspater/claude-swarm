@@ -5647,6 +5647,30 @@ class DetachedChecks(Folders):
                 self.assertEqual(result["reason"], "exit", result)
                 self.assertIn("not set up alike", result["start_why"])
 
+    def test_the_start_runs_the_checks_in_the_order_they_ran_on_the_candidate(self):
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+        (self.proj / "file.txt").write_text("changed\n")
+        writes = ["mkdir -p build; echo %s > build/state" % name for name in "ab"]
+        # It fails on the change alone, but at the start too after the check that writes b: the plan's order, not the one they ran in.
+        final = "grep -qx a build/state && ! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }"
+        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in (*writes, "grep -qx changed file.txt")
+                                                                 for arg in ("--check", "unit:" + one)),
+                              "--final-check", "unit:" + final))["candidate"]
+        with mock.patch.object(verify, "cheap_first", return_value=[1, 0, 2]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verify.detached_checks(board, self.proj, cand, self._queue(board)), 0)
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["check"]["state"], "green", record["check"])
+        for timed, why in ((True, "it passes on the base"), (False, "not set up alike")):
+            for one in () if timed else record["check"]["results"]:  # as a version that recorded no times left them
+                del one["ran_at"]
+            (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+            self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+            result = self._check(board)["results"][0]
+            self.assertEqual(result["reason"], "exit", result)
+            self.assertIn(why, result["start_why"])
+
     def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
         for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
                                  ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):
