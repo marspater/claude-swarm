@@ -4135,6 +4135,49 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(await brought('b4')).toContain('the coordinator is told')
 })
 
+for (const [agentId, name, type, refusal, told] of [
+  ['a1', 'parser', 'worker', 'is paused', 'A background command of @parser\'s (one of tasks b1, b2) ended, and @parser was not woken for it'],
+  ['c1', 'coordinator', 'coordinator', 'does not hold the coordinator', 'A background command of the coordinator before you ended, and nobody has read its result. The host did not say which of tasks b1, b2'],
+] as const) {
+  test(`the host's wake of @${name} that names no command settles none of two, and is logged and passed on as such`, async ($, on) => {
+    const printed = { value: { stdout: '' } as Record<string, unknown> }
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const led = await ledRun($, on, undefined, {}, () => printed.value)
+    for (const one of led.agents) one.status = 'completed'
+    for (const task of ['b1', 'b2']) {
+      printed.value = { stdout: '', backgroundTaskId: task }
+      await toolCall($, { tool: 'Bash', command: 'echo build', run_in_background: true, agentId })
+    }
+    printed.value = { stdout: '' }
+    const wake = async (prompt = ''): Promise<string | undefined> => (await $.agent.spawn({
+      tool_use_id: '', prompt, description: `@${name}: x`, subagentType: `swarm:${type}`,
+      provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
+    } as never)).deny
+    const dropOf = async (task: string): Promise<string | undefined> =>
+      (await $.prompt.submit({ text: `<task-notification>\n<task-id>${task}</task-id>\n</task-notification>`, origin: { kind: 'task-notification' } } as never)).drop
+    const ends = (): string[] => led.seen.commands.filter(command => command.startsWith('event command-end '))
+    expect(await wake()).toBeUndefined()
+    expect(ends()).toEqual([`event command-end {"member":"${name}","source":"b1,b2","outcome":"not settled: the host named none of several","owned":true}`])
+    // Refused, the end is said without a guess at whose it was.
+    if (name === 'coordinator') {
+      Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+      led.agents.push({ ...led.agents[0], id: 'c2' })
+    } else led.state.members.parser!.paused = 'spent its budget'
+    await led.clock.advance(4000)
+    expect(await wake()).toContain(refusal)
+    await led.clock.advance(20_000)
+    expect(led.sends.map(send => send.text).join('\n')).toContain(told)
+    // Neither was settled: the end the host does name is told as that one's, and the other is then the only one left.
+    expect([await dropOf('b1'), await dropOf('b2')].join()).not.toContain('was told of its end')
+    delete led.state.members.parser!.paused
+    Object.assign(led.state.members.coordinator!, { id: 'c1', former: [] })
+    await led.clock.advance(4000)
+    expect(await wake('<task-notification>\n<task-id>b2</task-id>\n</task-notification>')).toBeUndefined()
+    expect(await wake()).toBeUndefined()
+    expect(await dropOf('b1')).toContain('was told of its end')
+  })
+}
+
 // Seen live: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
 // command in the background was refused as a watcher.
 test('a CI watch that ends by itself runs in the coordinator\'s background and wakes it once, and every other watcher is refused', async ($, on) => {
@@ -5187,6 +5230,76 @@ test('a command that ended between two coordinators is told to this conversation
   isStarting.open()
   await run.led.clock.advance(4000)
   expect(await saidHere($)).toContain(LEFT)
+})
+
+/** A run in which c2 has the role and the wake that tells it of c1's command, in the state HOW names, has started no turn. */
+const wokenInVain = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1], how: 'undelivered' | 'unanswered'): Promise<Led> => {
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  await led.clock.advance(4000)
+  led.reach.isLost = how === 'undelivered'
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(4000)
+  expect(led.sends.filter(send => send.text.includes(LEFT))).toHaveLength(1)
+  return led
+}
+const isTold = (led: Led, to: string): boolean => led.sends.some(send => send.to === to && send.text.includes(LEFT))
+
+for (const how of ['undelivered', 'unanswered'] as const) {
+  test(`a note in a wake left ${how} goes to this conversation when its holder loses the role as out of reach`, async ($, on) => {
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const led = await wokenInVain($, on, how)
+    for (let i = 0; i < 600 && !led.board().some(command => command.startsWith('revoke c2')); i++) await led.clock.advance(2000)
+    expect(led.board().filter(command => command.startsWith('revoke'))).toEqual([expect.stringContaining('revoke c2 unreachable')])
+    expect((await saidHere($)).split(LEFT)).toHaveLength(2)
+    expect(await saidHere($)).not.toContain('task w1')
+  })
+
+  test(`a note in a wake left ${how} waits for the successor when its holder hands over`, async ($, on) => {
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'c3' }))
+    const led = await wokenInVain($, on, how)
+    led.reach.isLost = false
+    // Paused, so that no successor of the hooks' own is on its way: the kit answers such a start with no agent.
+    Object.assign(led.state, { paused: 'the user asked' })
+    led.agents.forEach(one => { one.status = 'completed' })
+    // Its claim on the lost wake runs out first.
+    await led.clock.advance(20_000)
+    Object.assign(led.state.members.coordinator!, { handing: 'filed', told: undefined, wake_claim: undefined })
+    await led.clock.advance(4000)
+    expect(rolesOf(led)).toContain('revoke c2 rollover')
+    expect(await saidHere($)).not.toContain('task w1')
+    delete led.state.paused
+    led.agents.push({ ...led.agents[0], id: 'c3' })
+    expect((await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+      provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false } as never)).deny).toBeUndefined()
+    await led.clock.advance(20_000)
+    expect(isTold(led, 'c3')).toBe(true)
+  })
+}
+
+test('a note in a wake kept for a holder the board has replaced goes to the one that has the role now', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const led = await wokenInVain($, on, 'undelivered')
+  led.reach.isLost = false
+  Object.assign(led.state.members.coordinator!, { id: 'c3', former: ['c1', 'c2'], wake_claim: undefined })
+  led.agents.push({ ...led.agents[0], id: 'c3' })
+  await led.clock.advance(20_000)
+  expect(isTold(led, 'c3')).toBe(true)
+})
+
+test('a note told to a holder whose turn started is not told again when it loses the role', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const led = await wokenInVain($, on, 'unanswered')
+  await turnOf($, 'c2-told', 'c2')
+  await led.clock.advance(4000)
+  Object.assign(led.state, { paused: 'the user asked' })
+  Object.assign(led.state.members.coordinator!, { handing: 'filed' })
+  await led.clock.advance(4000)
+  expect(rolesOf(led)).toContain('revoke c2 rollover')
+  delete led.state.members.coordinator!.revoked
+  await led.clock.advance(4000)
+  expect(await saidHere($)).not.toContain('task w1')
 })
 
 test('a coordinator that still has the role is woken by its own command, and nothing is said of it twice', async ($, on) => {

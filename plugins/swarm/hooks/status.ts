@@ -239,11 +239,13 @@ function askedOf(shown: Swarm, seq: number): string {
   if (to.includes(COORDINATOR)) return 'the coordinator'
   return to.length ? to.map(name => `@${name}`).join(' and ') : 'an answer'
 }
-/** How far the board has each piece of work MEMBER holds: its own under each goal, else the parts it shares. */
+/** How far the board has each piece of work MEMBER holds: under each goal its own, else the parts it shares there. */
 function piecesOf(shown: Swarm, { name }: Member): readonly GoalState[] {
-  const leaves = (shown.goals?.items ?? []).flatMap(goal => goal.parts.length ? goal.parts : [goal])
-  const own = leaves.filter(leaf => leaf.id === name && leaf.owners.includes(name))
-  return (own.length ? own : leaves.filter(leaf => leaf.owners.includes(name))).map(leaf => leaf.state)
+  return (shown.goals?.items ?? []).flatMap(goal => {
+    const owned = (goal.parts.length ? goal.parts : [goal]).filter(leaf => leaf.owners.includes(name))
+    const own = owned.filter(leaf => leaf.id === name)
+    return (own.length ? own : owned).map(leaf => leaf.state)
+  })
 }
 /** The standing of MEMBER, by the board's own words on it: HINT, and its work under the goals. ISSETTLED tells of one tied to no goal whether its report leaves nothing to land. */
 export function standingOf(shown: Swarm, member: Member, hint?: Hint, isSettled = false): Standing {

@@ -3,7 +3,7 @@ import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Dra
 import { GOAL_VIEWS } from './goals'
 import { RESTART_AT } from './lease'
 import { toggleSwitch } from './palette'
-import { checkDetail } from './status'
+import { checkDetail, standingOf } from './status'
 import { compact } from './text'
 
 const LANDED_AT = 1_798_113_286
@@ -39,7 +39,7 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: 
   const board = { isDown: false }
   on('process.run', (_, e) => {
     const [action, ...args] = e.argv.slice(3)
-    // As the board raises: an increment onto the budget as saved then, or the envelope's own figure.
+    // As the board raises: an increment onto the budget or the envelope as saved then, or the figure itself.
     const raise = action === 'limit' ? /^(budget|budget_envelope)=(\+?)(\d+)$/.exec(args.at(-1) ?? '') : null
     if (raise) state.limits[raise[1]!] = String(Number(raise[3]) + (raise[2] ? Number(state.limits[raise[1]!]) : 0))
     if (e.argv[3] !== 'attention') return engine.answer(engine.board(e))
@@ -318,6 +318,23 @@ test('the Team line tells who works, who waits for the verdict and who is done, 
   await pane.unmount()
 })
 
+test('a member is done only when its work under every goal is, its own piece of one goal speaking for that goal alone', async () => {
+  const part = (id: string, state: string, owners = ['v']): Record<string, unknown> => ({ id, label: id, state, owners, seq: 0, why: '', parts: [] })
+  const goal = (id: string, ...parts: Record<string, unknown>[]): Record<string, unknown> => ({ ...part(id, 'open'), parts })
+  const tests = goal('tests', part('v', 'landed'), part('tests.shared', 'work'))
+  const rows: readonly (readonly [string, readonly Record<string, unknown>[], boolean])[] = [
+    ['its own piece alone, beside a part it shares there', [tests], true],
+    ['a part of another goal unfinished', [tests, goal('docs', part('docs.extra', 'work'))], false],
+    ['a goal with no parts unfinished', [tests, part('docs', 'work')], false],
+    ['another\'s part unfinished', [tests, goal('docs', part('docs.extra', 'work', ['w']))], true],
+    ['a part of another goal landed', [tests, goal('docs', part('docs.extra', 'landed'))], true],
+  ]
+  // Cast: the standing reads no more of a run and a member than this.
+  const standing = (items: readonly Record<string, unknown>[]): boolean => standingOf(
+    { goals: { items }, members: [], posts: [], attention: [], isClosed: false } as never, { name: 'v', role: 'verifier', type: 'verifier', status: 'waiting' } as never).isDone
+  expect(rows.map(([name, items]) => [name, standing(items)])).toEqual(rows.map(([name, , isDone]) => [name, isDone]))
+})
+
 test('a run with nothing to land ends as finished, though the board holds it paused', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
@@ -435,8 +452,10 @@ test('an estimate over the unspent budget offers its raises at once, and a press
   expect([told() - before, await raises()]).toEqual([0, [undefined, undefined]])
   // An envelope is what such a run pauses at: it is the figure raised.
   await run.next(() => { run.state.limits.budget_envelope = '6000000'; run.state.estimate = 6_200_000 })
+  // Raised since the pane last read the board: the press adds to what stands, and lowers nothing.
+  run.state.limits.budget_envelope = '7000000'
   await pane.press({ key: 'run-raise-250000' })
-  expect(steps().at(-1)).toBe('limit --raise budget_envelope=6250000')
+  expect([steps().at(-1), run.state.limits.budget_envelope]).toEqual(['limit --raise budget_envelope=+250000', '7250000'])
   // A run already paused for its budget has the raise that resumes it, and one only looked at has none.
   await run.next(() => { run.state.estimate = 9_000_000; Object.assign(run.state, { paused: 'token budget spent', paused_by: 'budget' }) })
   expect(await raises()).toEqual([undefined, undefined])

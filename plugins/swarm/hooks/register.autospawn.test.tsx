@@ -245,10 +245,8 @@ test('auto_spawn on: an agent listed without its start\'s mark is not stopped, a
   answer()
   await pass(55)
   expect(told()).toEqual([])
-  // The first slow look after them tells, the next does not.
+  // The last of them tells, a minute after the answer, and no slow look after it does.
   await pass(10)
-  await pass(1, 60_000)
-  await pass(5)
   expect(told()).toHaveLength(1)
   await pass(1, 60_000)
   await pass(5)
