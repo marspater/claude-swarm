@@ -2946,21 +2946,108 @@ def base_log_of(log):
     return log.with_name(log.stem + "-base.log")
 
 
-def replay_on_base(ran, asked, verdicts, run_base, printed, short):
-    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED."""
+TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}  # what a runner keeps for itself, no check's setup
+
+
+def setup_roots(checkout: Path, output_dir: "Path | None", project: Path, symlinks: "list[str] | tuple[str, ...]") -> "dict[str, Path]":
+    """The places a check may leave something for a later one, by a name that is the same on both sides: the checkout,
+    the output folder and the project's folders the checkout's --symlink links lead to."""
+    return {"checkout": checkout, **({"output": output_dir} if output_dir else {}), **{"link " + name: project / name for name in symlinks}}
+
+
+def entry_state(path: str) -> "tuple[Any, ...]":
+    """What changes when the entry at PATH does, or for a link the one file behind it. A folder has no more than its name:
+    its times change with a cache in it."""
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        return ()
+    state = (info.st_mode, info.st_size, info.st_ctime_ns)
+    if not stat.S_ISLNK(info.st_mode) or os.path.isdir(path):
+        return state
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return state
+    return (*state, info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns)
+
+
+def folder_state(roots: "dict[str, Path]") -> "dict[tuple[str, str], tuple[Any, ...]] | None":
+    """{(name of the root, path in it): `entry_state`} of what is under ROOTS, ignored files included. Left out are Git's own
+    folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change meanwhile. None when it cannot be
+    read whole: a link to a folder outside ROOTS too, since what is written behind it is not seen."""
+    def unreadable(error):
+        raise error
+
+    tops = [os.path.realpath(root) for root in roots.values()]
+
+    def is_inside(target):
+        return any(os.path.commonpath((top, target)) == top for top in tops)
+
+    found: "dict[tuple[str, str], tuple[Any, ...]]" = {}
+    try:
+        for label, root in roots.items():
+            apart = {os.path.join(root, os.fsdecode(b"/".join(path))) for path in linked_worktrees(root)}
+            for home, folders, files in os.walk(root, onerror=unreadable):
+                in_swarm = os.path.basename(home) == ".swarm"
+                folders[:] = [name for name in folders if name not in TEST_CACHES and name != ".git"
+                              and os.path.join(home, name) not in apart
+                              and not (in_swarm and os.path.exists(os.path.join(home, name, "members.json")))]
+                for path in (os.path.join(home, name) for name in (*folders, *files)):
+                    if os.path.islink(path) and os.path.isdir(path) and not is_inside(os.path.realpath(path)):
+                        return None
+                    found[label, os.path.relpath(path, root)] = entry_state(path)
+    except (OSError, ValueError):
+        return None
+    return found
+
+
+def entry_holds(path: Path, budget: "LeftBudget") -> "list[str | None]":
+    """What is at PATH, the same on both sides when a check left the same there."""
+    if not os.path.lexists(path):
+        return ["gone"]
+    if path.is_dir() and not path.is_symlink():
+        return ["folder"]
+    link = os.readlink(path) if path.is_symlink() else ""
+    if link and (path.is_dir() or not path.exists()):
+        return ["link", link]
+    digest = left_digest(path.resolve(), budget)
+    if digest is None or digest == UNREADABLE:
+        raise ValueError("%s could not be read" % path)
+    return ["file", link, digest, str(os.access(path, os.X_OK))]
+
+
+def left_between(roots: "dict[str, Path]", before: "dict[tuple[str, str], tuple[Any, ...]] | None",
+                 after: "dict[tuple[str, str], tuple[Any, ...]] | None") -> "str | None":
+    """What a check added, changed or removed under ROOTS between two `folder_state`s, as a digest of the paths and what they
+    hold now: "" for nothing, None when it cannot be told. What no check touched is not in it, the work's own diff too."""
+    if before is None or after is None:
+        return None
+    budget = LeftBudget()
+    try:
+        left = [[label, path, *entry_holds(roots[label] / path, budget)]
+                for label, path in sorted(before.keys() | after.keys()) if before.get((label, path)) != after.get((label, path))]
+    except (OSError, ValueError):
+        return None
+    return hashlib.sha256(json.dumps(left).encode()).hexdigest() if left else ""
+
+
+def replay_on_base(ran, asked, verdicts, run_base, printed, short, left_alike=lambda index: True):
+    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED.
+    LEFT_ALIKE says, once a check ran there, whether it left the same on both sides."""
     diverged = None
     for index, (command, returncode, log) in enumerate(ran[:asked[-1] + 1]):
         if diverged is not None:
             if index in asked:
-                verdicts[index] = (False, "an earlier check ends or fails otherwise on the base, so the two runs are not "
-                                          "set up alike: " + diverged)
+                verdicts[index] = (False, "an earlier check %s, so the two runs are not set up alike: %s" % diverged)
             continue
         base_log = base_log_of(log)
         on_base, overran = run_base(command, base_log)
         here, there = printed(log), printed(base_log)
         # One that passes on both sides left the same setup, whatever it printed: a formatter counts the files it read.
         if on_base != returncode or returncode and (here is None or here != there):
-            diverged = command
+            diverged = ("ends or fails otherwise on the base", command)
+        elif not left_alike(index):
+            diverged = ("did not leave the same files on the base, or what it left could not be read", command)
         if index in asked:
             verdicts[index] = base_verdict(returncode, on_base, overran, here, there, short, base_log)
 
@@ -2981,7 +3068,8 @@ def names_project(command, project):
     return False
 
 
-def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None):
+def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None,
+                 left=None):
     """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
@@ -2989,7 +3077,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     no output stays failed. Once a check ends with another code on the base, or fails there with other output, the two
     runs are no longer set up alike, and nothing after it is waived; one that passes on both is alike whatever it printed. A check that names PROJECT by an absolute path is judged false outright: the replay
     would run the candidate's own files and compare it with itself. MEASURED, {command: how it ended on this base}, is
-    read before a check is run there and gets each one that was."""
+    read before a check is run there and gets each one that was. LEFT, asked for with it, holds what each check of RAN left here
+    (`left_between`; None for unknown): nothing is waived after one that left something else on the base."""
     ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
     verdicts = unjudgeable_verdicts(ran)
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
@@ -3027,6 +3116,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             def printed(path):
                 return None if path.stat().st_size > COMPARED_BYTES else normalized_failure(path.read_bytes().decode(errors="replace"), roots)
 
+            places = setup_roots(baseline, Path(output_dir), project, symlinks)
+
             def run_base(command, base_log):
                 known = (measured or {}).get(command)
                 if known and Path(known["log"]).is_file():
@@ -3035,12 +3126,15 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
                         base_log.write_bytes(Path(known["log"]).read_bytes())
                     return known["exit"], known["overran"]
                 had_all = deadline - time.monotonic() >= timeout
+                before = None if left is None else folder_state(places)
                 on_base, overran = run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start)
                 if measured is not None and (on_base is not None or overran or had_all):  # else cut short: it says nothing
                     measured[command] = {"exit": on_base, "overran": overran, "log": str(base_log),
+                                         "left": None if left is None else left_between(places, before, folder_state(places)),
                                          "roots": [str(baseline), str(baseline.resolve()), output_dir]}
                 return on_base, overran
-            replay_on_base(ran, asked, verdicts, run_base, printed, short)
+            replay_on_base(ran, asked, verdicts, run_base, printed, short, lambda index: left is None or (
+                left[index] is not None and left[index] == ((measured or {}).get(ran[index][0]) or {}).get("left")))
         except (OSError, ValueError) as error:  # no such folder on the base, a worktree Git could not make: no comparison
             for index in asked:
                 verdicts.setdefault(index, (False, "the base could not be checked: %s" % error))
@@ -3196,6 +3290,13 @@ def final_start(run: Path, needed: "list[str]") -> "dict[str, dict[str, Any]]":
     return measured if whole else {}
 
 
+def left_here(result: "dict[str, Any]", is_final: bool) -> "str | None":
+    """What RESULT's check left for the final checks of this candidate, or None when that is not known. An ordinary check's
+    output folder, and the files moved out after it, are not there for them, nor may be what another candidate's run left."""
+    left = result.get("left")
+    return None if left and (result.get("reused") or result.get("output") and not is_final) else left
+
+
 def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", results: "list[dict[str, Any]]", timeout: float,
                    deadline: float, output_dir: "Path | None", on_start=None) -> None:
     """Waive each failed final check of RESULTS that fails the same way on the commit the run began from (`began`), with
@@ -3205,8 +3306,8 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     names, it is measured: a red suite may name one that a worker changed. The checks before it run there first, as they
     did here, those every candidate runs and then the final ones: alone, it could fail for want of a file one of them
     makes, in the words of a new failure. Without a log of each, nothing is waived, and nothing after one that ends
-    otherwise there, a test the work turned green too: what it left outside the checkout, for a later one to read, is on
-    no record. That run is made once (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
+    otherwise there, a test the work turned green too, or that leaves other files there (`left_here`): a later one may
+    read them, and fail in the same words for another reason. What a check leaves anywhere else is on no record. That run is made once (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
     if not failed or not began:
@@ -3221,8 +3322,9 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     ran = ran_of(both)
     needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
     measured = final_start(run, needed)
+    left = [left_here(one, any(one is result for result in results)) for one in both if one["reason"] not in NOT_RUN]
     verdicts = placed(both, same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
-                                                       output_dir, on_start=on_start, measured=measured))
+                                                       output_dir, on_start=on_start, measured=measured, left=left))
     for index, result in enumerate(both):
         if result["reason"] not in ("exit", "signal") or not any(result is one for one in results):
             continue
@@ -4377,6 +4479,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
     candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
     check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, ran_at (when it started), seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    `left`, for a candidate with final checks, what it left for a later one (`left_between`), and
     `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
     read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
@@ -4386,6 +4489,11 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     commands, classes = candidate["checks"], candidate["classes"]
     results: "list[dict[str, Any]]" = [{} for _ in commands]  # each is filled in its turn
     held = set()  # the output folder is new to this run
+    places = {}
+    if detached and candidate.get("final_checks"):  # `final_on_start` alone asks
+        checkout = Path(candidate.get("worktree") or (repository(Path(candidate["path"])) or (candidate["path"],))[0])
+        places = setup_roots(checkout, output_dir, Path(candidate["project"]), candidate.get("symlinks") or ())
+    around = folder_state(places) if places else None
     for turn, index in enumerate(range(len(commands)) if order is None else order, 1):
         command, (timeout, limit_from) = commands[index], limits[index]
         if index < len(kept) and kept[index]:
@@ -4417,6 +4525,9 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
             result.update(limit=round(timeout, 3), limit_from=limit_from)
         if detached and (now := files_in(output_dir)) != held:
             result["output"], held = True, now
+        if places:
+            earlier, around = around, folder_state(places)
+            result["left"] = left_between(places, earlier, around)
         if on_result is not None:
             on_result(result)
         stopped = stop and reason in STOPS

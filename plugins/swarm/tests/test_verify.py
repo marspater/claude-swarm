@@ -5606,19 +5606,72 @@ class DetachedChecks(Folders):
 
     OLD_FAILURE = "echo FAILED t.py::test_old; exit 1"
 
-    def _red_final(self, narrow, name, final=OLD_FAILURE):
-        """The result of a FINAL check after NARROW, in a new repository NAME."""
+    def _red_final(self, narrow, name, final: "str | list[str]" = OLD_FAILURE):
+        """The result of the last of the FINAL checks after NARROW, in a new repository NAME."""
         board, _ = self._run("true", name=name)
         run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
         (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
         (self.proj / "file.txt").write_text("changed\n")
-        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", narrow, "--final-check", "unit:" + final))["candidate"]
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", narrow,
+                              *("--final-check=unit:" + one for one in ([final] if isinstance(final, str) else final))))["candidate"]
         self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
         record = json.loads((board / "verification.json").read_text())
         self.assertEqual(record["check"]["state"], "green", record["check"])
         (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
         self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
-        return self._check(board)["results"][0]
+        return self._check(board)["results"][-1]
+
+    def test_a_final_check_is_not_waived_past_one_that_passed_and_left_other_files(self):
+        reads = 'test "$(cat %s 2>/dev/null)" = right || { echo FAILED t.py::test_value; exit 1; }'
+        out = '"$SWARM_VERIFY_OUTPUT_DIR/value"'
+        for name, narrow, final in (("output", "true", ["cp file.txt " + out, reads % out]),
+                                    ("ignored", "mkdir -p build; cp file.txt build/value", reads % "build/value"),
+                                    ("removed", "mkdir -p build; echo x > build/a; grep -qx changed file.txt || rm build/a", self.OLD_FAILURE),
+                                    # The final checks get an output folder of their own here, and the start has one for all of them.
+                                    ("tier", "echo x > " + out, reads % out),
+                                    ("unread", "mkdir -p build; ln -sfn %s build/away" % self._folder(), self.OLD_FAILURE)):
+            with self.subTest(name):
+                result = self._red_final("unit:" + narrow, name, final)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn("did not leave the same files", result["start_why"])
+
+    def test_what_a_check_left_is_told_by_what_it_holds(self):
+        project, outside, sides = self._folder(), self._folder(), []
+        (project / "deps").mkdir()
+        (outside / "state").write_text("old")
+        for _ in "ab":
+            checkout = self._folder()
+            (checkout / "deps").symlink_to(project / "deps")
+            (checkout / "file").symlink_to(outside / "state")
+            (checkout / "work.py").write_text("the work's own diff: %s" % checkout)
+            sides.append(verify.setup_roots(checkout, None, project, ["deps"]))
+
+        def left(places, change):
+            before = verify.folder_state(places)
+            change(places["checkout"])
+            return verify.left_between(places, before, verify.folder_state(places))
+
+        for name, change in (("new", lambda root: (root / "new").write_text("x")),
+                             ("folder", lambda root: (root / "empty").mkdir()),
+                             ("mode", lambda root: (root / "new").chmod(0o755)),
+                             ("gone", lambda root: (root / "new").unlink()),
+                             ("through a folder link", lambda root: (root / "deps" / "cache").write_text("x")),
+                             ("through a file link", lambda root: (root / "file").write_text("x"))):
+            with self.subTest(name):
+                here, there = (left(places, change) for places in sides)
+                self.assertTrue(here)
+                self.assertEqual(here, there)
+        self.assertEqual(left(sides[0], lambda root: (root / "__pycache__").mkdir()), "")
+        self.assertNotEqual(*(left(places, lambda root: (root / "new").write_text(str(root))) for places in sides))
+        self.assertIsNone(left(sides[0], lambda root: os.mkfifo(root / "pipe")), "what it holds cannot be read")
+        self.assertIsNone(left(sides[1], lambda root: (root / "away").symlink_to(outside)), "nor what is written behind it")
+
+    def test_a_final_check_red_before_the_work_is_waived_past_one_that_left_the_same_files(self):
+        for name, narrow in (("nothing", "true"), ("same", "mkdir -p build/deep; echo x > build/deep/a; ln -sf deep/a build/link"),
+                             ("cache", "mkdir -p __pycache__; cp file.txt __pycache__/a")):  # a runner's own, no check's setup
+            with self.subTest(name):
+                result = self._red_final("unit:" + narrow, name)
+                self.assertEqual((result["reason"], result.get("start_same")), ("waived", True), result)
 
     def test_a_final_check_red_before_the_work_is_not_waived_past_a_test_the_work_turned_green(self):
         result = self._red_final("unit:grep -qx changed file.txt", "plain")

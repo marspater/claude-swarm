@@ -10331,8 +10331,8 @@ class DetachedChecks(unittest.TestCase):
     def test_a_final_check_that_reads_what_an_earlier_one_left_is_compared_with_both_run_on_the_start(self):
         """Run alone there it failed for want of that file, with the same words, and a regression was waived."""
         count, times = self._counted("setup")
-        setup = 'cp a.py "$SWARM_VERIFY_OUTPUT_DIR/value"; ' + count
-        reads = ('case "$(tail -n 1 "$SWARM_VERIFY_OUTPUT_DIR/value" 2>/dev/null)" in one|right) ;; '
+        setup = 'echo x > "$SWARM_VERIFY_OUTPUT_DIR/built"; ' + count
+        reads = ('case "$(cat "$SWARM_VERIFY_OUTPUT_DIR/built" 2>/dev/null) $(tail -n 1 a.py)" in "x one"|"x right") ;; '
                  '*) echo FAILED t.py::test_value; exit 1;; esac')
         d, project = self._final_run(final=[setup, reads], mode="isolated")
         git = engine.git_in(project)
@@ -10352,8 +10352,8 @@ class DetachedChecks(unittest.TestCase):
 
     def test_a_final_check_that_reads_what_an_ordinary_one_left_is_compared_with_both_run_on_the_start(self):
         """The start had no build of its own, so it failed in the same words, and a regression was waived as old."""
-        reads = 'test "$(cat .swarm/built 2>/dev/null)" = one || { echo FAILED t.py::test_value; exit 1; }'
-        for name, builds, why in (("built", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built", "it passes on the base"),
+        reads = 'test -f .swarm/built && test "$(tail -n 1 a.py)" = one || { echo FAILED t.py::test_value; exit 1; }'
+        for name, builds, why in (("built", "mkdir -p .swarm; echo x > .swarm/built", "it passes on the base"),
                                   ("unlike", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built; ! grep -qx one .swarm/built", "not set up alike")):
             with self.subTest(name):
                 d, _ = self._final_run(final=reads, narrow=builds, mode="isolated")
