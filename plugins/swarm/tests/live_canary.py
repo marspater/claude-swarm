@@ -135,8 +135,10 @@ with open("docs/rules.txt") as rules:
 ''',
     # It passes on the starting commit too: a final check is compared with it only when the checks before it end there as
     # they do here. Its record is outside the project, where no candidate sees it: a run that was killed has no end in it,
-    # and the time says which attempt began it.
-    "tools/suite.py": '''import os
+    # and the token says which attempt began it: the board's mark of the running check names both, just after its start.
+    "tools/suite.py": '''import glob
+import json
+import os
 import sys
 import time
 
@@ -145,9 +147,26 @@ if not os.path.exists("docs/usage.md"):
 here = os.getcwd()
 
 
+def attempt():
+    for _ in range(50):
+        for path in glob.glob(".swarm/*/.checks-running.json"):
+            try:
+                with open(path) as mark:
+                    running = json.load(mark)
+            except OSError:  # that check just ended
+                continue
+            if running["check_pgid"] == os.getpgid(0):
+                return running["token"]
+        time.sleep(0.1)
+    return "none"  # a member's own run
+
+
+token = attempt()
+
+
 def note(word):
     with open(os.path.join(os.path.dirname(here), os.path.basename(here) + ".suite.txt"), "a") as record:
-        record.write("%s %d %.1f\\n" % (word, os.getpid(), time.time()))
+        record.write("%s %d %s %.1f\\n" % (word, os.getpid(), token, time.time()))
 
 
 note("began")
@@ -371,11 +390,11 @@ def judge_checks_stop(run: Run) -> Verdict:
             return NOT_TRIGGERED, "the checks of candidate %s were stopped, and no rerun ended" % candidate
         if ends[-1] != "green":
             return REFUTED, "candidate %s kept its place, and its rerun ended %s" % (candidate, ends[-1])
-        # The rerun outlasts what was stopped: one that lived on has written its end by now. Only what began while the
-        # stopped attempt ran is its own: an earlier attempt, or a member's own run, may lack an end too.
+        # The rerun outlasts what was stopped: one that lived on has written its end by now. Only what carries the stopped
+        # attempt's token is its own: an earlier attempt, or a member's own run, may lack an end too, and a rerun may begin in
+        # the second of the stop.
         said = [line.split() for line in (run.project.parent / (run.project.name + ".suite.txt")).read_text(encoding="utf-8").splitlines()]
-        ended = {pid for word, pid, _ in said if word == "ended"}
-        own = [pid for word, pid, began in said if word == "began" and logged(run.events[running[0]]) <= float(began) < logged(event) + 1]
+        own, ended = ([pid for word, pid, of, _ in said if word == name and of == token] for name in ("began", "ended"))
         if not own:
             return NOT_TRIGGERED, "candidate %s was stopped before its check began" % candidate
         lived = [pid for pid in own if pid in ended]
@@ -789,7 +808,7 @@ def file_check() -> None:
     ran = at(100, "check", candidate="c", state="running", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
-    suite, killed = "../project.suite.txt", "began 7 1100.5\nbegan 8 1112.0\nended 8 1202.0\n"
+    suite, killed = "../project.suite.txt", "began 7 1 1100.5\nbegan 8 2 1110.5\nended 8 2 1200.5\n"
     first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake="wake")
     turn = at(50, "coordinator-turn", wake="wake")
     red, table = {**result, "command": LEGACY_CHECK, "exit": 1, "tier": "final"}, "verification.json"
@@ -835,10 +854,10 @@ def file_check() -> None:
         (NOT_TRIGGERED, judge_background_wake, [first, off], {}),
         (NOT_TRIGGERED, judge_background_wake, [first, off, woke], {review: "began 1000.0\n"}),
         (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),
-        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7 1190.5\n"}),
-        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1010.0\n" + killed + "ended 7 1190.5\n"}),
-        (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1005.0\nended 6 1095.0\n" + killed}),
-        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 1010.0\nbegan 8 1112.0\nended 8 1202.0\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed + "ended 7 1 1190.5\n"}),
+        (REFUTED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 0 1010.0\n" + killed + "ended 7 1 1190.5\n"}),
+        (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 none 1102.0\nended 6 none 1192.0\n" + killed}),
+        (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued, result, again], {suite: "began 6 0 1010.0\nbegan 8 2 1110.5\nended 8 2 1200.5\n"}),
         (REFUTED, judge_checks_stop, [ran, stopped, result, queued, again], {suite: killed}),
         (REFUTED, judge_checks_stop, [ran, stopped, queued, {**again, "state": "code-failure"}], {suite: killed}),
         (NOT_TRIGGERED, judge_checks_stop, [ran, stopped, queued], {suite: killed}),
