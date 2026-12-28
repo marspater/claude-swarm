@@ -3,7 +3,7 @@ import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Dra
 import { GOAL_VIEWS } from './goals'
 import { RESTART_AT } from './lease'
 import { toggleSwitch } from './palette'
-import { checkDetail } from './status'
+import { checkDetail, standingOf } from './status'
 import { compact } from './text'
 
 const LANDED_AT = 1_798_113_286
@@ -316,6 +316,23 @@ test('the Team line tells who works, who waits for the verdict and who is done, 
   await run.next(() => { run.agents[1]!.status = 'running'; run.state.closed = true })
   expect(await textAt(pane, 'run-holder')).not.toContain('waiting for')
   await pane.unmount()
+})
+
+test('a member is done only when its work under every goal is, its own piece of one goal speaking for that goal alone', async () => {
+  const part = (id: string, state: string, owners = ['v']): Record<string, unknown> => ({ id, label: id, state, owners, seq: 0, why: '', parts: [] })
+  const goal = (id: string, ...parts: Record<string, unknown>[]): Record<string, unknown> => ({ ...part(id, 'open'), parts })
+  const tests = goal('tests', part('v', 'landed'), part('tests.shared', 'work'))
+  const rows: readonly (readonly [string, readonly Record<string, unknown>[], boolean])[] = [
+    ['its own piece alone, beside a part it shares there', [tests], true],
+    ['a part of another goal unfinished', [tests, goal('docs', part('docs.extra', 'work'))], false],
+    ['a goal with no parts unfinished', [tests, part('docs', 'work')], false],
+    ['another\'s part unfinished', [tests, goal('docs', part('docs.extra', 'work', ['w']))], true],
+    ['a part of another goal landed', [tests, goal('docs', part('docs.extra', 'landed'))], true],
+  ]
+  // Cast: the standing reads no more of a run and a member than this.
+  const standing = (items: readonly Record<string, unknown>[]): boolean => standingOf(
+    { goals: { items }, members: [], posts: [], attention: [], isClosed: false } as never, { name: 'v', role: 'verifier', type: 'verifier', status: 'waiting' } as never).isDone
+  expect(rows.map(([name, items]) => [name, standing(items)])).toEqual(rows.map(([name, , isDone]) => [name, isDone]))
 })
 
 test('a run with nothing to land ends as finished, though the board holds it paused', async ($, on) => {
