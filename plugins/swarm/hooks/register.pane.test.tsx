@@ -757,6 +757,23 @@ for (const [name, move, last, now, expected] of [
   })
 }
 
+test('a pane whose tree cannot be drawn says so and can be closed, and is drawn whole again once it can', async ($, on) => {
+  served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A width that is no number stands for whatever a surface refuses: the tree built from it fails the hook.
+  await ui.redraw({ ...PANE.props, bodyColumns: 'wide' as never })
+  expect(await ui.find({ text: /could not draw the board on this surface/ })).toBeDefined()
+  expect(await ui.find({ key: 'pane-close' })).toBeDefined()
+  expect(await ui.find({ key: 'tab-board' })).toBeUndefined()
+  await ui.redraw(PANE.props)
+  expect(await ui.find({ key: 'tab-board' })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
   const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
   served(on, { board: () => long, roster: () => ROSTER })

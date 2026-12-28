@@ -9496,14 +9496,12 @@ export const register: Register = on => {
     paneMoved = e.origin.kind === 'person' && e.offset !== paneRows.at ? { left: e.offset - e.by, leftAt: clock() } : undefined
     return next(e)
   }).catch((_, e, next) => next(e))
-  // Recorded and passed on as it came: an entry that cannot be made is left out.
+  // Recorded and passed on as it came.
   on('ui.focus', { component: 'Pane', requestId: PANE }, (_, e, next) => {
-    try {
-      paneRing = e.element ?? ''
-      if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(ringEntry(paneDraws.length, e))
-    } catch { /* the log's loss, never the ring's */ }
+    paneRing = e.element ?? ''
+    if (routeRun && paneMoves.length < PANE_MOVES_MOST) paneMoves.push(ringEntry(paneDraws.length, e))
     return next(e)
-  })
+  }).catch((_, e, next) => next(e))
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Markdown, Input, Link } = $.ui.resolve(e)
     const HeaderArt = e.surface !== 'terminal' ? $.ui.resolve(e).Svg : undefined
@@ -11075,5 +11073,17 @@ export const register: Register = on => {
     paneDraws.push([now, offset, nodes, 0])
     paneKept = { face, offset, tree, nodes, builtAt: now }
     return tree
+  }).catch(($, e) => {
+    // The tree threw while built, or the surface refused it, which closes the pane with a word in the debug log alone. A
+    // refused tree is not kept for the window's next move, and a rest still pending asks for no draw of it.
+    paneKept = undefined
+    windowMoves++
+    const { Box, Button, Text } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        <Text>Swarm could not draw the board on this surface.</Text>
+        <Button key="pane-close" label="Close" onPress={() => void $.ui.close({ id: PANE }).catch(() => undefined)} />
+      </Box>
+    )
   })
 }
