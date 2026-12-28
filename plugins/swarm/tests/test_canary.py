@@ -9,7 +9,7 @@ import sys
 
 sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin folder
 import shutil
-import subprocess
+import subprocess  # nosec B404: the test runs the canary's own script and git, with fixed arguments
 import tempfile
 import time
 import unittest

@@ -465,7 +465,7 @@ def planned(d):
     if not (isinstance(plan, list) and plan and all(isinstance(arg, str) for arg in plan)):
         return None
     try:
-        with open(os.path.join(d, PROBE_FILE), encoding="utf-8") as f:
+        with open(os.path.join(d, PROBE_FILE), encoding="utf-8") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in the run folder the command was given
             kept = json.load(f)
     except FileNotFoundError:
         return plan
