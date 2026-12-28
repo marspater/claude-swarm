@@ -887,10 +887,7 @@ async function takeRole($: EngineInterface, dir: string, agentId: string, teamma
   agentRuns.set(agentId, dir)
   rosterMiss = rosterSeen = undefined
   // What was kept for the coordinator on its way (see `settleRoleCommand`) is this agent's to hear, not the leader's.
-  const kept = roleNotes
-  roleNotes = []
-  forgetRoleWakes()
-  roleNotes = kept
+  forgetRoleWakes(true)
   newHolder = address
   await syncOwnedState($, dir)
   return holderOf(ownedRoster) === address
@@ -1913,8 +1910,8 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
   }
 }
 let heldNamed = 0
-/** A wake on its way to the agent that coordinates, kept until a turn of its starts: the board page it carries is marked read only then. */
-interface RoleWake { readonly dir: string; readonly holder: string; readonly text: string; readonly through: number; readonly carried?: number; readonly trigger: string; readonly source: string; readonly stage: 'kept' | 'sending' | 'sent' }
+/** A wake on its way to the agent that coordinates, kept until a turn of its starts: only then is the board page it carries marked read, and are the NOTES in it told. */
+interface RoleWake { readonly notes?: readonly string[];  readonly dir: string; readonly holder: string; readonly text: string; readonly through: number; readonly carried?: number; readonly trigger: string; readonly source: string; readonly stage: 'kept' | 'sending' | 'sent' }
 let roleWake: RoleWake | undefined
 // The wake a turn of the agent's started on while its send was still unanswered: the host starts that turn inside the call
 // (seen live: each wake went out twice). The answer settles it: its page is read once delivered, and one that failed is kept again.
@@ -1939,11 +1936,21 @@ const LANDING_HOLD_MS = 120_000
 let landingsFrom: { readonly dir: string; readonly seq: number } | undefined
 let leadPause = ''
 let leadHold = 0
-/** Another conversation reads the board from here on: what the last one was told is owed again, and so is what never reached it. */
-function forgetRoleWakes(): void {
-  if (roleNotes.length) notesOwed.push(...roleNotes)
+/** Takes back the notes of a wake that no turn is known to have started on: one whose send is still unanswered may be told twice, never lost. */
+function recallRoleNotes(): void {
+  roleNotes = [...(roleWake?.notes ?? []), ...(roleTaken?.notes ?? []), ...roleNotes]
   roleWake = roleTaken = undefined
-  roleNotes = []
+}
+/**
+ * Another conversation reads the board from here on: what the last one was told is owed again, and so is what never
+ * reached it, to the agent that coordinates next when ISSUCCEEDED, else to this conversation.
+ */
+function forgetRoleWakes(isSucceeded = false): void {
+  recallRoleNotes()
+  if (!isSucceeded) {
+    notesOwed.push(...roleNotes)
+    roleNotes = []
+  }
   phaseTold = new Set<Phase>()
   prompted = hinted = noticeHold = noticeFailures = noticeRetry = noticeDroppedThrough = 0
   idleTold = spawnTold = relayPrompted = relayHinted = boundaryWoken = ''
@@ -2015,7 +2022,7 @@ function handWake($: EngineInterface, text: string, to: Omit<RoleWake, 'text' | 
 async function loseRole($: EngineInterface, dir: string, holder: string, why: string): Promise<boolean> {
   const lost = await boardCommand($, dir, ['revoke', holder, why]).catch(() => undefined)
   if (lost?.exitCode !== 0) return false
-  forgetRoleWakes()
+  forgetRoleWakes(why === ROLLOVER)
   await syncOwnedState($, dir)
   $.clock.after(0, () => void refresh($))
   return true
@@ -4388,6 +4395,8 @@ async function refresh($: EngineInterface): Promise<void> {
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
     const isChanging = owned !== '' && !state.closed && holder === undefined && role?.revoked === ROLLOVER && !state.paused && !isSpent
     if (isChanging && isFresh()) void succeed($, dir, state, full.posts)
+    // The role went to another by the board alone: the wake kept for the last holder is no longer anybody's.
+    if (roleWake && roleWake.holder !== holder && isFresh()) recallRoleNotes()
     if (holder !== undefined && limitsTold?.holder !== holder) limitsChanged(holder, state.limits)
     // Read as a wake is sent, whatever its cause, so the news rides on the first one and makes none itself.
     const limitNews = (): readonly string[] => holder === undefined ? [] : [limitsChanged(holder, state.limits)].filter(Boolean)
@@ -4748,8 +4757,9 @@ async function refresh($: EngineInterface): Promise<void> {
       notices.push(`The run is idle${items}.${failures} Read the board and unblock it, or pause it for the user's decision.${IDLE_CLOSE[policy.close]}`)
       logEvent($, dir, 'idle', { since: new Date(idleSeen?.since ?? noticeAt).toISOString(), waiting_on: quietReport.waiting_on })
     }
+    const notes = askNotes ? roleNotes : []
     if (askNotes) {
-      notices.push(...roleNotes)
+      notices.push(...notes)
       roleNotes = []
     }
     if (notices.length > 0) notices.push(...limitNews())
@@ -4792,7 +4802,7 @@ async function refresh($: EngineInterface): Promise<void> {
         if (epoch === generation && hinted === answerThrough) hinted = Math.min(told.hinted, answerThrough - 1)
       }
       void handWake($, wakeBody(`Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}`, inlined.text),
-        { dir, holder, through: lastSeq, carried: carried?.through, trigger, source })
+        { dir, holder, through: lastSeq, carried: carried?.through, trigger, source, notes })
         .then(result => {
           // The board's claim on it, and the start of the agent's turn, settle the rest (sendRoleWake, takeRoleWake).
           if (holder !== undefined) return
