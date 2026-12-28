@@ -130,17 +130,23 @@ def readiness(members, posts):
     return judged_reports(members, posts)[0]
 
 
-def owed_again(name: str, ready: "dict[str, dict]", outdated: "dict[str, tuple[int, list[str]]]") -> str:
+def owed_again(name: str, members: "dict[str, dict]", ready: "dict[str, dict]", outdated: "dict[str, tuple[int, list[str]]]") -> str:
     """What @NAME is told when its READY is OUTDATED (`judged_reports`): work it depends on was reported after it, or ''. No
     verdict names it and no question is put to it, so nothing else says so. Seen live: woken by such a READY, a member
-    answered that its own still stood, and two more wakes and 200k tokens went by before it reported again."""
+    answered that its own still stood, and two more wakes and 200k tokens went by before it reported again. A retired
+    dependency reports no more: one it only came after (after=) is not waited for, and with one it needs (depends=) no
+    READY of its counts until the coordinator, whom attention tells, changes that."""
     if name not in outdated:
         return ""
     seq, deps = outdated[name]
-    waits = [dep for dep in deps if dep not in ready]
+    retired = [dep for dep in deps if members.get(dep, {}).get("killed")]
+    if set(retired) - soft(members[name]):
+        return ""
+    waits = [dep for dep in deps if dep not in ready and dep not in retired]
     newer = [dep for dep in deps if dep in ready]
     why = "; ".join(filter(None, [
         "%s came after it" % " and ".join("@%s's #%d" % (dep, ready[dep]["seq"]) for dep in newer) if newer else "",
+        "%s was retired after it" % " and ".join("@" + dep for dep in retired) if retired else "",
         "%s must report again" % " and ".join("@" + dep for dep in waits) if waits else ""]))
     return "Your READY #%d no longer counts: %s. Check your work against that and report READY again%s, in a line if nothing changed." % (
         seq, why, " once they are READY" if waits else "")

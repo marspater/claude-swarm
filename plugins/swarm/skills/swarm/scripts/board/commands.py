@@ -4502,7 +4502,7 @@ def main(argv):
                 size += len(line.encode("utf-8")) + 1
                 print(line)
 
-            if not headers and (again := owed_again(me, *judged_reports(members, posts))):
+            if not headers and (again := owed_again(me, members, *judged_reports(members, posts))):
                 say(again)  # first: the posts below are what it reads next, and none of them says so
             for p in replay:
                 whole = show(p)

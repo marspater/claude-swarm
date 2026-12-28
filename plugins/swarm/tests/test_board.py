@@ -13710,6 +13710,30 @@ class M4BoardTests(unittest.TestCase):
         run(d, "ready", "perf", stdin="the same")
         assert owed() == "" and "no longer counts" not in run(d, "read", "perf")
 
+    def test_a_member_whose_ready_a_retirement_outdated_is_not_told_to_wait_for_the_retired(self):
+        d = self._git_init("detached_checks=off")[0]
+        enroll(d, "a id=a-1 paths=a.py", "c id=c-1 paths=c.py", "b id=b-1 paths=b.py after=a,c", "needs id=n-1 paths=n.py depends=a")
+
+        def seen(name):
+            view = json.loads(run(d, "attention", "--json"))["members"][name]
+            return view["ready"], view["owes"]
+
+        for worker in ("a", "c", "b", "needs"):
+            run(d, "ready", worker, stdin="done")
+        run(d, "member", "a", "killed=1")
+        line = ("Your READY #3 no longer counts: @a was retired after it. Check your work against that and report READY again, "
+                "in a line if nothing changed.")
+        assert seen("b") == (False, line), seen("b")
+        assert run(d, "read", "b").splitlines()[0] == line
+        # Nothing it reports counts while it needs a retired member: the coordinator is told, and it is not.
+        assert seen("needs") == (False, ""), seen("needs")
+        run(d, "post", "coordinator", "--ask", "@c one more thing")
+        assert seen("b")[1] == ("Your READY #3 no longer counts: @a was retired after it; @c must report again. Check your work against that "
+                                "and report READY again once they are READY, in a line if nothing changed."), seen("b")
+        run(d, "ready", "c", stdin="done")
+        run(d, "ready", "b", stdin="the same")
+        assert seen("b") == (True, ""), seen("b")
+
     def test_a_verifier_survives_a_landing_and_serves_the_next_milestone(self):
         d, _ = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=phase a")

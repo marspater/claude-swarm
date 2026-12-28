@@ -292,7 +292,7 @@ def attention(state, posts, d=None):
         items, asked = [], {}
     view = {name: {"type": kind_of(member), "model": model_of(member), "effort": effort_of(member),
                    "depends": dependencies(member), "owns": member.get("owns", ""),
-                   "ready": name in ready, "owes": "" if closed else owed_again(name, ready, lapsed),
+                   "ready": name in ready, "owes": "" if closed else owed_again(name, members, ready, lapsed),
                    "blocked_on": [] if closed or name in ready or member.get("killed") else unmet(member, members, ready),
                    "asked": asked.get(name, 0), "unreachable": not closed and name in awake and unreachable(name, members, posts),
                    "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, policy_of(state))}
