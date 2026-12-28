@@ -140,7 +140,7 @@ from .posts import (
     NOT_PASSED,
     ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
     disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, last_judged, latest_reports, ledger,
-    question_flags, readiness, rejected, replies_in, report_label, rulings_in, runnable, show, unanswered,
+    judged_reports, owed_again, question_flags, readiness, rejected, replies_in, report_label, rulings_in, runnable, show, unanswered,
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
@@ -4502,6 +4502,8 @@ def main(argv):
                 size += len(line.encode("utf-8")) + 1
                 print(line)
 
+            if not headers and (again := owed_again(me, *judged_reports(members, posts))):
+                say(again)  # first: the posts below are what it reads next, and none of them says so
             for p in replay:
                 whole = show(p)
                 output = fit(whole, p["seq"])

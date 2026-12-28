@@ -13679,6 +13679,37 @@ class M4BoardTests(unittest.TestCase):
         d, post = self._failed(rejects="w")
         assert post["to"] == ["w"], post
 
+    def test_a_member_whose_ready_a_later_one_outdated_is_told_so_by_its_next_read(self):
+        # Seen live: a fail rejected others, a dependency's next READY woke @perf, and it answered that its own still stood.
+        d, _ = self._git_init("detached_checks=off")
+        enroll(d, "ui id=ui-1 paths=a.py", "epic id=epic-1 paths=b.py", "perf id=perf-1 paths=c.py depends=ui,epic", "v role=verifier id=v-1")
+
+        def owed(name="perf"):
+            return json.loads(run(d, "attention", "--json"))["members"][name]["owes"]
+
+        write(os.path.join(self.project, "a.py"), "one\n")
+        for worker in ("ui", "epic", "perf"):
+            run(d, "ready", worker, stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        run(d, "read", "perf")
+        assert owed() == "", owed()
+        fail(d, "v", ["ui"], "broken", candidate=cand)
+        assert owed() == ("Your READY #3 no longer counts: @ui must report again. Check your work against that and report READY again "
+                          "once they are READY, in a line if nothing changed."), owed()
+        assert owed("ui") == "", owed("ui")  # its fail says what it owes
+        run(d, "ready", "ui", answers(F1=("fixed", "a.py:1")), stdin="fixed")
+        again = last_post(d, agent="ui")
+        assert "perf" in again["to"], again
+        line = ("Your READY #3 no longer counts: @ui's #%d came after it. Check your work against that and report READY again, "
+                "in a line if nothing changed." % again["seq"])
+        assert owed() == line, owed()
+        assert run(d, "read", "perf").splitlines()[0] == line
+        assert run(d, "read", "perf").splitlines()[0] == line  # nothing new to read, and still owed
+        assert "no longer counts" not in run(d, "read", "epic")
+        run(d, "ready", "perf", stdin="the same")
+        assert owed() == "" and "no longer counts" not in run(d, "read", "perf")
+
     def test_a_verifier_survives_a_landing_and_serves_the_next_milestone(self):
         d, _ = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=phase a")
