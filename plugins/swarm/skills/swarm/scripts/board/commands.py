@@ -120,7 +120,7 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, project_is_repo, repeats_work, run_start, work_apart, write_diff,
 )
-from .goals import change_goals, goals_text, tie_refusal, tied
+from .goals import change_goals, goals_section, goals_text, tie_refusal, tied
 from .handover import (
     HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, is_plain_note, is_spent, land_milestone,
     record_of, write_handover,
@@ -5010,7 +5010,7 @@ def main(argv):
             if state.get("closed"):
                 cut = state.get("partial")
                 run_status = "closed, partial: " + cell(cut.get("reason", "")) if isinstance(cut, dict) else "closed"
-            lines = ["# " + state["title"], "", "Status: %s. %d posts." % (run_status, len(posts)), ""] + closeout(state, posts, log, bool(landed_commit(table_of(d)))) + ["## Team", "",
+            lines = ["# " + state["title"], "", "Status: %s. %d posts." % (run_status, len(posts)), ""] + closeout(state, posts, log, bool(landed_commit(table_of(d)))) + goals_section(attention(state, posts, d)["goals"], cell) + ["## Team", "",
                      "| Member | Type | Model | Effort | Owns | Ready | Tokens |", "| --- | --- | --- | --- | --- | --- | --- |"]
             authors = {post["agent"] for post in posts}
             usage = state.get("usage", {})

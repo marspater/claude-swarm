@@ -7,7 +7,8 @@ goal a member owns refuses. A goal's own subtasks are its parts, `ID.PART=LABEL`
 from __future__ import annotations
 
 import re
-from typing import Any, Container, Iterable, Tuple
+from collections import Counter
+from typing import Any, Callable, Container, Iterable, Tuple
 
 from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
 from .posts import latest_reports, verdict_word
@@ -23,6 +24,7 @@ RECORDS = ("done", "open")  # what a command records of a goal, so no goal's own
 # How far one owner's piece is, least first. A goal several members share is as far as the least of them.
 STEPS = ("todo", "work", "reported", "verified", "landed", "done")
 SETTLED = ("landed", "done")
+PASS_GAPS = "its pass has gaps, listed under Run closeout"
 CLOSED_WHY = "the run closed before this was finished"
 # What a pass says its verifier could not vouch for, by the verdict's own field.
 CAVEATS = {"unread": "the verifier did not read", "unguarded": "no test was confirmed to guard"}
@@ -428,6 +430,25 @@ def finished_view(state: dict[str, Any], posts: list[dict[str, Any]], items: lis
     if not is_reported or is_followed_up(members, posts, team[-1]["seq"], startable):
         return None
     return {"at": stamp_of(team[-1].get("time"))}
+
+
+def goals_by_state(view: dict[str, Any]) -> dict[str, int]:
+    """{state: how many of VIEW's registered goals stand there}, a goal's parts not counted; {} with none registered."""
+    return dict(Counter(goal["state"] for goal in view["items"])) if view["registered"] else {}
+
+
+def goals_section(view: dict[str, Any], cell: Callable[[object], str]) -> list[str]:
+    """The summary's `Goals` section: a row for each goal and each part registered for it, CELL making a table's cell.
+    What a pass did not vouch for is one text for all it landed, and the closeout above has it: the row points there.
+    Nothing when no goal is registered: the team's table names what each member owns."""
+    if not view["registered"]:
+        return []
+    rows = [row for goal in view["items"] for row in (goal, *(part for part in goal["parts"] if goal_of(part["id"])))]
+    return ["## Goals", "", ", ".join("%d %s" % (count, state) for state, count in goals_by_state(view).items()) + ".", "",
+            "| Goal | State | What | Owners | Why |", "| --- | --- | --- | --- | --- |",
+            *("| %s |" % " | ".join(cell(value) for value in (
+                row["id"], row["state"], row["label"], ", ".join("@" + name for name in row["owners"]),
+                PASS_GAPS if row["why"] and row["state"] in ("verified", "landed") else row["why"])) for row in rows), ""]
 
 
 def goals_text(view: dict[str, Any]) -> str:

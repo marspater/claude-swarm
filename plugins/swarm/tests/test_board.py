@@ -14881,6 +14881,33 @@ class TaskGoals(unittest.TestCase):
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
         assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
 
+    def test_a_closed_runs_summary_and_ledger_line_say_where_each_goal_stands(self):
+        d = self._run("close=coordinator")
+        run(d, "goals", "parser=Dates | parse", "parser.iso=ISO", "audit=Costs read", "push=Pushed")
+        enroll(d, "wa paths=a.py goals=parser.iso", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {},
+                                                 "unguarded": ["the retry"]}))
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "work")
+        run(d, "goals", "done=push:an address", "open=audit:needs an idle machine")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        gaps = "its pass has gaps, listed under Run closeout"
+        section = text.partition("## Goals\n")[2].partition("\n## ")[0].strip().splitlines()
+        assert section == [
+            "1 landed, 1 open, 1 done.", "", "| Goal | State | What | Owners | Why |", "| --- | --- | --- | --- | --- |",
+            "| parser | landed | Dates \\| parse | @wa | %s |" % gaps, "| parser.iso | landed | ISO | @wa | %s |" % gaps,
+            "| audit | open | Costs read | - | needs an idle machine |", "| push | done | Pushed | - | an address |"], section
+        assert "the retry" in text.partition("## Run closeout")[2].partition("## Goals")[0], text
+        with open(os.path.join(os.path.dirname(d), "ledger.jsonl"), encoding="utf-8") as f:
+            assert json.loads(f.read())["goals"] == {"landed": 1, "open": 1, "done": 1}
+
     def test_a_goals_call_names_every_entry_it_refuses_and_records_none(self):
         d = self._run()
         run(d, "goals", "a=One", "b=Two", "c=Three")
