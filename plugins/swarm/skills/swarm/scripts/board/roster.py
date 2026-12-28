@@ -1,17 +1,17 @@
 """The members and what the roster says of them: policy, profiles, paths, dependencies, milestones, assignments."""
 import contextlib
-import itertools
 import json
+import math
 import os
 import re
 import stat
 import sys
-from typing import Iterable, Iterator
+from typing import Collection, Iterable, Iterator
 
 from common import path_covers
 
 from .journal import BIND_KEY, COORDINATOR, LOCK_FILE, REPORT_KINDS, SWARM_DIR, event, is_handback, logged_args
-from .text import NAME, mentions
+from .text import NAME, mentions, shown
 
 AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at", "room_told")  # what one agent read, was told, holds and last stepped: not its successor's
 ROOM_SHARE = 0.75  # of its context stop and of each budget set: below it an investigator still has room to go on
@@ -171,9 +171,11 @@ POLICY = {
     "fresh_verifier": (("on", "off"), "off"),
     # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
     "require_guarded": (("on", "off"), "off"),
-    # The hooks start a plain worker or a handover's successor that can act (`hooks_start`) instead of waking the coordinator to: such wakes cost
-    # 124,840 tokens in the run of 2026-12-24. Off until a live run has shown it.
-    "auto_spawn": (("on", "off"), "off"),
+    # The hooks start a plain worker or a handover's successor that can act (`hooks_start`) instead of waking the
+    # coordinator to: such wakes cost 124,840 tokens in the run of 2026-12-24. On since a live run (tests/live_canary.py
+    # `handover`): a worker handed over at 140,590 tokens held, and the hooks started its successor two seconds after it
+    # was registered, in a run of 254,266 tokens. A verifier's successor started by the hooks has not been seen live.
+    "auto_spawn": (("on", "off"), "on"),
     # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
     # pause for a defect that comes back (triage.py REWORK_PAUSE), which so fires first.
     "rework_cap": (("2", "3", "4", "5", "6", "7", "8", "9"), "4"),
@@ -448,14 +450,31 @@ def gate_on(state):
     return policy_of(state)["gate"] == "on"
 
 
+PROBE_FILE = "verification-plan-probe.json"  # {"plan": the text of the plan file, "probe"}: the --revert-probe command of the recorded plan
+
+
 def planned(d):
-    """The `prepare` arguments the coordinator recorded with `verify.py ... prepare ... --when-ready`, or None."""
+    """The `prepare` arguments the coordinator recorded with `verify.py ... prepare ... --when-ready`, or None. Its
+    --revert-probe is kept in PROBE_FILE, with the text of the plan file it was saved with: a version from before that option refuses a whole
+    plan that names it, and never opens that file. One kept with another text is an earlier save's."""
     try:
         with open(os.path.join(d, "verification-plan.json"), encoding="utf-8") as f:
-            plan = json.load(f)
+            saved = f.read()
+        plan = json.loads(saved)
     except (OSError, ValueError):
         return None
-    return plan if isinstance(plan, list) and plan and all(isinstance(arg, str) for arg in plan) else None
+    if not (isinstance(plan, list) and plan and all(isinstance(arg, str) for arg in plan)):
+        return None
+    try:
+        with open(os.path.join(d, PROBE_FILE), encoding="utf-8") as f:  # NOSONAR pythonsecurity:S8707: a fixed name in the run folder the command was given
+            kept = json.load(f)
+    except FileNotFoundError:
+        return plan
+    except (OSError, ValueError):  # as a plan that cannot be read
+        return None
+    if not (isinstance(kept, dict) and "plan" in kept and isinstance(kept.get("probe"), str)):
+        return None
+    return [*plan, "--revert-probe=" + kept["probe"]] if kept["plan"] == saved else plan
 
 
 def dependencies(member):
@@ -506,7 +525,7 @@ PROFILES = {*READ_ONLY, "designer"}
 FAMILIES = ("haiku", "sonnet", "opus", "fable")
 LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budget_envelope", "member_budget", "advisor_calls",
           *FAMILIES}
-INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
+INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "lines", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone", "goals")
 # What a successor takes of its predecessor's entry: `files` and `sliced` are the engine's own records, no field `member` sets.
 HANDED_ON = (*INHERITED, "files", "sliced")
@@ -550,7 +569,7 @@ def claims(member):
 
 def assignment_scope(member):
     return (kind_of(member), member.get("writes") != "0", member.get("consult") == "1",
-            member.get("owns", ""), set(claims(member)), set(dependencies(member)))
+            member.get("owns", ""), set(claims(member)), member.get("lines", ""), set(dependencies(member)))
 
 
 def is_writer(entry):
@@ -576,32 +595,229 @@ def only_reads(member: dict) -> bool:
     return member.get("role") == "worker" and (member.get("writes") == "0" or kind_of(member) in READ_ONLY)
 
 
-SCOPE_FILES = 20_000  # the most files `reading_size` counts
+SCOPE_FILES = 20_000  # the most files `reading_sizes` measures: a scope with more is not measured at all
 SCOPE_BYTES_PER_TOKEN = 2.0  # hooks/roster.ts BYTES_PER_TOKEN
+SCOPE_BYTES = 8_000_000  # the most of one file `line_lengths` reads: 1.5 s when every line is empty, under the board's lock
+WRITER_READS = 0.5  # of its files a writer reads: of 32 writers in six runs to 2026-12-28 one hit its stop, and counted whole 15 were over
 SCOPE_TOKENS = 60_000  # what one member reads in full and still has room to trace and report
 
 
+BINARY_SNIFF = 8_000  # the first bytes Git looks at for a zero one
+SPLITS_SHOWN = 8  # the files over the line, and the ranges of one, that a refusal names
+# lines=: the first and the last line, from 1. Accepts "1-3120"; rejects "0-5", "12" and "5-".
+# https://regex101.com/?flavor=python&regex=%5B1-9%5D%5B0-9%5D%7B0%2C8%7D-%5B1-9%5D%5B0-9%5D%7B0%2C8%7D&flags=gm&testString=1-3120%0A0-5%0A12%0A5-
+LINE_RANGE = re.compile(r"[1-9][0-9]{0,8}-[1-9][0-9]{0,8}")
+
+
 def files_below(top: str) -> "Iterator[str]":
-    """The files in folder TOP and below it, or TOP itself when it is one, with every hidden name left out."""
+    """The files in folder TOP and below it, or TOP itself when it is one, by name, with every hidden one left out."""
     if not os.path.isdir(top):
         yield top
     for folder, folders, files in os.walk(top):  # follows no link
-        folders[:] = [name for name in folders if not name.startswith(".")]
-        yield from (os.path.join(folder, name) for name in files if not name.startswith("."))
+        folders[:] = sorted(name for name in folders if not name.startswith("."))
+        yield from (os.path.join(folder, name) for name in sorted(files) if not name.startswith("."))
 
 
-def reading_size(home: str, paths: "list[str]") -> int:
-    """The tokens of the regular files PATHS name below the project HOME, each counted once and no link followed."""
+def is_binary(path: str) -> bool:
+    """Whether PATH reads as no text, told as Git tells it: a zero byte near its start."""
+    with open(path, "rb") as f:
+        return b"\0" in f.read(BINARY_SNIFF)
+
+
+def walked_with(top: str, tops: "Collection[str]") -> bool:
+    """Whether `files_below` one of the folders TOPS gives what is at TOP too: it lies under one, and no name on the way
+    is hidden. "core/a" lies under "core"; "core/.cache" is walked only when it is named itself."""
+    while os.path.basename(top) and not os.path.basename(top).startswith("."):
+        top = os.path.dirname(top)
+        if top in tops:
+            return True
+    return False
+
+
+def reading_sizes(home: str, paths: "list[str]") -> "dict[str, int]":
+    """{path from HOME: bytes} of the regular files PATHS name below the project HOME, each once and no link followed. A
+    large file that is no text counts nothing: nobody reads an image or a library in full. Raises Unmeasured past
+    SCOPE_FILES files: a size of the first ones would let the rest through unseen."""
     root = os.path.realpath(home)
-    tops = [os.path.join(root, path) for path in paths]
+    tops = dict.fromkeys(os.path.normpath(os.path.join(root, path)) for path in paths)
     # A link on the way may lead out of the project.
-    inside = (name for top in tops if os.path.realpath(top) == os.path.normpath(top) for name in files_below(top))
+    tops = {top: None for top in tops if os.path.realpath(top) == top}
+    # Each file comes once: 80 nested paths over 4,000 files took 46 seconds under the board's lock.
+    inside = (name for top in tops if not walked_with(top, tops) for name in files_below(top))
     sizes = {}
-    for name in itertools.islice(inside, SCOPE_FILES):
+    for count, name in enumerate(inside, 1):
+        if count > SCOPE_FILES:
+            raise Unmeasured("paths=%s hold over %s files, more than the board measures" % (shown(",".join(paths)), f"{SCOPE_FILES:,}"))
         with contextlib.suppress(OSError):  # gone since it was listed, or never there
             status = os.lstat(name)
-            sizes[name] = status.st_size if stat.S_ISREG(status.st_mode) else 0
-    return int(sum(sizes.values()) / SCOPE_BYTES_PER_TOKEN)
+            if stat.S_ISREG(status.st_mode) and not (status.st_size > BINARY_SNIFF and is_binary(name)):
+                sizes[os.path.relpath(name, root)] = status.st_size
+    return sizes
+
+
+class Unmeasured(ValueError):
+    """More to read than the board measures. The words say what, for a refusal."""
+
+
+def line_lengths(home: str, path: str) -> "Iterator[int]":
+    """The bytes of each line of the project file PATH, one at a time; none when it is no regular file below HOME, or a
+    link leads there. Raises Unmeasured past SCOPE_BYTES."""
+    name = os.path.join(os.path.realpath(home), path)
+    if os.path.realpath(name) != os.path.normpath(name) or not os.path.isfile(name):
+        return
+    left = SCOPE_BYTES
+    with open(name, "rb") as f:  # NOSONAR pythonsecurity:S8707: a regular file below the project folder, no link on the way (checked above)
+        while True:
+            length = len(f.readline(left + 1))  # one line may be the whole file
+            if length > left:
+                raise Unmeasured("the board reads no more than the first %d MB of a file to measure its lines, and %s goes on past that"
+                                 % (SCOPE_BYTES // 1_000_000, shown(path)))
+            if not length:
+                return
+            left -= length
+            yield length
+
+
+def range_size(home: str, path: str, part: "tuple[int, int]") -> "tuple[int, int]":
+    """(the lines of the project file PATH up to the last of PART, the bytes of those in PART). Reads no further."""
+    first, last = part
+    count = size = 0
+    for count, length in enumerate(line_lengths(home, path), 1):
+        if count >= first:
+            size += length
+        if count >= last:
+            break
+    return count, size
+
+
+def line_range(member: dict) -> "tuple[int, int] | None":
+    """The (first, last) line of its one file that MEMBER is to read, by `lines=`, or None for the whole of its paths=."""
+    first, _, last = member.get("lines", "").partition("-")
+    return (int(first), int(last)) if last else None
+
+
+def range_said(member: dict) -> str:
+    """What a brief tells MEMBER of its `lines=`, or ''."""
+    return "Your part: lines %s of %s. Read them with offset and limit; the rest of the file is not yours." % (
+        member["lines"], shown(member["paths"])) if member.get("lines") else ""
+
+
+def reading_size(home: str, member: dict) -> int:
+    """The tokens MEMBER has to read: its lines=, else the files of its paths=, below the project HOME, and of a writer's the
+    WRITER_READS it opens."""
+    part = line_range(member)
+    total = range_size(home, member["paths"], part)[1] if part else sum(reading_sizes(home, claims(member)).values())
+    return int(total * (WRITER_READS if is_writer(member) else 1) / SCOPE_BYTES_PER_TOKEN)
+
+
+def reading_room(state: dict, member: dict) -> "tuple[int, int]":
+    """(the context stop of MEMBER's kind, the most tokens of files it may be given under it)."""
+    stop = context_stop(kind_of(member), policy_of(state)) or CONTEXT_STOP
+    return stop, int(ROOM_SHARE * stop)
+
+
+def writer_refusal(home: str, state: dict, name: str, member: dict, held: "Collection[str]" = ()) -> str:
+    """Why the writer @NAME may not claim what MEMBER does, or '': files that leave it no room in its context. Nothing it
+    HELD already is refused it, nor anything where the policy gives a writer no stop. Seen live: a writer of 27 files
+    stopped at its ceiling after 34 steps with nothing compiled."""
+    if context_stop(kind_of(member), policy_of(state)) is None or all(any(path_covers(own, path) for own in held) for path in claims(member)):
+        return ""
+    stop, room = reading_room(state, member)
+    try:
+        tokens = reading_size(home, member)
+        if tokens <= room:
+            return ""
+        had = reading_size(home, dict(member, paths=",".join(held)))
+        files = len(reading_sizes(home, claims(member)))
+    except Unmeasured as why:
+        return "@%s cannot be given these files: %s, so it cannot tell whether they fit its context. Name fewer files or smaller folders" % (name, why)
+    # No split makes a single file smaller, and files still to be made weigh nothing.
+    if tokens <= had or files == 1:
+        return ""
+    line = "A writer is stopped at %dk held, and has room for %dk of files" % (stop // 1000, room // 1000)
+    if held:
+        return ("@%s has about %dk tokens of files in its paths= and would have about %dk with these. %s: give them to another member, "
+                "or register one for them" % (name, round(had / 1000), round(tokens / 1000), line))
+    return ("@%s would have about %dk tokens of files in its paths=%s. %s: split it, and register one member for each part. Where a "
+            "folder holds more than the member edits, name the files" % (name, round(tokens / 1000), member["paths"], line))
+
+
+def split_at(lengths: "Iterable[int]", total: int, room: int) -> "list[str]":
+    """The `lines=` ranges that cut a file of these line LENGTHS, TOTAL bytes in all, into parts of about SCOPE_TOKENS
+    each, none over the ROOM of tokens its reader has; [] when one line alone is over it, which no range makes smaller."""
+    most = room * SCOPE_BYTES_PER_TOKEN
+    ranges, first, read, part, number = [], 1, 0, 0, 0
+    parts = math.ceil(total / SCOPE_BYTES_PER_TOKEN / min(SCOPE_TOKENS, room))
+    for number, length in enumerate(lengths, 1):
+        if length > most:
+            return []
+        if part + length > most:
+            ranges.append("lines=%d-%d" % (first, number - 1))
+            first, part = number, 0
+        read, part = read + length, part + length
+        if read * parts >= total * (len(ranges) + 1):
+            ranges.append("lines=%d-%d" % (first, number))
+            first, part = number + 1, 0
+    if first <= number:
+        ranges.append("lines=%d-%d" % (first, number))
+    return ranges
+
+
+def range_refusal(home: str, member: dict, part: "tuple[int, int]") -> str:
+    """Why MEMBER may not be given PART, the lines of its `lines=`, or ''."""
+    try:
+        count, _ = range_size(home, member["paths"], part)
+    except Unmeasured as why:
+        return "lines=%s cannot be measured: %s. Name a range before that, or a smaller file" % (member["lines"], why)
+    if part[0] <= count:
+        return ""
+    return "lines=%s names no line of %s, which %s" % (
+        member["lines"], shown(member["paths"]), "has %d" % count if count else "is no file with lines here: lines= takes one file")
+
+
+def split_advice(home: str, member: dict, room: int) -> str:
+    """How to cut the largest files of MEMBER's paths= that are over ROOM tokens each, as the end of a refusal, or ''."""
+    said = ""
+    whole = {path: size for path, size in reading_sizes(home, claims(member)).items() if size / SCOPE_BYTES_PER_TOKEN > room}
+    for path, size in sorted(whole.items(), key=lambda one: -one[1])[:SPLITS_SHOWN]:
+        said += ". %s alone is about %dk (%s bytes)" % (shown(path), round(size / SCOPE_BYTES_PER_TOKEN / 1000), f"{size:,}")
+        try:
+            ranges = split_at(line_lengths(home, path), size, room)
+        except Unmeasured as why:
+            said += ", with no ranges to offer: %s" % why
+            continue
+        if len(ranges) > 1:
+            said += ": give it to %d members, each with paths=%s and one of %s%s" % (
+                len(ranges), shown(path), ", ".join(ranges[:SPLITS_SHOWN]), ", and so on" if len(ranges) > SPLITS_SHOWN else "")
+    return said
+
+
+def scope_refusal(home: str, state: dict, name: str, member: dict, held: "Collection[str]" = ()) -> str:
+    """Why @NAME may not be registered to read what MEMBER names below the project HOME, or ''. An investigator is held to
+    what leaves it room to report, and so is a writer (`writer_refusal`, which takes HELD). Seen in three runs: ten
+    investigators, some given a question and no files, all ended at their context stop, and one run closed with parts
+    nobody had read."""
+    part = line_range(member)
+    if part and (refusal := range_refusal(home, member, part)):
+        return refusal
+    if is_writer(member):
+        return writer_refusal(home, state, name, member, held)
+    if kind_of(member) != "investigator":
+        return ""
+    if not claims(member):
+        return ("@%s is an investigator with no paths=: name the files and folders it has to read, paths=src/a.ts,src/net, so that "
+                "the board can tell whether they fit its context. owns= keeps the question" % name)
+    stop, room = reading_room(state, member)
+    try:
+        tokens = reading_size(home, member)
+    except Unmeasured as why:
+        return "@%s cannot be registered: %s, so it cannot tell whether they fit its context. Name fewer files or smaller folders" % (name, why)
+    if tokens <= room:
+        return ""
+    said = ("@%s would have about %dk tokens to read in its paths=%s%s. An investigator is stopped at %dk held, and past %dk of files "
+            "it has no room to trace and report: split it, and register one member for each part"
+            % (name, round(tokens / 1000), member["paths"], " lines=" + member["lines"] if part else "", stop // 1000, room // 1000))
+    return said if part else said + split_advice(home, member, room)
 
 
 def put_on_call(member: dict, changed: "Iterable[str]" = ()) -> None:
@@ -716,6 +932,15 @@ def validate_member(name, member, changes, members):
                 raise ValueError("paths= must name specific files or folders relative to the project folder, not '.'")
             cleaned.append("/".join(parts))
         member["paths"] = ",".join(dict.fromkeys(cleaned))
+    if changes.get("lines"):
+        part = line_range(changes) if LINE_RANGE.fullmatch(changes["lines"]) else None
+        if not part or part[0] > part[1]:
+            raise ValueError("lines= takes the first and the last line, such as lines=1-3120")
+        if not only_reads(member) or len(claims(member)) != 1:
+            raise ValueError("lines= is for a member that only reads and whose paths= is one file: it gives it a part of that file")
+    elif {"lines", "paths", "role", "profile", "writes"} & changes.keys():  # another file's lines, or a writer's
+        if "lines" in changes or "paths" in changes or not only_reads(member):
+            member.pop("lines", None)
     if "role" in changes and member["role"] not in ({COORDINATOR} if name == COORDINATOR else {"worker", "verifier"}):
         raise ValueError(f"invalid role for @{name}")
     if member.get("role") == "verifier" and member.get("depends") and {"role", "depends"} & changes.keys():

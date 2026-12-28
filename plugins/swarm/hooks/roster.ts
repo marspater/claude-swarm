@@ -103,7 +103,7 @@ export const DEFAULT_POLICY: Policy = {
   compact_at: '',
   fresh_verifier: 'off',
   require_guarded: 'off',
-  auto_spawn: 'off',
+  auto_spawn: 'on',
   rework_cap: '4',
   stall_steps: '40',
   each_verifier: 'off',
@@ -171,7 +171,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
     fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
     require_guarded: onOff(raw?.require_guarded, DEFAULT_POLICY.require_guarded ?? 'off'),
-    auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'off'),
+    auto_spawn: onOff(raw?.auto_spawn, DEFAULT_POLICY.auto_spawn ?? 'on'),
     rework_cap: REWORK_CAPS.find(cap => cap === raw?.rework_cap) ?? DEFAULT_POLICY.rework_cap,
     stall_steps: STALL_STEPS.find(steps => steps === raw?.stall_steps) ?? DEFAULT_POLICY.stall_steps,
     each_verifier: onOff(raw?.each_verifier, DEFAULT_POLICY.each_verifier ?? 'off'),
@@ -547,6 +547,9 @@ export const DEFAULT_BUDGET = 3_000_000
 
 /** The total the user let the budget rise to by itself; 0 when they named none. */
 export const envelopeOf = (state: { readonly limits?: Readonly<Record<string, unknown>> }): number => positive(state.limits?.budget_envelope)
+
+/** What the board estimates the registered team will spend (`estimate` in members.json, board/budget.py `keep_figures`); 0 when it kept none. */
+export const estimateOf = (state: { readonly estimate?: unknown }): number => positive(state.estimate)
 
 /**
  * What the run may spend before its budget pauses it: the budget, or the envelope above it; 0 with no budget. What is
@@ -982,6 +985,8 @@ export type Report = {
     owns: string
     ready: boolean
     blocked_on: string[]
+    /** Its READY stopped counting because work it depends on came after it: the board's own sentence, or ''. */
+    owes?: string
     asked: number
     unreachable: boolean
     /** It spent its own token budget. */
@@ -1292,6 +1297,7 @@ export function parse(
     closed?: boolean
     paused?: string
     paused_by?: string
+    estimate?: unknown
     started_at?: unknown
     members?: Roster
     milestones?: unknown
@@ -1458,6 +1464,7 @@ export function parse(
     attention: [...(report?.items ?? []).filter(item => (item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null) && !(finished && item.kind === PAUSED_ITEM)), ...zombieAttention],
     budget: budgetOf(state),
     ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
+    ...(estimateOf(state) && { estimate: estimateOf(state) }),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
     ...standingOfTask(state, report, posts, roster),

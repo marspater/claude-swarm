@@ -4,7 +4,7 @@ import os
 
 from common import atomic_write
 
-from .budget import allocate
+from .budget import allocate, keep_figures
 from .candidate import actionable_candidate, candidate_stands, detached_for, holding, table_of, void_pass
 from .journal import COORDINATOR, LOADED_POSTS, SHARED_LOCK, append_post, is_post, load_state, loaded_posts
 from .posts import readiness, unanswered
@@ -79,6 +79,7 @@ def save(d, state):
     hold_milestones(state)
     hold_checks(d, state)
     allocate(state)
+    keep_figures(state)  # after `allocate`, which fixes the budget as the first member starts
     atomic_write(os.path.join(d, "members.json"), json.dumps(state, indent=1))
 
 

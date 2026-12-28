@@ -103,6 +103,33 @@ for (const [name, build, id, seq] of [['verifier with a candidate and no verdict
   })
 }
 
+// Seen live 2026-12-28: a member whose READY later ones had outdated was woken, answered that its own still stood, and
+// two more wakes went by before it reported again.
+const OWED = 'Your READY #3 no longer counts: @core\'s #4 came after it. Check your work against that and report READY again, in a line if nothing changed.'
+for (const [owes, first] of [[OWED, `${OWED}\n`], ['', ''], [undefined, '']] as const) {
+  const said = owes === undefined ? 'says nothing of its READY' : `says ${owes ? 'its READY is owed again' : 'nothing is owed'}`
+  test(`a member woken for a mention hears first what the board says it owes: the report ${said}`, async ($, on) => {
+    const run = await restingRun($, on, {
+      core: { role: 'worker', id: 'k3', last_read_seq: 2 },
+      windows: { role: 'worker', id: 'w1', last_read_seq: 1 },
+    }, [{ agent: 'core', to: ['windows'], text: '@windows look again', ask: true }],
+    { members: { core: HINT, windows: { ...HINT, ...(owes !== undefined && { owes }) } }, unread: { windows: 1 }, unread_through: { windows: 2 }, quiet: { key: '2::', waiting_on: [] } }, 2)
+    await run.endsIn('k3', RESTS[1][1])
+    await wait(run, 60)
+    const wake = run.sends.find(one => one.to === 'w1')?.text ?? ''
+    expect(wake.startsWith(`${first}New board mentions through #2. Run: python3 `)).toBe(true)
+  })
+
+  test(`a silent member hears first what the board says it owes: the report ${said}`, async ($, on) => {
+    const run = await atWorker($, on)
+    Object.assign(run.report, { members: { core: { ...HINT, ...(owes !== undefined && { owes }) } } })
+    await run.endsIn('k3', RESTS[0][1])
+    await run.clock.advance(0)
+    expect(sentTo(run)).toEqual(['k3'])
+    expect(run.sends[0]!.text.startsWith(`${first}Swarm: your turn ended and #2 still has no answer`)).toBe(true)
+  })
+}
+
 test('a silence the member answers never reaches the coordinator', async ($, on) => {
   const run = await atVerifier($, on)
   await run.endsIn('v1', RESTS[0][1])
@@ -143,9 +170,9 @@ test('the poll leaves a heartbeat with what it decides on, and says once why a w
 test('a poll whose call the host never answers is logged and freed, and the next one still wakes, alone', async ($, on) => {
   const run = await atWorker($, on)
   const hung = gate()
-  run.reach.listHeld = hung.wait()
+  run.reach.recordHeld = hung.wait()
   await wait(run, 4)
-  delete run.reach.listHeld
+  delete run.reach.recordHeld
   await wait(run, 56)
   expect(run.events('poll-stuck')).toHaveLength(1)
   await run.endsIn('k3', RESTS[0][1])
@@ -156,6 +183,21 @@ test('a poll whose call the host never answers is logged and freed, and the next
   await wait(run, 10)
   expect(sentTo(run)).toEqual(['k3'])
 })
+
+for (const [rest, status, isHeld] of [[...RESTS[0], true], [...RESTS[1], false]] as const) {
+  test(`a quiet run whose coordinator rests while ${rest} is ${isHeld ? 'left alone for ten minutes' : 'woken at once'}`, async ($, on) => {
+    const run = await restingRun($, on, { windows: { role: 'worker', id: 'w1', last_read_seq: 2 } }, [
+      { agent: 'windows', to: ['coordinator'], text: 'READY', ask: false, kind: 'ready', uncovered: [] },
+    ], { members: { windows: { ...HINT, ready: true } }, unread: {}, quiet: { key: '2::', waiting_on: [] } }, 2)
+    Object.assign(run.agents.find(one => one.id === 'c2')!, status)
+    await turnOf($, 'w1-last', 'w1')
+    await wait(run, 540)
+    expect(run.events('idle').length > 0).toBe(!isHeld)
+    // A command that never ends holds it back no longer than ten minutes.
+    await wait(run, 90)
+    expect(run.events('idle').length).toBeGreaterThan(0)
+  })
+}
 
 test('a member that goes from an Agent call to its own command alone is seen to be at rest, though nothing else changed', async ($, on) => {
   const run = await atWorker($, on)

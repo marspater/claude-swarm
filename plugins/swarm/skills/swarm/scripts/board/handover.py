@@ -10,7 +10,7 @@ from .candidate import table_of, tier_tested
 from .journal import STAMP, COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
 from .posts import ledger, readiness, rejected, unmet
-from .roster import CONTEXT_STOP, assigned, briefed, cap, handler_state, kind_of, member_generation, newest_statement, own_report, policy_of, put_on_call, successor, writes
+from .roster import CONTEXT_STOP, ROOM_SHARE, assigned, briefed, cap, handler_state, kind_of, member_generation, newest_statement, only_reads, own_report, policy_of, put_on_call, successor, writes
 from .store import save
 from .waiters import stop_gate
 
@@ -387,7 +387,7 @@ def seen_as(state: dict, posts: list, name: str) -> str:
     known = handler_state(member)
     if known in ("retired", "context spent"):
         return known
-    if heavy(name, member, posts, policy_of(state)):
+    if is_spent(state, posts, name):
         return "context spent"
     if known == "on call":
         return known
@@ -398,9 +398,11 @@ def seen_as(state: dict, posts: list, name: str) -> str:
 
 
 def is_spent(state: dict, posts: list, name: str) -> bool:
-    """Whether NAME can answer nothing more: retired, or past its context stop with its report on the board."""
+    """Whether NAME can answer nothing more: retired, or past its context stop with its report on the board. One that only
+    reads is refused its reads just under that stop and never gets there: from ROOM_SHARE of it on, it has no room to look
+    an answer up, and the question alone buys its whole context again."""
     member = state["members"][name]
-    return bool(member.get("killed")) or heavy(name, member, posts, policy_of(state))
+    return bool(member.get("killed")) or heavy(name, member, posts, policy_of(state), ROOM_SHARE if only_reads(member) else 1)
 
 
 def record_of(d: str, state: dict, posts: list, name: str) -> str:

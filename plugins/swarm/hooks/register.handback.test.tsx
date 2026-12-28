@@ -392,7 +392,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
 
 // A run of a 1M budget with one member of each kind that is told its spend. `noteAfter` is what NAME hears with its next
 // tool result after a step that held HELD tokens and answered in OUTPUT, which its context does not count.
-async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, string>> = { budget: '1000000' }) {
+async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, string>> = { budget: '1000000' }, more: Readonly<Record<string, unknown>> = {}) {
   const profiles: Record<string, string | undefined> = { inv: 'investigator', exp: 'explorer', arch: 'architect', des: 'designer', wrk: undefined, ver: undefined }
   const members = Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, { role: name === 'ver' ? 'verifier' : 'worker', profile, id: `${name}-1`, last_read_seq: 1 }]))
   let usage = { held: 0, output: 0 }
@@ -401,7 +401,7 @@ async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, strin
       usage: { model: 'm', input_tokens: 2, output_tokens: usage.output, cache_creation_input_tokens: 0, cache_read_input_tokens: usage.held } }
   })
   await drivenRun($, on, {
-    roster: () => ({ title: 'Kinds', limits, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, ...members } }),
+    roster: () => ({ ...more, title: 'Kinds', limits, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, ...members } }),
     report: () => ({ items: [], members: {} }),
     agents: Object.keys(profiles).map(name => ({ id: `${name}-1`, description: `@${name}`, type: `swarm:${profiles[name] ?? 'worker'}`, status: 'running' })),
   })
@@ -414,6 +414,17 @@ async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, strin
     for await (const _ of $.turn.step({ turnId: `${name}-${turns++}`, index: 0, model: 'm', messageCount: 1, agentId: `${name}-1` })) { /* no chunks */ }
     return (await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: `${name}-1` })).context ?? []
   }
+}
+
+for (const [has, more, says] of [['an estimate', { estimate: 1_400_000 }, true], ['none', {}, false], ['one written as text', { estimate: '1400000' }, true], ['one that is no figure', { estimate: 'soon' }, false]] as const) {
+  test(`the notice at 80% of the budget names what the team is estimated at, where the board keeps ${has}`, async ($, on) => {
+    const noteAfter = await kindsRun($, on, undefined, more)
+    await noteAfter('inv', 1000, 810_000)
+    const told = String((await toolCall($, { tool: 'Bash', command: 'true' })).context)
+    expect(told).toContain('spent 80% of its token budget of 1.0M')
+    expect(told.includes('The board estimates 1.4M for the whole team.')).toBe(says)
+    expect(told.includes('estimates')).toBe(says)
+  })
 }
 
 test('at 80% of the run budget an investigator is told to post and carry on with its brief, every other kind to finish what is cheap', async ($, on) => {
@@ -780,6 +791,8 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   const bg2 = await toolCall($, { tool: 'Bash', command: 'echo build2', run_in_background: true } as never)
   expect((bg1.context ?? []).some(c => c.includes('background Bash'))).toBe(true)
   expect((bg2.context ?? []).some(c => c.includes('background Bash'))).toBe(false)
+  // It says what the coordinator's instructions say: a long command of its own belongs here, and the turn ends on it.
+  expect(bg1.context?.join('\n')).toMatch(/right for a command of your own that may take over 30 seconds: end your turn now/)
 
   // refresh() churn: coordinator turn.start / turn.complete does NOT re-run board.py attention --json
   const attentionBefore = attentionCalls
@@ -844,7 +857,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await clock.advance(300_000)
   await endTurn('ct-refused-again')
   await clock.advance(60_000)
-  expect(seen.toasts.filter(text => text.includes('could not be compacted')).at(-1)).toMatch(/^Swarm: the coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)
+  expect(seen.toasts.filter(text => text.includes('could not be compacted')).at(-1)).toMatch(/^The coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)
   expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', route: 'command', why: noEvent, failure: 'temporary', stopped: true })
   isRefused = false
   contextTokens = 90_000
@@ -3597,7 +3610,7 @@ test('a notice the host drops is asked for again once the pause is over, with no
   await clock.advance(2000)
   await clock.advance(12_000)
   expect(['dropped', notices().length]).toEqual(['dropped', 1])
-  expect(seen.toasts).toContain('Swarm: could not notify the coordinator. Check the board for pending work.')
+  expect(seen.toasts).toContain('Could not notify the coordinator. Check the board for pending work.')
   // Nothing new is posted: only the mark the drop restores can carry the same posts again, and not at once.
   for (let i = 0; i < 5; i++) await clock.advance(5000)
   expect(['paused', notices().length]).toEqual(['paused', 1])

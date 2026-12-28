@@ -1,0 +1,1 @@
+["shared", "--check=unit:python3 -m unittest discover -s tests", "--check=unit:python3 tools/report.py"]

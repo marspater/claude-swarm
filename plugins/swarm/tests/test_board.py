@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tracemalloc
 import typing
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -34,12 +35,12 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import candidate, commands, roster, triage, waiters  # noqa: E402
+from board import candidate, commands, history, journal, metrics, roster, triage, waiters  # noqa: E402
 from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
-from board.team import ROW_HEAD  # noqa: E402
+from board.team import ROW_HEAD, SPENT_HEAD  # noqa: E402
 from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
@@ -114,6 +115,8 @@ def reading_stdin(proc: subprocess.Popen, seconds: float = 30) -> None:
 
 
 def run(d, *args, stdin=None, ok=True):
+    if args[:1] in (("member",), ("replace",)) and "profile=investigator" in args and not any(str(arg).startswith("paths=") for arg in args):
+        args = (*args, "paths=any.txt")  # the board asks for them: a test that is not about what it reads names a file
     code, out, err = engine.board(d, *args, stdin=stdin)
     assert (code == 0) == ok, (args, out, err)
     return out
@@ -2329,6 +2332,80 @@ class BoardRegressions(unittest.TestCase):
         done, _ = pruning.communicate(timeout=20)
         assert pruning.returncode == 0 and "archive " + os.path.basename(d) in done and not os.path.exists(d)
 
+    def test_a_held_board_lock_is_waited_for_a_limited_time_and_its_holder_named(self):
+        d = self.init_run()
+        lock = os.path.join(d, ".lock")
+        # A second process, which lets go by itself: without the limit the command waits for it and then goes through.
+        program = ("import sys, time; sys.path.insert(0, %r); from board.journal import BoardLock\n"
+                   "with BoardLock(open(sys.argv[1], 'a')) as lock:\n"
+                   "    lock.take(); print('held', flush=True); time.sleep(8)\n" % engine.SCRIPTS)
+        with subprocess.Popen([sys.executable, "-B", "-c", program, lock, "slow"], stdout=subprocess.PIPE, text=True) as holder:
+            assert holder.stdout is not None
+            assert holder.stdout.readline() == "held\n"
+            with open(lock + ".holder", encoding="utf-8") as f:
+                held = json.load(f)
+            assert sorted(held) == ["command", "pid", "started"], held
+            assert (held["pid"], held["command"]) == (holder.pid, "-c .lock slow"), held
+            assert abs(time.time() - held["started"]) < 60, held
+            with engine.patched("BOARD_WAIT", 0.3):
+                for args in (("read", "coordinator"), ("member", "w", "paths=src")):
+                    code, _, err = engine.board(d, *args)
+                    assert code, args
+                    assert err.startswith("The board is busy: process %d (-c .lock slow) has held its lock %s " % (holder.pid, lock)), err
+                assert os.path.isfile(lock + ".holder"), "a refused command leaves the holder's record"
+                for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
+                    write(lock + ".holder", text)
+                    err = engine.board(d, "read", "coordinator")[2]
+                    assert err.startswith("The board is busy: a process that left no record of itself has held"), err
+        assert not os.path.exists(lock + ".holder"), "removed as the lock is let go"
+        assert "w" not in saved(d)["members"]
+        run(d, "member", "w", "paths=src")
+        assert not os.path.exists(lock + ".holder")
+        self.assertEqual(journal.BOARD_WAIT, 30)
+
+    def test_the_policy_close_of_a_landing_waits_for_a_busy_board_and_judges_it_anew(self):
+        """Given up after BOARD_WAIT, it left an unattended run open for good: the commit is not made again."""
+        for closed_meanwhile in (False, True):
+            with self.subTest(closed_meanwhile=closed_meanwhile):
+                d = run(os.path.join(self.swarm, "busy%d" % closed_meanwhile), "init", "T close=preapproved").strip()
+                said, err = io.StringIO(), io.StringIO()
+                with open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(err), ThreadPoolExecutor(1) as pool:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    try:
+                        closing = pool.submit(verify.close_landed, d)
+                        time.sleep(0.5)
+                        assert not closing.done(), err.getvalue()
+                        if closed_meanwhile:
+                            put_saved(d, {**saved(d), "closed": True, "closed_by": "user"})
+                    finally:
+                        fcntl.flock(held, fcntl.LOCK_UN)
+                    closing.result(timeout=20)
+                assert err.getvalue() == "", err.getvalue()
+                assert saved(d)["closed_by"] == ("user" if closed_meanwhile else "engine"), saved(d)
+                assert ("closed: by the run's policy" in said.getvalue()) is not closed_meanwhile, said.getvalue()
+
+    def test_prune_leaves_a_run_whose_lock_is_held(self):
+        d = self.init_run()
+        run(d, "close")
+        self.init_run("shown")  # the pane's run is kept whatever holds it
+        with open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            said = run(self.swarm, "prune", "--days=0")
+        assert "kept %s: The board is busy: " % os.path.basename(d) in said, said
+        assert os.path.isdir(d)
+
+    def test_a_command_that_let_the_lock_go_waits_for_it_as_long_as_it_takes(self):
+        d = self.init_run()
+        with open(os.path.join(d, ".lock"), "a") as held, journal.BoardLock(open(os.path.join(d, ".lock"), "a")) as lock:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with engine.patched("BOARD_WAIT", 0):
+                timer = threading.Timer(0.4, fcntl.flock, (held, fcntl.LOCK_UN))
+                timer.start()
+                lock.take(patient=True)
+                timer.join()
+            assert os.path.isfile(os.path.join(d, ".lock.holder"))
+
     def test_f13_prune_dry_run_matches_prune_and_takes_any_path(self):
         project = os.path.join(self.root, "-proj")
         swarm = os.path.join(project, ".swarm")
@@ -3019,7 +3096,7 @@ class BoardRegressions(unittest.TestCase):
     def test_a_new_agent_or_a_replacement_starts_without_room_told(self):
         for number, (name, change) in enumerate((("scout", ("started", "scout", "a2", "scout-address")),
                                                  ("scout", ("member", "scout", "id=a2")),
-                                                 ("scout-2", ("replace", "scout", "scout-2")))):
+                                                 ("scout-2", ("replace", "scout", "scout-2", "paths=any.txt")))):
             with self.subTest(change=change):
                 d = self.init_run("fresh%d" % number)
                 self._with_room(d, room_told="1")
@@ -3326,7 +3403,6 @@ class BoardRegressions(unittest.TestCase):
             return {"kind": "step", "actor": "lead", "charged": charged, "wake": "user", "time": "", **more}
         log = [step(80), step(340, end=True), {"kind": "coordinator-turn", "time": ""}, step(120),
                {"kind": "command", "tool": "verify", "command": "commit", "time": ""}, step(210), {**step(5), "actor": "coordinator"}]
-        from board import metrics
         assert metrics.conversation_phases(log, "lead", True) == {"before": 340, "starting": 80, "during": 120, "landed": 210}
         assert metrics.conversation_phases(log, "lead", False)["during"] == 330
         # Beside a coordinator's agent, whose turn may end first, the leader's own turn ends the start.
@@ -3345,11 +3421,14 @@ class BoardRegressions(unittest.TestCase):
         assert "budget: 2,580,000 tokens for now." in run(d, "dispatch")
         run(d, "member", "notify", "id=n-1")
         assert "budget: 2,580,000 tokens, fixed when the first member started. Only the user raises it" in run(d, "status")
+        assert "estimate: this team is expected to spend 2,580,000 tokens\n" in run(d, "status")
         # Added after the start: the total stands, the member has a share, and the answer says what the team now needs.
         grown = run(d, "member", "briefing", "owns=b")
         assert "This team is now estimated at 3,460,000" in grown, grown
         assert "limit --raise budget=<tokens>" in grown, grown
+        assert "estimate: this team is expected to spend 3,460,000 tokens, more than the budget" in run(d, "status")
         state = saved(d)
+        assert state["estimate"] == 3_460_000, state  # what the hooks read
         assert (state["limits"]["budget"], state["members"]["briefing"]["alloc"]) == ("2580000", 700000), state
         assert "estimated" not in run(d, "member", "briefing", "size=m")  # said once, not at every change
         run(d, "limit", "--raise", "budget=5000000")
@@ -3403,6 +3482,23 @@ class BoardRegressions(unittest.TestCase):
                      "| @w | worker | wake | 1 | 100 | 0 | 0 | 0 | 100 | - |",  # a member woken by a post is woken by just that
                      "No-op turns: 4 coordinating turn(s) decided and relayed nothing, 400 tokens in all."):
             assert part in report, (part, report)
+
+    def test_every_close_is_logged_once_and_stats_counts_no_turn_after_it(self):
+        # Seen live: a turn that ended 22 minutes after the close was 44% of what `stats` gave the coordinator's turns.
+        turn = {"turn": "t", "outcome": "decided", "wake": "user", "charged": 100}
+        for how, policy in ((("close",), "close=coordinator"), (("kill",), "close=user"), (("approve", "close"), "close=user")):
+            with self.subTest(how=how):
+                d = run(os.path.join(self.swarm, how[0]), "init", "Closed", policy).strip()
+                run(d, "event", "coordinator-turn", json.dumps(turn))
+                run(d, *how)
+                run(d, "event", "coordinator-turn", json.dumps({**turn, "charged": 532_585}))
+                if how != ("approve", "close"):
+                    run(d, *how)  # typed again, it ends nothing
+                closes = [one for one in board_events(d) if one["kind"] == "transition" and one["what"] == "closed"]
+                self.assertEqual(len(closes), 1)
+                turns = metrics.run_stats(d)["turns"]
+                self.assertEqual((turns["turns"], turns["tokens"]), (1, 100))
+                self.assertEqual(turns["by_wake"]["user"]["tokens"], 100)
 
     def test_an_advisor_call_that_shared_its_response_is_no_failure(self):
         # Seen live: two calls made beside another tool, for which no advisor ran, were counted as the host's failures.
@@ -4101,7 +4197,6 @@ class BoardRegressions(unittest.TestCase):
         assert "2 more work sets are in --json" in run(self.swarm, "stats")
 
     def test_a_compaction_floor_is_read_off_the_conversation_that_was_compacted(self):
-        from board import metrics
         log = [{"kind": "compaction", "stage": "host"}, {"kind": "step", "actor": "coordinator", "held": 90000},
                {"kind": "step", "actor": "lead", "held": 40000}]
         assert [metrics.compaction_floors(log, who) for who in ("lead", "coordinator")] == [[40000], [90000]]
@@ -4377,6 +4472,234 @@ class BoardRegressions(unittest.TestCase):
         assert "tokens to read" not in run(d, "member", "w", "paths=core")
         # what a reader reads is no claim: a writer may own the same files
         assert "tokens to read" not in run(d, "member", "note", "size=s")
+
+    def _files(self, **sizes):
+        """Files of about SIZES thousand tokens below the project, 100 bytes a line; `a__b` is `a/b.src`."""
+        for name, tokens in sizes.items():
+            path = os.path.join(os.path.dirname(self.swarm), name.replace("__", "/") + ".src")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write(path, ("x" * 99 + "\n") * (tokens * 20))
+
+    def test_an_investigator_is_registered_with_files_that_fit_its_context(self):
+        # Seen live: four given a question and no files, one of them from 23k to 200k held in 86 seconds.
+        d = self.init_run()
+        self._files(core__a=100, core__b=100, net__a=90, net__b=50, ui__a=170, db__a=30)
+        for piece in ("core", "net", "ui", "db"):
+            code, _, err = engine.board(d, "member", piece, "profile=investigator", "owns=what is wrong in " + piece)
+            assert code == 1, piece
+            assert "@%s is an investigator with no paths=" % piece in err, err
+        code, _, err = engine.board(d, "member", "core", "profile=investigator", "paths=core")
+        assert code == 1, err
+        assert "@core would have about 200k tokens to read in its paths=core" in err, err
+        assert "split it" in err, err
+        assert "lines=" not in err, err  # no one file is the trouble
+        assert list(saved(d)["members"]) == ["coordinator"]
+        enroll(d, "core-a profile=investigator paths=core/a.src", "core-b profile=investigator paths=core/b.src",
+               "net profile=investigator paths=net", "db profile=investigator paths=db")
+        run(d, "member", "db", "paths=core", ok=False)  # nor by a later change
+        run(d, "member", "db", "paths=", ok=False)
+        run(d, "member", "db", "size=s", "id=db-1")  # what is no change of its files is not measured again
+        run(d, "replace", "db", "db-2", "paths=core", ok=False)
+        assert saved(d)["members"]["db"]["paths"] == "db" and "db-2" not in saved(d)["members"]
+        run(d, "member", "arch", "profile=architect", "paths=core")  # it looks for a design and reads no scope whole
+        run(d, "limit", "context_cap=120000")  # the line follows the stop in force
+        assert "stopped at 120k held, and past 90k" in engine.board(d, "member", "x", "profile=investigator", "paths=core/a.src")[2]
+
+    def test_a_writers_piece_fits_its_context_when_registered_and_at_every_grant(self):
+        # The pieces of a run seen live, in tokens as the board counts a whole file. @ui took both grants in its first
+        # three minutes and stopped at its ceiling after 34 steps with nothing compiled; @epic finished.
+        d = self.init_run()
+        self._files(ui__a=234, more__a=143, last__a=39, epic__a=145, plus__a=97, small__a=1)
+        enroll(d, "ui size=l paths=ui,new/a.md id=ui-1", "epic paths=epic id=epic-1")
+        refused = "@ui has about 117k tokens of files in its paths= and would have about 18"
+        code, _, err = engine.board(d, "grant", "ui", "paths=more/a.src")
+        assert code == 1 and refused + "8k with these" in err, err
+        assert "give them to another member, or register one for them. Nothing was granted" in err, err
+        # The engine refuses the same, and the request that wakes the coordinator says why.
+        run(d, "post", "ui", "--ask", "--needs=more/a.src", stdin="need it")
+        asked = board_posts(d)[-1]
+        assert "granted" not in asked and asked["to"] == ["coordinator"], asked
+        assert "Not granted by the engine: " + refused in asked["text"], asked
+        assert [e["why"] for e in board_events(d) if e.get("what") == "grant-refused"] == ["too-large"]
+        assert saved(d)["members"]["ui"]["paths"] == "ui,new/a.md"
+        run(d, "post", "ui", "--ask", "--needs=last/a.src", stdin="this one fits")
+        run(d, "post", "epic", "--ask", "--needs=plus/a.src", stdin="so does this")
+        assert [saved(d)["members"][name]["paths"] for name in ("ui", "epic")] == ["ui,new/a.md,last/a.src", "epic,plus/a.src"]
+
+    def test_a_writer_is_refused_a_piece_over_its_line_and_its_successor_never(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200, one__a=400, small__a=1)
+        code, _, err = engine.board(d, "member", "w", "paths=big")
+        assert code == 1 and "@w would have about 200k tokens of files in its paths=big. A writer is stopped at 200k held, and " \
+                             "has room for 150k of files: split it" in err, err
+        assert list(saved(d)["members"]) == ["coordinator"]
+        enroll(d, "w paths=big/a.src", "alone paths=one", "reader writes=0 paths=big")  # one file is no smaller for a split
+        run(d, "member", "w", "paths=big", ok=False)
+        # Its files outgrew the line since: its successor takes them all the same, and any of them, but no more.
+        write(os.path.join(os.path.dirname(self.swarm), "big", "a.src"), "x" * 700_000)
+        run(d, "member", "w", "paths=big/a.src,new.md")
+        run(d, "replace", "w", "w2", "paths=big/a.src,new.md,small", ok=False)
+        assert "w2" not in saved(d)["members"]
+        run(d, "replace", "w", "w2")
+        run(d, "member", "w2", "paths=big/a.src")
+        run(d, "grant", "w2", "paths=made.md")  # weighs nothing yet
+        run(d, "grant", "w2", "paths=small", ok=False)
+
+    def test_a_writer_that_takes_over_from_a_reader_inherits_no_exemption(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200, own__a=200, own__b=1)
+        enroll(d, "reader writes=0 paths=big", "w paths=own")
+        code, _, err = engine.board(d, "replace", "reader", "writer", "writes=1")
+        assert code == 1 and "@writer would have about 200k tokens of files in its paths=big" in err, err
+        assert "writer" not in saved(d)["members"] and "killed" not in saved(d)["members"]["reader"]
+        # A writer's own successor takes what outgrew the line since.
+        write(os.path.join(os.path.dirname(self.swarm), "own", "a.src"), "x" * 700_000)
+        run(d, "replace", "w", "w2")
+
+    def test_a_verifier_made_a_writer_is_held_to_what_a_writer_may_claim(self):
+        d = self.init_run()
+        self._files(big__a=200, big__b=200)
+        enroll(d, "v role=verifier paths=big")
+        code, _, err = engine.board(d, "member", "v", "role=worker")
+        assert code == 1 and "@v would have about 200k tokens of files in its paths=big" in err, err
+        assert saved(d)["members"]["v"]["role"] == "verifier"
+        run(d, "member", "v", "role=worker", "paths=big/a.src")
+
+    def test_a_writer_the_policy_gives_no_stop_is_refused_no_piece(self):
+        self._files(big__a=200, big__b=200, more__a=200)
+        for name, policy, accepted in (("default", (), False), ("off", ("context_cap=off",), True), ("kept", ("auto_handover=off",), True),
+                                       ("named", ("auto_handover=off", "context_cap=200000"), False)):
+            with self.subTest(policy=policy):
+                d = run(os.path.join(self.swarm, name), "init", "Regression", *policy).strip()
+                code, _, err = engine.board(d, "member", "w", "paths=big")
+                assert (code == 0) == accepted, err
+                assert accepted or "A writer is stopped at 200k held" in err, err
+                if accepted:
+                    run(d, "grant", "w", "paths=more")
+                # A reader has a stop under every policy.
+                assert engine.board(d, "member", "r", "profile=investigator", "paths=big")[0] == 1
+
+    def test_a_file_too_big_for_one_investigator_is_read_by_ranges_of_its_lines(self):
+        # Seen live: three investigators read one file of 470,689 bytes in turn, eight minutes for what ranges read at once.
+        d = self.init_run()
+        self._files(src__big=235, src__small=10)
+        code, _, err = engine.board(d, "member", "big", "profile=investigator", "paths=src")
+        assert code == 1, err
+        assert "src/big.src alone is about 235k (470,000 bytes)" in err, err
+        ranges = re.findall(r"lines=\d+-\d+", err)
+        assert ranges == ["lines=1-1175", "lines=1176-2350", "lines=2351-3525", "lines=3526-4700"], err
+        for name, lines in (("one", "1-1600"), ("two", "1601-3200"), ("three", "3201-4700")):
+            said = run(d, "member", name, "profile=investigator", "paths=src/big.src", "lines=" + lines)
+            assert "k tokens to read in its paths=src/big.src lines=%s" % lines in said, said
+        run(d, "post", "coordinator", "--brief=two", stdin="Look for races.")
+        brief = board_posts(d)[-1]["text"]
+        assert "Your part: lines 1601-3200 of src/big.src." in brief, brief
+        assert "- one (at work): paths src/big.src lines 1-1600" in brief, brief
+        assert "- three (at work): paths src/big.src lines 3201-4700" in brief, brief
+        run(d, "replace", "two", "two-2")
+        assert saved(d)["members"]["two-2"]["lines"] == "1601-3200"
+        assert "Your part: lines 1601-3200 of src/big.src." in board_posts(d)[-1]["text"]
+        run(d, "member", "two-2", "paths=src/small.src")  # another file: the old range is not its
+        assert "lines" not in saved(d)["members"]["two-2"]
+        run(d, "member", "w", "paths=src/small.src")
+        for refused in ("w lines=1-5", "three lines=5-1", "three lines=0-5", "three lines=4701-4800", "three lines=1-4000", "three lines=",
+                        "x writes=0 paths=src lines=1-5", "x writes=0 paths=src,lib lines=1-5", "x writes=0 lines=1-5"):
+            run(d, "member", *refused.split(), ok=False)
+        run(d, "member", "note", "writes=0", "paths=src/big.src", "lines=1-20")  # any member that only reads
+
+    def test_every_range_a_refusal_suggests_is_one_the_board_accepts(self):
+        d = self.init_run()
+        run(d, "limit", "context_cap=30000")  # leaves an investigator 22,500 tokens
+        self._files(src__big=120)
+        err = engine.board(d, "member", "big", "profile=investigator", "paths=src/big.src")[2]
+        ranges = re.findall(r"lines=(\d+)-(\d+)", err)
+        assert len(ranges) == 6, err
+        assert [int(first) for first, _ in ranges] == [1, *(int(last) + 1 for _, last in ranges[:-1])], ranges
+        for number, (first, last) in enumerate(ranges):
+            run(d, "member", "part%d" % number, "profile=investigator", "paths=src/big.src", "lines=%s-%s" % (first, last))
+        # Lines of any length: no part is over the room, every line is in one, and a line over it alone gets no advice.
+        for lengths in ([30, 30, 30, 30, 90, 5], [90] * 7, [1, 99, 1, 99, 1], [100]):
+            cuts = [tuple(map(int, one[len("lines="):].split("-"))) for one in roster.split_at(lengths, sum(lengths), 50)]
+            assert all(0 < sum(lengths[first - 1:last]) <= 100 for first, last in cuts), (lengths, cuts)
+            assert [n for first, last in cuts for n in range(first, last + 1)] == list(range(1, len(lengths) + 1)), (lengths, cuts)
+        assert roster.split_at([10, 101], 111, 50) == []
+
+    def test_the_lines_of_a_file_are_measured_one_at_a_time_and_up_to_a_bound(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        write(os.path.join(home, "short.txt"), "\n" * 2_000_000)
+        # Something patched keeps both commands in this process, the one whose memory is traced (`engine.patched`).
+        with engine.patched("SCOPE_BYTES", roster.SCOPE_BYTES):
+            tracemalloc.start()
+            try:
+                run(d, "member", "a", "profile=investigator", "paths=short.txt", "lines=1999001-2000000")
+                err = engine.board(d, "member", "b", "profile=investigator", "paths=short.txt")[2]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        assert "one of lines=1-" in err, err
+        assert peak < 8_000_000, peak
+        with engine.patched("SCOPE_BYTES", 1_000_000):
+            run(d, "member", "c", "writes=0", "paths=short.txt", "lines=999001-1000000")  # reads no further than it has to
+            for late in ("999001-1000001", "1500000-1500001"):
+                code, _, err = engine.board(d, "member", "e", "writes=0", "paths=short.txt", "lines=" + late)
+                assert (code, "cannot be measured: the board reads no more than the first 1 MB" in err) == (1, True), err
+            code, _, err = engine.board(d, "member", "e", "profile=investigator", "paths=short.txt")
+            assert (code, "short.txt alone is about 1000k" in err, "with no ranges to offer" in err) == (1, True, True), err
+            write(os.path.join(home, "one-line.txt"), "x" * 1_000_001)
+            assert "cannot be measured" in engine.board(d, "member", "e", "writes=0", "paths=one-line.txt", "lines=1-1")[2]
+        assert "e" not in saved(d)["members"]
+
+    def test_a_scope_of_more_files_than_are_measured_is_refused(self):
+        d = self.init_run()
+        home = os.path.dirname(self.swarm)
+        os.makedirs(os.path.join(home, "many"))
+        for n in range(20_000):
+            write(os.path.join(home, "many", "f%05d" % n), "")
+        assert "about 0k tokens to read" in run(d, "member", "a", "profile=investigator", "paths=many,many/f00001")  # one file named twice is one
+        write(os.path.join(home, "many", "z"), "x" * 900_000)  # the 20,001st, and far over the room
+        for args in (("member", "b", "profile=investigator", "paths=many"), ("replace", "a", "b", "paths=many")):
+            code, _, err = engine.board(d, *args)
+            assert (code, "@b cannot be registered: paths=many hold over 20,000 files" in err) == (1, True), err
+        assert "b" not in saved(d)["members"]
+        said = run(d, "member", "arch", "profile=architect", "paths=many")  # it reads no scope whole
+        assert "not measured: paths=many hold over 20,000 files" in said, said
+
+    def test_paths_that_overlap_are_walked_once(self):
+        home = os.path.join(os.path.dirname(self.swarm), "overlap")
+        deep = "/".join(["d"] * 20)
+        os.makedirs(os.path.join(home, deep))
+        os.makedirs(os.path.join(home, "d", ".cache", "in"))
+        os.makedirs(os.path.join(home, "dd"))
+        for name in (deep + "/deep", "d/top", "d/.cache/in/kept", "dd/other"):
+            write(os.path.join(home, name), "x" * 10)
+        os.symlink(os.path.join(home, "d"), os.path.join(home, "linked"))
+        walked, real = [], roster.files_below
+
+        def below(top):
+            for name in real(top):
+                walked.append(name)
+                yield name
+
+        nested = ["/".join(["d"] * n) for n in range(20, 0, -1)]
+        with engine.patched("files_below", below):
+            # Named itself, a hidden folder is read, which the walk of the one it is in leaves out; a link never is.
+            sizes = roster.reading_sizes(home, [*nested, "d/top", "d", "d/.cache", "d/.cache/in", "dd", "linked", "linked/top"])
+        assert sizes == dict.fromkeys((deep + "/deep", "d/top", "d/.cache/in/kept", "dd/other"), 10), sizes
+        assert len(walked) == 4, walked
+
+    def test_the_files_of_a_scope_are_read_in_one_order(self):
+        home, folders = os.path.dirname(self.swarm), ["b", ".git", "a"]
+        with mock.patch("os.walk", lambda top: iter([(top, folders, ["z", "y"])])):
+            assert list(roster.files_below(home)) == [os.path.join(home, name) for name in "yz"]
+        assert folders == ["a", "b"]  # what os.walk goes on with
+
+    def test_a_picture_is_nothing_to_read(self):
+        d = self.init_run()
+        self._files(app__a=10)
+        with open(os.path.join(os.path.dirname(self.swarm), "app", "logo.png"), "wb") as f:
+            f.write(b"\x89PNG\0" + b"x" * 900_000)
+        assert "@probe has about 10k tokens to read" in run(d, "member", "probe", "profile=investigator", "paths=app")
 
     def test_only_a_member_that_ever_wrote_may_have_written(self):
         d = self.init_run()
@@ -5139,7 +5462,7 @@ class BoardRegressions(unittest.TestCase):
         assert "--raise" in refused("budget_envelope=5000000")
         assert "under the run's budget" in refused("--raise", "budget_envelope=2999999")
         assert "limits are" in refused("--raise", "budget_envelope=5M")
-        assert "limits are" in refused("--raise", "budget_envelope=+5")
+        assert "the run has none: give the figure, budget_envelope=<tokens>" in refused("--raise", "budget_envelope=+5")
         assert "budget_envelope" not in saved(d)["limits"]
         assert "budget_envelope=5000000" in run(d, "limit", "--raise", "budget_envelope=5000000")
         assert saved(d)["auto_budget"] is True  # the budget still follows the team
@@ -5171,6 +5494,20 @@ class BoardRegressions(unittest.TestCase):
         assert "--raise" in err, err  # the cut ended the one that stood, so this one is new
         run(d, "limit", "--raise", "budget=2000000", "budget_envelope=6000000")
         assert saved(d)["limits"] == {"budget": "2000000", "budget_envelope": "6000000"}
+
+    def test_an_envelope_takes_an_increment_on_what_is_saved_now(self):
+        d = self.enveloped()
+        with ThreadPoolExecutor(4) as pool:  # four at once: a total read before the lock would lose some
+            done = list(pool.map(lambda _: subprocess.run([sys.executable, BOARD, d, "limit", "--raise", "budget_envelope=+250000"],
+                                                          capture_output=True, text=True), range(4)))
+        assert [one.returncode for one in done] == [0] * 4, done
+        assert saved(d)["limits"] == {"budget": "3000000", "budget_envelope": "6000000"}, saved(d)["limits"]
+        code, _, err = engine.board(d, "limit", "budget_envelope=+1")
+        assert (code, "--raise" in err) == (1, True), err
+        assert self.charge(d, 1, 6_000_000)["paused"]
+        assert "rose to the envelope of 6,250,000. Run resume to lift its pause" in run(d, "limit", "--raise", "budget_envelope=+250000")
+        run(d, "resume", "--budget")
+        assert not saved(d).get("paused")
 
     def test_an_envelope_named_after_the_budget_was_spent_raises_it_for_the_resume(self):
         d = self.init_run()
@@ -5312,7 +5649,6 @@ class BoardRegressions(unittest.TestCase):
                                 "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls", "uncovered", "finding_fields", "check_policy", "gate_slots", "holds", "held_names", "board_names", "board_folders", "hooks_start", "plans", "edit_mark", "step_tools", "handlers"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
-        from board import metrics
         for case in vectors["goals_calls"]:  # `goals` that only lists them is a read, by the name the hooks log it under
             assert (case["expect"] in metrics.TURN_READS) == case["read"], case
         for case in vectors["holds"]:  # who `pause NAME` holds and the answers a pause offers, by its fields alone
@@ -5419,6 +5755,9 @@ class BoardRegressions(unittest.TestCase):
                 head = f.read().split("---")[1]
             front = dict(line.split(": ", 1) for line in head.strip().splitlines() if ": " in line)
             assert (front["model"], front["effort"]) == (board.LATEST[family], effort), (kind, front)
+        # `/swarm:plan` sizes a team on the model the architect runs on, never on whatever the `opus` alias names.
+        with open(os.path.join(os.path.dirname(agents), "skills/plan/SKILL.md"), encoding="utf-8") as f:
+            assert "\nmodel: %s\n" % board.LATEST["opus"] in f.read().split("---")[1]
         for case in vectors["targets"]:
             assert board.targets(case["text"], case["members"], sender=case["sender"]) == case["expect"], case
         for case in vectors["quoted"]:
@@ -6989,6 +7328,74 @@ class SoftDependencies(unittest.TestCase):
             assert "after" not in saved(d)["members"]["late"]
 
 
+class PlanStep(unittest.TestCase):
+    """`run_plan` called directly, with stand-ins for what it takes from `main` and for the `prepare` it starts."""
+
+    def _step(self, author="coordinator", *, code=0, out="", err="", meanwhile=None, waiter=False):
+        """(the run folder, what `run_plan` returned, its stand-ins) for a `prepare` that ended with CODE, OUT and ERR
+        after MEANWHILE(state) changed the board."""
+        d = run(os.path.join(engine.folder(self), ".swarm", "plan"), "init", "Plan", "detached_checks=off").strip()
+        enroll(d, "w id=a1 paths=src", "v role=verifier id=v1")
+        self.main = mock.Mock()
+
+        def outside_lock(_step):
+            state, posts = board.load(d)
+            if meanwhile:
+                meanwhile(state)
+            put_table(d, {"candidate": "c1"})
+            return subprocess.CompletedProcess([], code, out, err), state, posts
+
+        self.main.outside_lock.side_effect = outside_lock
+
+        def step():
+            state, posts = board.load(d)
+            with contextlib.redirect_stdout(io.StringIO()):
+                return commands.run_plan(
+                    d, state, posts, author, waiter, is_typed=False, outside_lock=self.main.outside_lock,
+                    post_message=self.main.post_message, owe_dispatch=self.main.owe_dispatch, green_post=self.main.green_post)
+
+        return d, step
+
+    def test_nothing_is_prepared_with_no_plan_or_before_the_team_is_ready(self):
+        d, step = self._step()
+        assert step() == (None, "")
+        put_plan(d, ["shared", "--check", "true"])
+        assert step() == (None, "")
+        assert not self.main.mock_calls, self.main.mock_calls
+
+    def _ready(self, d):
+        run(d, "ready", "w", "--uncovered=[]", stdin="done")
+        put_plan(d, ["shared", "--check", "true"])
+
+    def test_a_prepared_candidate_is_sent_to_its_verifier_once(self):
+        d, step = self._step(out=json.dumps({"candidate": "c1", "path": "/c1", "digest": "d1"}))
+        self._ready(d)
+        assert step() == ("done", "")
+        (_, text, to), fields = self.main.post_message.call_args
+        assert (to, fields["requests"]) == (["v"], "c1"), (to, fields)
+        assert "@v CANDIDATE c1 (path /c1, digest d1)" in text and text.endswith(" test c1 v"), text
+
+    def test_a_busy_checkout_leaves_the_dispatch_owed(self):
+        d, step = self._step("w", code=1, err=commands.BUSY)
+        self._ready(d)
+        assert step() == ("busy", "")
+        assert self.main.mock_calls[1:] == [mock.call.owe_dispatch("w", False)], self.main.mock_calls
+
+    def test_a_failure_is_returned_with_its_reason_and_told_by_the_one_whose_ready_it_followed(self):
+        d, step = self._step("w", code=1, err="verification: @w changed nothing\n")
+        self._ready(d)
+        assert step() == ("failed", "verification: @w changed nothing")
+        (sender, _, to), fields = self.main.post_message.call_args
+        assert (sender, to, fields["notice"]) == ("w", ["coordinator"], "prepare-failed"), (sender, to, fields)
+
+    def test_the_board_as_it_stands_after_prepare_decides(self):
+        d, step = self._step(out=json.dumps({"candidate": "c1", "path": "/c1", "digest": "d1"}),
+                             meanwhile=lambda state: state.update(closed="now"))
+        self._ready(d)
+        assert step() == ("done", "")
+        assert not self.main.post_message.called, "a closed journal takes no request"
+
+
 class PieceHandover(unittest.TestCase):
     """What a successor inherits, and `auto_handover`: a piece that changes hands at its READY or before a cold wake."""
 
@@ -7052,6 +7459,45 @@ class PieceHandover(unittest.TestCase):
         assert (members["b"]["depends"], members["a-2"]["generation"]) == ("a-2", 1), members
         assert "spawn @a-2 as swarm:worker" in said.getvalue(), said.getvalue()
 
+    def test_replace_names_who_starts_the_successor(self):
+        for policy, fields, expect in (("on", (), "the hooks start @a-2"), ("on", ("model=opus",), "spawn @a-2 as swarm:worker"),
+                                       ("off", (), "spawn @a-2 as swarm:worker")):
+            d = run(os.path.join(engine.folder(self), ".swarm", "direct"), "init", "Direct auto_spawn=" + policy).strip()
+            enroll(d, "a id=a1 paths=src isolated=0")
+            run(d, "post", "coordinator", "--brief=a", "--no-ask", stdin="@a BRIEF\nThe parser")
+            said = run(d, "replace", "a", "a-2", *fields)
+            assert expect in said and ("the hooks start" in said) is expect.startswith("the hooks"), (policy, fields, said)
+
+    def _hand_over(self, d, name, post_message):
+        state, posts = board.load(d)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return state, commands.hand_over(d, state, posts, name, post_message=post_message, run_plan=mock.Mock(), tell_match=mock.Mock())
+
+    def test_hand_over_does_nothing_until_it_is_due_and_then_returns_the_board_as_it_stands(self):
+        d = self.crew()
+        run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
+        before, post = saved(d), mock.Mock()
+        state, (new, after, _) = self._hand_over(d, "w", post)
+        assert (new, after is state, post.called, saved(d)) == ("", True, False, before), new
+        self.cold(d)
+        state, posts = board.load(d)
+        with contextlib.redirect_stdout(io.StringIO()):
+            new, after, _ = commands.hand_over(d, state, posts, "w", run_plan=mock.Mock(), tell_match=mock.Mock(),
+                                               post_message=lambda *_, **__: board.save(d, state))  # as `main`'s saves the roster
+        assert (new, after["members"]["w"]["replaced_by"], after["members"]["w-2"]["generation"]) == ("w-2", "w-2", 1), after
+        assert after is not state, "read back from the disk"
+        assert [e["successor"] for e in board_events(d) if e.get("what") == "handover"] == ["w-2"]
+
+    def test_hand_over_never_ends_the_command_when_the_replacement_is_refused(self):
+        d = self.crew()
+        run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
+        self.cold(d)
+        before = saved(d)
+        _, (new, after, posts) = self._hand_over(d, "w", mock.Mock(side_effect=SystemExit("no room for it")))
+        assert (new, after["members"], len(posts)) == ("", before["members"], len(board_posts(d))), after
+        told = [e for e in board_events(d) if e.get("what") == "handover-refused"]
+        assert [(e["member"], e["why"]) for e in told] == [("w", "no room for it")], told
+
     def test_a_ready_that_leaves_work_over_hands_the_piece_on(self):
         for policy in (("auto_handover=on",), ("auto_handover=on", "wake_on_ready=on", "wake_on_note=off")):
             d = self.crew(*policy)
@@ -7086,7 +7532,7 @@ class PieceHandover(unittest.TestCase):
         shared, on = {"isolated": "0"}, "auto_spawn=on"
         cases = (("a shared worker", (on,), shared, {}, "hooks"),
                  ("the key off", ("auto_spawn=off",), shared, {}, None),
-                 ("no such key", (), shared, {}, None),
+                 ("a new run that names no key", (), shared, {}, "hooks"),
                  ("its type's own effort and model, named", (on,), shared, {"model": "sonnet", "effort": "medium", "size": "m"}, "hooks"),
                  ("an exact model", (on,), shared, {"model": "claude-sonnet-5-5"}, None),
                  ("another model", (on,), shared, {"model": "opus"}, None),
@@ -7192,8 +7638,10 @@ class PieceHandover(unittest.TestCase):
             items = json.loads(run(d, "attention", "--json"))["items"]
             assert next((one.get("start") for one in items if one["kind"] == "unstarted" and one["member"] == "v-2"), None) == expect, (name, items)
 
-    def test_auto_spawn_off_reports_what_a_roster_without_the_key_does(self):
-        d = self.crew("auto_spawn=off", isolated="0")
+    def test_a_roster_without_auto_spawn_reports_what_a_new_run_does_and_off_is_kept(self):
+        d = self.crew(isolated="0")
+        assert saved(d)["policy"]["auto_spawn"] == "on"
+        assert saved(self.crew("auto_spawn=off", isolated="0"))["policy"]["auto_spawn"] == "off"
         run(d, "member", "n", "paths=docs")
         run(d, "post", "coordinator", "--no-ask", "--brief=n", "@n Write the guide")
         reports = [json.loads(run(d, "attention", "--json"))]
@@ -7410,6 +7858,8 @@ class PieceHandover(unittest.TestCase):
         for said in ("Its earlier briefs, reported on in #3: #1 #2.", "Paths: src", "@w's work is done and reported in #3",
                      "#%d " % seq, "@w One more case", "Read #3 before you start", "Handover record: ", "w-1.json"):
             assert said in brief["text"], (said, brief["text"])
+        # Seen in two runs: given `show --post=<n>` alone, a successor's first call was a shell command the guard refused.
+        assert brief["text"].count("the board tool's show action (seq: ") == 2 and "show --post" not in brief["text"], brief["text"]
         assert "Build the parser" not in brief["text"] and "tokens are tuples" not in brief["text"], brief["text"]
         assert seq in questions(d)  # quoting it answers nothing: it is the successor's to answer
         # Its own successor, once it finishes too, is still pointed to the brief shared with the first holder, and has only the new ask.
@@ -7442,6 +7892,7 @@ class PieceHandover(unittest.TestCase):
         run(d, "replace", "x", "x-2")
         text = last_post(d, brief="x-2")["text"]
         self.assertIn("Shared brief #2: Seams: tokens are tuples\nPredecessor: x was retired.", text)
+        self.assertIn("with the board tool's show action (member: x)", text)
 
     def test_a_verifiers_successor_is_told_the_candidate_on_the_table(self):
         # Seen in a run: a successor's brief quoted its predecessor's, which named a candidate three behind.
@@ -8624,6 +9075,52 @@ class DetachedChecks(unittest.TestCase):
         count = len(board_posts(d))
         run(d, "checks", "--owed")  # the post step again: one post per token
         assert len(board_posts(d)) == count
+
+    def test_a_waiter_outlasts_a_held_board_lock_and_a_typed_command_does_not(self):
+        d, project = self._fresh()
+        enroll(d, "w", "v role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        for waiter in (("checks", "--owed"), ("checks", "--gate=w"), ("dispatch", "--owed")):
+            with self.subTest(waiter), open(os.path.join(d, ".lock"), "a") as held, engine.patched("BOARD_WAIT", 0.1):
+                self._check(d, "queued")
+                fcntl.flock(held, fcntl.LOCK_EX)
+                assert engine.board(d, waiter[0])[2].startswith("The board is busy: ")
+                timer = threading.Timer(0.5, fcntl.flock, (held, fcntl.LOCK_UN))
+                timer.start()
+                run(d, *waiter)
+                timer.join()
+                if waiter == ("checks", "--owed"):
+                    assert table(d)["check"]["state"] == "green", table(d)["check"]
+
+    def test_the_green_post_tells_the_verifier_what_the_revert_probe_found(self):
+        d, project, _ = self._git_project()
+        enroll(d, "w", "v role=verifier")
+        write(os.path.join(project, "shared.py"), "two\n")
+        os.makedirs(os.path.join(project, "tests"))
+        write(os.path.join(project, "tests", "shared_test.sh"), "test -f shared.py\n")  # passes with or without the change
+        run(d, "ready", "w", stdin="done")
+        command = "sh tests/shared_test.sh"
+        cand = self._prepare(d, project, "shared", "--check", command, "--revert-probe", command)
+
+        def sent():
+            return [p["text"] for p in board_posts(d) if p.get("requests") == cand]
+
+        assert table(d)["revert_probe"] == {"command": command}
+        run(d, "checks")
+        told = until(sent)[0]
+        assert "Revert probe: `%s` passes on " % command in told and "these tests do not guard the change (log: " in told, told
+        self._settle(d)
+        # The recorded field alone decides: the next outcome is told what the record says then.
+        for probe, line in (({"command": command, "skipped": "it did not end in time"},
+                             "\nRevert probe not judged: `%s`: it did not end in time\n" % command),
+                            ({"command": command}, "")):
+            put_table(d, {**table(d), "revert_probe": probe})
+            count = len(sent())
+            self._check(d, "green", [{"command": command, "class": "unit", "exit": 0, "seconds": 0.1, "log": "/tmp/check01.log", "reason": None}])
+            run(d, "checks", "--owed")
+            assert len(sent()) == count + 1, sent()
+            assert line in sent()[-1] and ("Revert probe" in sent()[-1]) == bool(line), sent()[-1]
 
     def test_a_check_that_ended_without_a_result_is_posted_to_the_coordinator_and_rerun_by_it(self):
         d, project = self._fresh()
@@ -9834,8 +10331,8 @@ class DetachedChecks(unittest.TestCase):
     def test_a_final_check_that_reads_what_an_earlier_one_left_is_compared_with_both_run_on_the_start(self):
         """Run alone there it failed for want of that file, with the same words, and a regression was waived."""
         count, times = self._counted("setup")
-        setup = 'cp a.py "$SWARM_VERIFY_OUTPUT_DIR/value"; ' + count
-        reads = ('case "$(tail -n 1 "$SWARM_VERIFY_OUTPUT_DIR/value" 2>/dev/null)" in one|right) ;; '
+        setup = 'echo x > "$SWARM_VERIFY_OUTPUT_DIR/built"; ' + count
+        reads = ('case "$(cat "$SWARM_VERIFY_OUTPUT_DIR/built" 2>/dev/null) $(tail -n 1 a.py)" in "x one"|"x right") ;; '
                  '*) echo FAILED t.py::test_value; exit 1;; esac')
         d, project = self._final_run(final=[setup, reads], mode="isolated")
         git = engine.git_in(project)
@@ -9855,8 +10352,8 @@ class DetachedChecks(unittest.TestCase):
 
     def test_a_final_check_that_reads_what_an_ordinary_one_left_is_compared_with_both_run_on_the_start(self):
         """The start had no build of its own, so it failed in the same words, and a regression was waived as old."""
-        reads = 'test "$(cat .swarm/built 2>/dev/null)" = one || { echo FAILED t.py::test_value; exit 1; }'
-        for name, builds, why in (("built", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built", "it passes on the base"),
+        reads = 'test -f .swarm/built && test "$(tail -n 1 a.py)" = one || { echo FAILED t.py::test_value; exit 1; }'
+        for name, builds, why in (("built", "mkdir -p .swarm; echo x > .swarm/built", "it passes on the base"),
                                   ("unlike", "mkdir -p .swarm; tail -n 1 a.py > .swarm/built; ! grep -qx one .swarm/built", "not set up alike")):
             with self.subTest(name):
                 d, _ = self._final_run(final=reads, narrow=builds, mode="isolated")
@@ -13178,6 +13675,99 @@ class M4BoardTests(unittest.TestCase):
         verdict(d, "v", "pass", candidate=again, rulings={"F1": "resolved", "F2": "resolved"})
         assert table(d)["verified_by"] == "v"
 
+    def _failed(self, *steps, rejects):
+        """The run a fail of REJECTS was posted in, and the post: a milestone started, @w's work on the table, then STEPS."""
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=phase a")
+        enroll(d, "w id=w-1 paths=a.py milestone=a", "v role=verifier id=v-1")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        for step in steps:
+            run(d, *step)
+        run(d, "read", "coordinator")
+        fail(d, "v", [rejects], "broken", candidate=cand)
+        return d, last_post(d, outcome="fail")
+
+    def test_a_fail_of_a_worker_nobody_runs_reaches_the_coordinator(self):
+        # Seen live: a fail of a successor retired before it ever started went to nobody, and its verifier had to ask who takes it.
+        replaced, gone = ("replace", "w", "w2", "paths=a.py"), ("member", "w2", "killed=1")
+        waits = (("member", "u", "id=u-1", "paths=b.py", "milestone=a"), (*replaced, "depends=u"))
+        for name, steps, rejects, trigger in (
+                ("retired unstarted", (replaced, gone), "w2", "unread"),
+                ("retired, its successor too", (replaced, gone), "w", "unread"),
+                ("retired, with a successor", (replaced, ("member", "w2", "id=w2-1")), "w", "unread"),
+                ("never started, nothing can start it", waits, "w2", "unread"),
+                ("never started, its start is the wake", (replaced,), "w2", None)):
+            with self.subTest(name):
+                d, post = self._failed(*steps, rejects=rejects)
+                assert post["rejects"] == [rejects], post
+                assert "coordinator" in post["to"], post
+                seen = json.loads(run(d, "attention", "--json"))
+                assert (seen["coordinator_wake"] or {}).get("trigger") == trigger, seen["coordinator_wake"]
+                assert seen["unread"]["coordinator"] == 1, seen["unread"]
+                if trigger is None:
+                    assert ("unstarted", rejects) in {(item["kind"], item["member"]) for item in seen["items"]}, seen["items"]
+        # A worker that runs takes the fail itself, and its next READY tells the coordinator.
+        d, post = self._failed(rejects="w")
+        assert post["to"] == ["w"], post
+
+    def test_a_member_whose_ready_a_later_one_outdated_is_told_so_by_its_next_read(self):
+        # Seen live: a fail rejected others, a dependency's next READY woke @perf, and it answered that its own still stood.
+        d, _ = self._git_init("detached_checks=off")
+        enroll(d, "ui id=ui-1 paths=a.py", "epic id=epic-1 paths=b.py", "perf id=perf-1 paths=c.py depends=ui,epic", "v role=verifier id=v-1")
+
+        def owed(name="perf"):
+            return json.loads(run(d, "attention", "--json"))["members"][name]["owes"]
+
+        write(os.path.join(self.project, "a.py"), "one\n")
+        for worker in ("ui", "epic", "perf"):
+            run(d, "ready", worker, stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        self._verify(d, "test", cand, "v")
+        run(d, "read", "perf")
+        assert owed() == "", owed()
+        fail(d, "v", ["ui"], "broken", candidate=cand)
+        assert owed() == ("Your READY #3 no longer counts: @ui must report again. Check your work against that and report READY again "
+                          "once they are READY, in a line if nothing changed."), owed()
+        assert owed("ui") == "", owed("ui")  # its fail says what it owes
+        run(d, "ready", "ui", answers(F1=("fixed", "a.py:1")), stdin="fixed")
+        again = last_post(d, agent="ui")
+        assert "perf" in again["to"], again
+        line = ("Your READY #3 no longer counts: @ui's #%d came after it. Check your work against that and report READY again, "
+                "in a line if nothing changed." % again["seq"])
+        assert owed() == line, owed()
+        assert run(d, "read", "perf").splitlines()[0] == line
+        assert run(d, "read", "perf").splitlines()[0] == line  # nothing new to read, and still owed
+        assert "no longer counts" not in run(d, "read", "epic")
+        run(d, "ready", "perf", stdin="the same")
+        assert owed() == "" and "no longer counts" not in run(d, "read", "perf")
+
+    def test_a_member_whose_ready_a_retirement_outdated_is_not_told_to_wait_for_the_retired(self):
+        d = self._git_init("detached_checks=off")[0]
+        enroll(d, "a id=a-1 paths=a.py", "c id=c-1 paths=c.py", "b id=b-1 paths=b.py after=a,c", "needs id=n-1 paths=n.py depends=a")
+
+        def seen(name):
+            view = json.loads(run(d, "attention", "--json"))["members"][name]
+            return view["ready"], view["owes"]
+
+        for worker in ("a", "c", "b", "needs"):
+            run(d, "ready", worker, stdin="done")
+        run(d, "member", "a", "killed=1")
+        line = ("Your READY #3 no longer counts: @a was retired after it. Check your work against that and report READY again, "
+                "in a line if nothing changed.")
+        assert seen("b") == (False, line), seen("b")
+        assert run(d, "read", "b").splitlines()[0] == line
+        # Nothing it reports counts while it needs a retired member: the coordinator is told, and it is not.
+        assert seen("needs") == (False, ""), seen("needs")
+        run(d, "post", "coordinator", "--ask", "@c one more thing")
+        assert seen("b")[1] == ("Your READY #3 no longer counts: @a was retired after it; @c must report again. Check your work against that "
+                                "and report READY again once they are READY, in a line if nothing changed."), seen("b")
+        run(d, "ready", "c", stdin="done")
+        run(d, "ready", "b", stdin="the same")
+        assert seen("b") == (True, ""), seen("b")
+
     def test_a_verifier_survives_a_landing_and_serves_the_next_milestone(self):
         d, _ = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=phase a")
@@ -13456,6 +14046,19 @@ class M4BoardTests(unittest.TestCase):
         run(d, "read", "coordinator")
         run(d, "close")  # the way the note names
         assert saved(d).get("closed")
+
+    def test_a_started_milestone_names_only_the_members_the_coordinator_starts(self):
+        d, _ = self._git_init("detached_checks=off auto_spawn=on")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        enroll(d, "wa milestone=a isolated=0", "vb role=verifier milestone=b", "wb milestone=b paths=b.txt")
+        cand = self._accepted_shared(d)
+        from pathlib import Path
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
+        run(d, "milestone", "--next")
+        text = next(p["text"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started" and p["milestone"]["name"] == "b")
+        assert "Start its members: @vb. The hooks start @wb once briefed (auto_spawn=on)." in text, text
 
     def test_a_landing_verify_did_not_settle_is_settled_once_by_the_next_command(self):
         d, git = self._git_init("detached_checks=off")
@@ -14324,9 +14927,74 @@ class TaskGoals(unittest.TestCase):
         assert code, err
         assert "names no goal of this run: nope. Its goals are: parser, push" in err, err
         assert "wb" not in saved(d)["members"]
+        # Seen 2026-12-26: goals=audit.core, refused twice, as the goal was `audit` and the refusal named no part.
+        code, _, err = engine.board(d, "member", "wb", "goals=parser.core")
+        assert code, err
+        assert "A part is registered first, as a goal is (goals parser.core=<label>); or name its goal, parser" in err, err
+        run(d, "goals", "parser.core=The core")
+        run(d, "member", "wb", "paths=b.py", "goals=parser.core")
+        assert saved(d)["members"]["wb"]["goals"] == "parser.core"
+        run(d, "goals", "parser.core=")
         run(d, "replace", "wa", "wa-2")  # the successor answers for it, and the retired one no more
         view = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
         assert (view["owners"], view["state"]) == (["wa-2"], "todo"), view
+
+    def test_a_closed_runs_summary_and_ledger_line_say_where_each_goal_stands(self):
+        d = self._run("close=coordinator")
+        run(d, "goals", "parser=Dates | parse", "parser.iso=ISO", "audit=Costs read", "push=Pushed")
+        enroll(d, "wa paths=a.py goals=parser.iso", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {},
+                                                 "unguarded": ["the retry"]}))
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "work")
+        run(d, "goals", "done=push:an address", "open=audit:needs an idle machine")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        gaps = "its pass has gaps, listed under Run closeout"
+        section = text.partition("## Goals\n")[2].partition("\n## ")[0].strip().splitlines()
+        assert section == [
+            "1 landed, 1 open, 1 done.", "", "| Goal | State | What | Owners | Why |", "| --- | --- | --- | --- | --- |",
+            "| parser | landed | Dates \\| parse | @wa | %s |" % gaps, "| parser.iso | landed | ISO | @wa | %s |" % gaps,
+            "| audit | open | Costs read | - | needs an idle machine |", "| push | done | Pushed | - | an address |"], section
+        assert "the retry" in text.partition("## Run closeout")[2].partition("## Goals")[0], text
+        with open(os.path.join(os.path.dirname(d), "ledger.jsonl"), encoding="utf-8") as f:
+            assert json.loads(f.read())["goals"] == {"landed": 1, "open": 1, "done": 1}
+
+    def test_a_goals_call_names_every_entry_it_refuses_and_records_none(self):
+        d = self._run()
+        run(d, "goals", "a=One", "b=Two", "c=Three")
+        enroll(d, "wa paths=a.py goals=a")
+        before = saved(d)["goals"]
+        code, _, err = engine.board(d, "goals", "done=a:x", "open=b:waits on a review", "done=c")
+        assert code, err
+        for said in ("None of the 3 entries was recorded", "goal a is @wa's", "done=c: needs what shows it"):
+            assert said in err, (said, err)
+        assert saved(d)["goals"] == before, saved(d)["goals"]
+        # A goal refused for its label is known to the part after it, which is not refused for want of it.
+        err = engine.board(d, "goals", "e=" + "x" * 49, "e.one=Part")[2]
+        assert "the label of e" in err and "part of no goal" not in err, err
+        assert "None of" not in engine.board(d, "goals", "done=a:x")[2]
+
+    def test_a_goal_its_owner_left_undone_is_let_go_as_its_refusal_says_and_then_recorded(self):
+        d = self._run()
+        run(d, "goals", "pr=One pull request", "docs=Docs agree")
+        enroll(d, "wa paths=a.py goals=pr", "wb paths=b.py goals=docs,pr")
+        run(d, "ready", "wa", '--uncovered=["the rebase"]', stdin="refused by the guard")
+        code, _, err = engine.board(d, "goals", "done=pr:an address")
+        assert code, err
+        assert "let it go first, then record it: `member wa goals=`; `member wb goals=docs`" in err, err
+        run(d, "member", "wa", "goals=")
+        run(d, "member", "wb", "goals=docs")
+        run(d, "goals", "done=pr:an address")
+        items = json.loads(run(d, "attention", "--json"))["goals"]["items"]
+        assert [(goal["id"], goal["state"], goal["owners"], goal["why"]) for goal in items] == [
+            ("pr", "done", [], "an address"), ("docs", "todo", ["wb"], "")], items
 
     def test_a_run_with_no_goal_registered_shows_what_each_worker_owns_and_a_close_leaves_the_rest_open(self):
         d = self._run()
@@ -14745,7 +15413,7 @@ class FreshVerifier(unittest.TestCase):
         asked = board_posts(d)[-1]["seq"]
         fail(d, "v", ["w"], "the retry sends two fetches")
         brief = board_posts(d)[-1]["text"]
-        assert "read its briefs first (#%d)" % asked in brief, brief
+        assert "read its briefs first (#%d), each with the board tool's show action (seq: <n>)." % asked in brief, brief
 
     def test_verifier_tier_match_moves_a_fresh_verifiers_slot_up_to_its_writer(self):
         for policy, expect in (("verifier_tier=match", "opus"), ("verifier_tier=warn", "sonnet")):
@@ -15323,7 +15991,7 @@ class WhatWasNotCovered(unittest.TestCase):
         git("add", "a.py", "c.py")
         git("commit", "-qm", "Change a and add c")
         write(os.path.join(project, "b.py"), "uncommitted\n")
-        enroll(d, "probe profile=investigator writes=0", "w paths=src")
+        enroll(d, "probe profile=architect writes=0", "w paths=src")
         said = run(d, "diff", "probe", "start")
         path = said.split(": ")[0]
         assert re.fullmatch(r"probe-[0-9a-f]{12}-[0-9a-f]{12}\.patch", os.path.basename(path)), said
@@ -15381,7 +16049,7 @@ class WhatWasNotCovered(unittest.TestCase):
         os.symlink("app", os.path.join(project, "link"))
         engine.repository(os.path.join(project, "docs", "deep"), {})
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
-        enroll(d, "probe profile=investigator writes=0")
+        enroll(d, "probe profile=architect writes=0")
         said = run(d, "diff", "probe", "app:HEAD~1")
         assert "1 commit(s) and 1 file(s) changed since app:HEAD~1" in said, said
         assert re.search(r"lines \d+-\d+  app/a\.py$", said, re.M), said
@@ -15405,7 +16073,7 @@ class WhatWasNotCovered(unittest.TestCase):
                 write(os.path.join(project, name, path), "two\n")
             git("commit", "-qam", "Change " + name)
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
-        enroll(d, "every profile=investigator writes=0", "ui profile=investigator writes=0 paths=app/UI,app/none",
+        enroll(d, "every profile=architect writes=0", "ui profile=investigator writes=0 paths=app/UI,app/none",
                "whole profile=investigator writes=0 paths=app", "far profile=investigator writes=0 paths=deps/ui")
 
         def files(name):
@@ -15431,7 +16099,7 @@ class WhatWasNotCovered(unittest.TestCase):
         git("commit", "-qam", "Change it")
         shutil.copytree(os.path.join(project, "app"), os.path.join(project, "deps"))
         d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
-        enroll(d, "probe profile=investigator writes=0")
+        enroll(d, "probe profile=architect writes=0")
         paths = [run(d, "diff", "probe", base).split(": ")[0] for base in ("app:HEAD~1", "deps:HEAD~1", "app:HEAD~1")]
         self.assertEqual(paths[0], paths[2])
         for name, path in zip(("app", "deps"), paths):
@@ -15447,7 +16115,7 @@ class WhatWasNotCovered(unittest.TestCase):
         write(os.path.join(root, "other", "secret.py"), "three\n")
         git("commit", "-qam", "Change the other")
         d = run(os.path.join(root, "mine", ".swarm", "one"), "init", "One").strip()
-        enroll(d, "probe profile=investigator writes=0")
+        enroll(d, "probe profile=architect writes=0")
         said = run(d, "diff", "probe", "HEAD~2")
         self.assertIn("1 commit(s) and 1 file(s) changed", said)
         self.assertIn("nor is anything outside mine/", said)
@@ -15549,8 +16217,41 @@ class MemberReading(unittest.TestCase):
         run(d, "post", "coordinator", "--no-ask", "--brief=" + name, stdin="@%s BRIEF part %d" % (name, len(board_posts(d))))
         return last_post(d)["text"].partition("\n")[2]
 
+    def test_a_reader_just_under_its_stop_is_named_by_its_report_and_never_offered_for_a_question(self):
+        """Seen 2026-12-26: five investigators at 182,000 to 199,000 of 200,000 were offered for questions in every brief."""
+        project, d = self._run()
+        held = {"core": 182_000, "surface": 199_000, "light": 100_000}
+        for name in held:
+            write(os.path.join(project, name + ".py"), "one\n")
+            enroll(d, "%s id=%s-1 profile=investigator paths=%s.py" % (name, name, name))
+            run(d, "post", "coordinator", "--ask", "--brief=" + name, "@%s how does it work?" % name)
+        enroll(d, "quiet id=q-1 profile=investigator paths=light.py")
+        for name in held:
+            run(d, "ready", name, "--uncovered=[]", stdin="FINDING it runs twice")
+        state = saved(d)
+        for name, tokens in {**held, "quiet": 199_000, "w": 199_000}.items():  # @quiet has yet to report, @w writes
+            state["members"][name]["held"] = tokens
+        put_saved(d, state)
+        reports = {post["agent"]: post["seq"] for post in board_posts(d)}
+        enroll(d, "arch profile=architect id=a1")
+        brief = self._brief(d, "arch")
+        offered, _, spent = brief.partition(SPENT_HEAD)
+        assert offered.startswith(ROW_HEAD), brief
+        for name in ("light", "quiet", "w"):
+            assert "- %s (" % name in offered and "- %s (" % name not in spent, brief
+        for name in ("core", "surface"):
+            assert name not in offered, brief
+            assert re.search(r"- %s \(context spent\): .*show --post=%d\b" % (name, reports[name]), spent), brief
+        assert SPENT_HEAD in run(d, "who")
+        assert "@core has its context spent" in engine.board(d, "post", "arch", "--ask", "@core why?")[2]
+        # Waking it for work of the coordinator's is another matter: its stop itself decides that.
+        run(d, "post", "coordinator", "--ask", "--brief=core", "@core one more")
+        assert "@core" in woken(d)
+
     def test_a_brief_lists_the_files_under_its_members_paths_once(self):
         project, d = self._run()
+        run(d, "member", "probe", "killed=1")
+        enroll(d, "arch profile=architect id=a1")
         subprocess.run(["git", "init", "-q", project], check=True)
         for name, text in (("src/a.py", "1\n2\n3"), ("src/sub/b.py", "1\n"), ("src/x.png", "\0\n"), ("src/out.log", "1\n"),
                            ("other.py", "1\n"), ("dep/own.c", "1\n2\n"), (".gitignore", "*.log\n")):
@@ -15562,24 +16263,24 @@ class MemberReading(unittest.TestCase):
         self.assertEqual(self._brief(d, "w"), "")
         # One that claims nothing is told who owns what, once, and by a name that wakes nobody.
         owner = ROW_HEAD + "\n- w (at work): paths src"
-        self.assertEqual(self._brief(d, "probe"), owner)
-        self.assertEqual(last_post(d)["to"], ["probe"])
-        self.assertEqual(self._brief(d, "probe"), "")
+        self.assertEqual(self._brief(d, "arch"), owner)
+        self.assertEqual(last_post(d)["to"], ["arch"])
+        self.assertEqual(self._brief(d, "arch"), "")
         # A new claim lists them anew: a file by its name, one still to be made not at all, a nested repository by its own index.
         subprocess.run(["git", "init", "-q", os.path.join(project, "dep")], check=True)
         run(d, "member", "w", "paths=other.py,new.py,dep")
         self.assertEqual(self._brief(d, "w"), "Files under your paths, with their line counts:\ndep/ own.c 2\n./ other.py 1\n" + LEAN_TESTS)
-        run(d, "member", "probe", "writes=0", "paths=other.py")
-        self.assertEqual(self._brief(d, "probe"), "Files under your paths, with their line counts:\n./ other.py 1\n"
+        run(d, "member", "arch", "writes=0", "paths=other.py")
+        self.assertEqual(self._brief(d, "arch"), "Files under your paths, with their line counts:\n./ other.py 1\n"
                          + owner.replace("src", "other.py, new.py, dep; handled before src"), "it runs no test, and hears that the owner's files changed")
         run(d, "replace", "w", "w-2")
         self.assertIn("dep/ own.c 2", self._brief(d, "w-2"))
-        self.assertIn("- w-2 (at work): paths other.py, new.py, dep", self._brief(d, "probe"))
+        self.assertIn("- w-2 (at work): paths other.py, new.py, dep", self._brief(d, "arch"))
         # A question to the owner an older brief named is turned to the one that holds the file now, or to the coordinator.
         count = len(board_posts(d))
-        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertIn("@w is retired, so this question would reach nobody. Ask @w-2.", engine.board(d, "post", "arch", "--ask", "@w which lexer?")[2])
         run(d, "member", "w-2", "killed=1")
-        self.assertIn("Ask @coordinator.", engine.board(d, "post", "probe", "--ask", "@w which lexer?")[2])
+        self.assertIn("Ask @coordinator.", engine.board(d, "post", "arch", "--ask", "@w which lexer?")[2])
         self.assertEqual(len(board_posts(d)), count)
 
     def test_the_files_a_brief_lists_are_capped_at_the_largest(self):
@@ -15609,6 +16310,7 @@ class MemberReading(unittest.TestCase):
         project, d = self._run()
         os.makedirs(os.path.join(project, "src"))
         write(os.path.join(project, "src", "a.py"), "1\n")
+        run(d, "member", "probe", "killed=1")  # it has a file of its own, which the brief would name
         self.assertEqual(self._brief(d, "w"), "")
         with mock.patch.object(slices, "git", side_effect=slices.GitTimeout("late")):
             self.assertEqual(file_map(project, ["src"]), "")
@@ -15993,6 +16695,73 @@ class RunLedger(unittest.TestCase):
         self.assertEqual(line["refused"], [{"tool": "Edit", "rule": "@… may not write …", "count": 2}])
         self.assertEqual(line["sent_back"], {})
 
+    def test_a_line_names_the_plugins_commit_and_the_newest_host(self):
+        d = self._open("typed", "close=coordinator")
+        run(d, "close")
+        self.assertEqual(self._lines()[-1]["host"], "")  # a board typed by hand: no hooks, no `host` event
+        self.assertEqual({key: self._lines()[-1][key] for key in ("commit", "dirty")},
+                         history.plugin_source(history.plugin_root()))
+        d = self._open("hooked", "close=coordinator")
+        for version in ("2.1.0", "2.1.7"):
+            run(d, "event", "host", json.dumps({"version": version}))
+        run(d, "close")
+        self.assertEqual(self._lines()[-1]["host"], "2.1.7")
+
+    def test_a_line_holds_the_teams_estimate_and_the_budget_at_the_start_and_the_close(self):
+        d = self._open("r", "close=coordinator")
+        self.assertNotIn("estimate", saved(d))  # nobody is registered yet
+        enroll(d, "w paths=src", "v role=verifier")
+        first = saved(d)
+        self.assertEqual(str(first["estimate"]), first["limits"]["budget"])
+        self.assertNotIn("budget_start", first)
+        run(d, "member", "w", "id=w1")
+        started = saved(d)["budget_start"]
+        run(d, "member", "w-2", "paths=lib")
+        grown = saved(d)["estimate"]
+        self.assertGreater(grown, first["estimate"])
+        self.assertIn("estimated at %s" % f"{grown:,}", run(d, "plan"))
+        run(d, "limit", "--raise", "budget=9000000")
+        run(d, "account", "%064x" % 1, "coordinator", "600000", "user:100,500,0,0,150000", "claude-opus-5-6")
+        run(d, "kill")  # it retires the team, and the figures stay
+        line = self._lines()[0]
+        self.assertEqual([line[key] for key in ("estimate", "budget_start", "budget_close")], [grown, started, 9_000_000])
+        row = [line["run"], f"{grown:,}", "600,000", "%d%%" % round(60_000_000 / grown), f"{started:,}", "9,000,000"]
+        self.assertIn(row, [text.split() for text in run(d, "ledger").splitlines()])
+
+    def test_a_run_with_no_budget_keeps_no_estimate(self):
+        d = self._open("r", "close=coordinator")
+        enroll(d, "w paths=src id=w1")
+        self.assertIn("estimate", saved(d))
+        run(d, "limit", "--raise", "budget=")
+        self.assertNotIn("estimate", saved(d))
+        run(d, "kill")
+        self.assertIsNone(self._lines()[0]["estimate"])
+        self.assertIn("(recorded by 0 of 1 run(s))", run(d, "ledger"))
+
+    def test_the_plugins_commit_is_its_checkouts_or_the_install_records(self):
+        plugin = os.path.join(self.project, "repo", "plugins", "swarm")
+        manifest = {"plugins/swarm/.claude-plugin/plugin.json": "{}", "other.txt": "1"}
+        git = engine.repository(os.path.join(self.project, "repo"), manifest)
+        head = git("rev-parse", "HEAD")
+        write(os.path.join(self.project, "repo", "other.txt"), "2")  # no file of the plugin
+        self.assertEqual(history.plugin_source(plugin), {"commit": head, "dirty": False})
+        write(os.path.join(plugin, "new.py"), "loaded all the same")
+        self.assertEqual(history.plugin_source(plugin), {"commit": head, "dirty": True})
+        # An installed copy, under a folder that a repository of the user's holds and does not track.
+        home = os.path.join(self.project, "home")
+        engine.repository(home, {"notes.txt": "mine"})
+        copy = os.path.join(home, "plugins", "cache", "m", "swarm", "1.0.0")
+        os.makedirs(copy)
+        self.assertEqual(history.plugin_source(copy), {"commit": "", "dirty": False})
+        record = os.path.join(home, "plugins", "installed_plugins.json")
+        installs = [{"installPath": "/elsewhere", "gitCommitSha": "b" * 40}, {"installPath": copy, "gitCommitSha": "a" * 40}]
+        write(record, json.dumps({"plugins": {"swarm@m": installs}}))
+        self.assertEqual(history.plugin_source(copy), {"commit": "a" * 40, "dirty": False})
+        for odd in ("[", "[]", '{"plugins": {"swarm@m": [7]}}'):
+            with self.subTest(record=odd):
+                write(record, odd)
+                self.assertEqual(history.plugin_source(copy), {"commit": "", "dirty": False})
+
     def test_every_way_a_run_ends_leaves_one_line_and_none_rewrites_the_last(self):
         killed = self._open("killed")
         run(killed, "member", "w", "id=w1")
@@ -16139,6 +16908,7 @@ class RunLedger(unittest.TestCase):
                      changed_hands={"a": 1}, reread_tax=[1], rejected_together=[{"paths": ["a"], "count": 1}, {"paths": 3}], bare_reads=None)
         text = run(d, "ledger")
         self.assertEqual(text.count("(recorded by 1 of 2 run(s))"), 4, text)
+        self.assertIn("what the run spent (recorded by 0 of 2 run(s))", text)
         rows = [line.split() for line in text.splitlines()]
         self.assertIn(["odd", "@w-2", "@w", "-", "-", "-"], rows)
         self.assertEqual([row for row in rows if row[:1] == ["old"]], [])

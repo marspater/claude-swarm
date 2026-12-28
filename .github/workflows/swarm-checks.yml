@@ -31,7 +31,8 @@ jobs:
           python-version: '3.13'
       - run: "python3 -m pip install --only-binary ':all:' ruff==0.17.8 pyright==1.1.414"
       # Every board command as a real process, as a member runs it: local runs call it in-process for speed.
-      - run: SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
+      # Strict here alone: a test that fails once and passes when run alone is red in this job, not a line in a green log.
+      - run: SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --strict --only py
 
   plugin:
     name: Plugin validation and host tests
@@ -50,7 +51,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.5.0'
-      - run: npm install --global --ignore-scripts @anthropic-ai/claude-code@2.1.356
+      - run: npm install --global --ignore-scripts @anthropic-ai/claude-code@2.1.358
       - run: node "$(npm root --global)/@anthropic-ai/claude-code/install.cjs"
       # Every pure test file `tests/check.py` runs (its `UNITS`), so a revert of what they prove fails CI too.
       - run: bun test hooks/units.test.ts hooks/graph.test.tsx hooks/advisor.test.ts hooks/phases.test.ts hooks/handback.test.ts
@@ -96,6 +97,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # the author check reads every commit of the pull request
+      # The pull request's own two ends: HEAD here is the merge commit GitHub made of them.
+      - name: Refuse a commit under a test's author
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B plugins/swarm/tests/check.py --authors "$BASE" "$HEAD"
       - name: Check workflow syntax and shell scripts
         shell: bash
         run: |

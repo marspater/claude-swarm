@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Prepare, test and accept one candidate covering every worker in a Swarm run, or test a partial one early."""
 import argparse
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 import errno
 import fcntl
 import filecmp
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import posixpath
 import re
 import selectors
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -22,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator, List, NamedTuple, NoReturn, Tuple
+from typing import Any, Callable, Iterator, List, NamedTuple, NoReturn, TextIO, Tuple
 import uuid
 
 sys.dont_write_bytecode = True
@@ -31,7 +33,7 @@ from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, fi
 from board.goals import tied
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
-from board.roster import briefed, own_claim, put_on_call
+from board.roster import PROBE_FILE, briefed, own_claim, put_on_call
 from board.waiters import stop_checks
 from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
@@ -555,17 +557,60 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     return digest.hexdigest()
 
 
+BOARD_WAIT = 30  # seconds a command asks for the board's lock before it gives up
+BOARD_POLL = 0.05
+
+
+class BoardBusy(ValueError):
+    """The board's lock was not taken in time. No LockBusy: that is the verification lock's, which its callers queue behind."""
+
+
+def board_busy(lock: Path, record: Path) -> str:
+    """The refusal of a command that did not get LOCK in time, naming who holds it as the holder's RECORD says."""
+    try:
+        holder = json.loads(record.read_text(encoding="utf-8"))
+        who = "process %d (%s)" % (holder["pid"], shown(holder["command"]))
+    except (OSError, ValueError, KeyError, TypeError):  # none yet, cut short, or of a holder that writes none
+        who = "a process that left no record of itself"
+    return ("The board is busy: %s has held its lock %s for over %d seconds. Try again; if that process hangs, it has to be ended first"
+            % (who, lock, BOARD_WAIT))
+
+
 @contextmanager
-def board_lock(run):
-    with (run / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+def board_lock(run: Path, patient: bool = False) -> "Iterator[None]":
+    """The board's lock, waited for BOARD_WAIT seconds at most, or for good when PATIENT: a take that puts on record what
+    was done since the lock was let go would lose that by giving up, and so would one of `checks` or `gate`, which only
+    the board's waiter starts: nobody reads their refusal, and the waiter ends what they were to run as crashed.
+    Who holds it is in `<the lock file>.holder` meanwhile, for the refusal alone: the lock itself says whether it is
+    held. `board/commands.py` writes and reads the same record, and takes the lock again by the same rule."""
+    path = run / ".lock"
+    record = path.with_name(path.name + ".holder")
+    with path.open("a") as lock:
+        deadline = time.monotonic() + BOARD_WAIT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not patient and time.monotonic() >= deadline:
+                    raise BoardBusy(board_busy(path, record)) from None
+            time.sleep(BOARD_POLL)
+        # Folders by their name alone, so the action is still in the part that is kept.
+        command = " ".join(os.path.basename(word) if word.startswith("/") else word for word in sys.argv)[:200]
+        with suppress(OSError):  # a folder it cannot write in costs the name, never the command
+            record.write_text(json.dumps({"pid": os.getpid(), "command": command, "started": time.time()}) + "\n", encoding="utf-8")
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                record.unlink()
 
 
 def read_board(run):
     """The roster and the posts, read under the board's lock: a load completes a post its writer has saved and not yet
-    appended, so beside that writer it would append the post a second time. For a caller that does not hold the lock."""
-    with board_lock(run):
+    appended, so beside that writer it would append the post a second time. For a caller that does not hold the lock,
+    in the middle of its work: `prepare`, with the candidate built."""
+    with board_lock(run, patient=True):
         return load(run)
 
 
@@ -1522,7 +1567,8 @@ def landed_files_stand(candidate):
 
 def plan_arguments(plan: "list[str]") -> "tuple[dict[str, list[str]], set[str]]":
     """({option: its values}, the other flags) of PLAN, the `prepare` arguments `--when-ready` recorded."""
-    given: "dict[str, list[str]]" = {key: [] for key in ("--check", "--quick-check", "--final-check", "--base", "--allow", "--symlink")}
+    given: "dict[str, list[str]]" = {key: [] for key in ("--check", "--quick-check", "--final-check", "--base", "--allow", "--symlink",
+                                                       "--revert-probe")}
     flags, rest = set(), list(plan[1:])
     while rest:
         key, equals, value = rest.pop(0).partition("=")
@@ -1567,6 +1613,11 @@ def refuse_off_plan(run: Path, checks: Tiers) -> None:
                      "the plan and prepares the candidate as soon as the team is ready")
 
 
+def probe_command(candidate: "dict[str, Any]") -> "str | None":
+    """The --revert-probe command CANDIDATE was prepared with, if any."""
+    return (candidate.get("revert_probe") or {}).get("command")
+
+
 def same_plan(plan, candidate):
     """Whether PLAN, the `prepare` arguments `--when-ready` recorded, asks for the candidate CANDIDATE was prepared as."""
     given, flags = plan_arguments(plan)
@@ -1580,7 +1631,8 @@ def same_plan(plan, candidate):
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
             and list(symlinks) == list(candidate.get("symlinks") or [])
-            and ("--baseline-diff" in flags) == bool(candidate.get("baseline")))
+            and ("--baseline-diff" in flags) == bool(candidate.get("baseline"))
+            and (given["--revert-probe"] or [None])[-1] == probe_command(candidate))
 
 
 def stands(run, candidate):
@@ -1883,7 +1935,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
 
 
 def candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries, subset, baseline,
-                     allowed, finals=((), ())):
+                     allowed, finals=((), ()), probe=None):
     """The record of a new candidate, its fingerprints taken now; ENTRIES fills with each source entry's. PLACED holds
     its base, onto, commit, branch and integration checkout, and the --symlink names linked into it. FINALS is the
     (commands, classes) of its final checks (`final_tier`)."""
@@ -1910,6 +1962,8 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
         candidate["allowed"] = list(allowed)
     if finals[0]:
         candidate["final_checks"], candidate["final_classes"] = finals
+    if probe is not None:
+        candidate["revert_probe"] = {"command": probe}  # `revert_probe` adds what it found
     return candidate
 
 
@@ -2002,6 +2056,7 @@ def stands_again(previous, candidate, recorded, landed=False):
             and previous.get("classes") == candidate["classes"] and finals_of(previous) == finals_of(candidate)
             and previous.get("allowed", []) == candidate.get("allowed", [])
             and list(previous.get("symlinks") or []) == list(candidate.get("symlinks") or [])
+            and probe_command(previous) == probe_command(candidate)
             and isinstance(previous.get("members"), list) and previous.get("inputs") == {
                 name: report for name, report in recorded.items() if name in previous["members"]})
 
@@ -2234,13 +2289,13 @@ def refuse_unsettled(state, posts):
 def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", onto: "str | None" = None,
             subset: "list[str] | None" = None, baseline: bool = False, allowed: "list[str] | tuple[str, ...]" = (),
             keep_standing: bool = False, classes: "list[str] | None" = None, symlinks: "tuple[str, ...]" = (),
-            finals: "tuple[list[str], list[str]]" = ([], [])) -> None:
+            finals: "tuple[list[str], list[str]]" = ([], []), probe: "str | None" = None) -> None:
     """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets. CLASSES names
     each check's class (integration when not given).
     KEEP_STANDING leaves the candidate on the table in place when this one would be the same thing again.
     ONTO names the commit an isolated candidate is built on when that is not the checkout's own HEAD.
     SUBSET names the workers of a partial candidate, which is tested and never accepted.
-    FINALS is the (commands, classes) of its final checks (`final_tier`)."""
+    FINALS is the (commands, classes) of its final checks (`final_tier`). PROBE is its --revert-probe command."""
     identifier = uuid.uuid4().hex[:16]
     with board_lock(run):
         recorded = inputs(run, mode, subset)
@@ -2265,10 +2320,10 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
         placed = {"base": base, "onto": onto, "commit": commit, "branch": branch, "integration": integration,
                   "symlinks": symlinks}
         candidate = candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries,
-                                     subset, baseline, allowed, finals)
+                                     subset, baseline, allowed, finals, probe)
         if mode != "isolated":
             shared_hygiene(run, project, recorded, allowed)
-        with board_lock(run):
+        with board_lock(run, patient=True):
             previous, standing, comparison = settle_candidate(run, project, mode, subset, keep_standing, identifier,
                                                               candidate, recorded, entries, commit)
         if standing is not None:
@@ -2643,6 +2698,10 @@ def log_name(identifier, number, index):
     return f"{identifier}-attempt{number:02d}-check{index:02d}.log"
 
 
+def probe_log(logs: Path, identifier: str, number: "int | None") -> Path:
+    return logs / f"{identifier}-attempt{number:02d}-revert-probe.log"
+
+
 def reserve(logs, identifier):
     """The next attempt's number, taken by creating its first log exclusively: two tests that counted the same
     logs at once still never write into one file."""
@@ -2803,16 +2862,17 @@ def unjudgeable_verdicts(ran):
     return verdicts
 
 
-def changed_names(project, candidate, start=None):
+def changed_names(project, candidate, start=None, from_root=False):
     """The files the candidate changes against its base, sorted. An isolated candidate's commits say them; a shared one
     holds the project's folder, which says them as it differs from its own commit, or given START, from where the run's
-    work began (`work_base`), so what a member committed there is among them."""
+    work began (`work_base`), so what a member committed there is among them. Git names a shared one's
+    untracked files from the project folder and its tracked ones from the repository's root: FROM_ROOT, all from there."""
     worktree, commit = candidate.get("worktree"), candidate.get("commit")
     if worktree and commit:
         names = git(worktree, "diff", "--no-renames", "--name-only", "-z", candidate["base"], commit).split(b"\0")
     else:
         names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or work_base(project, start)).split(b"\0")
-                 + git(project, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
+                 + git(project, "ls-files", "--others", "--exclude-standard", *(("--full-name",) if from_root else ()), "-z").split(b"\0"))
     return sorted({os.fsdecode(name) for name in names if name})
 
 
@@ -2886,21 +2946,108 @@ def base_log_of(log):
     return log.with_name(log.stem + "-base.log")
 
 
-def replay_on_base(ran, asked, verdicts, run_base, printed, short):
-    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED."""
+TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}  # what a runner keeps for itself, no check's setup
+
+
+def setup_roots(checkout: Path, output_dir: "Path | None", project: Path, symlinks: "list[str] | tuple[str, ...]") -> "dict[str, Path]":
+    """The places a check may leave something for a later one, by a name that is the same on both sides: the checkout,
+    the output folder and the project's folders the checkout's --symlink links lead to."""
+    return {"checkout": checkout, **({"output": output_dir} if output_dir else {}), **{"link " + name: project / name for name in symlinks}}
+
+
+def entry_state(path: str) -> "tuple[Any, ...]":
+    """What changes when the entry at PATH does, or for a link the one file behind it. A folder has no more than its name:
+    its times change with a cache in it."""
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        return ()
+    state = (info.st_mode, info.st_size, info.st_ctime_ns)
+    if not stat.S_ISLNK(info.st_mode) or os.path.isdir(path):
+        return state
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return state
+    return (*state, info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns)
+
+
+def folder_state(roots: "dict[str, Path]") -> "dict[tuple[str, str], tuple[Any, ...]] | None":
+    """{(name of the root, path in it): `entry_state`} of what is under ROOTS, ignored files included. Left out are Git's own
+    folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change meanwhile. None when it cannot be
+    read whole: a link to a folder outside ROOTS too, since what is written behind it is not seen."""
+    def unreadable(error):
+        raise error
+
+    tops = [os.path.realpath(root) for root in roots.values()]
+
+    def is_inside(target):
+        return any(os.path.commonpath((top, target)) == top for top in tops)
+
+    found: "dict[tuple[str, str], tuple[Any, ...]]" = {}
+    try:
+        for label, root in roots.items():
+            apart = {os.path.join(root, os.fsdecode(b"/".join(path))) for path in linked_worktrees(root)}
+            for home, folders, files in os.walk(root, onerror=unreadable):
+                in_swarm = os.path.basename(home) == ".swarm"
+                folders[:] = [name for name in folders if name not in TEST_CACHES and name != ".git"
+                              and os.path.join(home, name) not in apart
+                              and not (in_swarm and os.path.exists(os.path.join(home, name, "members.json")))]
+                for path in (os.path.join(home, name) for name in (*folders, *files)):
+                    if os.path.islink(path) and os.path.isdir(path) and not is_inside(os.path.realpath(path)):
+                        return None
+                    found[label, os.path.relpath(path, root)] = entry_state(path)
+    except (OSError, ValueError):
+        return None
+    return found
+
+
+def entry_holds(path: Path, budget: "LeftBudget") -> "list[str | None]":
+    """What is at PATH, the same on both sides when a check left the same there."""
+    if not os.path.lexists(path):
+        return ["gone"]
+    if path.is_dir() and not path.is_symlink():
+        return ["folder"]
+    link = os.readlink(path) if path.is_symlink() else ""
+    if link and (path.is_dir() or not path.exists()):
+        return ["link", link]
+    digest = left_digest(path.resolve(), budget)
+    if digest is None or digest == UNREADABLE:
+        raise ValueError("%s could not be read" % path)
+    return ["file", link, digest, str(os.access(path, os.X_OK))]
+
+
+def left_between(roots: "dict[str, Path]", before: "dict[tuple[str, str], tuple[Any, ...]] | None",
+                 after: "dict[tuple[str, str], tuple[Any, ...]] | None") -> "str | None":
+    """What a check added, changed or removed under ROOTS between two `folder_state`s, as a digest of the paths and what they
+    hold now: "" for nothing, None when it cannot be told. What no check touched is not in it, the work's own diff too."""
+    if before is None or after is None:
+        return None
+    budget = LeftBudget()
+    try:
+        left = [[label, path, *entry_holds(roots[label] / path, budget)]
+                for label, path in sorted(before.keys() | after.keys()) if before.get((label, path)) != after.get((label, path))]
+    except (OSError, ValueError):
+        return None
+    return hashlib.sha256(json.dumps(left).encode()).hexdigest() if left else ""
+
+
+def replay_on_base(ran, asked, verdicts, run_base, printed, short, left_alike=lambda index: True):
+    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED.
+    LEFT_ALIKE says, once a check ran there, whether it left the same on both sides."""
     diverged = None
     for index, (command, returncode, log) in enumerate(ran[:asked[-1] + 1]):
         if diverged is not None:
             if index in asked:
-                verdicts[index] = (False, "an earlier check ends or fails otherwise on the base, so the two runs are not "
-                                          "set up alike: " + diverged)
+                verdicts[index] = (False, "an earlier check %s, so the two runs are not set up alike: %s" % diverged)
             continue
         base_log = base_log_of(log)
         on_base, overran = run_base(command, base_log)
         here, there = printed(log), printed(base_log)
         # One that passes on both sides left the same setup, whatever it printed: a formatter counts the files it read.
         if on_base != returncode or returncode and (here is None or here != there):
-            diverged = command
+            diverged = ("ends or fails otherwise on the base", command)
+        elif not left_alike(index):
+            diverged = ("did not leave the same files on the base, or what it left could not be read", command)
         if index in asked:
             verdicts[index] = base_verdict(returncode, on_base, overran, here, there, short, base_log)
 
@@ -2921,7 +3068,8 @@ def names_project(command, project):
     return False
 
 
-def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None):
+def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None, measured=None,
+                 left=None):
     """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
@@ -2929,7 +3077,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     no output stays failed. Once a check ends with another code on the base, or fails there with other output, the two
     runs are no longer set up alike, and nothing after it is waived; one that passes on both is alike whatever it printed. A check that names PROJECT by an absolute path is judged false outright: the replay
     would run the candidate's own files and compare it with itself. MEASURED, {command: how it ended on this base}, is
-    read before a check is run there and gets each one that was."""
+    read before a check is run there and gets each one that was. LEFT, asked for with it, holds what each check of RAN left here
+    (`left_between`; None for unknown): nothing is waived after one that left something else on the base."""
     ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
     verdicts = unjudgeable_verdicts(ran)
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
@@ -2967,6 +3116,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             def printed(path):
                 return None if path.stat().st_size > COMPARED_BYTES else normalized_failure(path.read_bytes().decode(errors="replace"), roots)
 
+            places = setup_roots(baseline, Path(output_dir), project, symlinks)
+
             def run_base(command, base_log):
                 known = (measured or {}).get(command)
                 if known and Path(known["log"]).is_file():
@@ -2975,12 +3126,15 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
                         base_log.write_bytes(Path(known["log"]).read_bytes())
                     return known["exit"], known["overran"]
                 had_all = deadline - time.monotonic() >= timeout
+                before = None if left is None else folder_state(places)
                 on_base, overran = run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start)
                 if measured is not None and (on_base is not None or overran or had_all):  # else cut short: it says nothing
                     measured[command] = {"exit": on_base, "overran": overran, "log": str(base_log),
+                                         "left": None if left is None else left_between(places, before, folder_state(places)),
                                          "roots": [str(baseline), str(baseline.resolve()), output_dir]}
                 return on_base, overran
-            replay_on_base(ran, asked, verdicts, run_base, printed, short)
+            replay_on_base(ran, asked, verdicts, run_base, printed, short, lambda index: left is None or (
+                left[index] is not None and left[index] == ((measured or {}).get(ran[index][0]) or {}).get("left")))
         except (OSError, ValueError) as error:  # no such folder on the base, a worktree Git could not make: no comparison
             for index in asked:
                 verdicts.setdefault(index, (False, "the base could not be checked: %s" % error))
@@ -3031,6 +3185,7 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not candidate.get("base") and (base := work_base(project, load_state(run).get("start"))) != "HEAD":
         candidate = {**candidate, "base": base}  # a shared checkout's HEAD may hold what a member committed
+    results = as_ran(results)
     verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
                                             on_start=on_start))
     for index, result in enumerate(results):
@@ -3042,6 +3197,80 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
             result["start_same"] = True
         elif why:
             result["start_why"] = why
+
+
+def lay_tests_over(source: Path, checkout: Path, names: "list[str]") -> None:
+    """Make each of the files NAMES in CHECKOUT what it is in SOURCE, or gone where SOURCE has none."""
+    inside = checkout.resolve()
+    for name in names:
+        target = checkout / name
+        parent = target.parent.resolve()
+        if parent != inside and inside not in parent.parents:  # a folder there that is a link: never write through it
+            raise ValueError("%s lies behind a link that leaves the checkout" % shown(name))
+        if os.path.lexists(target):
+            target.unlink()
+        if os.path.lexists(source / name):
+            parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / name, target, follow_symlinks=False)
+
+
+def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout: float, deadline: float, log: Path,
+                 on_start=None) -> "dict[str, Any] | None":
+    """CANDIDATE's `revert_probe` record after its --revert-probe command ran once on the commit its work began from, with
+    the test files it changes laid over that commit; None when none was asked for or it has its answer. The tests should
+    fail there. When they pass, the record gets `passes` with the `base`, the `tests` (`capped`) and the `log`; when
+    nothing can be said, `skipped` with why; when they fail, `fails` and the `log`, which nobody is told. A record with
+    none of the three has no answer yet: the probe never ran, or was cut short. A checkout whose dependencies are
+    missing fails too: only the failures `environment_failure` knows are told from a test's own."""
+    asked = candidate.get("revert_probe")
+    if not asked or any(answer in asked for answer in ("passes", "fails", "skipped")):
+        return None
+    command = asked["command"]
+    if candidate.get("symlinks"):
+        return {**asked, "skipped": LINKED_PROBE}
+    try:
+        found = repository(project)
+        if found is None:
+            raise ValueError("the project folder is no Git repository, so no commit holds the code without the change")
+        start = load_state(run).get("start")
+        # Not a shared checkout's HEAD, which may hold what a member committed.
+        base = candidate.get("base") or work_base(project, start)
+        base = os.fsdecode(git(project, "rev-parse", "--verify", base + COMMIT_PEEL) or b"").strip()
+        tests = [name for name in changed_names(project, candidate, start, from_root=True) if TEST_FILE.search(name)]
+        source = Path(candidate.get("worktree") or found[0])
+        if not any(os.path.lexists(source / name) for name in tests):
+            raise ValueError("the candidate adds or changes no test file")
+    except (OSError, ValueError) as error:
+        return {**asked, "skipped": str(error)}
+
+    def measure(_, folder, checkout, _links):
+        try:
+            lay_tests_over(source, checkout, tests)
+        except (OSError, ValueError) as error:
+            return {"skipped": "the test files could not be laid over the base: %s" % error}
+        with tempfile.TemporaryDirectory(dir=run, prefix="baseline-output-") as output_dir:
+            code, overran = run_on_base(command, folder, timeout, deadline, log, output_dir, on_start)
+        if code is None:
+            return {"skipped": "it printed more than a check may" if overran else "it did not end in time", "log": str(log)}
+        if code in (126, 127) or code and environment_failure(log.read_bytes().decode(errors="replace")):
+            return {"skipped": "it could not run there (a missing module, tool or network), or the tests need a module the "
+                               "change adds", "log": str(log)}
+        return {"fails": True, "log": str(log)} if code else {"passes": True, "base": base, "tests": capped(tests), "log": str(log)}
+
+    ended = start_apart(run, project, base, [command], measure)[command]
+    ended.pop("changed", None)  # what it did to a checkout that is gone
+    return {**asked, **ended}
+
+
+def revert_note(candidate: "dict[str, Any]") -> str:
+    """What CANDIDATE's revert probe found, as a line for its verifier, or "" when it asks for nothing."""
+    probe = candidate.get("revert_probe") or {}
+    if probe.get("passes"):
+        return ("Revert probe: `%s` passes on %s without the change, with the candidate's test files laid over it (%s): these "
+                "tests do not guard the change (log: %s)" % (probe["command"], probe["base"][:12], paths_said(probe["tests"]), probe["log"]))
+    if probe.get("skipped"):
+        return "Revert probe not judged: `%s`: %s" % (probe["command"], probe["skipped"])
+    return ""
 
 
 FINAL_START_FILE = "final-start.json"  # how each final check that failed on a candidate ended on the run's first commit
@@ -3061,6 +3290,13 @@ def final_start(run: Path, needed: "list[str]") -> "dict[str, dict[str, Any]]":
     return measured if whole else {}
 
 
+def left_here(result: "dict[str, Any]", is_final: bool) -> "str | None":
+    """What RESULT's check left for the final checks of this candidate, or None when that is not known. An ordinary check's
+    output folder, and the files moved out after it, are not there for them, nor may be what another candidate's run left."""
+    left = result.get("left")
+    return None if left and (result.get("reused") or result.get("output") and not is_final) else left
+
+
 def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", results: "list[dict[str, Any]]", timeout: float,
                    deadline: float, output_dir: "Path | None", on_start=None) -> None:
     """Waive each failed final check of RESULTS that fails the same way on the commit the run began from (`began`), with
@@ -3069,8 +3305,9 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     Nobody tried it there before the work, so a suite that was red already would void every pass. Whatever file it
     names, it is measured: a red suite may name one that a worker changed. The checks before it run there first, as they
     did here, those every candidate runs and then the final ones: alone, it could fail for want of a file one of them
-    makes, in the words of a new failure. Without a log of each, nothing is waived. That run is made once
-    (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
+    makes, in the words of a new failure. Without a log of each, nothing is waived, and nothing after one that ends
+    otherwise there, a test the work turned green too, or that leaves other files there (`left_here`): a later one may
+    read them, and fail in the same words for another reason. What a check leaves anywhere else is on no record. That run is made once (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
     if not failed or not began:
@@ -3081,13 +3318,15 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
         for result in failed:
             result["start_why"] = "how the checks before the final ones ended here is not on record, so the start was not set up alike"
         return
-    ran = before + ran_of(results)
+    both = as_ran([*first, *results])
+    ran = ran_of(both)
     needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
     measured = final_start(run, needed)
-    verdicts = placed([*first, *results], same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
-                                                       output_dir, on_start=on_start, measured=measured))
-    for index, result in enumerate(results, len(first)):
-        if result["reason"] not in ("exit", "signal"):
+    left = [left_here(one, any(one is result for result in results)) for one in both if one["reason"] not in NOT_RUN]
+    verdicts = placed(both, same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
+                                                       output_dir, on_start=on_start, measured=measured, left=left))
+    for index, result in enumerate(both):
+        if result["reason"] not in ("exit", "signal") or not any(result is one for one in results):
             continue
         same, why = verdicts.get(index, (False, "a check before it ended with no exit code, so the start was not set up alike"))
         if same:
@@ -3151,6 +3390,9 @@ LINKED_FULL = ("not measured on the starting commit: it would run with the --sym
 # throwaway checkout nor `links_gone` sees a change inside the link's target (found in review: a `touch` there).
 LINKED_GATE = ("not measured on the starting commit: it would run with the --symlink links into the project's own "
                "folders, and what it wrote through them would land there unseen")
+# Nor a revert probe: private copies of dependency folders cost gigabytes and minutes, for what is advice only.
+LINKED_PROBE = ("it would run with the --symlink links into the project's own folders, and what it wrote through them "
+                "would land there unseen")
 # A full check measured without what the plan's quick checks leave for it, since one of them did not run in this plan:
 # a candidate runs them first in one output folder, so its exit says nothing of the starting commit.
 QUICK_ABSENT = ("its exit is not judged: a quick check before it did not run in this plan, and it may need what that "
@@ -4236,7 +4478,8 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
                on_result=None, kept=(), order=None, stop=False):
     """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
     candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
-    check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, ran_at (when it started), seconds, log, reason}, reason None for a pass, and of a DETACHED run
+    `left`, for a candidate with final checks, what it left for a later one (`left_between`), and
     `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
     read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
@@ -4246,6 +4489,11 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     commands, classes = candidate["checks"], candidate["classes"]
     results: "list[dict[str, Any]]" = [{} for _ in commands]  # each is filled in its turn
     held = set()  # the output folder is new to this run
+    places = {}
+    if detached and candidate.get("final_checks"):  # `final_on_start` alone asks
+        checkout = Path(candidate.get("worktree") or (repository(Path(candidate["path"])) or (candidate["path"],))[0])
+        places = setup_roots(checkout, output_dir, Path(candidate["project"]), candidate.get("symlinks") or ())
+    around = folder_state(places) if places else None
     for turn, index in enumerate(range(len(commands)) if order is None else order, 1):
         command, (timeout, limit_from) = commands[index], limits[index]
         if index < len(kept) and kept[index]:
@@ -4259,7 +4507,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
         if not detached:
             print(f"$ {command}", flush=True)
         log = logs / log_name(candidate["candidate"], number, index + 1)
-        started = time.monotonic()
+        started, ran_at = time.monotonic(), time.time()
         if on_step is not None:
             on_step(index, turn)
         returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
@@ -4271,16 +4519,28 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
             aborted[index] = note
         if not detached:
             show_check(log, returncode, note, elapsed)
-        result = results[index] = {"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
+        result = results[index] = {"command": command, "class": classes[index], "exit": returncode, "ran_at": ran_at, "seconds": round(elapsed, 3),
                                    "log": str(log) if log.exists() else None, "reason": reason}
         if reason == "timeout" and timeout <= remaining:  # at its own limit, not at the attempt's end
             result.update(limit=round(timeout, 3), limit_from=limit_from)
         if detached and (now := files_in(output_dir)) != held:
             result["output"], held = True, now
+        if places:
+            earlier, around = around, folder_state(places)
+            result["left"] = left_between(places, earlier, around)
         if on_result is not None:
             on_result(result)
         stopped = stop and reason in STOPS
     return results, aborted
+
+
+def as_ran(results: "list[dict[str, Any]]") -> "list[dict[str, Any]]":
+    """RESULTS in the order their checks ran, or as given when that is not on record: one that a version which kept no time
+    left has no `ran_at`. It need not be the plan's order (`cheap_first`, a result kept from an earlier run), and what
+    one check wrote last is what the next one reads."""
+    if not all("ran_at" in result for result in results if result["reason"] not in NOT_RUN):
+        return results
+    return sorted(results, key=lambda result: result.get("ran_at", math.inf))
 
 
 def ran_of(results):
@@ -4410,8 +4670,10 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     if failed:
         # Every check ran: a cycle that stops at the first failure hides the rest until the next candidate.
         raise ValueError("verification failed: " + "; ".join(failed))
+    probed = (revert_probe(run, project, candidate, longest(limits), deadline, probe_log(logs, identifier, number))
+              if candidate.get("revert_probe") else None)
 
-    with board_lock(run):
+    with board_lock(run, patient=True):
         # Before the candidate is read: a rejection cut short while the checks ran is completed here, and withdraws
         # this attempt as it would have. Read first, the attempt it withdrew was published as a pass.
         load(run)
@@ -4435,6 +4697,8 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
         candidate.update(pass_record(load_state(run), verifier))
         if waived:
             candidate["waived"] = waived
+        if probed:
+            candidate["revert_probe"] = probed
         save_candidate(run, candidate)
     if timing:
         print(f"Verification final source validation: {time.monotonic() - started_validation:.2f}s")
@@ -4443,6 +4707,8 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     if candidate.get("allowed"):
         print("Allowed by the coordinator at prepare, past the diff guards; name each in your report: "
               + "; ".join(candidate["allowed"]))
+    if revert_note(candidate):
+        print(revert_note(candidate))
     print(f"VERIFIED {identifier} {candidate['commit'] or candidate['digest']}")
 
 
@@ -4878,7 +5144,7 @@ def reused_results(candidate: "dict[str, Any]", logs: Path, kept: "list[dict | N
 def detached_checks(run, project, identifier, token):
     """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
     began_at = time.monotonic()
-    with board_lock(run):
+    with board_lock(run, patient=True):
         candidate = checks_in(run, project, identifier, token, "queued")
         tested = tier_tested(candidate)
         commands = tested["checks"]
@@ -4943,9 +5209,11 @@ def detached_checks(run, project, identifier, token):
         # coordinator turn spent learning what this run would have said.
         same_on_start(run, project, candidate, results, longest(limits), deadline, output_dir, on_start)
     removed_by_change(results, started_runnable(run, candidate, project), candidate)
+    probed = (revert_probe(run, project, candidate, longest(limits), deadline, probe_log(logs, identifier, number), on_start)
+              if candidate.get("revert_probe") and not is_final and outcome(results)[0] == "green" else None)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
     changed, output = judge_tree(run, candidate, start)
-    with board_lock(run):
+    with board_lock(run, patient=True):
         candidate = checks_in(run, project, identifier, token, "running")
         written, moved = [], {}
         if changed is None and candidate["mode"] == "shared":
@@ -4960,6 +5228,8 @@ def detached_checks(run, project, identifier, token):
                     changed = tree_changes(run, candidate, str(error))
         for result in results if moved else ():
             result["output"] = True  # which of them wrote the files is not known, and a rerun does not find them
+        if probed:
+            candidate["revert_probe"] = probed
         if is_final:  # named in the run's summary
             candidate["waived"] = [result["command"] for result in results if result["reason"] == "waived"]
         cause = "dirty" if changed else None
@@ -4972,7 +5242,7 @@ def detached_checks(run, project, identifier, token):
 def lock_waited(run, project, identifier, token):
     """The queued checks TOKEN names, which did not get the verification lock in time: queued again once, then
     infrastructure. The exit code."""
-    with board_lock(run):
+    with board_lock(run, patient=True):
         return conclude(run, checks_in(run, project, identifier, token, "queued"), "infrastructure", "lock-wait", [])
 
 
@@ -4982,7 +5252,7 @@ def checks_action(run, project, identifier, token):
     process that sent it records the checks)."""
     previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        with board_lock(run):
+        with board_lock(run, patient=True):
             # Named before the wait for the lock, which can last an hour: a kill or close meanwhile stops this
             # process, and one that came first leaves the checks no longer queued.
             checks_in(run, project, identifier, token, "queued")
@@ -5190,7 +5460,7 @@ def gate_turn(run, name, token):
     as long as the gates before it run, each within its own time limit, and ends as Stale when the run closes or a newer
     READY takes its place."""
     while True:
-        with board_lock(run):
+        with board_lock(run, patient=True):
             found = gate_in(run, name, token, "queued")
             # NAME's waiter runs one gate at a time: a mark still here is one a killed gate left, and would hold a slot.
             with suppress(OSError):
@@ -5230,7 +5500,8 @@ def gate_action(run, project, name, token):
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
                 waited = round(time.monotonic() - t0, 3)
-                with board_lock(run):  # a newer READY may have replaced this gate while it waited: run nothing then
+                # A newer READY may have replaced this gate while it waited: run nothing then.
+                with board_lock(run, patient=True):
                     gate_in(run, name, token, "running")
                 cause, folder = gate_worktree_add(project, work, commit)
                 created = folder is not None
@@ -5242,7 +5513,7 @@ def gate_action(run, project, name, token):
             results, cause = run_gate_commands(run, project, (name, token, commit), cmds, base, folder)
         term_state, term_reason = outcome(results, cause)
         seconds = round(sum(r.get("seconds") or 0 for r in results), 3)
-        with board_lock(run):
+        with board_lock(run, patient=True):
             state, _, gate_rec = gate_in(run, name, token, "running")
             gate_rec.update(state=term_state, reason=term_reason, results=results,
                             finished=time.time(), waited=waited, seconds=seconds)
@@ -5711,19 +5982,49 @@ def recover_index(run, project, identifier):
         # held repository's commit that could not be noted is still recoverable.
         landed = note_landing(run, candidate, revision, within, record["parent"])
         recovery.unlink(missing_ok=True)
-    print(f"RECOVERED INDEX {revision}")
+    say(f"RECOVERED INDEX {revision}")
     if landed:
         close_landed(run)
+
+
+def say(line: str, stream: "TextIO | None" = None) -> None:
+    """Print LINE on STREAM (the output when not given) at once, for a command whose work has landed: a reader that is gone
+    (a closed pipe) ends nothing still to do, and changes no exit code, or its caller would try again what is done."""
+    out: Any = stream or sys.stdout
+    try:
+        print(line, file=out, flush=True)
+    except ValueError:  # a closed stream, or a character it cannot hold
+        pass
+    except OSError:
+        # What could not be sent stays in the buffer, and Python's own flush at the end would fail on it and exit 120.
+        with suppress(OSError, ValueError):
+            nowhere = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(nowhere, out.fileno())
+            finally:
+                os.close(nowhere)
+
+
+def said(step: "Callable[..., Any]", *args: object) -> Any:
+    """STEP(*ARGS), a step of the board's after a landing, with what it prints said by `say`: a print that failed in it
+    would read as the step's own failure."""
+    printed = io.StringIO()
+    try:
+        with redirect_stdout(printed):
+            return step(*args)
+    finally:
+        if printed.getvalue():
+            say(printed.getvalue().rstrip("\n"))
 
 
 def close_landed(run):
     """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
     (a retried `commit` is refused once the sources moved past the acceptance)."""
     try:
-        close_by_policy(run)
+        said(close_by_policy, run)
     except (OSError, ValueError) as error:
-        print(f"note: the commit landed, but the run could not be closed by its policy ({error}); close it with: "
-              f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", file=sys.stderr)
+        say(f"note: the commit landed, but the run could not be closed by its policy ({error}); close it with: "
+            f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", sys.stderr)
 
 
 def note_landing(run, candidate, revision, within=None, base=""):
@@ -5749,7 +6050,7 @@ def note_landing(run, candidate, revision, within=None, base=""):
         if within is not None:
             raise
         # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
-        print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
+        say(f"note: the commit landed, but its id could not be noted on the candidate ({error})", sys.stderr)
     try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
@@ -5759,10 +6060,10 @@ def note_landing(run, candidate, revision, within=None, base=""):
             state["start_in"] = {**(state.get("start_in") or {}), **{
                 folder: made["commit"] for folder, made in candidate["landed_in"].items()}}
         save(run, state)
-        land_milestone(run, state, posts, candidate, revision)
+        said(land_milestone, run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
-        print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
-              "its milestone when the candidate holds it", file=sys.stderr)
+        say(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
+            "its milestone when the candidate holds it", sys.stderr)
     return True
 
 
@@ -5908,14 +6209,14 @@ def commit(run, project, identifier, message, within=None):
                 landed_files_stand(candidate)
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
-                print("Nothing to commit: HEAD already holds the verified files")
+                say("Nothing to commit: HEAD already holds the verified files")
                 landed = note_landing(run, candidate, parent, within, parent)
                 nothing_to_commit = True
         if nothing_to_commit:
             if landed:
                 close_landed(run)
             else:
-                print(held_landing(run, project, identifier, candidate))
+                say(held_landing(run, project, identifier, candidate) or "")
             return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
@@ -5925,7 +6226,7 @@ def commit(run, project, identifier, message, within=None):
         revision = git(root, "commit-tree", tree, *(("-p", parent) if parent else ()),
                        *(("-S",) if signing else ()), "-F", str(msg)).decode().strip()
         # The hooks ran outside the board lock. Check the acceptance and source again before the ref update.
-        with board_lock(run):
+        with board_lock(run, patient=True):
             if candidate_for(run, project, identifier) != candidate:
                 raise ValueError("the accepted candidate changed during the commit")
             check_current(run, candidate, allow_closed=True)
@@ -5942,15 +6243,15 @@ def commit(run, project, identifier, message, within=None):
                                  f"Record it with: {recover_command(run, project, candidate)}") from error
             if within is not None:
                 recovery.unlink(missing_ok=True)
-        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)
+        say(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""))
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
-            print(f"Post-commit hook failed: {error}", file=sys.stderr)
+            say(f"Post-commit hook failed: {error}", sys.stderr)
         if landed:
             close_landed(run)
         else:
-            print(held_landing(run, project, identifier, candidate))
+            say(held_landing(run, project, identifier, candidate) or "")
 
 
 def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> None:
@@ -6005,11 +6306,11 @@ def _accept_locked(run, project, identifier):
         found = repository(project) if candidate["mode"] != "isolated" else None
         if found is not None:
             landing_guards(found)
-        print(f"Already accepted {identifier}")
+        say(f"Already accepted {identifier}")
         if found is not None:
-            print(landing(run, project, identifier))
+            say(landing(run, project, identifier))
         elif candidate["mode"] != "isolated" and (owed := held_landing(run, project, identifier, candidate)):
-            print(owed)
+            say(owed)
         return candidate, None, "", True
     passing_verifier(run, candidate)
     check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too
@@ -6105,7 +6406,7 @@ def _accept_locked(run, project, identifier):
     milestone_note = ""
     if candidate.get("mode") == "isolated" and candidate.get("commit"):
         try:
-            land_milestone(run, *load(run), candidate, candidate["commit"])
+            said(land_milestone, run, *load(run), candidate, candidate["commit"])
         except (OSError, ValueError) as error:
             milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
     return candidate, guidance or aside or None, milestone_note, False
@@ -6119,18 +6420,18 @@ def accept(run, project, identifier):
         if candidate["mode"] == "isolated":
             close_landed(run)
         return
-    print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
+    say(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
     if partly:
-        print(partly)
+        say(partly)
     if milestone_note:
-        print(milestone_note, file=sys.stderr)
+        say(milestone_note, sys.stderr)
     if guidance:
-        print(guidance)
+        say(guidance)
     integration = candidate.get("worktree") or candidate["path"]
     if candidate["mode"] == "isolated":
         unlink_candidate(candidate)
     if candidate["mode"] == "isolated" and not remove_checkout(project, Path(integration), candidate["commit"]):
-        print(f"Integration checkout retained at {integration}")
+        say(f"Integration checkout retained at {integration}")
     if candidate["mode"] == "isolated":
         close_landed(run)
 
@@ -6160,6 +6461,7 @@ class Preparation(NamedTuple):
     allowed: "list[str] | tuple[str, ...]"
     symlinks: "tuple[str, ...]"
     gates: "list[tuple[str, str]]"
+    probe: "str | None"
     plan: "list[str] | None"  # what --when-ready records
 
 
@@ -6193,6 +6495,13 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
     if args.baseline_diff and (args.mode != "isolated" or args.no_checks):
         # A shared candidate runs in the user's checkout, with dependencies no fresh checkout of its base has.
         raise ValueError("--baseline-diff is for an isolated candidate with checks")
+    if args.revert_probe is not None:
+        if args.no_checks or not args.revert_probe.strip():
+            raise ValueError("--revert-probe takes the command that runs the candidate's tests, and runs once its checks passed: "
+                             "it needs one and a --check")
+        if names_project(args.revert_probe, project):
+            raise ValueError("--revert-probe names the project by an absolute path, so it would run the changed files and not "
+                             "the ones before them: give it a path relative to the folder it runs in")
     allowed = allowances(args.allow)
     if args.symlink and args.mode != "isolated":
         raise ValueError("--symlink is for an isolated candidate; a shared one already has the folder")
@@ -6232,7 +6541,22 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
             plan.append("--symlink=" + link_name)
         if args.baseline_diff:
             plan.append("--baseline-diff")
-    return Preparation(quick, raw, commands, classes, finals, subset, allowed, symlinks, gates, plan)
+        if args.revert_probe is not None:
+            plan.append("--revert-probe=" + args.revert_probe)  # last, as `planned` gives it back
+    return Preparation(quick, raw, commands, classes, finals, subset, allowed, symlinks, gates, args.revert_probe, plan)
+
+
+def record_plan(run: Path, plan: "list[str]", probe: "str | None") -> None:
+    """Record PLAN as the run's, its --revert-probe command PROBE apart from it, where `planned` reads both.
+    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only. Where
+    the other arguments are the earlier plan's, the plan file has nothing left to change and the new plan stands whole.
+    The plan ends in a newline, which no version from before the option writes: the same plan saved by one is another text."""
+    if probe is None:
+        (run / PROBE_FILE).unlink(missing_ok=True)
+    else:
+        plan = plan[:-1]
+        atomic_write(run / PROBE_FILE, json.dumps({"plan": json.dumps(plan) + "\n", "probe": probe}))
+    atomic_write(run / PLAN_FILE, json.dumps(plan) + "\n")
 
 
 def own_checks(run: Path) -> "dict[str, Any] | None":
@@ -6284,7 +6608,14 @@ def action_lock(run: Path, project: Path, plan: "list[str] | None", wait: int) -
             board_action(run, project, "checks")
 
 
-def main():
+def main() -> None:
+    try:
+        act()
+    except BoardBusy as error:
+        sys.exit(str(error))  # in the board's own words, which start the line
+
+
+def act():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=Path)
     parser.add_argument("project", type=Path)
@@ -6308,6 +6639,9 @@ def main():
                       help="ignored top-level folder to symlink into an isolated candidate checkout")
     prep.add_argument("--baseline-diff", action="store_true",
                       help="waive a check that fails on the candidate's base with the same output (isolated only)")
+    prep.add_argument("--revert-probe", metavar="COMMAND",
+                      help="once the checks passed, run this on the starting commit with the candidate's test files laid over "
+                           "it, where it should fail: a pass there is recorded, since those tests do not guard the change")
     prep.add_argument("--members", help="a partial candidate of these workers, comma-separated: tested, never accepted")
     prep.add_argument("--keep-standing", action="store_true",
                       help="prepare nothing when the candidate on the table already holds these files, checks and reports")
@@ -6428,13 +6762,13 @@ def main():
                             "`%s` changes files %s (%s)" % (command, "Git tracks" if args.mode == "shared" else "Git does not ignore",
                                                             ", ".join(names)) for command, names in rewriting.items()),
                             "The earlier plan still stands" if planned(str(run)) is not None else "No plan is recorded"))
-                atomic_write(run / PLAN_FILE, json.dumps(asked.plan))  # only now: a refused plan leaves the earlier one
+                record_plan(run, asked.plan, asked.probe)  # only now: a refused plan leaves the earlier one
                 dispatching = True
             if not dispatching:
                 if asked.subset is None:  # no plan can hold a partial candidate, which is never accepted
                     refuse_off_plan(run, ((asked.commands, asked.classes), asked.finals))
                 prepare(run, project, args.mode, None if args.no_checks else asked.commands, args.base, asked.subset,
-                        args.baseline_diff, asked.allowed, args.keep_standing, asked.classes, symlinks, asked.finals)
+                        args.baseline_diff, asked.allowed, args.keep_standing, asked.classes, symlinks, asked.finals, asked.probe)
         elif args.action == "test":
             test_candidate(run, project, args.candidate, args.verifier, args.timeout)
         elif args.action == "commit":

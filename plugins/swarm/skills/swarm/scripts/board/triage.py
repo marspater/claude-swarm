@@ -17,7 +17,7 @@ from .handover import handover_path
 from .lease import led_by_agent
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
-    SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, rework, runnable,
+    SEE_POST, disputers, disputes, idle_complete, judged_reports, latest_reports, ledger, owed_again, rejected, repeated, rework, runnable,
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
@@ -63,7 +63,7 @@ def rework_pause(state, posts):
 def attention(state, posts, d=None):
     """What needs someone, each item naming the post that shows it, and a view of every member."""
     members = state["members"]
-    team, ready = team_of(members), readiness(members, posts)
+    team, (ready, lapsed) = team_of(members), judged_reports(members, posts)
     items, asked = [], {}
     held = waiting_verifiers(d, state)
     budget, total = budget_usage(state)
@@ -292,7 +292,7 @@ def attention(state, posts, d=None):
         items, asked = [], {}
     view = {name: {"type": kind_of(member), "model": model_of(member), "effort": effort_of(member),
                    "depends": dependencies(member), "owns": member.get("owns", ""),
-                   "ready": name in ready,
+                   "ready": name in ready, "owes": "" if closed else owed_again(name, members, ready, lapsed),
                    "blocked_on": [] if closed or name in ready or member.get("killed") else unmet(member, members, ready),
                    "asked": asked.get(name, 0), "unreachable": not closed and name in awake and unreachable(name, members, posts),
                    "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, policy_of(state))}

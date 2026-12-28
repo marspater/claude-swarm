@@ -126,7 +126,36 @@ def rejected(post):
 
 
 def readiness(members, posts):
-    ready, refused = {}, {}
+    """{name: its READY} for every READY that counts now."""
+    return judged_reports(members, posts)[0]
+
+
+def owed_again(name: str, members: "dict[str, dict]", ready: "dict[str, dict]", outdated: "dict[str, tuple[int, list[str]]]") -> str:
+    """What @NAME is told when its READY is OUTDATED (`judged_reports`): work it depends on was reported after it, or ''. No
+    verdict names it and no question is put to it, so nothing else says so. Seen live: woken by such a READY, a member
+    answered that its own still stood, and two more wakes and 200k tokens went by before it reported again. A retired
+    dependency reports no more: one it only came after (after=) is not waited for, and with one it needs (depends=) no
+    READY of its counts until the coordinator, whom attention tells, changes that."""
+    if name not in outdated:
+        return ""
+    seq, deps = outdated[name]
+    retired = [dep for dep in deps if members.get(dep, {}).get("killed")]
+    if set(retired) - soft(members[name]):
+        return ""
+    waits = [dep for dep in deps if dep not in ready and dep not in retired]
+    newer = [dep for dep in deps if dep in ready]
+    why = "; ".join(filter(None, [
+        "%s came after it" % " and ".join("@%s's #%d" % (dep, ready[dep]["seq"]) for dep in newer) if newer else "",
+        "%s was retired after it" % " and ".join("@" + dep for dep in retired) if retired else "",
+        "%s must report again" % " and ".join("@" + dep for dep in waits) if waits else ""]))
+    return "Your READY #%d no longer counts: %s. Check your work against that and report READY again%s, in a line if nothing changed." % (
+        seq, why, " once they are READY" if waits else "")
+
+
+def judged_reports(members: dict, posts: "list[dict]") -> "tuple[dict[str, dict], dict[str, tuple[int, list[str]]]]":
+    """(the READYs that count, {name: (its READY's number, the dependencies with no earlier READY that counts)} for those
+    only that keeps from counting)."""
+    ready, refused, outdated = {}, {}, {}
     for post in posts:
         for name in rejected(post):
             refused[name] = post["seq"]
@@ -145,10 +174,12 @@ def readiness(members, posts):
         if (post["kind"] == "ready" and member.get("role") == "worker" and not member.get("killed")
                 and not (member.get("on_call") == "1" and member.get("milestone_held") == "1")
                 and name not in asked
-                and refused.get(name, 0) < post["seq"]
-                and not unmet(member, members, ready, post["seq"])):
-            ready[name] = post
-    return ready
+                and refused.get(name, 0) < post["seq"]):
+            if missing := unmet(member, members, ready, post["seq"]):
+                outdated[name] = post["seq"], missing
+            else:
+                ready[name] = post
+    return ready, outdated
 
 
 def unread_of(name, members, posts):

@@ -105,6 +105,35 @@ def verified(d, proj, mode):
 class Folders(unittest.TestCase):
     """The temporary folders and repositories a test works in, removed when it ends."""
 
+    def _hold_board(self, board):
+        """Have another process hold the board's lock for 1.5 seconds from now."""
+        program = ("import sys, time; sys.path.insert(0, %r); import verify\n"
+                   "with verify.board_lock(verify.Path(sys.argv[1])):\n"
+                   "    print('held', flush=True); time.sleep(1.5)\n" % str(SCRIPTS))
+        holder = subprocess.Popen([sys.executable, "-B", "-c", program, str(board)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.communicate)
+        assert holder.stdout
+        self.assertEqual(holder.stdout.readline(), "held\n")
+
+    @contextlib.contextmanager
+    def _board_held_past_the_limit(self, board, name=None):
+        """The board's lock held by another process for longer than a typed command asks for it: from the end of verify's
+        NAME on, or from now."""
+        with mock.patch.object(verify, "BOARD_WAIT", 0.2), contextlib.redirect_stdout(io.StringIO()):
+            if name is None:
+                self._hold_board(board)
+                yield
+                return
+            work, held = getattr(verify, name), []
+
+            def then_held(*args, **kwargs):
+                done = work(*args, **kwargs)
+                held.append(self._hold_board(board))
+                return done
+            with mock.patch.object(verify, name, then_held):
+                yield
+        self.assertEqual(len(held), 1, "the board was held once, after the work")
+
     def _folder(self):
         return Path(engine.folder(self)).resolve()
 
@@ -304,7 +333,7 @@ class VerifyScenario(Folders):
         gate("test", mutating["candidate"], "verifier", ok=False)
         gate("accept", mutating["candidate"], ok=False)
 
-        post("member", "investigator", "profile=investigator", "writes=0")
+        post("member", "investigator", "profile=investigator", "writes=0", "paths=any.txt")
         finding = post("ready", "investigator", text="The combined behavior is understood.").split()[1].lstrip("#")
         gate("prepare", "shared", "--check", check, ok=False)
         post("confirm", "investigator", finding)
@@ -466,6 +495,56 @@ class VerifyScenario(Folders):
 
 class VerifyRegressions(Folders):
     """Focused regression tests for verify.py fixes."""
+
+    def test_a_held_board_lock_is_waited_for_a_limited_time_and_its_holder_named(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Busy")
+        record = Path(board) / ".lock.holder"
+        # A second process, which lets go at the end of the block or by itself: without the limit the command waits for it and then goes through.
+        program = ("import select, sys; sys.path.insert(0, %r); import verify\n"
+                   "with verify.board_lock(verify.Path(sys.argv[1])):\n"
+                   "    print('held', flush=True); select.select([sys.stdin], [], [], 20)\n" % str(SCRIPTS))
+        with subprocess.Popen([sys.executable, "-B", "-c", program, str(board), "slow"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as holder:
+            assert holder.stdout is not None
+            assert holder.stdout.readline() == "held\n"
+            held = json.loads(record.read_text())
+            assert sorted(held) == ["command", "pid", "started"], held
+            assert held["pid"] == holder.pid, held
+            assert held["command"].endswith(" slow"), held
+            assert abs(time.time() - held["started"]) < 60, held
+            with mock.patch.object(verify, "BOARD_WAIT", 0.3):
+                with self.assertRaises(ValueError) as refused, verify.board_lock(Path(board)):
+                    pass
+                assert str(refused.exception).startswith("The board is busy: "), refused.exception
+                assert "process %d (%s)" % (holder.pid, held["command"]) in str(refused.exception), refused.exception
+                assert str(Path(board) / ".lock") in str(refused.exception), refused.exception
+                assert record.is_file(), "a refused command leaves the holder's record"
+                with mock.patch.object(sys, "argv", [engine.VERIFY, *map(str, gate[2:]), "accept", "none"]):
+                    with self.assertRaisesRegex(SystemExit, "^The board is busy: process %d " % holder.pid):
+                        verify.main()
+                for text in ("", "[]", '{"pid": "x"}'):  # cut short, or no such record: refused all the same
+                    record.write_text(text)
+                    with self.assertRaisesRegex(ValueError, "^The board is busy: a process that left no record"), verify.board_lock(Path(board)):
+                        pass
+        assert not record.exists(), "removed as the lock is let go"
+        with verify.board_lock(Path(board)):
+            assert json.loads(record.read_text())["pid"] == os.getpid()
+        assert not record.exists()
+        self.assertEqual(verify.BOARD_WAIT, 30)
+
+    def test_no_test_reaches_the_repository_an_inherited_git_dir_names(self):
+        outside, outside_git = self._repo()
+        before = outside_git("config", "--local", "--list")
+        for module in ("test_verify", "test_board"):
+            inside = self._folder()
+            program = ("import subprocess, sys, %s\n"
+                       "for args in (['init', '-q'], ['config', 'user.name', 'leaked']):\n"
+                       "    subprocess.run(['git', '-C', sys.argv[1], *args], check=True)\n" % module)
+            subprocess.run([sys.executable, "-B", "-c", program, str(inside)], check=True, capture_output=True,
+                           cwd=Path(__file__).parent, env={**NO_GIT_ENV, "GIT_DIR": str(outside / ".git")})
+            assert outside_git("config", "--local", "--list") == before, module
+            assert (inside / ".git").is_dir(), module
 
     def test_git_strips_inherited_env_vars(self):
         p1, p2 = self._folder(), self._folder()
@@ -1236,8 +1315,8 @@ class VerifyRegressions(Folders):
     def test_a_read_only_member_nothing_waits_for_cannot_void_the_candidate(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Observers")
-        run(*post, "member", "cause", "profile=investigator", "writes=0")
-        run(*post, "member", "sweep", "profile=investigator", "writes=0")
+        run(*post, "member", "cause", "profile=investigator", "writes=0", "paths=any.txt")
+        run(*post, "member", "sweep", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "w", "depends=cause")
         run(*post, "member", "v", "role=verifier")
         for name in ("cause", "sweep"):
@@ -1276,7 +1355,7 @@ class VerifyRegressions(Folders):
     def test_a_worker_outside_a_partial_candidate_keeps_no_observer_in_it(self):
         proj, g = self._repo()
         board, post, gate = started(proj, "Partial")
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "b")
         run(*post, "member", "c", "depends=scout")
         run(*post, "ready", "scout", text="found it")
@@ -1296,7 +1375,7 @@ class VerifyRegressions(Folders):
     def test_an_accepted_candidate_that_left_an_observer_out_is_not_prepared_again(self):
         proj, _ = self._repo()
         board, post, gate = started(proj, "Accepted")
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "member", "w")
         run(*post, "member", "v", "role=verifier")
         run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
@@ -4078,6 +4157,182 @@ class BaselineDiff(Folders):
         assert list(board.glob("baseline-*")) == [board / f"baseline-{cand}"]
 
 
+class RevertProbe(Folders):
+    """`prepare --revert-probe` says when the tests a candidate adds pass without its change."""
+
+    GUARDS, WEAK = "grep -qx v2 value.txt\n", "test -f value.txt\n"
+    COMMAND = "sh tests/value_test.sh"
+
+    def _run(self, test, mode="shared", command=COMMAND, folder="", commits=False, checks=(COMMAND,), detached=False):
+        """(the candidate's record once its checks ran, what they printed) for a worker that turned value.txt from v1 into
+        v2 and added TEST, in the project FOLDER of a repository, by a commit in the shared checkout when it COMMITS."""
+        root = self._folder()
+        g = engine.repository(root, {os.path.join(folder, "value.txt"): "v1\n"})
+        proj = root / folder
+        board, post, gate = team(proj, "Probe")
+        if mode == "isolated":
+            g("switch", "-q", "-c", "work")
+        (proj / "value.txt").write_text("v2\n")
+        if test:
+            (proj / "tests").mkdir()
+            (proj / "tests" / "value_test.sh").write_text(test)
+        if mode == "isolated" or commits:
+            g("add", os.path.join(folder, "value.txt"), os.path.join(folder, "tests"))
+            g("commit", "-q", "-m", "work")
+        revision = [g("rev-parse", "HEAD")] if mode == "isolated" else []
+        if mode == "isolated":
+            g("switch", "-q", "main")
+        run(*post, "ready", "w", *revision, text="done")
+        cand = json.loads(run(*gate, "prepare", mode, *(arg for one in checks for arg in ("--check", one)),
+                              "--revert-probe", command))["candidate"]
+        if detached:
+            token = DetachedChecks._queue(Path(board))
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert verify.detached_checks(Path(board), proj, cand, token) == 0
+            printed = ""
+        else:
+            printed = run(*gate, "test", cand, "v")
+        assert "baseline-" not in g("worktree", "list"), "the throwaway checkout is removed"
+        return json.loads((Path(board) / "verification.json").read_text()), printed
+
+    def test_a_new_test_that_passes_without_the_change_is_recorded_and_said(self):
+        options: typing.Any
+        for options in ({}, {"mode": "isolated"}, {"folder": "app"}):
+            record, printed = self._run(self.WEAK, **options)
+            probe = record["revert_probe"]
+            assert probe["passes"] is True, (options, probe)
+            assert probe["command"] == self.COMMAND, probe
+            assert probe["tests"] == {"paths": [os.path.join(options.get("folder", ""), "tests/value_test.sh")], "count": 1}, probe
+            assert Path(probe["log"]).is_file(), probe
+            assert "do not guard the change" in printed, printed
+            assert printed.splitlines()[-1].startswith("VERIFIED "), printed
+        record, _ = self._run(self.WEAK, detached=True)
+        assert record["check"]["state"] == "green", record["check"]
+        assert record["revert_probe"]["passes"] is True, record["revert_probe"]
+
+    def test_a_new_test_that_fails_without_the_change_is_recorded_and_not_said(self):
+        options: typing.Any
+        # The last: the change is in the shared checkout's HEAD already, and the run's start is still without it.
+        for options in ({}, {"mode": "isolated"}, {"folder": "app"}, {"detached": True}, {"commits": True}):
+            record, printed = self._run(self.GUARDS, **options)
+            log = record["revert_probe"].pop("log")
+            assert record["revert_probe"] == {"command": self.COMMAND, "fails": True}, (options, record["revert_probe"])
+            assert Path(log).is_file(), log
+            assert "Revert probe" not in printed, printed
+
+    def test_a_probe_that_says_nothing_says_why(self):
+        record, printed = self._run(self.GUARDS, command="no-such-runner tests")
+        assert "it could not run there" in record["revert_probe"]["skipped"], record["revert_probe"]
+        assert "Revert probe not judged" in printed, printed
+        record, _ = self._run("", checks=("true",), command="true")
+        assert record["revert_probe"]["skipped"] == "the candidate adds or changes no test file", record["revert_probe"]
+
+    def test_a_probe_that_failed_as_it_should_is_not_run_again_and_a_cut_short_one_is(self):
+        root = self._folder()
+        engine.repository(root, {"value.txt": "v1\n"})
+        board, post, gate = team(root, "Probe")
+        (root / "value.txt").write_text("v2\n")
+        (root / "value_test.sh").write_text(self.GUARDS)
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh value_test.sh"))["candidate"]
+
+        def logs():
+            return sorted(path.name for path in (Path(board) / "checks").glob("*-revert-probe.log"))
+        with mock.patch.object(verify, "run_on_base", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            verify.test_candidate(Path(board), root, cand, "v")
+        assert json.loads((Path(board) / "verification.json").read_text())["revert_probe"] == {"command": "sh value_test.sh"}
+        for _ in range(2):
+            assert "Revert probe" not in run(*gate, "test", cand, "v")
+            assert len(logs()) == 1, logs()
+
+    def test_a_probe_never_runs_with_links_into_the_users_folders(self):
+        root = self._folder()
+        g = engine.repository(root, {"value.txt": "v1\n", ".gitignore": "deps\n"})
+        (root / "deps").mkdir()
+        board, post, gate = team(root, "Probe")
+        g("switch", "-q", "-c", "work")
+        (root / "value_test.sh").write_text(self.WEAK)
+        g("add", "value_test.sh")
+        g("commit", "-q", "-m", "work")
+        revision = g("rev-parse", "HEAD")
+        g("switch", "-q", "main")
+        run(*post, "ready", "w", revision, text="done")
+        cand = json.loads(run(*gate, "prepare", "isolated", "--symlink", "deps", "--check", "true",
+                              "--revert-probe", "echo probe > deps/written"))["candidate"]
+        printed = run(*gate, "test", cand, "v")
+        assert not (root / "deps" / "written").exists(), "the probe wrote in the user's own folder"
+        assert "--symlink" in json.loads((Path(board) / "verification.json").read_text())["revert_probe"]["skipped"], printed
+        assert "Revert probe not judged" in printed, printed
+
+    def test_the_test_files_are_never_written_through_a_link_out_of_the_checkout(self):
+        source, checkout, outside = self._folder(), self._folder(), self._folder()
+        (source / "tests").mkdir()
+        (source / "tests" / "a.sh").write_text("new")
+        (outside / "a.sh").write_text("the user's")
+        (checkout / "tests").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "leaves the checkout"):
+            verify.lay_tests_over(source, checkout, ["tests/a.sh"])
+        assert (outside / "a.sh").read_text() == "the user's"
+        (checkout / "test_gone.py").write_text("old")
+        verify.lay_tests_over(source, checkout, ["test_gone.py"])
+        assert not (checkout / "test_gone.py").exists()
+
+    def test_the_plan_keeps_the_probe_and_refuses_one_that_cannot_tell(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Probe")
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        plan_file = Path(board) / "verification-plan.json"
+        # A version from before the option refuses a plan that names it: it is kept where such a one never looks.
+        assert json.loads(plan_file.read_text()) == ["shared", "--check=true"], plan_file.read_text()
+        plan = verify.planned(board)
+        assert plan == ["shared", "--check=true", "--revert-probe=sh t.sh"], plan
+        candidate = {"mode": "shared", "checks": ["true"], "classes": ["integration"]}
+        assert not verify.same_plan(plan, candidate)
+        assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
+        plan_file.write_text(json.dumps(["shared", "--check=false"]))  # by such a version, after a roll back
+        assert verify.planned(board) == ["shared", "--check=false"], "a probe kept with another plan is not this one's"
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        plan_file.write_text(json.dumps(["shared", "--check=true"]))  # the same words, saved by such a version
+        assert verify.planned(board) == ["shared", "--check=true"], "a probe is of the save it was written with alone"
+        for broken in ("{", "[]", '{"plan": ["shared"]}'):
+            (Path(board) / verify.PROBE_FILE).write_text(broken)
+            assert verify.planned(board) is None, broken
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+        assert verify.planned(board) == ["shared", "--check=true"], "the same plan recorded without the probe has none"
+        for flags, why in ((("--check", "true", "--revert-probe", "sh %s/t.sh" % proj), "absolute path"),
+                           (("--check", "true", "--revert-probe", " "), "it needs one and a --check"),
+                           (("--no-checks", "--revert-probe", "sh t.sh"), "it needs one and a --check")):
+            refused = attempt(*gate, "prepare", "shared", *flags)
+            assert refused.returncode, flags
+            assert why in refused.stderr, refused.stderr
+
+    def test_a_plan_cut_short_as_it_is_recorded_is_the_earlier_one_or_the_new_one(self):
+        old, new, other = ["shared", "--check=a"], ["shared", "--check=b"], "--revert-probe=q"
+        for name, before, after, left in (("the probe alone", [*old, "--revert-probe=p"], [*old, other], [*old, other]),
+                                          ("a first probe", old, [*old, other], [*old, other]),
+                                          ("no probe any more", [*old, "--revert-probe=p"], old, old),
+                                          ("the checks too", [*old, "--revert-probe=p"], [*new, other], old),
+                                          ("the checks alone", [*old, other], [*new, other], old)):
+            with self.subTest(name):
+                board, write = self._folder(), verify.atomic_write
+
+                def record(plan):
+                    verify.record_plan(board, plan, plan[-1].split("=", 1)[1] if "--revert-probe" in plan[-1] else None)
+
+                def interrupted(path, text):
+                    if path.name == verify.PLAN_FILE:
+                        raise KeyboardInterrupt
+                    write(path, text)
+                record(before)
+                with mock.patch.object(verify, "atomic_write", interrupted), self.assertRaises(KeyboardInterrupt):
+                    record(after)
+                self.assertEqual(verify.planned(str(board)), left)
+                record(after)
+                self.assertEqual(verify.planned(str(board)), after)
+
+
 class AnalysisGaps(Folders):
     """Cases the diff analysis and the check runner once got wrong."""
 
@@ -4978,7 +5233,7 @@ class LandingDataLoss(Folders):
         run(*post, "ready", "w", work, text="done")
         made = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
         # A read-only member that nothing waits for changes nothing the candidate holds: it stands.
-        run(*post, "member", "scout", "profile=investigator", "writes=0")
+        run(*post, "member", "scout", "profile=investigator", "writes=0", "paths=any.txt")
         run(*post, "ready", "scout", text="found it")
         run(*post, "confirm", "scout", str(len((board / "board.jsonl").read_text().splitlines())))
         kept = json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--keep-standing"))
@@ -5348,6 +5603,159 @@ class DetachedChecks(Folders):
         self.assertEqual(check["state"], "green", check)
         self.assertEqual(narrows(), 1)
         self.assertEqual(finals(), 3)
+
+    OLD_FAILURE = "echo FAILED t.py::test_old; exit 1"
+
+    def _red_final(self, narrow, name, final: "str | list[str]" = OLD_FAILURE):
+        """The result of the last of the FINAL checks after NARROW, in a new repository NAME."""
+        board, _ = self._run("true", name=name)
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+        (self.proj / "file.txt").write_text("changed\n")
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", narrow,
+                              *("--final-check=unit:" + one for one in ([final] if isinstance(final, str) else final))))["candidate"]
+        self.assertEqual(self._checks(cand, self._queue(board)).returncode, 0)
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["check"]["state"], "green", record["check"])
+        (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+        self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        return self._check(board)["results"][-1]
+
+    def test_a_final_check_is_not_waived_past_one_that_passed_and_left_other_files(self):
+        reads = 'test "$(cat %s 2>/dev/null)" = right || { echo FAILED t.py::test_value; exit 1; }'
+        out = '"$SWARM_VERIFY_OUTPUT_DIR/value"'
+        for name, narrow, final in (("output", "true", ["cp file.txt " + out, reads % out]),
+                                    ("ignored", "mkdir -p build; cp file.txt build/value", reads % "build/value"),
+                                    ("removed", "mkdir -p build; echo x > build/a; grep -qx changed file.txt || rm build/a", self.OLD_FAILURE),
+                                    # The final checks get an output folder of their own here, and the start has one for all of them.
+                                    ("tier", "echo x > " + out, reads % out),
+                                    ("unread", "mkdir -p build; ln -sfn %s build/away" % self._folder(), self.OLD_FAILURE)):
+            with self.subTest(name):
+                result = self._red_final("unit:" + narrow, name, final)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn("did not leave the same files", result["start_why"])
+
+    def test_what_a_check_left_is_told_by_what_it_holds(self):
+        project, outside, sides = self._folder(), self._folder(), []
+        (project / "deps").mkdir()
+        (outside / "state").write_text("old")
+        for _ in "ab":
+            checkout = self._folder()
+            (checkout / "deps").symlink_to(project / "deps")
+            (checkout / "file").symlink_to(outside / "state")
+            (checkout / "work.py").write_text("the work's own diff: %s" % checkout)
+            sides.append(verify.setup_roots(checkout, None, project, ["deps"]))
+
+        def left(places, change):
+            before = verify.folder_state(places)
+            change(places["checkout"])
+            return verify.left_between(places, before, verify.folder_state(places))
+
+        for name, change in (("new", lambda root: (root / "new").write_text("x")),
+                             ("folder", lambda root: (root / "empty").mkdir()),
+                             ("mode", lambda root: (root / "new").chmod(0o755)),
+                             ("gone", lambda root: (root / "new").unlink()),
+                             ("through a folder link", lambda root: (root / "deps" / "cache").write_text("x")),
+                             ("through a file link", lambda root: (root / "file").write_text("x"))):
+            with self.subTest(name):
+                here, there = (left(places, change) for places in sides)
+                self.assertTrue(here)
+                self.assertEqual(here, there)
+        self.assertEqual(left(sides[0], lambda root: (root / "__pycache__").mkdir()), "")
+        self.assertNotEqual(*(left(places, lambda root: (root / "new").write_text(str(root))) for places in sides))
+        self.assertIsNone(left(sides[0], lambda root: os.mkfifo(root / "pipe")), "what it holds cannot be read")
+        self.assertIsNone(left(sides[1], lambda root: (root / "away").symlink_to(outside)), "nor what is written behind it")
+
+    def test_a_final_check_red_before_the_work_is_waived_past_one_that_left_the_same_files(self):
+        for name, narrow in (("nothing", "true"), ("same", "mkdir -p build/deep; echo x > build/deep/a; ln -sf deep/a build/link"),
+                             ("cache", "mkdir -p __pycache__; cp file.txt __pycache__/a")):  # a runner's own, no check's setup
+            with self.subTest(name):
+                result = self._red_final("unit:" + narrow, name)
+                self.assertEqual((result["reason"], result.get("start_same")), ("waived", True), result)
+
+    def test_a_final_check_red_before_the_work_is_not_waived_past_a_test_the_work_turned_green(self):
+        result = self._red_final("unit:grep -qx changed file.txt", "plain")
+        self.assertEqual(result["reason"], "exit", result)
+        self.assertIn("not set up alike", result["start_why"])
+
+    def test_a_final_check_is_not_waived_on_what_an_earlier_one_left_outside_the_checkout(self):
+        # The start alone passes it: there the earlier check fails and writes nothing, so the final one reads the candidate's state.
+        state = self._folder() / "state"
+        result = self._red_final("unit:grep -qx changed file.txt && echo new > %s" % state, "outside",
+                                 "! grep -qx new %s || { echo FAILED t.py::test_new; exit 1; }" % state)
+        self.assertEqual(result["reason"], "exit", result)
+        self.assertIn("not set up alike", result["start_why"])
+
+    def test_the_start_runs_the_checks_in_the_order_they_ran_on_the_candidate(self):
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+        (self.proj / "file.txt").write_text("changed\n")
+        writes = ["mkdir -p build; echo %s > build/state" % name for name in "ab"]
+        # It fails on the change alone, but at the start too after the check that writes b: the plan's order, not the one they ran in.
+        final = "grep -qx a build/state && ! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }"
+        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in writes for arg in ("--check", "unit:" + one)),
+                              "--final-check", "unit:" + final))["candidate"]
+        with mock.patch.object(verify, "cheap_first", return_value=[1, 0]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verify.detached_checks(board, self.proj, cand, self._queue(board)), 0)
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["check"]["state"], "green", record["check"])
+        (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+        self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+        result = self._check(board)["results"][0]
+        self.assertEqual(result["reason"], "exit", result)
+        self.assertIn("it passes on the base", result["start_why"])
+
+    def test_a_failure_is_the_starts_own_only_in_the_order_the_checks_ran(self):
+        # The last check fails on the change alone after a wrote the state, and at the start too after b did.
+        checks = [*("mkdir -p build; echo %s > build/state" % name for name in "ab"),
+                  "grep -qx a build/state && ! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }"]
+        for name, order, reason in (("ran", [1, 0, 2], "exit"), ("plan", [0, 1, 2], "failing-before")):
+            with self.subTest(name):
+                board, _ = self._run("true", name=name)
+                (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+                (self.proj / "file.txt").write_text("changed\n")
+                cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in checks for arg in ("--check", "unit:" + one))))["candidate"]
+                with mock.patch.object(verify, "cheap_first", return_value=order), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verify.detached_checks(board, self.proj, cand, self._queue(board)), 0)
+                result = self._check(board)["results"][2]
+                self.assertEqual(result["reason"], reason, result)
+                self.assertEqual(result.get("start_why"), None if name == "plan" else mock.ANY, result)
+
+    def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived(self):
+        for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
+                                 ("other", "echo FAILED t.py::test_$(cat file.txt); exit 1", "with other output")):
+            with self.subTest(name):
+                result = self._red_final("unit:true", name, final)
+                self.assertEqual(result["reason"], "exit", result)
+                self.assertIn(why, result["start_why"])
+
+    def test_a_board_held_past_the_limit_loses_no_finished_checks(self):
+        board, cand = self._run("true")
+        token = self._queue(board)
+        with self._board_held_past_the_limit(board, "run_checks"):
+            self.assertEqual(verify.detached_checks(board, self.proj, cand, token), 0)
+        check = self._check(board)
+        self.assertEqual((check["state"], [one["exit"] for one in check["results"]]), ("green", [0]))
+
+    def test_checks_a_waiter_started_wait_for_the_board_past_the_limit(self):
+        board, cand = self._run("true")
+        token = self._queue(board)
+        with self._board_held_past_the_limit(board):
+            self.assertEqual(verify.checks_action(board, self.proj, cand, token), 0)
+        self.assertEqual(self._check(board)["state"], "green")
+
+    def test_a_board_held_past_the_limit_loses_no_verifiers_test_and_no_prepared_candidate(self):
+        board, cand = self._run("true")
+        with self._board_held_past_the_limit(board, "run_checks"):
+            verify.test_candidate(board, self.proj, cand, "v")
+        self.assertEqual(json.loads((board / "verification.json").read_text())["verified_by"], "v")
+        for step in ("candidate_record", "shared_hygiene"):  # before the scan reads the board, and before the record
+            (self.proj / "file.txt").write_text(step)
+            with self.subTest(step), self._board_held_past_the_limit(board, step):
+                verify.prepare(board, self.proj, "shared", ["true"])
+            last, cand = cand, json.loads((board / "verification.json").read_text())["candidate"]
+            self.assertNotEqual(cand, last)
 
     def test_a_candidate_is_accepted_only_once_its_final_checks_passed_on_it(self):
         board, _ = self._run("true")
@@ -6302,6 +6710,21 @@ class GateChecks(Folders):
         gate = self._gate_state(board, "w1")
         self.assertEqual(gate["state"], "code-failure")
         self.assertEqual(gate["results"][0]["reason"], "failing-before")
+
+    def test_a_board_held_past_the_limit_loses_no_finished_gate(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "x = 1\n"))
+        with self._board_held_past_the_limit(board, "run_gate_commands"):
+            self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
+        gate = self._gate_state(board, "w1")
+        self.assertEqual((gate["state"], [one["exit"] for one in gate["results"]]), ("green", [0]))
+
+    def test_a_gate_a_waiter_started_waits_for_the_board_past_the_limit(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "x = 1\n"))
+        with self._board_held_past_the_limit(board):
+            self.assertEqual(verify.gate_action(board, proj.resolve(), "w1", token), 0)
+        self.assertEqual(self._gate_state(board, "w1")["state"], "green")
 
     def test_gate_resolves_a_base_ref_to_its_commit(self):
         proj, board = self._project()
@@ -7513,6 +7936,80 @@ class M4VerifyTests(Folders):
             with self.assertRaisesRegex(ValueError, "recover-index"):
                 verify.commit(run_folder, project, cand, "land a")
 
+    def test_a_board_held_past_the_limit_while_the_commit_hooks_ran_stops_no_commit(self):
+        proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
+        before = git("rev-parse", "HEAD")
+        with self._board_held_past_the_limit(Path(d), "pending_commit_hooks"):
+            verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
+        self.assertNotEqual(git("rev-parse", "HEAD"), before)
+
+    def test_what_landed_is_out_before_the_wait_to_close_the_run(self):
+        out, seen = io.BytesIO(), []
+        with contextlib.redirect_stdout(io.TextIOWrapper(out)), \
+             mock.patch.object(verify, "close_by_policy", side_effect=lambda _run: seen.append(out.getvalue())):
+            verify.say("ACCEPTED")
+            verify.close_landed(Path("run"))
+        assert seen == [b"ACCEPTED" + os.linesep.encode()], "a wait cut short would lose what was printed: %r" % seen
+
+    def _lands_unheard(self, d, proj, *action, buffered=False, deaf=False):
+        """ACTION of verify.py with nobody reading its output, nor its errors when DEAF: it lands, closes the run and says so
+        by its exit code, since a caller told otherwise would try again and be refused."""
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            done = subprocess.run([sys.executable, "-B", *(() if buffered else ("-u",)), str(SCRIPTS / "verify.py"), str(d), str(proj), *action],
+                                  stdout=writer, stderr=writer if deaf else subprocess.PIPE, text=True)
+        finally:
+            os.close(writer)
+        self.assertEqual((done.returncode, done.stderr), (0, None if deaf else ""), action)
+        self.assertIs(json.loads((Path(d) / "members.json").read_text()).get("closed"), True, action)
+
+    def test_a_commit_nobody_reads_the_output_of_closes_its_run(self):
+        policy = "detached_checks=off close=preapproved"
+        for name in ("unbuffered", "buffered", "deaf", "nothing", "recovered"):
+            with self.subTest(name):
+                proj, d, git, cand = self._shared_milestone_accepted(policy=policy, milestones=False, commit_first=name == "nothing")
+                before, action = git("rev-parse", "HEAD"), ("commit", cand, "-m", "land a")
+                if name == "deaf":  # what it says of the hook goes to its errors
+                    hook = Path(proj) / ".git" / "hooks" / "post-commit"
+                    hook.parent.mkdir(exist_ok=True)
+                    hook.write_text("#!/bin/sh\nexit 1\n")
+                    hook.chmod(0o755)
+                elif name == "recovered":
+                    self._commit_stopped_at_index(proj, d, cand)
+                    action = ("recover-index", cand)
+                self._lands_unheard(d, proj, *action, buffered=name == "buffered", deaf=name == "deaf")
+                self.assertEqual(git("rev-parse", "HEAD") == before, name == "nothing")
+
+    def test_an_acceptance_nobody_reads_the_output_of_closes_its_run(self):
+        proj, d, git = self._git_project("detached_checks=off close=preapproved")
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        b("member", "wa")
+        b("member", "v", "role=verifier")
+        git("switch", "-q", "-c", "work")
+        (Path(proj) / "src" / "a.py").write_text("one\n")
+        git("commit", "-q", "-am", "work")
+        revision = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        b("ready", "wa", revision, text="done")
+        cand = verified(d, proj, "isolated")
+        before = git("rev-parse", "HEAD")
+        self._lands_unheard(d, proj, "accept", cand)
+        self.assertNotEqual(git("rev-parse", "HEAD"), before)
+        state = json.loads((Path(d) / "members.json").read_text())  # accepted, and stopped before the close
+        (Path(d) / "members.json").write_text(json.dumps({**state, "closed": False}))
+        self._lands_unheard(d, proj, "accept", cand)
+
+    def test_a_milestone_nobody_hears_of_lands(self):
+        proj, d, _, cand = self._shared_milestone_accepted()
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        done = subprocess.run([sys.executable, "-B", "-u", str(SCRIPTS / "verify.py"), str(d), str(proj), "commit", cand, "-m", "land a"],
+                              stdout=writer, stderr=subprocess.PIPE, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""), "no note that the run could not record what it did")
+        self.assertEqual(json.loads((Path(d) / "members.json").read_text())["milestones"][0]["stage"], "accepted")
+
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)
         out, err = io.StringIO(), io.StringIO()
@@ -7662,7 +8159,7 @@ class M4VerifyTests(Folders):
         proj, d, git = self._git_project("detached_checks=off")
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
         b("member", "w1")
-        b("member", "audit", "profile=investigator", "writes=0")
+        b("member", "audit", "profile=investigator", "writes=0", "paths=any.txt")
         b("ready", "w1", text="done")
         # The investigator still reads: nobody waits for it and it owes no finding, so the fix is checked now.
         assert list(verify.inputs(Path(d), "shared")) == ["w1"]
@@ -7676,8 +8173,8 @@ class M4VerifyTests(Folders):
     def test_a_run_of_observers_alone_waits_for_their_reports(self):
         proj, d, git = self._git_project("detached_checks=off")
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
-        b("member", "a1", "profile=investigator", "writes=0")
-        b("member", "a2", "profile=investigator", "writes=0")
+        b("member", "a1", "profile=investigator", "writes=0", "paths=any.txt")
+        b("member", "a2", "profile=investigator", "writes=0", "paths=any.txt")
         b("ready", "a1", text="found one")
         with self.assertRaisesRegex(ValueError, "waiting for READY from @a"):
             verify.inputs(Path(d), "shared")

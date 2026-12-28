@@ -8,13 +8,20 @@ import sys
 import time
 from collections import Counter
 
+from common import git
+
+from .goals import goals_by_state
 from .journal import COORDINATOR, STAMP, SWARM_DIR, events_of
 from .metrics import printed, run_stats
 from .posts import rejected
 from .roster import claims, successor
 from .store import load
+from .triage import attention
 
 LEDGER_FILE = "ledger.jsonl"
+MANIFEST = os.path.join(".claude-plugin", "plugin.json")
+INSTALL_RECORD = "installed_plugins.json"  # the host's, in its plugins folder
+GIT_SECONDS = 10  # what Git may take to say which commit the plugin is at: the close waits for it
 RULES_KEPT = 30  # refusals differ without end once a text names something no mask knows: the most frequent are kept
 # What a refusal says of this one call, masked so that the same refusal of two calls counts as one rule: quoted text,
 # a @name, a path, a number. "@w may not write "src/a.ts"" and "@v may not write "b"" both give "@… may not write …";
@@ -33,16 +40,63 @@ def swarm_folder(d: str) -> str:
     return folder
 
 
-def plugin_version() -> str:
-    """The version of the plugin this file belongs to, "unknown" where its manifest cannot be read."""
+def plugin_root() -> str:
+    """The folder of the plugin this file belongs to."""
     root = os.path.abspath(__file__)
     for _ in range(5):  # board, scripts, swarm, skills, the plugin
         root = os.path.dirname(root)
+    return root
+
+
+def plugin_version() -> str:
+    """The version of the plugin this file belongs to, "unknown" where its manifest cannot be read."""
     try:
-        with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+        with open(os.path.join(plugin_root(), MANIFEST), encoding="utf-8") as f:
             return str(json.load(f)["version"])
     except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
+
+
+def full_commit(value: object) -> str:
+    """VALUE when it is a commit's 40 hex characters, else ''."""
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else ""
+
+
+def installed_commit(root: str) -> str:
+    """The commit the host's install record names for the plugin copy in ROOT, or ''. The record lies in a folder above
+    the copy (`plugins/cache/<marketplace>/<plugin>/<version>`), wherever the host keeps its own."""
+    folder = root
+    while os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+        try:
+            with open(os.path.join(folder, INSTALL_RECORD), encoding="utf-8") as f:
+                installs = [one for held in json.load(f)["plugins"].values() for one in held]
+            return next((full_commit(one.get("gitCommitSha")) for one in installs
+                         if os.path.realpath(one["installPath"]) == os.path.realpath(root)), "")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a record of another shape names nothing
+            return ""
+    return ""
+
+
+def plugin_source(root: str) -> dict:
+    """{commit, dirty} of the plugin in ROOT: its checkout's commit and whether the plugin's files there differ from it,
+    or the installed copy's commit. A repository that merely holds the folder, such as a versioned home, is not its own."""
+    try:
+        if git(root, "ls-files", "--error-unmatch", MANIFEST, optional=True, timeout=GIT_SECONDS):
+            commit = full_commit((git(root, "rev-parse", "HEAD", timeout=GIT_SECONDS) or b"").decode().strip())
+            changed = git(root, "--no-optional-locks", "status", "--porcelain", "--", ".", timeout=GIT_SECONDS)
+            return {"commit": commit, "dirty": bool(changed)}
+    except (OSError, ValueError):  # Git gave no answer, or none in time
+        return {"commit": "", "dirty": False}
+    return {"commit": installed_commit(root), "dirty": False}
+
+
+def host_version(log: "list[dict]") -> str:
+    """The host's version as the newest `host` event of LOG says it, '' for a run no hooks bound."""
+    said = next((entry.get("version") for entry in reversed(log) if entry["kind"] == "host"), "")
+    return said if isinstance(said, str) else ""
 
 
 def refusal_rule(why: str) -> str:
@@ -74,10 +128,16 @@ def run_record(d: str) -> dict:
                       for entry in log if entry["kind"] == "refused")
     return {
         "run": os.path.basename(os.path.abspath(d)), "closed_at": time.strftime(STAMP), "version": plugin_version(),
+        **plugin_source(plugin_root()), "host": host_version(log),
         **{key: figures[key] for key in (
             "status", "elapsed_seconds", "tokens", "roles", "members", "candidates", "failed_verdicts", "ceiling_stops",
             "causes", "gate_failures", "check_failures", "checks", "reconstruction",
             "bare_reads")},
+        # How many of the user's goals the run left in each state, as its summary says it.
+        "goals": goals_by_state(attention(state, posts, d)["goals"]),
+        # What the team was expected to spend, and the budget when its first member started and at the close: null where
+        # the run had none.
+        "estimate": state.get("estimate"), "budget_start": state.get("budget_start"), "budget_close": figures["budget"],
         "reread_tax": {one["member"]: one["reread_tax"] for one in figures["context_ledger"]},
         "changed_hands": [{key: entry.get(key) for key in ("member", "successor", "trigger", "held")}
                           for entry in log if entry["kind"] == "transition" and entry.get("what") == "handover"],
@@ -197,6 +257,12 @@ def print_ledger(d: str, args: "list[str]") -> None:
         """How many of the runs hold KEY: a line an older plugin wrote has none, which is no zero."""
         return "recorded by %d of %d run(s)" % (sum(one.get(key) is not None for one in kept), len(kept))
 
+    print("\nwhat the team was estimated at, and what the run spent (%s):" % recorded("estimate"))
+    printed(("run", "estimate", "spent", "of it", "budget at start", "at close"),
+            [[one["run"], figure(one["estimate"]), figure(one.get("tokens")),
+              "%d%%" % round(100 * one["tokens"] / one["estimate"]) if type(one.get("tokens")) is int else "-",
+              figure(one.get("budget_start")), figure(one.get("budget_close"))]
+             for one in kept if type(one.get("estimate")) is int and one["estimate"] > 0])
     print("\nwhat a successor spent catching up, and the context its predecessor held (%s):" % recorded("reconstruction"))
     printed(("run", "successor", "of", "tokens", "steps", "shed"),
             [[one["run"], "@%s" % row.get("member"), "@%s" % row.get("predecessor"),

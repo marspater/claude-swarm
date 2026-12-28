@@ -734,7 +734,7 @@ test('a READY with a commit opens its diff, the run exports to Markdown, and the
   expect(await ui.find({ type: 'Markdown', text: /diff --git/ })).toBeUndefined()
 
   await ui.press({ key: 'run-export' })
-  expect(seen.toasts.at(-1)).toBe(`Swarm: wrote ${OWNED}/summary.md`)
+  expect(seen.toasts.at(-1)).toBe(`Wrote ${OWNED}/summary.md`)
 
   await ui.input({ key: 'board-compose', text: 'Please also cover leap years @alice' })
   // the person asks nothing of the team by posting: no toggle, `--no-ask`
@@ -1864,6 +1864,21 @@ test('guard: every git command that makes a commit is refused, and aliases are f
   ]) expect(await deny(command), command).toBeUndefined()
 })
 
+// Seen 2026-12-27: a coordinator's accept and commit, refused for `"$PWD"` alone, were told of checks it never ran.
+test('a verify.py command refused for a folder in a variable names the variable, and runs once the folder is typed', async ($, on) => {
+  await ledRun($, on)
+  const line = (project: string, action = 'accept c1'): string => `R='${OWNED}'; S='/p/verify.py'; python3 "$S" "$R" ${project} ${action} && python3 "$S" "$R" ${project} commit c1 -m 'fix: resolve the bugs\n\n- keep an overflow (as before) from marking it' && git status --short | head; git log --oneline origin/main..HEAD`
+  const deny = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'c1' })).deny
+  for (const project of ['"$PWD"', '$PWD', '"${PWD}"']) {
+    const why = await deny(line(project))
+    expect(why, project).toContain("is in a variable this guard cannot read ($PWD): type the folder's path plainly")
+    expect(why, project).not.toContain('checks')
+  }
+  expect(await deny(line('/project'))).toBeUndefined()
+  // An action that is `checks`, or may be, is still told whose it is.
+  for (const action of ['checks c1', '$ACT c1', '"$(cat a)" c1']) expect(await deny(line('"$PWD"', action)), action).toContain('verify.py checks is run by the board alone')
+})
+
 test('guard: a member\'s board and verify commands are read through cd, env, python flags, quoting, shells and eval, and refused when hidden', async ($, on) => {
   const state = { title: 'Guard swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
@@ -2332,7 +2347,7 @@ test('the run row places the live run through a symlinked project folder, and st
   await clock.advance(0)
   await again.press({ key: 'run-prev' })
   expect(await again.find({ type: 'Text', text: /Not the live run/ })).toBeUndefined()
-  expect(seen.toasts.join(' ')).toContain('could not find this run')
+  expect(seen.toasts.join(' ')).toContain('Could not find this run')
   await again.unmount()
 })
 
@@ -4120,6 +4135,71 @@ test('the host\'s wake of a member whose own background command ended goes throu
   expect(await brought('b4')).toContain('the coordinator is told')
 })
 
+for (const [agentId, name, type, refusal, told] of [
+  ['a1', 'parser', 'worker', 'is paused', 'A background command of @parser\'s (one of tasks b1, b2) ended, and @parser was not woken for it'],
+  ['c1', 'coordinator', 'coordinator', 'does not hold the coordinator', 'A background command of the coordinator before you ended, and nobody has read its result. The host did not say which of tasks b1, b2'],
+] as const) {
+  test(`the host's wake of @${name} that names no command settles none of two, and is logged and passed on as such`, async ($, on) => {
+    const printed = { value: { stdout: '' } as Record<string, unknown> }
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const led = await ledRun($, on, undefined, {}, () => printed.value)
+    for (const one of led.agents) one.status = 'completed'
+    for (const task of ['b1', 'b2']) {
+      printed.value = { stdout: '', backgroundTaskId: task }
+      await toolCall($, { tool: 'Bash', command: 'echo build', run_in_background: true, agentId })
+    }
+    printed.value = { stdout: '' }
+    const wake = async (prompt = ''): Promise<string | undefined> => (await $.agent.spawn({
+      tool_use_id: '', prompt, description: `@${name}: x`, subagentType: `swarm:${type}`,
+      provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
+    } as never)).deny
+    const dropOf = async (task: string): Promise<string | undefined> =>
+      (await $.prompt.submit({ text: `<task-notification>\n<task-id>${task}</task-id>\n</task-notification>`, origin: { kind: 'task-notification' } } as never)).drop
+    const ends = (): string[] => led.seen.commands.filter(command => command.startsWith('event command-end '))
+    expect(await wake()).toBeUndefined()
+    expect(ends()).toEqual([`event command-end {"member":"${name}","source":"b1,b2","outcome":"not settled: the host named none of several","owned":true}`])
+    // Refused, the end is said without a guess at whose it was.
+    if (name === 'coordinator') {
+      Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+      led.agents.push({ ...led.agents[0], id: 'c2' })
+    } else led.state.members.parser!.paused = 'spent its budget'
+    await led.clock.advance(4000)
+    expect(await wake()).toContain(refusal)
+    await led.clock.advance(20_000)
+    expect(led.sends.map(send => send.text).join('\n')).toContain(told)
+    // Neither was settled: the end the host does name is told as that one's, and the other is then the only one left.
+    expect([await dropOf('b1'), await dropOf('b2')].join()).not.toContain('was told of its end')
+    delete led.state.members.parser!.paused
+    Object.assign(led.state.members.coordinator!, { id: 'c1', former: [] })
+    await led.clock.advance(4000)
+    expect(await wake('<task-notification>\n<task-id>b2</task-id>\n</task-notification>')).toBeUndefined()
+    expect(await wake()).toBeUndefined()
+    expect(await dropOf('b1')).toContain('was told of its end')
+  })
+}
+
+// Seen live: `sleep 20; gh pr checks 685 --watch` held a coordinator's turn for seven minutes, since the same
+// command in the background was refused as a watcher.
+test('a CI watch that ends by itself runs in the coordinator\'s background and wakes it once, and every other watcher is refused', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  await ledRun($, on)
+  const deny = async (command: string) => (await asked($, { tool: 'Bash', command, run_in_background: true, agentId: 'c1' })).deny
+  for (const command of ['gh pr checks 685 --watch', 'sleep 20; gh pr checks 685 --watch', 'sleep 20 && gh pr checks "$PR" -R o/r --watch --interval 30 | tail -5', 'gh run watch 123 --exit-status']) {
+    expect([command, await deny(command)]).toEqual([command, undefined])
+  }
+  for (const command of [
+    'sleep 20', 'sleep 20; gh pr checks 685', 'sleep 600; gh pr checks 685 --watch', 'gh pr checks 685 --watch; sleep 20', 'watch gh pr checks 685',
+    'while ! gh pr checks 685 --watch; do sleep 5; done', 'until gh run watch 1; do :; done', `gh pr checks 685 --watch; ${COORDINATED} status`,
+    'gh pr checks $(sleep 9) --watch', 'gh pr checks 685 --watch; tail -f log', 'npm run watch', 'gh pr checks 685; npm run x --watch',
+  ]) expect([command, await deny(command)]).toEqual([command, expect.stringContaining('Do not run background watcher')])
+  // Its end is the host's own resume of the coordinator, which goes through.
+  const woken = await $.agent.spawn({
+    tool_use_id: '', prompt: '<task-notification>\n<task-id>w1</task-id>\n<status>completed</status>\n</task-notification>', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'c1' },
+  } as never)
+  expect(woken.deny).toBeUndefined()
+})
+
 test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
   const { seen } = await ledRun($, on)
   for (const command of ['post coordinator --no-ask go', 'read coordinator', 'post lead --no-ask go', 'member lexer killed=1', 'started coordinator a1 c1', 'revoke c1 rollover', 'limit budget=1']) {
@@ -4583,6 +4663,82 @@ for (const [name, land] of LANDINGS) {
   })
 }
 
+/** A run whose coordinator lands c-1 in a turn that goes on, the landing seen by a poll. */
+const landsMidTurn = async ($: Parameters<typeof toolCall>[0], on: On): Promise<Led> => {
+  const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
+  await restRole($, led)
+  await startsTurn($, 'c1-lands')()
+  led.agents[0]!.status = 'running'
+  await led.clock.advance(2000)
+  led.report.landed = { candidate: 'c-1', commit: '0ed1f1a', at: 1, final: false }
+  led.list.push(LANDED)
+  await led.clock.advance(4000)
+  return led
+}
+
+test('a landing waits two minutes for the coordinator\'s turn and no longer, and its notice says the turn still runs', async ($, on) => {
+  const led = await landsMidTurn($, on)
+  for (let i = 0; i < 55; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  for (let i = 0; i < 6; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+  expect(led.seen.prompts[0]).toContain('The coordinator\'s turn is still running')
+  expect(led.seen.prompts[0]).toContain('Send the coordinator nothing.')
+  // The turn's end brings no second notice.
+  await turnOf($, 'lead-1')
+  await endsTurn($, 'c1-lands')
+  led.agents[0]!.status = 'completed'
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toHaveLength(1)
+})
+
+for (const [how, closes] of [
+  ['the next poll finds', async () => {}],
+  // A charge to the closed run lets it go before a poll reads it.
+  ['a turn\'s charge finds', async ($: Parameters<typeof toolCall>[0]) => { await turnOf($, 'user-1') }],
+] as const) {
+  test(`a landing still held when ${how} the run closed is told once all the same`, async ($, on) => {
+    const led = await landsMidTurn($, on)
+    expect(led.seen.prompts).toEqual([])
+    led.state.closed = true
+    led.report.closed_by = 'user'
+    await closes($)
+    for (let i = 0; i < 4; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts).toEqual([expect.stringContaining('Candidate c-1 landed as commit 0ed1f1a.')])
+    expect(led.seen.prompts[0]).toContain('The run is closed since')
+    expect(led.seen.prompts[0]).not.toContain('/swarm-approve close')
+    await turnOf($, 'lead-1')
+    for (let i = 0; i < 6; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+  })
+}
+
+for (const [how, fate] of [['is dropped', { isDropped: true }], ['fails', { isDeaf: true }], ['is taken', {}]] as const) {
+  test(`a landing notice that ${how} after the run was let go is ${how === 'is taken' ? 'not told again' : 'told again'}`, async ($, on) => {
+    const led = await landsMidTurn($, on)
+    const answered = gate()
+    led.reach.submitHeld = answered.wait()
+    await endsTurn($, 'c1-lands')
+    led.agents[0]!.status = 'completed'
+    await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+    // The close is found, and the run let go, while the host still holds the notice.
+    led.state.closed = true
+    led.report.closed_by = 'user'
+    await $.turn.start({ text: '', turnId: 'user-1' } as never)
+    const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'user-1', reason: 'answer', usage } as never)
+    await led.clock.advance(4000)
+    expect(led.seen.prompts).toHaveLength(1)
+    Object.assign(led.seen, fate)
+    answered.open()
+    await led.clock.advance(1)
+    Object.assign(led.seen, { isDropped: false, isDeaf: false })
+    for (let i = 0; i < 25; i++) await led.clock.advance(4000)
+    expect(led.seen.prompts.filter(text => text.includes('Candidate c-1 landed as commit 0ed1f1a.'))).toHaveLength(how === 'is taken' ? 1 : 2)
+  })
+}
+
 test('a landing notice carries the commit, the open goals and what waits on the user, so the leader reads nothing', async ($, on) => {
   const led = await ledRun($, on, { id: 'c1' }, USER_CLOSES)
   await restRole($, led)
@@ -4737,6 +4893,36 @@ test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, o
   await led.clock.advance(2000)
   expect(await report('posted #2')).toBe(false)
 })
+
+/** What each caller that asks the host for its agents does when the list never answers: what it does when the list cannot be read. */
+const LIST_CALLERS: readonly (readonly [caller: string, act: ($: Parameters<typeof toolCall>[0]) => Promise<unknown>, expected: unknown])[] = [
+  ['the resume of a member', $ => $.agent.spawn({ tool_use_id: 't', prompt: 'Go on.', description: '@parser: go on', subagentType: 'swarm:worker', parentAgentId: 'c1',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'a1' } } as never),
+  { deny: expect.stringContaining('the member was not started') }],
+  ['a call of an agent the roster does not name', $ => toolCall($, { tool: 'Read', agentId: 'x9', file_path: '/project/src/a.ts' }), { result: {} }],
+  ['a member\'s board call', $ => asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' }), { deny: expect.stringContaining('The board tool failed (the agent list gave no answer in 5000 ms)') }],
+  ['the hand-back of a member to a busy coordinator', $ => $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker', provider: { kind: 'engine' }, status: 'completed', text: 'posted #2' } as never), { text: 'posted #2' }],
+  ['the end of a member\'s turn', async $ => { await turnOf($, 'a1-last', 'a1'); return { isOver: true } }, { isOver: true }],
+]
+for (const [caller, act, expected] of LIST_CALLERS) {
+  test(`${caller} waits five seconds and no longer for an agent list that never answers`, async ($, on) => {
+    on('agent.report', (_, e) => ({ text: e.text }))
+    const led = await reportingRun($, on)
+    await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+    led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+    await led.post()
+    await led.clock.advance(2000)
+    led.reach.listHeld = gate().wait()
+    let answer: unknown = 'waits'
+    const acting = act($).then(value => { answer = value })
+    for (let i = 0; i < 4; i++) await led.clock.advance(1000)
+    expect(answer).toBe('waits')
+    // One caller may ask twice, each time under the limit.
+    for (let i = 0; i < 8 && answer === 'waits'; i++) await led.clock.advance(1000)
+    expect(answer).toMatchObject(expected as never)
+    await acting
+  })
+}
 
 // Seen 2026-12-25: a verifier woken by a note it could only read handed back "nothing to do now" to a busy coordinator,
 // which answered it with a turn of its own (22k).
@@ -4980,6 +5166,360 @@ for (const { name, lost, turn } of HANDOFFS) {
     expect(led.stopped).toEqual(turn === 'hangs' ? ['c1'] : [])
   })
 }
+
+// Found by reading, 2026-12-27: the end of a CI watch resumed a coordinator that had handed over, was refused, and nobody heard.
+const watched = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1], entry: Record<string, unknown>): Promise<{ led: Led; ends: (fields?: string) => Promise<string | undefined>; disk: Map<string, string>; host: { write?: () => Promise<void> } }> => {
+  // The run folders' own files, which outlive what the hooks remember.
+  const disk = new Map<string, string>()
+  const host: { write?: () => Promise<void> } = {}
+  on('fs.write', async (_, e) => {
+    await host.write?.()
+    if (e.ifVersion === 0 && disk.has(e.path)) return { value: { isSet: false, version: 1 } }
+    disk.set(e.path, e.text)
+    return { value: { isSet: true, version: 1 } }
+  })
+  on('fs.list', (_, e) => ({ value: [...disk.keys()].filter(path => path.startsWith(`${e.path}/`)).map(path => ({ name: path.slice(path.lastIndexOf('/') + 1), kind: 'file' })) as never }))
+  const printed = { value: { stdout: '', backgroundTaskId: 'w1' } as Record<string, unknown> }
+  const led = await ledRun($, on, entry, {}, () => printed.value)
+  led.reach.fileOf = path => disk.get(path)
+  await asked($, { tool: 'Bash', command: 'gh pr checks 685 --watch', run_in_background: true, agentId: 'c1' })
+  printed.value = { stdout: '' }
+  await restRole($, led)
+  const ends = async (fields = '<output-file>/tmp/w1.output</output-file>\n<status>completed</status>'): Promise<string | undefined> => (await $.agent.spawn({
+    tool_use_id: '', prompt: `<task-notification>\n<task-id>w1</task-id>\n${fields}\n</task-notification>`,
+    description: '@coordinator: runs the board', subagentType: 'swarm:coordinator', provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'c1' },
+  } as never)).deny
+  return { led, ends, disk, host }
+}
+const LEFT = 'A background command of the coordinator before you (task w1, `gh pr checks 685 --watch`) ended, and nobody has read its result: completed, as the host gave it. Its output: /tmp/w1.output'
+
+test('the end of a replaced coordinator\'s own command reaches the agent that has the role now, once', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(20_000)
+  expect(led.sends.filter(send => send.text.includes(LEFT)).map(send => send.to)).toEqual(['c2'])
+  expect(led.seen.prompts.join('\n')).not.toContain('task w1')
+})
+
+const OUTPUT = '<output-file>/tmp/w1.output</output-file>'
+for (const [name, fields, said] of [
+  ['that failed', `${OUTPUT}\n<status>failed</status>\n<summary>Background command "Watch the checks" failed with exit code 8</summary>`, ': failed, exit code 8, as the host gave it. Its output: /tmp/w1.output'],
+  ['that succeeded', `${OUTPUT}\n<status>completed</status>\n<summary>Background command "Watch for exit code 3" completed (exit code 0)</summary>`, ': completed, exit code 0, as the host gave it. Its output: /tmp/w1.output'],
+  ['that was stopped, with no output', '<status>stopped</status>\n<summary>Background command "Watch for exit code 3" was stopped by main session</summary>', ': stopped, as the host gave it. The host named no file for its output.'],
+  ['of no known outcome', OUTPUT, '. Its output: /tmp/w1.output'],
+  ['of no known outcome and no output', '<summary>Background command "Watch the checks"</summary>', '. The host named no file for its output: run it again if the result matters.'],
+] as const) {
+  test(`the successor is told how a command of the coordinator before it ended: one ${name}`, async ($, on) => {
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const { led, ends } = await watched($, on, { id: 'c1' })
+    Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+    led.agents.push({ ...led.agents[0], id: 'c2' })
+    await led.clock.advance(4000)
+    expect(await ends(fields)).toContain('does not hold the coordinator')
+    await led.clock.advance(20_000)
+    const told = led.sends.filter(send => send.to === 'c2').flatMap(send => send.text.split('\n')).filter(line => line.includes('task w1'))
+    expect(told).toEqual([`A background command of the coordinator before you (task w1, \`gh pr checks 685 --watch\`) ended, and nobody has read its result${said}`])
+  })
+}
+
+for (const during of ['the host is asked', 'its end is written down'] as const) {
+  test(`the end of a coordinator's command, refused as this conversation takes another run while ${during}, is told to nobody there`, async ($, on) => {
+    const NEXT = '/project/.swarm/next-20261228-100000'
+    const answered = gate()
+    on('agent.spawn', async (_, e) => {
+      if (e.resume?.agentId !== 'c1') return { model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }
+      if (during === 'the host is asked') await answered.wait()
+      return { deny: 'the agent is gone' }
+    })
+    const { led, ends, disk, host } = await watched($, on, { id: 'c1' })
+    if (during === 'its end is written down') host.write = () => answered.wait()
+    // An agent's address can come back in a later run: the roster alone does not tell the two apart.
+    const next = { ...led.state, title: 'Next', members: { coordinator: { role: 'coordinator', id: 'n1', former: ['c1'], last_read_seq: 1 } } }
+    led.reach.fileOf = path => path === `${NEXT}/members.json` ? JSON.stringify(next) : disk.get(path)
+    led.agents.push({ ...led.agents[0], id: 'n1' })
+    // Still c1's to hear as the host is asked, and refused only after the switch.
+    const refused = ends()
+    led.state.closed = true
+    await led.clock.advance(4000)
+    await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${NEXT}" read coordinator` })
+    await led.clock.advance(4000)
+    expect(led.seen.restore).toBe(NEXT)
+    // The board answers for the next run from here on, whose coordinator is at rest and can be woken.
+    led.state.members.coordinator = next.members.coordinator
+    await turnOf($, 'n1-first', 'n1')
+    answered.open()
+    expect(await refused).toBe('the agent is gone')
+    await led.clock.advance(20_000)
+    expect([...led.sends, ...led.seen.prompts.map(text => ({ to: 'here', text })), { to: 'here', text: await saidHere($) }].filter(one => one.text.includes('task w1'))).toEqual([])
+    // Its own run keeps it.
+    expect([...disk.keys()]).toEqual([`${OWNED}/commands/w1.json`])
+  })
+}
+
+test('the end of a replaced coordinator\'s command is passed on once, though the hooks were loaded anew since it was started', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  // As a reload or a respawn of the plugin's worker does: what was known of the command is gone, the run's roster is not.
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(20_000)
+  const told = led.sends.filter(send => send.text.includes('task w1'))
+  expect(told.map(send => send.to)).toEqual(['c2'])
+  expect(told[0]?.text.split('task w1')).toHaveLength(2)
+  expect(told[0]?.text).toContain('A background command of the coordinator before you (task w1) ended, and nobody has read its result: completed, as the host gave it. Its output: /tmp/w1.output')
+})
+
+/** The role handed over and nobody in it: c1's command ends now. */
+const endsBetween = async ($: Parameters<typeof toolCall>[0], { led, ends }: Awaited<ReturnType<typeof watched>>, more: Record<string, unknown> = {}): Promise<void> => {
+  delete led.state.members.coordinator!.id
+  Object.assign(led.state.members.coordinator!, { former: ['c1'], revoked: 'rollover' })
+  Object.assign(led.state, more)
+  await led.clock.advance(4000)
+  expect(await ends()).toContain('does not hold the coordinator')
+  expect(await saidHere($)).not.toContain('task w1')
+}
+const saidHere = async ($: Parameters<typeof toolCall>[0]): Promise<string> => ((await toolCall($, { tool: 'Bash', command: 'true' })).context ?? []).join('\n')
+
+const reload = async ($: Parameters<typeof toolCall>[0]): Promise<void> => {
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+}
+/** c1's command ended after c2 took the role; the note of it waits for c2's turn to end. */
+const endedForNext = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1]): Promise<Awaited<ReturnType<typeof watched>>> => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const run = await watched($, on, { id: 'c1' })
+  Object.assign(run.led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  run.led.agents.push({ ...run.led.agents[0], id: 'c2' })
+  await run.led.clock.advance(4000)
+  expect(await run.ends()).toContain('does not hold the coordinator')
+  return run
+}
+const toldOf = (led: Led): unknown[] => led.sends.flatMap(send => send.text.split('task w1').slice(1).map(() => send.to))
+
+test('the end of a command that waits to be told outlives a reload of the hooks, and is told once', async ($, on) => {
+  const { led, ends } = await endedForNext($, on)
+  expect(toldOf(led)).toEqual([])
+  await reload($)
+  await led.clock.advance(20_000)
+  expect(toldOf(led)).toEqual(['c2'])
+  expect(led.sends.some(send => send.text.includes(LEFT))).toBe(true)
+  // Its turn starts on that wake: told, and no later reload tells it again.
+  await turnOf($, 'c2-told', 'c2')
+  await reload($)
+  // Nor does the host's own notice, should it come once more.
+  await ends()
+  await led.clock.advance(20_000)
+  expect(toldOf(led)).toEqual(['c2'])
+  expect(await saidHere($)).not.toContain('task w1')
+})
+
+test('the end of a command told in a wake that started no turn is told again after a reload', async ($, on) => {
+  const { led } = await endedForNext($, on)
+  await led.clock.advance(20_000)
+  expect(toldOf(led)).toEqual(['c2'])
+  await reload($)
+  await led.clock.advance(20_000)
+  expect(toldOf(led)).toEqual(['c2', 'c2'])
+})
+
+test('the end of a command told to this conversation is not told again after a reload', async ($, on) => {
+  const { led } = await endedForNext($, on)
+  delete led.state.members.coordinator!.id
+  Object.assign(led.state, { policy: { coordinator: 'leader' } })
+  await reload($)
+  expect(await saidHere($)).toContain('task w1')
+  await reload($)
+  expect(await saidHere($)).not.toContain('task w1')
+})
+
+for (const [what, content] of [['cut short', '{"task":"w1"'], ['of another shape', '{"task":"w1","isTold":false}'], ['of another command', undefined]] as const) {
+  test(`a kept end that is ${what} tells nobody, and the log says why`, async ($, on) => {
+    const { led, disk } = await endedForNext($, on)
+    const [path, kept] = [...disk].find(([one]) => one.endsWith('/commands/w1.json'))!
+    if (content === undefined) disk.delete(path)
+    disk.set(content === undefined ? path.replace('w1.json', 'w2.json') : path, content ?? kept)
+    await reload($)
+    await led.clock.advance(20_000)
+    expect(toldOf(led)).toEqual([])
+    expect(led.seen.commands.filter(command => command.startsWith('event command-end') && command.includes('cannot be read'))).toHaveLength(1)
+  })
+}
+
+for (const [how, isReloaded] of [['', false], [', though the hooks were loaded anew meanwhile', true]] as const) {
+  test(`the end of a command that comes while another run is driven is told as its own run is driven again, and never to the other${how}`, async ($, on) => {
+    const NEXT = '/project/.swarm/next-20261228-100000'
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const { led, ends, disk } = await watched($, on, { id: 'c1' })
+    const drive = async (dir: string): Promise<void> => {
+      await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
+      await led.clock.advance(4000)
+      expect(led.seen.restore).toBe(dir)
+    }
+    const mine = led.state.members.coordinator!
+    const next: Record<string, unknown> & { members: Record<string, Record<string, unknown>> } = { ...led.state, title: 'Next', members: { coordinator: { role: 'coordinator', id: 'n1', last_read_seq: 1 } as Record<string, unknown> } }
+    led.reach.fileOf = path => path === `${NEXT}/members.json` ? JSON.stringify(next) : disk.get(path)
+    led.agents.push({ ...led.agents[0], id: 'n1' }, { ...led.agents[0], id: 'c2' })
+    led.state.closed = true
+    await led.clock.advance(4000)
+    await drive(NEXT)
+    led.state.members.coordinator = next.members.coordinator!
+    if (isReloaded) await reload($)
+    await turnOf($, 'n1-first', 'n1')
+    expect(await ends()).toBeDefined()
+    await led.clock.advance(20_000)
+    expect(toldOf(led)).toEqual([])
+    expect(await saidHere($)).not.toContain('task w1')
+    // Brought here instead, it is no news of the driven run's either.
+    if (!isReloaded) expect((await $.prompt.submit({ text: '<task-notification>\n<task-id>w1</task-id>\n<status>completed</status>\n</task-notification>', origin: { kind: 'task-notification' } } as never)).drop).toContain('another run')
+    next.closed = true
+    led.state.closed = false
+    led.state.members.coordinator = Object.assign(mine, { id: 'c2', former: ['c1'] })
+    await led.clock.advance(4000)
+    await drive(OWNED)
+    await led.clock.advance(20_000)
+    expect(toldOf(led)).toEqual(['c2'])
+    expect([...led.sends.map(send => send.text), ...led.seen.prompts].join('\n').includes('`gh pr checks 685 --watch`')).toBe(!isReloaded)
+  })
+}
+
+test('the end of a member\'s command that nobody was told of outlives a reload too', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led } = await watched($, on, { id: 'c1' })
+  led.state.members.parser!.paused = 'spent its budget'
+  await led.clock.advance(4000)
+  expect((await $.agent.spawn({
+    tool_use_id: '', prompt: '<task-notification>\n<task-id>m1</task-id>\n<status>completed</status>\n</task-notification>',
+    description: '@parser: parser', subagentType: 'swarm:worker', provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId: 'a1' }, parentAgentId: 'c1',
+  } as never)).deny).toContain('is paused')
+  await reload($)
+  await led.clock.advance(20_000)
+  expect(led.sends.map(send => send.text).join('\n').split('A background command of @parser\'s (task m1) ended')).toHaveLength(2)
+})
+
+test('the end of a command whose record cannot be written is told all the same, and the log says so', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends, host } = await watched($, on, { id: 'c1' })
+  host.write = () => Promise.reject(new Error('disk full'))
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  await led.clock.advance(4000)
+  await ends()
+  await led.clock.advance(20_000)
+  expect(toldOf(led)).toEqual(['c2'])
+  expect(led.seen.commands.filter(command => command.includes('its record cannot be written'))).toHaveLength(1)
+})
+
+test('a command that ended between two coordinators is told to the successor as it takes the role', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'c2' }))
+  const run = await watched($, on, { id: 'c1' })
+  // Paused, so that no successor of the hooks' own is on its way: the kit answers such a start with no agent.
+  await endsBetween($, run, { paused: 'the user asked' })
+  delete run.led.state.paused
+  run.led.agents.push({ ...run.led.agents[0], id: 'c2' })
+  expect((await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+    provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false } as never)).deny).toBeUndefined()
+  await run.led.clock.advance(20_000)
+  expect(run.led.sends.filter(send => send.text.includes(LEFT)).map(send => send.to)).toEqual(['c2'])
+  expect(await saidHere($)).not.toContain('task w1')
+})
+
+test('a command that ended between two coordinators is told to this conversation when no successor comes', async ($, on) => {
+  const isStarting = gate()
+  on('agent.spawn', async (_, e) => {
+    if (!e.resume) await isStarting.wait()
+    return { model: 'sonnet', ...(e.resume && { agentId: e.resume.agentId }) }
+  })
+  const run = await watched($, on, { id: 'c1' })
+  await endsBetween($, run)
+  isStarting.open()
+  await run.led.clock.advance(4000)
+  expect(await saidHere($)).toContain(LEFT)
+})
+
+/** A run in which c2 has the role and the wake that tells it of c1's command, in the state HOW names, has started no turn. */
+const wokenInVain = async ($: Parameters<typeof toolCall>[0], on: Parameters<typeof ledRun>[1], how: 'undelivered' | 'unanswered'): Promise<Led> => {
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  Object.assign(led.state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  led.agents.push({ ...led.agents[0], id: 'c2' })
+  await led.clock.advance(4000)
+  led.reach.isLost = how === 'undelivered'
+  expect(await ends()).toContain('does not hold the coordinator')
+  await led.clock.advance(4000)
+  expect(led.sends.filter(send => send.text.includes(LEFT))).toHaveLength(1)
+  return led
+}
+const isTold = (led: Led, to: string): boolean => led.sends.some(send => send.to === to && send.text.includes(LEFT))
+
+for (const how of ['undelivered', 'unanswered'] as const) {
+  test(`a note in a wake left ${how} goes to this conversation when its holder loses the role as out of reach`, async ($, on) => {
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+    const led = await wokenInVain($, on, how)
+    for (let i = 0; i < 600 && !led.board().some(command => command.startsWith('revoke c2')); i++) await led.clock.advance(2000)
+    expect(led.board().filter(command => command.startsWith('revoke'))).toEqual([expect.stringContaining('revoke c2 unreachable')])
+    expect((await saidHere($)).split(LEFT)).toHaveLength(2)
+    expect(await saidHere($)).not.toContain('task w1')
+  })
+
+  test(`a note in a wake left ${how} waits for the successor when its holder hands over`, async ($, on) => {
+    on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'c3' }))
+    const led = await wokenInVain($, on, how)
+    led.reach.isLost = false
+    // Paused, so that no successor of the hooks' own is on its way: the kit answers such a start with no agent.
+    Object.assign(led.state, { paused: 'the user asked' })
+    led.agents.forEach(one => { one.status = 'completed' })
+    // Its claim on the lost wake runs out first.
+    await led.clock.advance(20_000)
+    Object.assign(led.state.members.coordinator!, { handing: 'filed', told: undefined, wake_claim: undefined })
+    await led.clock.advance(4000)
+    expect(rolesOf(led)).toContain('revoke c2 rollover')
+    expect(await saidHere($)).not.toContain('task w1')
+    delete led.state.paused
+    led.agents.push({ ...led.agents[0], id: 'c3' })
+    expect((await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator',
+      provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false } as never)).deny).toBeUndefined()
+    await led.clock.advance(20_000)
+    expect(isTold(led, 'c3')).toBe(true)
+  })
+}
+
+test('a note in a wake kept for a holder the board has replaced goes to the one that has the role now', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const led = await wokenInVain($, on, 'undelivered')
+  led.reach.isLost = false
+  Object.assign(led.state.members.coordinator!, { id: 'c3', former: ['c1', 'c2'], wake_claim: undefined })
+  led.agents.push({ ...led.agents[0], id: 'c3' })
+  await led.clock.advance(20_000)
+  expect(isTold(led, 'c3')).toBe(true)
+})
+
+test('a note told to a holder whose turn started is not told again when it loses the role', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const led = await wokenInVain($, on, 'unanswered')
+  await turnOf($, 'c2-told', 'c2')
+  await led.clock.advance(4000)
+  Object.assign(led.state, { paused: 'the user asked' })
+  Object.assign(led.state.members.coordinator!, { handing: 'filed' })
+  await led.clock.advance(4000)
+  expect(rolesOf(led)).toContain('revoke c2 rollover')
+  delete led.state.members.coordinator!.revoked
+  await led.clock.advance(4000)
+  expect(await saidHere($)).not.toContain('task w1')
+})
+
+test('a coordinator that still has the role is woken by its own command, and nothing is said of it twice', async ($, on) => {
+  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const { led, ends } = await watched($, on, { id: 'c1' })
+  expect(await ends()).toBeUndefined()
+  await led.clock.advance(20_000)
+  expect([...led.sends.map(send => send.text), ...led.seen.prompts].join('\n')).not.toContain('task w1')
+})
 
 test('while a successor is starting no second one is, and nobody else is woken for the run', async ($, on) => {
   let asked = 0

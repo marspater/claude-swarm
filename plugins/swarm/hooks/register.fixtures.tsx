@@ -77,10 +77,23 @@ export const CHECK_PLAN = '["shared", "--check=true"]'
 export const isPlanFile = (path: string): boolean => path.endsWith('/verification-plan.json')
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
+/** The lists the host was asked to read anew. By name: the kit answers `ui.render` itself, and a handler of every event would take its redraw away. */
+export function relistings(on: On): string[] {
+  const asked: string[] = []
+  for (const event of ['tool.list', 'command.describe'] as const) on('ui.invalidate', { event }, () => { asked.push(event); return { value: undefined } })
+  return asked
+}
+/** The status lines the host was asked to pin, undefined for one taken away. */
+export function statusLines(on: On): (string | undefined)[] {
+  const lines: (string | undefined)[] = []
+  on('ui.status', (_, e) => { lines.push(e.text); return { value: undefined } })
+  return lines
+}
 export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean); stat?: (path: string) => object | undefined }) {
-  const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
+  const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '',
+    relisted: relistings(on), status: statusLines(on), registered: [] as string[] }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  on('tool.register', (_, spec) => { seen.registered.push(spec.name); return { value: { tool: `mcp__swarm__${spec.name}` } } })
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: files.session?.() ?? 'fixture-conversation' }))
@@ -455,6 +468,7 @@ export const served = (on: On, files: Parameters<typeof owning>[1]): ReturnType<
 }
 /** A session's plainest host: every command and tool registers, and the project is /project. */
 export const projectHost = (on: On): void => {
+  relistings(on)
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -761,18 +775,18 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
     { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
   ]
-  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : reach.fileOf?.(path) })
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), submit: () => reach.submitHeld, read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : reach.fileOf?.(path), hold: path => path.endsWith('/verification.json') ? reach.recordHeld : undefined })
   const ran: string[] = []
   const stopped: string[] = []
   const isRefusing = { started: false }
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
   // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
-  // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles.
+  // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles, as `recordHeld` holds the candidate's record.
   // `fileOf`: what a file of another run holds. `isStopLost`: a stopped agent runs on.
   // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
   // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; submitHeld?: Promise<void>; recordHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.

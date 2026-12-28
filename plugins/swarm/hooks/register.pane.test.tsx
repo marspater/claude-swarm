@@ -1,7 +1,7 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
-import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
+import { INVALIDATE_SITES, RENDER_CAUSES, isFlip, type RenderCause, type RenderTally } from './render-log'
 import { CHECK_PLAN, isPlanFile, BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
@@ -157,7 +157,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     expect((await ui.find({ type: 'Text', text: /Demo swarm/ }))?.text).toBe('Demo swarm')
     expect((await ui.find({ key: 'run-line' }))?.text).toBe('1 working · <1m')
     await ui.press({ key: 'run-details' })
-    expect(await ui.find({ type: 'Text', text: /^1 waiting · 3 posts$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^1 working · 1 waiting · 1 not started · 1 retired · 3 posts$/ })).toBeDefined()
     await ui.press({ key: 'run-details' })
     // the half-written fourth line is left for the next poll
     expect(await ui.find({ type: 'Markdown', text: /line 4 fails/ })).toBeDefined()
@@ -548,6 +548,235 @@ test('a draw only the window\'s move asked for is the tree as built, counted as 
   await ui.unmount()
 })
 
+test('the pane is built alike whatever row its window stands at', async ($, on) => {
+  served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const trees: string[] = []
+  await ui.press({ key: 'tab-goals' })
+  for (const offset of [1, 2]) {
+    await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+    // The rest lets the kept tree go, so the draw that follows it is built at this row.
+    await clock.advance(200)
+    await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+    trees.push(JSON.stringify(await ui.drawn()))
+  }
+  expect(trees[0]?.length).toBeGreaterThan(1000)
+  expect(trees[1]).toBe(trees[0])
+  await ui.unmount()
+})
+
+test('a window that goes back and forth between two rows gets a whole draw as often as one at rest, and the wheel keeps the tree', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const draws = () => seen.commands.filter(command => command.startsWith('event render '))
+    .flatMap(command => (JSON.parse(command.slice('event render '.length)) as { draws?: [number, number, number, number][] }).draws ?? [])
+  await ui.press({ key: 'tab-goals' })
+  await clock.advance(200)
+  await ui.redraw(at(0))
+  // Seen live 2026-12-28 02:02:00: 145 ms after a whole draw at row 0, a row asked for every 17 ms, 1 and 2 by turns.
+  await clock.advance(145)
+  await ui.redraw(at(1))
+  for (let turn = 1; turn < 32; turn++) {
+    await clock.advance(17)
+    await ui.redraw(at(1 + turn % 2))
+  }
+  // Then the wheel, a row at a time and past what a rest takes: none of its rows is one the window just left.
+  for (let row = 3; row < 15; row++) {
+    await clock.advance(17)
+    await ui.redraw(at(row))
+  }
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const all = draws()
+  const first = all.findLastIndex(([, row], idx) => row === 1 && all[idx - 1]?.[1] === 0)
+  const flips = all.slice(first, first + 32)
+  expect(flips.map(([, row]) => row)).toEqual(Array.from({ length: 32 }, (_, turn) => 1 + turn % 2))
+  const built = flips.filter(([, , , isKept]) => !isKept).map(([time]) => time)
+  // The first move back is drawn whole, then one in each rest's time: not none, as seen live, and not one a frame.
+  expect(built[0]).toBe(flips[2]?.[0])
+  expect(built.length).toBe(4)
+  expect(built.slice(1).every((time, idx) => time - (built[idx] ?? 0) === 153)).toBe(true)
+  const wheel = all.slice(first + 32, first + 44)
+  expect(wheel.map(([, row, , isKept]) => [row, isKept])).toEqual(Array.from({ length: 12 }, (_, idx) => [3 + idx, 1]))
+  await ui.unmount()
+})
+
+test('the render line says of each draw which row was asked for, how large the tree was and whether it was kept, and a move of Swarm\'s own is logged', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const drawn = () => seen.commands.filter(command => command.startsWith('event render '))
+    .flatMap(command => (JSON.parse(command.slice('event render '.length)) as { draws?: [number, number, number, number][] }).draws ?? [])
+  const scrolled = () => seen.commands.filter(command => command.startsWith('event scroll '))
+    .map(command => JSON.parse(command.slice('event scroll '.length)) as Record<string, unknown>)
+  await ui.redraw(PANE.props)
+  await ui.redraw(at(7))
+  // A second drawn later writes the line of the draws before it.
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const kept = drawn().filter(([, , , isKept]) => isKept)
+  expect(kept.map(([, offset]) => offset)).toEqual([7])
+  const built = drawn().filter(([, offset, , isKept]) => !offset && !isKept).at(-1)
+  // The kept tree is the one built last, so it is as large.
+  expect(built?.[2]).toBeGreaterThan(10)
+  expect(kept[0]?.[2]).toBe(built?.[2])
+  expect(kept[0]?.[0]).toBeGreaterThan(0)
+  // No press yet: nothing of Swarm's moved the window.
+  expect(scrolled()).toEqual([])
+  await ui.press({ key: 'tab-members' })
+  await clock.advance(10)
+  // The test kit moves no window and refuses the call, so the line also says it was refused.
+  expect(scrolled()).toMatchObject([{ site: 'tab', to: 'start', refused: expect.any(String) }])
+  await ui.unmount()
+})
+
+test('the render line says who moved the pane\'s window and where the focus ring is, and both go on as they came', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  let asked = 0
+  on('ui.invalidate', (_, e) => {
+    if (e.event === 'ui.render') asked++
+    return { value: undefined }
+  })
+  const passed: unknown[] = []
+  on('ui.scroll', (_, e) => { passed.push(e); return { deny: 'the host\'s own answer' } })
+  on('ui.focus', { plugin: '*' }, (_, e) => { passed.push(e); return {} })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const person = { kind: 'person' } as const
+  const site = { component: 'Pane', requestId: 'swarm' } as const
+  const wheel = (offset: number, by: number) => ({ ...site, offset, by, contentRows: 261, bodyRows: 40, origin: person, pointer: { row: 14, column: 3 } })
+  // The kit types these calls by a plugin's arguments, and raises an event given whole as the host would.
+  const scroll = (e: object) => $.ui.scroll(e as never)
+  const lines = () => seen.commands.filter(command => command.startsWith('event render '))
+    .map(command => JSON.parse(command.slice('event render '.length)) as { draws?: unknown[]; moves?: unknown[]; ring?: string })
+  // No run's pane was drawn yet: nothing is kept for a log that is not there.
+  await scroll(wheel(9, 9))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  expect(lines().flatMap(line => line.moves ?? [])).toEqual([])
+  const at = (offset: number) => ({ ...PANE.props, scroll: { ...PANE.props.scroll, offset } })
+  const before = { commands: seen.commands.length, asked, passed: passed.length }
+  const focus = { ...site, plugin: 'swarm', element: 'tab-goals', origin: person }
+  await $.ui.focus(focus as never)
+  const keys = { ...site, offset: 3, by: 1, contentRows: 261, bodyRows: 40, origin: { kind: 'plugin', name: 'swarm' } }
+  expect(await scroll(keys)).toEqual({ deny: 'the host\'s own answer' })
+  // Nothing written and no draw asked for, and the host gets each event as it raised it.
+  expect([seen.commands.length, asked]).toEqual([before.commands, before.asked])
+  expect(passed.slice(before.passed)).toMatchObject([focus, keys])
+  // A second of the flip seen live, were each of its moves the wheel's: the board refuses a line past 4,000 characters.
+  for (let turn = 0; turn < 60; turn++) {
+    await scroll(wheel(1 + turn % 2, turn % 2 ? 1 : -1))
+    await ui.redraw(at(1 + turn % 2))
+    await clock.advance(16)
+  }
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const told = lines().filter(line => line.moves)
+  const moves = told.flatMap(line => line.moves ?? [])
+  const base = (told[0]?.moves?.[0] as [number])[0]
+  expect(moves.slice(0, 4)).toEqual([
+    [base, 'ring', 'tab-goals', 'person'], [base, 3, 1, 261, 40, 'plugin swarm'],
+    [base, 1, -1, 261, 40, 'person', 14], [base + 1, 2, 1, 261, 40, 'person refused', 14],
+  ])
+  for (const line of told) expect([Array.isArray(line.moves), Array.isArray(line.draws), line.ring]).toEqual([true, true, 'tab-goals'])
+  await ui.unmount()
+})
+
+test('a window that flips between two rows by itself is left where it is, and the wheel turned back by hand moves it', async ($, on) => {
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  // The host as declared: a move that goes on is where the window then stands, and the pane is drawn there.
+  let row = 0
+  let hasMoved = false
+  on('ui.scroll', (_, e) => { row = e.offset; hasMoved = true; return {} })
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.redraw(PANE.props)
+  const turn = async (by: number, waited: number, kind: object = { kind: 'person' }) => {
+    await clock.advance(waited)
+    hasMoved = false
+    const event = { component: 'Pane', requestId: 'swarm', offset: row + by, by, contentRows: 261, bodyRows: 40, origin: kind, pointer: { row: 14, column: 3 } }
+    await $.ui.scroll(event as never)
+    if (hasMoved) await ui.redraw({ ...PANE.props, scroll: { ...PANE.props.scroll, offset: row } })
+    return row
+  }
+  const turns = async (steps: readonly (readonly [by: number, waited: number])[]) => {
+    const rows: number[] = []
+    for (const [by, waited] of steps) rows.push(await turn(by, waited))
+    return rows
+  }
+  // Seen live 2026-12-28 02:02:00: rows 1, 2, 1, 2 by turns at 17 ms. The first two moves go on, and none after them:
+  // with the way back alone refused, every second step would pass and the window run down the pane.
+  expect(await turns([[1, 145], ...Array.from({ length: 30 }, (_, idx) => [idx % 2 ? -1 : 1, 17] as const)])).toEqual([1, ...Array.from({ length: 30 }, () => 2)])
+  // The wheel one way, then turned back at a hand's pace, a step of more rows, and a move of Swarm's own: all go on.
+  expect(await turns([[1, 400], [1, 17], [1, 17], [-1, 200], [-1, 17], [3, 17], [-3, 17]])).toEqual([3, 4, 5, 4, 3, 6, 3])
+  await turn(1, 400)
+  expect(await turn(-1, 17, { kind: 'plugin', name: 'swarm' })).toBe(3)
+  // One that turns back sooner stays put until the row is left as long: what follows the same way then goes on.
+  expect(await turns([[1, 400], [-1, 20], [-1, 60], [-1, 80]])).toEqual([4, 4, 4, 3])
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const told = seen.commands.filter(command => command.startsWith('event scroll ')).map(command => JSON.parse(command.slice('event scroll '.length)) as { site: string; count: number })
+  expect(told.every(line => line.site === 'flip')).toBe(true)
+  expect(told[0]).toMatchObject({ count: 29, by: -1, offset: 1, pointer: { row: 14, column: 3 } })
+  expect(told.reduce((sum, line) => sum + line.count, 0)).toBe(31)
+  await ui.unmount()
+})
+
+for (const [name, move, last, now, expected] of [
+  ['the way back to the row just left', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 117, true],
+  // The recorded ways back: most within 50 ms, the slowest at 145.
+  ['the way back after 60 ms', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 160, true],
+  ['the way back after 140 ms', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 240, true],
+  ['the same way back at a hand\'s pace', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, 300, false],
+  ['the wheel going on', { by: 1, offset: 3 }, { left: 1, leftAt: 100 }, 117, false],
+  ['a step of two rows back', { by: -2, offset: 1 }, { left: 1, leftAt: 100 }, 117, false],
+  ['the step that answers a refused one', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 117, true],
+  ['the same answer at a hand\'s pace', { by: 1, offset: 3 }, { left: 1, leftAt: 0, refused: { by: -1, at: 100 } }, 300, false],
+  ['a clock that failed', { by: -1, offset: 1 }, { left: 1, leftAt: 100 }, Number.NaN, false],
+  ['the first move', { by: 1, offset: 1 }, undefined, 117, false],
+] as const) {
+  test(`a window's move is a flip or not: ${name}`, () => {
+    expect(isFlip(last, { ...move, origin: { kind: 'person' } }, now)).toBe(expected)
+    expect(isFlip(last, { ...move, origin: { kind: 'plugin', name: 'swarm' } }, now)).toBe(false)
+  })
+}
+
+test('a pane whose tree cannot be drawn says so and can be closed, and is drawn whole again once it can', async ($, on) => {
+  served(on, { board: () => BOARD, roster: () => ROSTER })
+  idleHost(on)
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A width that is no number stands for whatever a surface refuses: the tree built from it fails the hook.
+  await ui.redraw({ ...PANE.props, bodyColumns: 'wide' as never })
+  expect(await ui.find({ text: /could not draw the board on this surface/ })).toBeDefined()
+  expect(await ui.find({ key: 'pane-close' })).toBeDefined()
+  expect(await ui.find({ key: 'tab-board' })).toBeUndefined()
+  await ui.redraw(PANE.props)
+  expect(await ui.find({ key: 'tab-board' })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a whole draw voids the draw the window\'s rest still owed', async ($, on) => {
   const long = JSON.stringify({ seq: 1, agent: 'parser', to: ['verifier'], text: `@verifier first line\n${'word '.repeat(2000)}`, ask: false, time: '2026-11-16T14:03:22+0100' })
   served(on, { board: () => long, roster: () => ROSTER })
@@ -839,6 +1068,25 @@ test('nothing of Swarm is offered before /swarm:swarm, and nothing after a /clea
   await swarmCommand($, 'fix the lexer')
   expect(await offered()).toEqual({ agents: 7, commands: 6 })
   expect(registered).toEqual(['board', 'board'])
+})
+
+test('typing /swarm:swarm has the host read its tools and its commands anew, and nothing asks for that or is listed before', async ($, on) => {
+  const { seen } = owning(on, { board: () => '', roster: () => '' })
+  idleHost(on)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('command.run', () => ({ text: '' }))
+  on('command.describe', (_, e) => ({ description: e.description, isHidden: e.isHidden }))
+  mock.clock(on)
+  const provider = { plugin: 'swarm@swarm-local', tier: 'user' } as const
+  const listed = async (): Promise<string[]> => {
+    const commands = ['swarm-board', 'swarm-kill', 'swarm-approve']
+    const shown = await Promise.all(commands.map(command => $.command.describe({ command, description: '', isHidden: false, immediate: false, provider })))
+    return [...seen.registered, ...commands.filter((_, idx) => !shown[idx]?.isHidden)]
+  }
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  expect([seen.relisted, await listed()]).toEqual([[], []])
+  await swarmCommand($, 'fix the parser')
+  expect([seen.relisted, await listed()]).toEqual([['tool.list', 'command.describe'], ['board', 'swarm-board', 'swarm-kill', 'swarm-approve']])
 })
 
 test('a /clear while the board tool is being registered leaves the cleared conversation without Swarm', async ($, on) => {
@@ -2090,7 +2338,11 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   on('tool.call', () => ({ result: {} }))
   let status = 'running'
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] as never }))
+  let listHeld: Promise<void> | undefined
+  on('agent.list', async () => {
+    await listHeld
+    return { value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] as never }
+  })
   // the desktop app draws no main view
   on('ui.view', () => ({ value: { deny: 'no main view here' } }))
   const use = (tool: string, input: Record<string, unknown> = {}, isError?: true) => ({ tool_use_id: tool, tool, input, ...(isError && { isError }) })
@@ -2144,6 +2396,14 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   status = 'running'
   await clock.advance(2000)
   expect(reads).toBe(1)
+  // an agent list that never answers holds the conversation back for five seconds, not for good
+  listHeld = gate().wait()
+  await clock.advance(2000)
+  listHeld = undefined
+  await clock.advance(4000)
+  expect(reads).toBe(1)
+  await clock.advance(4000)
+  expect(reads).toBeGreaterThan(1)
   // back to the cards, and nothing is read behind them
   await ui.press({ key: 'talk-back' })
   expect(await ui.find({ type: 'Text', text: /Active · \d/ })).toBeDefined()
@@ -2163,7 +2423,7 @@ test('where no main view can be moved the pane shows the member\'s conversation,
   await ui.press({ key: 'talk-back' })
   said = { deny: 'agent a1 has ended and the session saved no transcript for it.' }
   await ui.press({ key: 'view-parser' })
-  expect(seen.toasts).toEqual(['Swarm: could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
+  expect(seen.toasts).toEqual(['Could not show @parser\'s conversation: agent a1 has ended and the session saved no transcript for it. Showing its posts instead.'])
   expect(await ui.find({ type: 'Markdown', text: /date\.ts is ready/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', text: /^Clear filter \(3 of 3\)$/ })).toBeDefined()
   await ui.unmount()
@@ -2957,7 +3217,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   // a command the board refuses is told in the person's words: the board's are the coordinator's
   refusal = 'token budget spent (1200 of 1000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
   await ui.press({ key: 'run-pause' })
-  expect(seen.toasts).toEqual(['Swarm: the run could not be resumed. Ask the coordinator why.'])
+  expect(seen.toasts).toEqual(['The run could not be resumed. Ask the coordinator why.'])
   refusal = ''
   await ui.press({ key: 'run-pause' })
   expect(ran().at(-1)).toBe('resume')
@@ -2980,12 +3240,12 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   await clock.advance(2000)
   refusal = 'token budget spent (1200000 of 1001000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: the budget is now 1.0M, but the run has used 1.2M: still over by 199k, so it stays paused.')
+  expect(seen.toasts.at(-1)).toBe('The budget is now 1.0M, but the run has used 1.2M: still over by 199k, so it stays paused.')
   // under its budget now, but paused for another reason too: the board's reason is told, and the pause stands
   refusal = 'the run is paused for another reason (user), which a budget raise does not lift'
   await clock.advance(2000)
   await ui.press({ key: 'attention-budget-paused-coordinator-0' })
-  expect(seen.toasts.at(-1)).toBe('Swarm: the budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
+  expect(seen.toasts.at(-1)).toBe('The budget was raised, but nothing resumed: the run is paused for another reason too. Resume run continues it.')
   expect(state.paused).toBe('token budget of 501000 spent')
   refusal = ''
   await ui.press({ key: 'attention-retry-ignored-parser-2' })
@@ -3062,7 +3322,7 @@ test('an Attention request that is not taken names no turn, and takes no other w
   const { seen, held, clock, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
   seen.isDropped = true
   await ask()
-  expect(seen.toasts).toEqual(['Swarm: could not send that request to the coordinator.'])
+  expect(seen.toasts).toEqual(['Could not send that request to the coordinator.'])
   expect(await wakeOf('t1')).toEqual(['t1', 'user', ''])
   // a second press that fails leaves the first one's turn its name
   seen.isDropped = false
@@ -4073,6 +4333,37 @@ test('a replacement is not started while the member it replaces is still running
   expect(started.agentId).toBe('new')
 })
 
+for (const [how, lost] of [['fails', () => { throw new Error('the list is unavailable') }], ['never answers', () => new Promise<never>(() => {})]] as const) {
+  test(`a list of agents that ${how} holds back a member with a retired one to wait for, and nobody else`, async ($, on) => {
+    const state = swarmOf({
+      parser: { role: 'worker', id: 'old', killed: '1', isolated: '0', replaced_by: 'parser-2', paths: 'src/parser', last_read_seq: 1 },
+      'parser-2': { role: 'worker', last_read_seq: 1 },
+      grammar: { role: 'worker', paths: 'src/parser/grammar.ts', last_read_seq: 1 },
+      docs: { role: 'worker', paths: 'docs', last_read_seq: 1 },
+    })
+    served(on, { board: () => posts({ agent: 'coordinator', to: ['parser-2'], text: '@parser-2 BRIEF' }), roster: () => JSON.stringify(state) })
+    let isLost = false
+    on('agent.list', () => isLost ? lost() : { value: [{ id: 'old', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never })
+    on('agent.spawn', () => ({ model: 'sonnet', agentId: 'new' }))
+    on('tool.call', () => ({ result: {} }))
+    const clock = mock.clock(on)
+    const start = async (name: string): Promise<string | undefined> => {
+      const started = $.agent.spawn({ tool_use_id: `t-${name}`, prompt: 'Use the board.', description: `@${name}: go`, subagentType: 'swarm:worker',
+        provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false })
+      for (let i = 0; i < 4; i++) await clock.advance(2000)
+      return (await started).deny
+    }
+    await drives($)
+    await clock.advance(2000)
+    isLost = true
+    expect(await start('parser-2')).toContain('whether retired @parser still runs beside @parser-2 is unknown')
+    expect(await start('grammar')).toContain('whether retired @parser still runs beside @grammar is unknown')
+    expect(await start('docs')).toBeUndefined()
+    isLost = false
+    expect(await start('parser-2')).toBeUndefined()
+  })
+}
+
 test('hardening: retired enforcement, immediate sync after coordinator commands, and zombie replace notice', async ($, on) => {
   const state: Record<string, unknown> = {
     title: 'Swarm',
@@ -4237,7 +4528,7 @@ test('hardening: runtime file edit guards, shared git commit guard, coordinator 
   expect((await toolCall($, { tool: 'Bash', command: 'sleep 10 && echo hi', run_in_background: true })).deny).toContain('background watcher')
   const bgOk = await toolCall($, { tool: 'Bash', command: 'bun test', run_in_background: true })
   expect(bgOk.deny).toBeUndefined()
-  expect(bgOk.context?.join('\n')).toContain('wake the coordinator')
+  expect(bgOk.context?.join('\n')).toContain('wakes you once')
 
   // READY with unquoted '?' is NOT delayed 10 minutes (delivered after 10s MENTION_GRACE_MS)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'coord-turn', reason: 'answer' })

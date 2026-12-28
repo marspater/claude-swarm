@@ -40,22 +40,24 @@ const recorded = (led: Led): string[] => led.board().filter(command => command.s
 const outcomes = (led: Led): unknown[] => led.seen.commands.filter(command => command.startsWith('event auto-spawn '))
   .map(command => JSON.parse(command.slice('event auto-spawn '.length)))
 
-test('auto_spawn on: the hooks start the worker once, record it, and wake nobody', async ($, on) => {
-  let led!: Led
-  const asked = starts(on, () => led)
-  led = await owedRun($, on, { auto_spawn: 'on' })
-  await poll(led)
-  expect(asked).toHaveLength(1)
-  expect(asked[0]!.subagent_type ?? asked[0]!.subagentType).toBe('swarm:worker')
-  expect(asked[0]!.description).toMatch(/^@ui: src\/ui\.ts \[start \w+-\d+\]$/)
-  expect(asked[0]!.model).toBe('sonnet')
-  expect(String(asked[0]!.prompt)).toContain('You are @ui in the swarm "Led swarm".')
-  expect(String(asked[0]!.prompt)).toContain(`'${OWNED}' read ui`)
-  expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
-  expect(outcomes(led)).toEqual([{ member: 'ui', started: true }])
-  expect(spawnWakes(led)).toBe(0)
-  expect(led.stopped).toEqual([])
-})
+for (const [name, policy] of [['on', { auto_spawn: 'on' }], ['not in the roster', {}]] as const) {
+  test(`auto_spawn ${name}: the hooks start the worker once, record it, and wake nobody`, async ($, on) => {
+    let led!: Led
+    const asked = starts(on, () => led)
+    led = await owedRun($, on, policy)
+    await poll(led)
+    expect(asked).toHaveLength(1)
+    expect(asked[0]!.subagent_type ?? asked[0]!.subagentType).toBe('swarm:worker')
+    expect(asked[0]!.description).toMatch(/^@ui: src\/ui\.ts \[start \w+-\d+\]$/)
+    expect(asked[0]!.model).toBe('sonnet')
+    expect(String(asked[0]!.prompt)).toContain('You are @ui in the swarm "Led swarm".')
+    expect(String(asked[0]!.prompt)).toContain(`'${OWNED}' read ui`)
+    expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
+    expect(outcomes(led)).toEqual([{ member: 'ui', started: true }])
+    expect(spawnWakes(led)).toBe(0)
+    expect(led.stopped).toEqual([])
+  })
+}
 
 test('auto_spawn on: a worker given another effort since the board\'s report is left to the coordinator', async ($, on) => {
   let led!: Led
@@ -68,21 +70,18 @@ test('auto_spawn on: a worker given another effort since the board\'s report is 
   expect(spawnWakes(led)).toBe(1)
 })
 
-// The same expectation for both, so a run with the key off does what one made before the key did. The item says `hooks`
-// all the same: the policy alone must hold the start back.
-for (const [name, policy] of [['off', { auto_spawn: 'off' }], ['not in the roster', {}]] as const) {
-  test(`auto_spawn ${name}: the hooks start nobody and the coordinator is woken once, as before`, async ($, on) => {
-    let led!: Led
-    const asked = starts(on, () => led)
-    led = await owedRun($, on, policy)
-    await poll(led)
-    expect(asked).toEqual([])
-    expect(led.board().filter(command => !command.startsWith('read '))).toEqual(['rearm 1 c1', 'claim coordinator c1 2', `woke coordinator 2 ${'c'.repeat(32)}`])
-    expect(led.sends.map(one => one.text)).toEqual(['Swarm: Members ready to start\nRun: Led swarm\n@ui: each has a brief, nothing it waits for, and no agent yet. Start each once with Agent.'])
-    expect(led.seen.prompts).toEqual([])
-    expect(outcomes(led)).toEqual([])
-  })
-}
+// The item says `hooks` all the same: the policy alone must hold the start back.
+test('auto_spawn off: the hooks start nobody and the coordinator is woken once, as before', async ($, on) => {
+  let led!: Led
+  const asked = starts(on, () => led)
+  led = await owedRun($, on, { auto_spawn: 'off' })
+  await poll(led)
+  expect(asked).toEqual([])
+  expect(led.board().filter(command => !command.startsWith('read '))).toEqual(['rearm 1 c1', 'claim coordinator c1 2', `woke coordinator 2 ${'c'.repeat(32)}`])
+  expect(led.sends.map(one => one.text)).toEqual(['Swarm: Members ready to start\nRun: Led swarm\n@ui: each has a brief, nothing it waits for, and no agent yet. Start each once with Agent.'])
+  expect(led.seen.prompts).toEqual([])
+  expect(outcomes(led)).toEqual([])
+})
 
 test('auto_spawn on: a start the host refuses is tried once, and the coordinator is woken once for it', async ($, on) => {
   let asked = 0
@@ -221,23 +220,39 @@ test('auto_spawn on: a start given up is looked for until its agent is seen to e
 
 test('auto_spawn on: an agent listed without its start\'s mark is not stopped, and the coordinator is told once that it may be at work', async ($, on) => {
   const { led, answer, replace } = await givenUp($, on, () => '@ui: src/ui.ts')
-  // Its coordinator starts another, and takes a turn for each wake as a live one does.
+  // Its coordinator starts another, which reads its brief: unread, it would be woken for it at every poll.
   replace('accepted')
-  led.state.members.ui!.id = 'accepted'
-  // The host answers after more than the minute it is watched closely.
-  for (let i = 0, seen = led.sends.length; i < 150; i++) {
-    if (i === 75) answer()
-    await poll(led, 1)
-    if (led.sends.length === seen) continue
-    seen = led.sends.length
-    await $.turn.start({ text: '', turnId: `c1-${seen}`, agentId: 'c1' } as never)
-    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: `c1-${seen}`, reason: 'answer', agentId: 'c1' } as never)
-    delete led.state.members.coordinator!.told
+  Object.assign(led.state.members.ui!, { id: 'accepted', last_read_seq: led.list.length })
+  let seen = 0
+  // The coordinator takes a turn for each wake, as a live one does.
+  const pass = async (steps: number, ms = 1000): Promise<void> => {
+    for (let i = 0; i < steps; i++) {
+      await led.clock.advance(ms)
+      if (led.sends.length === seen) continue
+      seen = led.sends.length
+      await $.turn.start({ text: '', turnId: `c1-${seen}`, agentId: 'c1' } as never)
+      await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: `c1-${seen}`, reason: 'answer', agentId: 'c1' } as never)
+      delete led.state.members.coordinator!.told
+    }
   }
+  const told = (): Led['sends'] => led.sends.filter(one => one.text.includes('One may be at work outside the roster'))
+  // Unanswered, it is looked for by the second for a minute, then once a minute, and nothing is told.
+  await pass(65)
+  await pass(1, 60_000)
+  await pass(3)
+  expect(told()).toEqual([])
+  // The answer gives it another minute of close looks.
+  answer()
+  await pass(55)
+  expect(told()).toEqual([])
+  // The last of them tells, a minute after the answer, and no slow look after it does.
+  await pass(10)
+  expect(told()).toHaveLength(1)
+  await pass(1, 60_000)
+  await pass(5)
   expect(led.stopped).toEqual([])
-  const told = led.sends.filter(one => one.text.includes('One may be at work outside the roster'))
-  expect(told).toHaveLength(1)
-  expect(told[0]!.text).toContain('Swarm\'s own start of @ui')
+  expect(told()).toHaveLength(1)
+  expect(told()[0]!.text).toContain('Swarm\'s own start of @ui')
 })
 
 test('auto_spawn on: once another run is taken up, a start given up in the one before is stopped and that run\'s member of its name is not', async ($, on) => {

@@ -7,6 +7,7 @@
     python3 tests/check.py --only py|ts    one side of the selection
     python3 tests/check.py --strict        do not retry parallel failures sequentially (or CHECK_STRICT=1)
     python3 tests/check.py --list          print what would run, and run nothing
+    python3 tests/check.py --authors A B   fail on a commit of A..B under an author the tests write, and run nothing else
     python3 tests/check.py --record-types  write today's Python type errors to tests/pyright-baseline.json, and run nothing
 
 Python tests run in chunks (the tests of one class, about 10 s by the times the last run recorded), several chunks at
@@ -57,6 +58,7 @@ RULES = (
     (r"tests/engine\.py$", ("board", "verify")),
     (r"tests/test_board\.py$", ("board",)),
     (r"tests/test_verify\.py$", ("verify",)),
+    (r"tests/(?:test_canary\.py|live_canary\.py|fixtures/canary/)", ("board",)),
     (r"tests/parity\.json$", ("parity", "units")),
     (r"skills/swarm/scripts/board/roster\.py$", ("board", "verify", "units")),  # its POLICY keys are the hooks' too
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
@@ -66,7 +68,8 @@ RULES = (
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"(?:\.\./)*\.github/workflows/", ("selector",)),
     (r"(?:\.\./)*ARCHITECTURE\.md$", ("rules",)),
-    (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
+    (r"README\.md$|skills/swarm/SKILL\.md$|agents/coordinator\.md$", ("units", "validate")),  # a unit test reads them
+    (r"", ("validate",)),  # the other skills and agents: text the plugin loads
 )
 # The pure TypeScript tests, in one bun run: the host binary is not needed, and the workflow's plugin job runs the same
 # list (`selector` fails when the two drift, since a unit test the workflow never names proves nothing in CI).
@@ -122,6 +125,18 @@ def config_changed(before: "list[str]") -> str:
             "before you commit" % ", ".join(keys))
 
 
+def placeholder_authors(base: str, head: str) -> "list[str]":
+    """The commits of BASE..HEAD whose author is one the tests write: a test that set its identity in a shared config gave it
+    to every session's commits."""
+    found = []
+    for line in git("log", "--format=%h%x09%ae%x09%an <%ae>", "%s..%s" % (base, head)).splitlines():
+        commit, email, author = line.split("\t", 2)
+        domain = email.lower().rpartition("@")[2]
+        if email.lower() in ("t@t", "x@x") or domain == "example.com" or domain.endswith((".example.com", ".invalid")):
+            found.append("%s is by %s" % (commit, author))
+    return found
+
+
 def changed(base):
     """Paths under the plugin that differ from BASE (HEAD when none), untracked files included."""
     # -z: a name git would quote arrives as it is. --no-renames: a moved file's old path still picks its checks.
@@ -164,6 +179,13 @@ def touched_tests(path, base):
 
 
 def test_ids(module):
+    """The tests of MODULE; `test_board` brings those of `test_canary`, which read what the board writes."""
+    if module == "test_board":
+        return module_tests("test_board") + module_tests("test_canary")
+    return module_tests(module)
+
+
+def module_tests(module: str) -> "list[str]":
     ids = []
 
     def walk(suite):
@@ -774,6 +796,9 @@ def selector():
         "tests/check.py": ("selector",),
         "tests/engine.py": ("board", "verify"),
         "tests/test_board.py": ("board",),
+        "tests/test_canary.py": ("board",),
+        "tests/live_canary.py": ("board",),
+        "tests/fixtures/canary/team/run/events.jsonl": ("board",),
         "skills/swarm/scripts/verify.py": ("board", "verify"),
         "skills/swarm/scripts/board/roster.py": ("board", "verify", "units"),
         "hooks/graph.test.tsx": ("types", "units"),
@@ -787,7 +812,9 @@ def selector():
         "hooks/register.fixtures.tsx": ("types", "host", "validate"),
         "hooks/register.tsx": ("types", "units", "host", "validate"),
         "hooks/guard/shell.ts": ("types", "units", "host", "validate"),
-        "skills/swarm/SKILL.md": ("validate",),
+        "skills/swarm/SKILL.md": ("units", "validate"),
+        "README.md": ("units", "validate"),
+        "skills/swarm/references/rework.md": ("validate",),
         "../../.github/workflows/swarm-checks.yml": ("selector",),
         "../../ARCHITECTURE.md": ("rules",),
     }
@@ -925,6 +952,20 @@ def selector():
                 main(["--list", "--only", "py"])
             if not {"lint", "pytypes"} <= set(out.getvalue().split("\n")):
                 wrong.append("%s did not pick lint and pytypes: listed %r" % (path, out.getvalue()))
+        # A canary edit runs the canary's tests alone, and beside one narrowed board test both. A fixture is not read as Python.
+        canary, report = len(module_tests("test_canary")), next(glob.iglob(os.path.join(ROOT, "tests/fixtures/canary/**/coverage-report.txt"), recursive=True))
+
+        def read_as_python(path: str, base: "str | None") -> "list[str]":
+            if not path.endswith(".py"):
+                wrong.append("%s was read as a Python test file" % path)
+            return ["tests.test_board.BoardRegressions.test_one"]
+        globals()["touched_tests"] = read_as_python
+        for paths, count in ((["tests/live_canary.py"], canary), ([os.path.relpath(report, ROOT), "tests/test_board.py"], canary + 1)):
+            globals()["changed"] = lambda base, paths=paths: paths
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["--list", "--only", "py"])
+            if "board: %d tests" % count not in out.getvalue().split("\n"):
+                wrong.append("%s did not pick %d tests: listed %r" % (paths, count, out.getvalue()))
         globals()["changed"] = lambda base: ["skills/swarm/SKILL.md"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
@@ -983,7 +1024,7 @@ def selector():
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
-    wrong += config_cases() + cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
+    wrong += config_cases() + author_cases() + cache_cases() + type_cases() + turn_cases() + chunk_cases() + rules_cases()
     return not wrong, "\n".join(wrong), time.time() - started
 
 
@@ -1015,6 +1056,32 @@ def config_cases() -> list:
         forget_git()
         if "GIT_DIR" in os.environ:
             wrong.append("forget_git() left GIT_DIR")
+    return wrong
+
+
+def author_cases() -> "list[str]":
+    """A commit under a test's author is named, wherever it stands between the two ends; a person's is not, nor one outside."""
+    held, wrong = ROOT, []
+    with tempfile.TemporaryDirectory() as repo:
+        globals()["ROOT"] = repo
+        try:
+            git("init", "-q")
+
+            def commit(name: str, email: str) -> str:
+                git("-c", "user.name=" + name, "-c", "user.email=" + email, "-c", "commit.gpgsign=false",
+                    "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "one")
+                return git("rev-parse", "HEAD").strip()
+            for name, email, is_named in (("Test", "test@example.com", True), ("t", "t@t", True), ("x", "x@x", True),
+                                          ("t", "t@example.invalid", True), ("t", "t@mail.Example.com", True),
+                                          ("Ann", "ann@notexample.com", False), ("Ann", "ann@users.noreply.github.com", False)):
+                base = commit("Test", "test@example.com")
+                commit(name, email)
+                head = commit("Ann", "ann@users.noreply.github.com")
+                found = placeholder_authors(base, head)
+                if len(found) != is_named or (is_named and "%s <%s>" % (name, email) not in found[0]):
+                    wrong.append("placeholder_authors() said %r of a commit by %s" % (found, email))
+        finally:
+            globals()["ROOT"] = held
     return wrong
 
 
@@ -1238,6 +1305,10 @@ def main(argv):
     forget_git()
     if argv == ["--record-types"]:
         return record_types()
+    if argv[:1] == ["--authors"] and len(argv) == 3:
+        found = placeholder_authors(argv[1], argv[2])
+        print("\n".join([*found, "Give these commits their real author before the merge."] if found else ["no commit under a test's author"]))
+        return 1 if found else 0
     flags = {"--all", "--list", "--strict"}
     strict = "--strict" in argv or os.environ.get("CHECK_STRICT") == "1"
     base = argv[argv.index("--base") + 1] if "--base" in argv and argv.index("--base") + 1 < len(argv) else None
@@ -1258,12 +1329,14 @@ def main(argv):
             picked.update(checks)
             if re.search(LINT, path):
                 picked.update(("lint", "pytypes"))
-            # A test file's own edit may name single tests; any other reason to run its module runs all of it.
-            named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
+            if "canary" in path and checks == ("board",):  # its own tests, whatever changed in it: they take a second
+                named = module_tests("test_canary")  # before `touched_tests`, which reads Python: a fixture is none
+            else:  # a test file's own edit may name single tests; any other reason to run its module runs all of it
+                named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
             if named is None:
                 whole.update(check for check in checks if check in ("board", "verify"))
             else:
-                narrowed[checks[0]] = named
+                narrowed[checks[0]] = sorted({*narrowed.get(checks[0], ()), *named})
         picked.add("rules")  # a fifth of a second, and any file of the engine or the hooks can break one
     if "board" in whole:
         picked.discard("parity")  # the whole module holds it; a board edit narrowed to single tests does not

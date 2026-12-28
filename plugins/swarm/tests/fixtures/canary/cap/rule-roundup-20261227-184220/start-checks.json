@@ -1,0 +1,13 @@
+{
+  "head": "51e6d8e2ba4216ca1451a8b3137e97d2dbb5b3c2",
+  "checks": {
+    "python3 tools/rules_check.py": {
+      "exit": 1,
+      "log": "/tmp/swarm-canary/cap/.swarm/rule-roundup-20261227-184220/checks/start-51e6d8e2ba42-b67f354edd.log",
+      "digest": "9478a3674d3216f87793b215cdd39049b64e85e2a7ac66f433cc7fbcdb6b4ccc",
+      "brief": true,
+      "where": "folder"
+    }
+  },
+  "apart": {}
+}

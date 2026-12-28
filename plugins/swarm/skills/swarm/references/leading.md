@@ -43,11 +43,13 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **Pass the user's words on, one post each.** An instruction, a correction or an answer goes to the coordinator as one post that starts with `@coordinator`, `ask: false`, with `re: [N]` when it answers a post of the coordinator's. Keep the user's meaning and figures exact, and add nothing they did not say. Several instructions in one message are one post. Never post to a member: the coordinator would not know of it.
 
+**Order no change of base while a shared run is open.** The guard refuses a rebase or a branch merge to every member until the close: do it before `init` or after the close, and tell the user which.
+
 **What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
 
 **Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Checks that run past their usual time wake you once (`late`): tell the user, wake nobody. While checks run, `goals` and `status` say so and when the coordinator is next due: posts it has not read wait for that turn, so do not nudge it. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
 
-**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, a member the coordinator holds for a decision, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user as **Talking to the user** says, with the coordinator's recommendation, and end your turn. When the notice lists answers to offer, make them the choices of your question. A held member is the coordinator's to resume: post the answer to it. Do not answer for them, unless they already said it here.
+**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, a member the coordinator holds for a decision, an approval that is theirs, or the coordinator's role taken back. Put the question to the user as **Talking to the user** says, with the coordinator's recommendation, and end your turn. When the notice lists answers to offer, make them the choices of your question. A held member is the coordinator's to resume: post the answer to it. Do not answer for them, unless they already said it here.
 
 While the coordinator holds the run, these are yours and the board refuses you its other writes:
 
@@ -57,7 +59,7 @@ While the coordinator holds the run, these are yours and the board refuses you i
 | `goals` | The user names something more to check off: register it as in step 3, beside the post that asks for it |
 | `pause` with a reason, and `resume` | The user wants the work to stop for now, or to go on after a pause. Nothing is delivered while a run is paused, so post the user's answer first, then resume |
 | `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume`. The coordinator hears of it with its next wake: post nothing about it |
-| `/swarm-approve accept`, `/swarm-approve close` | The user types these; tell them which, and what it approves |
+| `/swarm-approve accept`, `/swarm-approve close` | The user types these, or presses **Accept** or **Close run** in the pane; tell them which, and what it approves |
 | `/swarm-kill` | The user types it to end the run at once |
 
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
@@ -82,4 +84,4 @@ Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. 
 
 Write the report from those posts: what each member did in a line or two, the commands the verifier ran with their results and the commit it verified, and anything unfinished, unverified or in dispute. If a check did not run, say so. Add where the board is, `<run>/board.jsonl`.
 
-Under `close=user` the run stays open for follow-ups: say in one line that `/swarm-approve close` ends it. A follow-up is one more post to `@coordinator`.
+Under `close=user` the run stays open for follow-ups: say in one line that `/swarm-approve close`, or **Close run** in the pane, ends it. A follow-up is one more post to `@coordinator`.

@@ -24,7 +24,7 @@ import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { callText, Repeats } from './repeats'
 import { DECIDED_ACTIONS, IDLE_TURNS, idleTurns, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
+import { ATTENTION_LABELS, TOASTS, fitParts, attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { EDIT_MARK, asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
@@ -3401,11 +3401,11 @@ test('every toast speaks in one voice, and a milestone that could not start is t
   const fixed = Object.values(TOASTS).flatMap(entry => typeof entry === 'string' ? [entry] : [])
   const said = [...fixed, ...Object.values(TOASTS.returned), TOASTS.said('x'), TOASTS.noConversation('w', 'it ended'), TOASTS.pausedUntold('a member'), TOASTS.diffFailed('abc', ''),
     TOASTS.exported('/r/summary.md'), TOASTS.exportFailed(''), TOASTS.postUnread(3), TOASTS.postFailed('')]
-  expect(said.filter(text => !text.startsWith('Swarm: ') || text.includes('unable to'))).toEqual([])
-  expect(TOASTS.coordinatorUntold).toBe('Swarm: could not notify the coordinator. Check the board for pending work.')
-  expect(TOASTS.checksRunning('')).toBe('Swarm: the candidate\'s checks are running. The run goes on by itself when they end.')
+  expect(said.filter(text => /^(?:[a-z]|Swarm\b)/.test(text) || text.includes('unable to'))).toEqual([])
+  expect(TOASTS.coordinatorUntold).toBe('Could not notify the coordinator. Check the board for pending work.')
+  expect(TOASTS.checksRunning('')).toBe('The candidate\'s checks are running. The run goes on by itself when they end.')
   expect(TOASTS.checksRunning('3m')).toBe(`${TOASTS.checksRunning('')} The last run took 3m.`)
-  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Swarm: milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
+  expect(TOASTS.boundaryStuck({ accepted: 'a', next: 'b' }, '/r/milestones/a.json')).toBe('Milestone a is accepted, but the coordinator\'s conversation could not be compacted, so milestone b has not started. The handover record is at /r/milestones/a.json.')
 })
 
 test('the minimised pane and the band take where a run stands from one order, and only the words for whose it is differ', () => {
@@ -3577,6 +3577,15 @@ test('the hooks start a worker with the prompt the coordinator is told to give o
     const given = Object.entries(filled).reduce((all, [slot, value]) => all.replaceAll(slot, value), text)
     expect([path, given.includes(`\`\`\`\n${expected}\n\`\`\``)]).toEqual([path, true])
   }
+})
+
+test('every attention label has one row in the README table, and no row names another', async () => {
+  const bun = (globalThis as { Bun?: { file: (path: string) => { text: () => Promise<string> } } }).Bun
+  if (bun === undefined) return
+  const plugin = `${decodeURIComponent(new URL('.', (import.meta as unknown as { url: string }).url).pathname)}..`
+  const section = (await bun.file(`${plugin}/README.md`).text()).split('\n## Needs attention\n')[1]?.split('\n## ')[0] ?? ''
+  const [, , ...rows] = section.split('\n').filter(line => line.startsWith('| ')).map(line => line.split('|')[1]!.trim().toUpperCase())
+  expect(rows.sort()).toEqual([...ATTENTION_LABELS].sort())
 })
 
 test('the policy keys agree in the board, the Policy type, both hook policies and the parity vectors', async () => {
@@ -5597,4 +5606,12 @@ test('programsOf names the programs of a command and nothing it was given', () =
     ['/usr/bin/time --output /private/customer.txt true', ['?']],
     ['time -f FORMAT true; timeout --verbose 5 ls; env --chdir=/private ls', ['true', 'ls']],
   ] as const) expect([command, programsOf(command)]).toEqual([command, [...programs]])
+})
+
+test('the estimate the pane shows is the board\'s own figure, read as a budget is, and absent where there is none', () => {
+  const read = (estimate: unknown): Swarm => parse('/project/.swarm/demo-20261116-101010', '', JSON.stringify({ title: 'Demo', estimate, limits: { budget: '5000000' }, members: {} }), [])
+  for (const [kept, shown] of [[1_400_000, 1_400_000], ['1400000', 1_400_000], [undefined, undefined], [null, undefined], [0, undefined], [-1, undefined], ['', undefined], ['soon', undefined], [{}, undefined]] as const) {
+    expect([kept, read(kept).estimate]).toEqual([kept, shown])
+  }
+  expect('estimate' in read(0)).toBe(false)
 })

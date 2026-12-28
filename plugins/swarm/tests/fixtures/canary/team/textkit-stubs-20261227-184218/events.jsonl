@@ -1,0 +1,262 @@
+
+{"time": "2026-12-27T18:42:18+0100", "kind": "command", "command": "bind", "args": []}
+
+{"time": "2026-12-27T18:42:18+0100", "kind": "cache", "actor": "lead", "ttl": "1h"}
+
+{"time": "2026-12-27T18:42:18+0100", "kind": "held", "reason": "busy", "waiting": ["idle"]}
+
+{"time": "2026-12-27T18:42:21+0100", "kind": "command", "command": "limit", "args": ["budget=500000"]}
+
+{"time": "2026-12-27T18:42:22+0100", "kind": "command", "command": "goals", "args": ["slug=slugify implemented", "count=count_words implemented", "sep=Separator answer reported", "commit=Verified and committed"]}
+
+{"time": "2026-12-27T18:42:26+0100", "kind": "command", "command": "post", "args": ["lead", "--no-ask", "--brief=coordinator"]}
+
+{"time": "2026-12-27T18:42:26+0100", "kind": "post", "seq": 1, "sender": "lead", "to": ["coordinator"], "word": "BRIEF"}
+
+{"time": "2026-12-27T18:42:28+0100", "kind": "command", "command": "started", "args": []}
+
+{"time": "2026-12-27T18:42:28+0100", "kind": "transition", "what": "coordinator-started"}
+
+{"time": "2026-12-27T18:42:28+0100", "kind": "step", "actor": "lead", "charged": 6761, "model": "claude-sonnet-5-6", "wake": "user", "input": 2, "cache_write": 931, "cache_read": 41380, "output": 1690, "held": 42313, "tools": {"Agent": {"calls": 1, "bytes": 1124}, "mcp__swarm__board": {"calls": 3, "bytes": 223}, "Bash": {"calls": 1, "bytes": 48}}}
+
+{"time": "2026-12-27T18:42:29+0100", "kind": "command", "command": "read", "args": ["coordinator", "--max-bytes=16000", "--attention"]}
+
+{"time": "2026-12-27T18:42:29+0100", "kind": "step", "actor": "coordinator", "charged": 14484, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 14429, "cache_read": 0, "output": 53, "held": 14431, "cold": 0}
+
+{"time": "2026-12-27T18:42:29+0100", "kind": "cache", "actor": "coordinator", "ttl": "1h"}
+
+{"time": "2026-12-27T18:42:31+0100", "kind": "step", "actor": "lead", "charged": 6911, "model": "claude-sonnet-5-6", "wake": "user", "input": 2, "cache_write": 2340, "cache_read": 42311, "output": 338, "held": 44653}
+
+{"time": "2026-12-27T18:42:31+0100", "kind": "step", "actor": "lead", "charged": 37109, "model": "claude-sonnet-5-6", "wake": "user", "input": 2, "cache_write": 36790, "cache_read": 0, "output": 317, "held": null, "apart": "before"}
+
+{"time": "2026-12-27T18:42:31+0100", "kind": "step", "actor": "lead", "charged": 8920, "model": "claude-sonnet-5-6", "wake": "user", "input": 2, "cache_write": 4590, "cache_read": 36790, "output": 649, "held": 44653}
+
+{"time": "2026-12-27T18:42:31+0100", "kind": "coordinator-turn", "turn": "200a0e94-0335-4e7d-9f2e-faf5bb2fb753", "actor": "lead", "wake": "user", "source": "", "charged": 22592, "outcome": "decided", "actions": {"board init": 1, "board limit": 1, "board goals": 1, "board post": 1, "Agent": 1, "board read": 1}}
+
+{"time": "2026-12-27T18:42:31+0100", "kind": "compaction", "stage": "not-owed", "why": "an agent coordinates the run"}
+
+{"time": "2026-12-27T18:42:32+0100", "kind": "command", "command": "member", "args": ["slug", "paths=src/textkit/slug.py", "owns=slugify in src/textkit/slug.py", "goals=slug"]}
+
+{"time": "2026-12-27T18:42:33+0100", "kind": "command", "command": "member", "args": ["count", "paths=src/textkit/count.py", "owns=count_words in src/textkit/count.py", "depends=slug", "goals=count"]}
+
+{"time": "2026-12-27T18:42:33+0100", "kind": "command", "command": "member", "args": ["reader", "profile=explorer", "writes=0", "depends=slug,count", "owns=which characters each function treats as a separator", "paths=src/textkit/slug.py,src/textkit/count.py", "goals=sep"]}
+
+{"time": "2026-12-27T18:42:34+0100", "kind": "command", "command": "member", "args": ["check", "role=verifier"]}
+
+{"time": "2026-12-27T18:42:35+0100", "kind": "step", "actor": "coordinator", "charged": 5711, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 3210, "cache_read": 14429, "output": 1056, "held": 17641, "tools": {"mcp__swarm__board": {"calls": 5, "bytes": 2099}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:35+0100", "kind": "command", "tool": "verify", "command": "prepare", "args": ["shared", "--when-ready", "--check", "unit:python3 -m unittest discover -s tests", "--check", "unit:python3 tools/report.py"]}
+
+{"time": "2026-12-27T18:42:36+0100", "kind": "command", "command": "dispatch", "args": []}
+
+{"time": "2026-12-27T18:42:36+0100", "kind": "plan", "args": ["shared", "--check=unit:python3 -m unittest discover -s tests", "--check=unit:python3 tools/report.py"]}
+
+{"time": "2026-12-27T18:42:38+0100", "kind": "held", "reason": "busy", "waiting": ["idle"]}
+
+{"time": "2026-12-27T18:42:38+0100", "kind": "command", "command": "post", "args": ["coordinator", "--no-ask", "--brief=slug"]}
+
+{"time": "2026-12-27T18:42:38+0100", "kind": "post", "seq": 2, "sender": "coordinator", "to": ["slug"], "word": "BRIEF"}
+
+{"time": "2026-12-27T18:42:40+0100", "kind": "command", "command": "post", "args": ["coordinator", "--no-ask", "--brief=count"]}
+
+{"time": "2026-12-27T18:42:40+0100", "kind": "post", "seq": 3, "sender": "coordinator", "to": ["count"], "word": "BRIEF"}
+
+{"time": "2026-12-27T18:42:41+0100", "kind": "command", "command": "post", "args": ["coordinator", "--no-ask", "--brief=reader"]}
+
+{"time": "2026-12-27T18:42:41+0100", "kind": "post", "seq": 4, "sender": "coordinator", "to": ["reader"], "word": "BRIEF"}
+
+{"time": "2026-12-27T18:42:43+0100", "kind": "command", "command": "post", "args": ["coordinator", "--no-ask", "--brief=check"]}
+
+{"time": "2026-12-27T18:42:43+0100", "kind": "post", "seq": 5, "sender": "coordinator", "to": ["check"], "word": "BRIEF"}
+
+{"time": "2026-12-27T18:42:45+0100", "kind": "step", "actor": "coordinator", "charged": 5543, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 2019, "cache_read": 17639, "output": 1758, "held": 19660, "tools": {"Bash": {"calls": 1, "bytes": 1639}, "mcp__swarm__board": {"calls": 4, "bytes": 154}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:45+0100", "kind": "command", "command": "started", "args": []}
+
+{"time": "2026-12-27T18:42:46+0100", "kind": "step", "actor": "coordinator", "charged": 4450, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 2428, "cache_read": 19658, "output": 54, "held": 22088, "tools": {"Agent": {"calls": 1, "bytes": 1124}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:46+0100", "kind": "cache", "actor": "slug", "ttl": "5m"}
+
+{"time": "2026-12-27T18:42:47+0100", "kind": "step", "actor": "slug", "charged": 12951, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 12751, "cache_read": 0, "output": 198, "held": 12753, "cold": 0}
+
+{"time": "2026-12-27T18:42:47+0100", "kind": "command", "command": "read", "args": ["slug"]}
+
+{"time": "2026-12-27T18:42:47+0100", "kind": "step", "actor": "coordinator", "charged": 2335, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 100, "cache_read": 22086, "output": 25, "held": 22188, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 24}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:47+0100", "kind": "turn-end", "member": "coordinator", "origin": "task-notification", "outcome": "dropped: the coordinator's own turn", "dropped": true}
+
+{"time": "2026-12-27T18:42:47+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:42:47+0100", "kind": "turn-over", "member": "coordinator", "at_ns": 1798393367537825000}
+
+{"time": "2026-12-27T18:42:48+0100", "kind": "step", "actor": "slug", "charged": 2306, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 889, "cache_read": 12751, "output": 140, "held": 13642, "tools": {"Bash": {"calls": 1, "bytes": 1621}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:52+0100", "kind": "step", "actor": "slug", "charged": 2303, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 468, "cache_read": 13640, "output": 469, "held": 14110, "tools": {"Bash": {"calls": 1, "bytes": 676}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:53+0100", "kind": "command", "command": "ready", "args": ["slug", "--uncovered=[]"]}
+
+{"time": "2026-12-27T18:42:53+0100", "kind": "step", "actor": "slug", "charged": 2174, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 538, "cache_read": 14108, "output": 223, "held": 14648, "tools": {"Bash": {"calls": 1, "bytes": 97}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:53+0100", "kind": "post", "seq": 6, "sender": "slug", "to": ["coordinator", "count"], "word": "READY"}
+
+{"time": "2026-12-27T18:42:54+0100", "kind": "command", "command": "started", "args": []}
+
+{"time": "2026-12-27T18:42:54+0100", "kind": "auto-spawn", "member": "count", "started": true}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "step", "actor": "slug", "charged": 1831, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 273, "cache_read": 14646, "output": 91, "held": 14921, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 33}}, "cold": 0}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "turn-end", "member": "slug", "origin": "task-notification", "outcome": "dropped: wake_on_turn_end=off", "dropped": true}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "cache", "actor": "count", "ttl": "5m"}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "command", "command": "read", "args": ["count", "--max-bytes=48000"]}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "step", "actor": "count", "charged": 2330, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 1117, "cache_read": 11580, "output": 53, "held": 12699, "cold": 0}
+
+{"time": "2026-12-27T18:42:55+0100", "kind": "turn-over", "member": "slug", "at_ns": 1798393375310832000}
+
+{"time": "2026-12-27T18:42:56+0100", "kind": "step", "actor": "count", "charged": 2306, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 893, "cache_read": 12697, "output": 141, "held": 13592, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 1952}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:00+0100", "kind": "step", "actor": "count", "charged": 2433, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 545, "cache_read": 13590, "output": 527, "held": 14137, "tools": {"Bash": {"calls": 1, "bytes": 879}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "command": "ready", "args": ["count", "--uncovered=[]"]}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "post", "seq": 7, "sender": "count", "to": ["coordinator", "reader"], "word": "READY"}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "step", "actor": "count", "charged": 2283, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 615, "cache_read": 14135, "output": 253, "held": 14752, "tools": {"Bash": {"calls": 1, "bytes": 144}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "tool": "verify", "command": "prepare", "args": ["shared", "--check=unit:python3 -m unittest discover -s tests", "--check=unit:python3 tools/report.py", "--keep-standing"]}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "command": "read", "args": ["coordinator", "--max-bytes=16000", "--attention", "--peek"]}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "check", "candidate": "dc967991ea474e97", "state": "queued", "token": "c69ed91e03b34aa78961c47e774a309f", "seconds": null, "reason": null, "tries": 1, "class": null}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "command": "claim", "args": []}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "command": "woke", "args": []}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "command": "read", "args": ["coordinator", "--max-bytes=16000", "--through=7", "--holder=a6d2cab14ac922794"]}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "command", "tool": "verify", "command": "checks", "args": ["dc967991ea474e97", "--token=c69ed91e03b34aa78961c47e774a309f"]}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "wake", "member": "coordinator", "trigger": "spawn", "source": "@reader"}
+
+{"time": "2026-12-27T18:43:02+0100", "kind": "check", "candidate": "dc967991ea474e97", "state": "running", "token": "c69ed91e03b34aa78961c47e774a309f", "seconds": null, "reason": null, "tries": 1, "class": null}
+
+{"time": "2026-12-27T18:43:03+0100", "kind": "check-result", "candidate": "dc967991ea474e97", "recovered": false, "command": "python3 -m unittest discover -s tests", "class": "unit", "exit": 0, "seconds": 0.165, "reason": null, "output": null, "limit": null, "limit_from": null}
+
+{"time": "2026-12-27T18:43:03+0100", "kind": "step", "actor": "count", "charged": 1903, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 326, "cache_read": 14750, "output": 100, "held": 15078, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 99}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:03+0100", "kind": "turn-end", "member": "count", "origin": "report", "outcome": "dropped: the coordinator is mid-turn", "dropped": true, "kept": "/tmp/swarm-canary/team/.swarm/textkit-stubs-20261227-184218/handbacks/count-7.md"}
+
+{"time": "2026-12-27T18:43:03+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:43:03+0100", "kind": "turn-over", "member": "count", "at_ns": 1798393383950761000}
+
+{"time": "2026-12-27T18:43:05+0100", "kind": "step", "actor": "coordinator", "charged": 3538, "model": "claude-sonnet-5-6", "wake": "spawn", "input": 4, "cache_write": 927, "cache_read": 22186, "output": 388, "held": 23117, "cold": 0}
+
+{"time": "2026-12-27T18:43:05+0100", "kind": "command", "command": "started", "args": []}
+
+{"time": "2026-12-27T18:43:05+0100", "kind": "command", "command": "read", "args": ["reader", "--max-bytes=48000"]}
+
+{"time": "2026-12-27T18:43:05+0100", "kind": "step", "actor": "reader", "charged": 8157, "model": "claude-haiku-5-5", "wake": "start", "input": 2, "cache_write": 8102, "cache_read": 0, "output": 53, "held": 8104, "cold": 0}
+
+{"time": "2026-12-27T18:43:06+0100", "kind": "cache", "actor": "reader", "ttl": "5m"}
+
+{"time": "2026-12-27T18:43:06+0100", "kind": "step", "actor": "coordinator", "charged": 3354, "model": "claude-sonnet-5-6", "wake": "spawn", "input": 2, "cache_write": 987, "cache_read": 23113, "output": 54, "held": 24102, "tools": {"Agent": {"calls": 1, "bytes": 1124}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:07+0100", "kind": "step", "actor": "coordinator", "charged": 2638, "model": "claude-sonnet-5-6", "wake": "spawn", "input": 2, "cache_write": 171, "cache_read": 24100, "output": 55, "held": 24273, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 229}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:07+0100", "kind": "turn-end", "member": "coordinator", "origin": "task-notification", "outcome": "dropped: the coordinator's own turn", "dropped": true}
+
+{"time": "2026-12-27T18:43:07+0100", "kind": "coordinator-turn", "turn": "74f49205-e9fb-4f70-89c9-d3e7f6067d2b", "actor": "coordinator", "wake": "spawn", "source": "@reader", "charged": 9530, "outcome": "relayed", "actions": {"Agent": 1, "board attention": 1}}
+
+{"time": "2026-12-27T18:43:07+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:43:07+0100", "kind": "turn-over", "member": "coordinator", "at_ns": 1798393387227278000}
+
+{"time": "2026-12-27T18:43:07+0100", "kind": "step", "actor": "reader", "charged": 2095, "model": "claude-haiku-5-5", "wake": "start", "input": 2, "cache_write": 1028, "cache_read": 8102, "output": 255, "held": 9132, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 2222}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:10+0100", "kind": "step", "actor": "reader", "charged": 1782, "model": "claude-haiku-5-5", "wake": "start", "input": 2, "cache_write": 339, "cache_read": 9130, "output": 528, "held": 9471, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 63}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "command", "command": "ready", "args": ["reader", "--no-ask"]}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "post", "seq": 8, "sender": "reader", "to": ["coordinator"], "word": "READY"}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "step", "actor": "reader", "charged": 2510, "model": "claude-haiku-5-5", "wake": "start", "input": 2, "cache_write": 886, "cache_read": 9469, "output": 675, "held": 10357, "tools": {"Read": {"calls": 2, "bytes": 566}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "turn-end", "member": "reader", "origin": "task-notification", "outcome": "dropped: wake_on_turn_end=off", "dropped": true}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "step", "actor": "reader", "charged": 1895, "model": "claude-haiku-5-5", "wake": "start", "input": 2, "cache_write": 844, "cache_read": 10355, "output": 13, "held": 11201, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 216}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:43:14+0100", "kind": "turn-over", "member": "reader", "at_ns": 1798393394860365000}
+
+{"time": "2026-12-27T18:43:23+0100", "kind": "check-result", "candidate": "dc967991ea474e97", "recovered": false, "command": "python3 tools/report.py", "class": "unit", "exit": 0, "seconds": 20.154, "reason": null, "output": null, "limit": null, "limit_from": null}
+
+{"time": "2026-12-27T18:43:23+0100", "kind": "check", "candidate": "dc967991ea474e97", "state": "green", "token": "c69ed91e03b34aa78961c47e774a309f", "seconds": 20.532103776931763, "reason": null, "tries": 1, "class": null}
+
+{"time": "2026-12-27T18:43:23+0100", "kind": "post", "seq": 9, "sender": "coordinator", "to": ["check", "coordinator"], "word": "", "requests": "dc967991ea474e97"}
+
+{"time": "2026-12-27T18:43:24+0100", "kind": "command", "command": "read", "args": ["coordinator", "--max-bytes=16000", "--attention", "--peek"]}
+
+{"time": "2026-12-27T18:43:24+0100", "kind": "command", "command": "claim", "args": []}
+
+{"time": "2026-12-27T18:43:24+0100", "kind": "command", "command": "read", "args": ["coordinator", "--max-bytes=16000", "--through=9", "--holder=a6d2cab14ac922794"]}
+
+{"time": "2026-12-27T18:43:24+0100", "kind": "command", "command": "woke", "args": []}
+
+{"time": "2026-12-27T18:43:24+0100", "kind": "wake", "member": "coordinator", "trigger": "check+spawn", "source": "dc967991ea474e97,@check"}
+
+{"time": "2026-12-27T18:43:26+0100", "kind": "held", "reason": "busy", "waiting": ["idle"]}
+
+{"time": "2026-12-27T18:43:27+0100", "kind": "command", "command": "started", "args": []}
+
+{"time": "2026-12-27T18:43:27+0100", "kind": "step", "actor": "coordinator", "charged": 6628, "model": "claude-sonnet-5-6", "wake": "check+spawn", "input": 4, "cache_write": 3806, "cache_read": 24271, "output": 391, "held": 28081, "tools": {"Agent": {"calls": 1, "bytes": 1124}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:27+0100", "kind": "turn-end", "member": "coordinator", "origin": "task-notification", "outcome": "dropped: the coordinator's own turn", "dropped": true}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "step", "actor": "coordinator", "charged": 3689, "model": "claude-sonnet-5-6", "wake": "check+spawn", "input": 2, "cache_write": 848, "cache_read": 28077, "output": 31, "held": 28927, "cold": 0}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "coordinator-turn", "turn": "87987cbd-5819-491f-8bc7-42e1166e6c9d", "actor": "coordinator", "wake": "check+spawn", "source": "dc967991ea474e97,@check", "charged": 10317, "outcome": "relayed", "actions": {"Agent": 1}}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "turn-over", "member": "coordinator", "at_ns": 1798393408194709000}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "cache", "actor": "check", "ttl": "5m"}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "command", "command": "read", "args": ["check", "--max-bytes=48000"]}
+
+{"time": "2026-12-27T18:43:28+0100", "kind": "step", "actor": "check", "charged": 12824, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 12769, "cache_read": 0, "output": 53, "held": 12771, "cold": 0}
+
+{"time": "2026-12-27T18:43:30+0100", "kind": "step", "actor": "check", "charged": 3705, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 2210, "cache_read": 12769, "output": 216, "held": 14981, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 4629}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "command", "command": "verdict", "args": ["check"]}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "step", "actor": "check", "charged": 3163, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 1090, "cache_read": 14979, "output": 573, "held": 16071, "tools": {"Bash": {"calls": 1, "bytes": 1900}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "post", "seq": 10, "sender": "check", "to": ["coordinator"], "word": "VERIFIED", "outcome": "pass", "candidate": "dc967991ea474e97"}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "transition", "what": "ready-to-accept", "candidate": "dc967991ea474e97", "verifier": "check", "accept": "preapproved"}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "command", "tool": "verify", "command": "accept", "args": ["dc967991ea474e97"]}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "transition", "what": "accepted", "candidate": "dc967991ea474e97", "by": "engine", "mode": "shared"}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "post", "seq": 11, "sender": "coordinator", "to": ["coordinator"], "word": ""}
+
+{"time": "2026-12-27T18:43:34+0100", "kind": "transition", "what": "commit-owed", "candidate": "dc967991ea474e97"}
+
+{"time": "2026-12-27T18:43:35+0100", "kind": "held", "reason": "grace", "waiting": ["unread"]}
+
+{"time": "2026-12-27T18:43:35+0100", "kind": "turn-end", "member": "check", "origin": "task-notification", "outcome": "dropped: wake_on_turn_end=off", "dropped": true}
+
+{"time": "2026-12-27T18:43:35+0100", "kind": "step", "actor": "check", "charged": 2275, "model": "claude-sonnet-5-6", "wake": "start", "input": 2, "cache_write": 637, "cache_read": 16069, "output": 29, "held": 16708, "tools": {"mcp__swarm__board": {"calls": 1, "bytes": 54}}, "cold": 0}
+
+{"time": "2026-12-27T18:43:35+0100", "kind": "command", "command": "rearm", "args": []}
+
+{"time": "2026-12-27T18:43:35+0100", "kind": "turn-over", "member": "check", "at_ns": 1798393415827445000}
