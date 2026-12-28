@@ -43,6 +43,8 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **Pass the user's words on, one post each.** An instruction, a correction or an answer goes to the coordinator as one post that starts with `@coordinator`, `ask: false`, with `re: [N]` when it answers a post of the coordinator's. Keep the user's meaning and figures exact, and add nothing they did not say. Several instructions in one message are one post. Never post to a member: the coordinator would not know of it.
 
+**Order no change of base while a shared run is open.** The guard refuses a rebase or a branch merge to every member until the close: do it before `init` or after the close, and tell the user which.
+
 **What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
 
 **Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Checks that run past their usual time wake you once (`late`): tell the user, wake nobody. While checks run, `goals` and `status` say so and when the coordinator is next due: posts it has not read wait for that turn, so do not nudge it. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
