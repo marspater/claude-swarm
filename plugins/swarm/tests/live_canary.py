@@ -426,6 +426,17 @@ def coordinator_turns(run: Run) -> "list[float]":
             if entry.get("subtype") == "task_started" and entry.get("subagent_type") == "swarm:coordinator"]
 
 
+def begun_by(turns: "list[float]", begins: "list[dict[str, Any]]") -> "list[Any]":
+    """What began each of TURNS, by its own first step among BEGINS. A step is logged to the second, so one that two turns
+    could claim is the earlier's: the pairs are made in order, and a turn with no step before the next has none."""
+    causes, left = [], list(begins)
+    for at, following in zip(turns, [*turns[1:], float("inf")]):
+        place = next((i for i, step in enumerate(left) if int(at) <= logged(step) <= following), None)
+        causes.append(None if place is None else left[place].get("wake"))
+        left = left if place is None else left[place + 1:]
+    return causes
+
+
 def judge_background_wake(run: Run) -> Verdict:
     """The coordinator's turn ends while its own long command runs, and that command's end, nothing else, wakes it once.
     `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for."""
@@ -441,7 +452,8 @@ def judge_background_wake(run: Run) -> Verdict:
     left = [at for at in (run.events[i]["at_ns"] / 1e9 for i in run.at("turn-over", member="coordinator")) if began <= at < ended]
     if not left:
         return REFUTED, "the coordinator's turn lasted as long as the command, %d s" % (ended - began)
-    starts = [at for at in coordinator_turns(run) if at >= ended]
+    turns = coordinator_turns(run)
+    starts = [at for at in turns if at >= ended]
     if not starts:
         if any(logged(step) >= int(ended) for step in steps):
             return NOT_TRIGGERED, "the coordinator took steps after the command, and the stream shows no turn begun since: "\
@@ -451,7 +463,7 @@ def judge_background_wake(run: Run) -> Verdict:
     # What began a turn is on its steps: the first of them is the first since a turn's end.
     ends = [*run.at("turn-over", member="coordinator"), *run.at("coordinator-turn", actor="coordinator")]
     begins = [run.events[i] for before, i in zip([-1, *places], places) if before < 0 or any(before < at < i for at in ends)]
-    causes = [next((step.get("wake") for step in begins if logged(step) >= int(at)), None) for at in starts]
+    causes = begun_by(turns, begins)[-len(starts):]
     if causes[0] is None:
         return NOT_TRIGGERED, "the turn that began after the command took no step"
     late = starts[0] - ended
@@ -815,15 +827,15 @@ def file_check() -> None:
     handed = {"kind": "transition", "what": "handover", "member": "w", "successor": "w-2", "trigger": "ready", "held": READY_HELD}
     review = "../project.review.txt"
 
-    def at(second: int, kind: str, **fields: Any) -> "dict[str, Any]":
+    def at(second: float, kind: str, **fields: Any) -> "dict[str, Any]":
         """What the log has of the coordinator SECOND seconds after the long command began."""
         stamp = datetime.fromtimestamp(1000 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
         return {"time": stamp, "kind": kind, "actor": "coordinator", "member": "coordinator", "at_ns": (1000 + second) * 10 ** 9, **fields}
 
-    def long(*turns: int) -> "dict[str, str]":
+    def long(*turns: float) -> "dict[str, str]":
         """The long command's record, and the session's stream with the coordinator's TURNS, by the second each began."""
         lines = [json.dumps({"subtype": "task_started", "subagent_type": "swarm:coordinator",
-                             "written_at": datetime.fromtimestamp(1000 + at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.500Z")}) for at in (-3, *turns)]
+                             "written_at": datetime.fromtimestamp(1000 + at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}) for at in (-3, *turns)]
         return {review: "began 1000.0\nended 1040.0\n", "../project.stream.jsonl": "\n".join(lines)}
     ran = at(100, "check", candidate="c", state="running", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
@@ -875,6 +887,8 @@ def file_check() -> None:
         (NOT_TRIGGERED, judge_background_wake, [first, off, at(41, "step", wake="wake"), woke], long(38)),
         (PROVEN, judge_background_wake, [first, off, at(41, "step", wake="wake"), woke], long(40)),
         (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long(44)),
+        (PROVEN, judge_background_wake, [first, off, at(43.1, "step", wake="wake"), at(43.6, "turn-over"), at(45, "step", wake="unread")], long(41.5, 43.8)),
+        (PROVEN, judge_background_wake, [first, off, at(40.2, "step", wake="idle"), at(40.5, "turn-over"), at(43, "step", wake="wake")], long(38, 40.9)),
         (NOT_TRIGGERED, judge_background_wake, [first, off], {}),
         (NOT_TRIGGERED, judge_background_wake, [first, off, woke], {review: "began 1000.0\n"}),
         (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),
