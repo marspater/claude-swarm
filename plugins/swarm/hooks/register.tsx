@@ -2245,6 +2245,17 @@ function nodeCount(tree: unknown): number {
   return 1 + nodeCount(held ?? inProps)
 }
 
+/** Says in the owned run's log that a client joined or left the session (MOVE), and whether the pane was open then: by Swarm's own record and by the host's. */
+async function logSurface($: EngineInterface, move: { readonly attached: string } | { readonly detached: string; readonly reason: string }): Promise<void> {
+  const dir = ownedRoster?.dir
+  if (!dir) return
+  const isOpen = isPaneOpen
+  const panes = await $.ui.panes().catch(() => undefined)
+  const pane = panes?.find(one => one.id === PANE)
+  const hosted = pane ? { shown: pane.isShown, placed: pane.isPlaced } : 'none'
+  logEvent($, dir, 'pane', { ...move, open: isOpen, host: panes ? hosted : 'unread' })
+}
+
 /** The start of the pane, where a move of its window goes unless a site names another place. */
 const PANE_START = { to: 'start', in: PANE } as const
 /** Moves the pane's window for the press SITE, and says so in the run DIR's log: a move with no such line is not Swarm's. */
@@ -9303,6 +9314,17 @@ export const register: Register = on => {
     invalidateRender($, 'close')
     return result
   })
+
+  // Whether either comes at a switch of chats, where the pane was seen to vanish. Only told, and not waited for: a
+  // detach at the session's end runs inside that end's short bound.
+  on('session.attach', ($, e, next) => {
+    void logSurface($, { attached: e.surface })
+    return next(e)
+  }).catch((_, e, next) => next(e))
+  on('session.detach', ($, e, next) => {
+    void logSurface($, { detached: e.surface, reason: e.reason })
+    return next(e)
+  }).catch((_, e, next) => next(e))
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || e.props.maxRows < 1) return next(e)
