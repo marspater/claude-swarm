@@ -316,7 +316,12 @@ let isPaneOpen = false
 // draws come back: a whole draw is some 20 ms and a tree of some 200 KB, and it reads nothing of the row. So a draw only
 // the window's move asked for is answered with the tree as last built for the same seat (`face`), and one whole draw
 // follows once the window has rested, for whatever changed under the wheel meanwhile.
-let paneKept: { readonly face: string; readonly offset: number; readonly tree: JSX.Element; readonly nodes: number } | undefined
+let paneKept: { readonly face: string; readonly offset: number; readonly tree: JSX.Element; readonly nodes: number; readonly builtAt: number } | undefined
+// The row the pane's window stands at and the one it left to get there, over every draw. A window seen live went back
+// and forth between two rows at every frame with nobody scrolling: each move put the rest off, so no whole draw came.
+// The tree is the same at any row, so building it for each of them would not still the window and costs a draw a frame.
+// A move back to the row just left is therefore answered with the kept tree only while that is younger than a rest.
+let paneRows: { readonly at: number; readonly left?: number } = { at: 0 }
 // The pane's draws since the last `render` line, which carries them: when, the window's row the host asked for, the
 // elements of the tree and whether it was the kept one. A window that moved by itself is read against them. The host
 // tells a draw nothing of its rows' count, so the elements stand for the height.
@@ -9491,7 +9496,10 @@ export const register: Register = on => {
     // because its change forgets the draw's cause just above, so the first draw of another run would pass for a move.
     const offset = e.props.scroll?.offset ?? 0
     const face = JSON.stringify([shown.dir, e.surface, e.viewport, { ...e.props, scroll: e.props.scroll?.bodyRows }])
+    const isBack = offset !== paneRows.at && offset === paneRows.left
+    if (offset !== paneRows.at) paneRows = { at: offset, left: paneRows.at }
     const isWindowMove = isUnasked() && paneKept?.face === face && paneKept.offset !== offset
+      && !(isBack && now - paneKept.builtAt >= WINDOW_REST_MS)
     if (isWindowMove) noteRenderCause('scroll')
     else {
       // Any other draw builds the tree anew, and until it has, none is kept: a draw that returns early keeps none. It
@@ -11025,7 +11033,7 @@ export const register: Register = on => {
     )
     const nodes = nodeCount(tree)
     paneDraws.push([now, offset, nodes, 0])
-    paneKept = { face, offset, tree, nodes }
+    paneKept = { face, offset, tree, nodes, builtAt: now }
     return tree
   })
 }
