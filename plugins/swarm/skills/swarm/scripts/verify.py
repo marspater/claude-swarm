@@ -2959,6 +2959,15 @@ def file_behind(link: str) -> "tuple[int, ...]":
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns
 
 
+def entry_state(path: str, to_folder: bool) -> "list[tuple[Any, ...]]":
+    """What `folder_state` keeps of the file or link at PATH; TO_FOLDER says it is a link to a folder."""
+    info = os.lstat(path)
+    state: "list[tuple[Any, ...]]" = [(path, info.st_mode, info.st_size, info.st_ctime_ns)]
+    if not to_folder and stat.S_ISLNK(info.st_mode):  # a write through it changes that file alone
+        state.append((path, "to", *file_behind(path)))
+    return state
+
+
 def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
     """What is under ROOTS, ignored files included: two of them differ once a check left, changed or removed something
     there. Left out are Git's own folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change
@@ -2988,10 +2997,7 @@ def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
                 found.update((os.path.join(home, name), os.readlink(os.path.join(home, name))) for name in links)
                 found.update((os.path.join(home, name),) for name in folders)  # by name: its times change with a cache in it
                 for name in (*files, *links):
-                    info = os.lstat(os.path.join(home, name))
-                    found.add((os.path.join(home, name), info.st_mode, info.st_size, info.st_ctime_ns))
-                    if name not in links and stat.S_ISLNK(info.st_mode):  # a write through it changes that file alone
-                        found.add((os.path.join(home, name), "to", *file_behind(os.path.join(home, name))))
+                    found.update(entry_state(os.path.join(home, name), name in links))
     except (OSError, ValueError):
         return None
     return found
