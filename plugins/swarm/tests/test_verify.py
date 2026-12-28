@@ -4292,6 +4292,9 @@ class RevertProbe(Folders):
         assert verify.same_plan(plan, {**candidate, "revert_probe": {"command": "sh t.sh", "skipped": "why"}})
         plan_file.write_text(json.dumps(["shared", "--check=false"]))  # by such a version, after a roll back
         assert verify.planned(board) == ["shared", "--check=false"], "a probe kept with another plan is not this one's"
+        run(*gate, "prepare", "shared", "--check", "true", "--revert-probe", "sh t.sh", "--when-ready")
+        plan_file.write_text(json.dumps(["shared", "--check=true"]))  # the same words, saved by such a version
+        assert verify.planned(board) == ["shared", "--check=true"], "a probe is of the save it was written with alone"
         for broken in ("{", "[]", '{"plan": ["shared"]}'):
             (Path(board) / verify.PROBE_FILE).write_text(broken)
             assert verify.planned(board) is None, broken
@@ -4324,6 +4327,17 @@ class FolderState(Folders):
         (root / "current").unlink()
         (root / "current").symlink_to(outside)
         assert verify.folder_state(root) is None, "what is written behind it is not seen"
+
+    def test_what_is_written_through_a_file_link_is_something_left(self):
+        root, outside = self._folder(), self._folder()
+        (outside / "state").write_text("new")
+        (root / "state").symlink_to(outside / "state")
+        (root / "none").symlink_to(outside / "none")  # it leads to nothing yet
+        for name in ("state", "none"):
+            before = verify.folder_state(root)
+            assert not verify.left_something(before, verify.folder_state(root)), name
+            (root / name).write_text("bad")
+            assert verify.left_something(before, verify.folder_state(root)), name
 
 
 class AnalysisGaps(Folders):
@@ -5635,6 +5649,30 @@ class DetachedChecks(Folders):
                 result = self._red_final(narrow, name)
                 self.assertEqual(result["reason"], "exit", result)
                 self.assertIn("not set up alike", result["start_why"])
+
+    def test_the_start_runs_the_checks_in_the_order_they_ran_on_the_candidate(self):
+        board, _ = self._run("true")
+        run(sys.executable, engine.BOARD, board, "limit", "detached_checks=on")
+        (self.proj / ".git" / "info" / "exclude").write_text("build/\n.swarm/\n")
+        (self.proj / "file.txt").write_text("changed\n")
+        writes = ["mkdir -p build; echo %s > build/state" % name for name in "ab"]
+        # It fails on the change alone, but at the start too after the check that writes b: the plan's order, not the one they ran in.
+        final = "grep -qx a build/state && ! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }"
+        cand = json.loads(run(*self.gate, "prepare", "shared", *(arg for one in (*writes, "grep -qx changed file.txt")
+                                                                 for arg in ("--check", "unit:" + one)),
+                              "--final-check", "unit:" + final))["candidate"]
+        with mock.patch.object(verify, "cheap_first", return_value=[1, 0, 2]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verify.detached_checks(board, self.proj, cand, self._queue(board)), 0)
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["check"]["state"], "green", record["check"])
+        for timed, why in ((True, "it passes on the base"), (False, "not set up alike")):
+            for one in () if timed else record["check"]["results"]:  # as a version that recorded no times left them
+                del one["ran_at"]
+            (board / "verification.json").write_text(json.dumps({**record, "first_check": record["check"]}))
+            self.assertEqual(self._checks(cand, self._queue(board, tier="final")).returncode, 0)
+            result = self._check(board)["results"][0]
+            self.assertEqual(result["reason"], "exit", result)
+            self.assertIn(why, result["start_why"])
 
     def test_a_final_check_that_passes_or_fails_otherwise_at_the_start_is_not_waived_past_a_harmless_one(self):
         for name, final, why in (("passes", "! grep -qx changed file.txt || { echo FAILED t.py::test_new; exit 1; }", "it passes on the base"),
@@ -7864,6 +7902,21 @@ class M4VerifyTests(Folders):
             print("ACCEPTED")
             verify.close_landed(Path("run"))
         assert seen == [b"ACCEPTED" + os.linesep.encode()], "a wait cut short would lose what was printed: %r" % seen
+
+    def test_a_closed_output_pipe_leaves_no_landed_run_open(self):
+        proj, d, git, cand = self._shared_milestone_accepted(policy="detached_checks=off close=preapproved", milestones=False)
+        before = git("rev-parse", "HEAD")
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        subprocess.run([sys.executable, "-B", str(SCRIPTS / "verify.py"), str(d), str(proj), "commit", cand, "-m", "land a"],
+                       stdout=writer, stderr=subprocess.DEVNULL)
+        assert git("rev-parse", "HEAD") != before
+        assert json.loads((Path(d) / "members.json").read_text()).get("closed") is True
+        with mock.patch.object(sys, "stdout", mock.Mock(flush=mock.Mock(side_effect=BrokenPipeError))), \
+             mock.patch.object(verify, "close_by_policy") as close:
+            verify.close_landed(Path(d))
+        close.assert_called_once_with(Path(d))
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         proj, d, git, cand = self._shared_milestone_accepted(milestones=False)

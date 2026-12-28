@@ -2949,11 +2949,20 @@ TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}  # 
 NO_SETUP = ("unit", "hygiene")  # a `compile` check builds what others read, and an `integration` one may start or fill anything
 
 
+def file_behind(link: str) -> "tuple[int, ...]":
+    """What tells the file LINK leads to, wherever that is, from another one or from itself once written; () for none."""
+    try:
+        info = os.stat(link)
+    except FileNotFoundError:
+        return ()
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns
+
+
 def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
     """What is under ROOTS, ignored files included: two of them differ once a check left, changed or removed something
     there. Left out are Git's own folder, linked worktrees, TEST_CACHES and the folders of Swarm's runs, which change
     meanwhile. None when it cannot be read whole, which says nothing: a link to a folder outside ROOTS too, since what
-    is written behind it is not seen."""
+    is written behind it is not seen. The one file behind a link to a file is read with it, wherever it is."""
     def unreadable(error):
         raise error
 
@@ -2980,6 +2989,8 @@ def folder_state(*roots: "Path | None") -> "set[tuple[Any, ...]] | None":
                 for name in (*files, *links):
                     info = os.lstat(os.path.join(home, name))
                     found.add((os.path.join(home, name), info.st_mode, info.st_size, info.st_ctime_ns))
+                    if name not in links and stat.S_ISLNK(info.st_mode):  # a write through it changes that file alone
+                        found.add((os.path.join(home, name), "to", *file_behind(os.path.join(home, name))))
     except (OSError, ValueError):
         return None
     return found
@@ -3260,7 +3271,7 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
     names, it is measured: a red suite may name one that a worker changed. The checks before it run there first, as they
     did here, those every candidate runs and then the final ones: alone, it could fail for want of a file one of them
     makes, in the words of a new failure. Without a log of each, nothing is waived, and nothing after one that ends
-    otherwise there, unless it set up nothing on either side (`sets_up_nothing`). That run is made once
+    otherwise there, unless it set up nothing on either side (`sets_up_nothing`) and the order they ran in is known. That run is made once
     (FINAL_START_FILE), and a later failure after the same checks is compared with its logs."""
     failed = [result for result in results if result["reason"] in ("exit", "signal")]
     began = load_state(run).get("began")
@@ -3272,14 +3283,20 @@ def final_on_start(run: Path, project: Path, candidate: "dict[str, Any]", result
         for result in failed:
             result["start_why"] = "how the checks before the final ones ended here is not on record, so the start was not set up alike"
         return
-    ran = before + ran_of(results)
+    # In the order they ran here, which need not be the plan's (`cheap_first`, a result kept from an earlier run): what
+    # one wrote last is what the next one reads. A result of a version that kept no time leaves the order unknown.
+    both = [*first, *results]
+    timed = all("ran_at" in result for result in both if result["reason"] not in NOT_RUN)
+    if timed:
+        both.sort(key=lambda result: result.get("ran_at", math.inf))
+    ran = ran_of(both)
     needed = [command for command, _, _ in ran[:max(at for at, (_, code, _) in enumerate(ran) if code) + 1]]
     measured = final_start(run, needed)
-    quiet = {at for at, result in enumerate(one for one in (*first, *results) if one["reason"] not in NOT_RUN) if sets_up_nothing(result)}
-    verdicts = placed([*first, *results], same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
+    quiet = {at for at, result in enumerate(one for one in both if one["reason"] not in NOT_RUN) if timed and sets_up_nothing(result)}
+    verdicts = placed(both, same_on_base(run, project, {**candidate, "base": began}, ran, timeout, deadline,
                                                        output_dir, on_start=on_start, measured=measured, quiet=quiet))
-    for index, result in enumerate(results, len(first)):
-        if result["reason"] not in ("exit", "signal"):
+    for index, result in enumerate(both):
+        if result["reason"] not in ("exit", "signal") or not any(result is one for one in results):
             continue
         same, why = verdicts.get(index, (False, "a check before it ended with no exit code, so the start was not set up alike"))
         if same:
@@ -4432,7 +4449,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
     """Each of CANDIDATE's checks run once in its checkout, each for at most its place in LIMITS (`check_limits`), in the
     candidate's order or in ORDER, places in it, until DEADLINE: (results in the candidate's order, {index: what cut that
     check short}). With STOP the ones after a check that failed (STOPS) are not run: `skipped`. A result is {command, class, exit, seconds, log, reason}, reason None for a pass, and of a DETACHED run
-    a candidate with final checks `left`, whether it left anything in the checkout or OUTPUT_DIR (`folder_state`), and
+    a candidate with final checks `left`, whether it left anything in the checkout or OUTPUT_DIR (`folder_state`), `ran_at`, when it started, and
     `output` when the check wrote in OUTPUT_DIR, or files that were then moved out of the checkout: a later one may
     read them and no other run has them. ON_START is called
     with each check's process as it starts and with None as it ends, ON_STEP with each check's index and its turn before it, ON_RESULT with its result. DETACHED prints nothing: `test` shows each one.
@@ -4459,7 +4476,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
         if not detached:
             print(f"$ {command}", flush=True)
         log = logs / log_name(candidate["candidate"], number, index + 1)
-        started = time.monotonic()
+        started, ran_at = time.monotonic(), time.time()
         if on_step is not None:
             on_step(index, turn)
         returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
@@ -4479,7 +4496,7 @@ def run_checks(candidate, logs, number, output_dir, limits, deadline, on_start=N
             result["output"], held = True, now
         if checkout:
             earlier, around = around, folder_state(checkout, output_dir)
-            result["left"] = left_something(earlier, around)
+            result["left"], result["ran_at"] = left_something(earlier, around), ran_at
         if on_result is not None:
             on_result(result)
         stopped = stop and reason in STOPS
@@ -5930,10 +5947,16 @@ def recover_index(run, project, identifier):
         close_landed(run)
 
 
+def flush_said():
+    """Send what was printed so far. An output nobody reads any more (a closed pipe) ends nothing that is still to do."""
+    with suppress(OSError, ValueError):
+        sys.stdout.flush()
+
+
 def close_landed(run):
     """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
     (a retried `commit` is refused once the sources moved past the acceptance)."""
-    sys.stdout.flush()  # the close waits for the board: a command ended meanwhile has still said what landed
+    flush_said()  # the close waits for the board: a command ended meanwhile has still said what landed
     try:
         close_by_policy(run)
     except (OSError, ValueError) as error:
@@ -6157,7 +6180,8 @@ def commit(run, project, identifier, message, within=None):
                                  f"Record it with: {recover_command(run, project, candidate)}") from error
             if within is not None:
                 recovery.unlink(missing_ok=True)
-        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""), flush=True)
+        print(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""))
+        flush_said()  # ahead of what the hook prints
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
@@ -6462,13 +6486,14 @@ def read_prepare(args: argparse.Namespace, run: Path, project: Path) -> Preparat
 
 def record_plan(run: Path, plan: "list[str]", probe: "str | None") -> None:
     """Record PLAN as the run's, its --revert-probe command PROBE apart from it, where `planned` reads both.
-    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only."""
+    The probe goes first: cut short between the two, the earlier plan stands without its own, which is advice only.
+    The plan ends in a newline, which no version from before the option writes: the same plan saved by one is another text."""
     if probe is None:
         (run / PROBE_FILE).unlink(missing_ok=True)
     else:
         plan = plan[:-1]
-        atomic_write(run / PROBE_FILE, json.dumps({"plan": plan, "probe": probe}))
-    atomic_write(run / PLAN_FILE, json.dumps(plan))
+        atomic_write(run / PROBE_FILE, json.dumps({"plan": json.dumps(plan) + "\n", "probe": probe}))
+    atomic_write(run / PLAN_FILE, json.dumps(plan) + "\n")
 
 
 def own_checks(run: Path) -> "dict[str, Any] | None":
