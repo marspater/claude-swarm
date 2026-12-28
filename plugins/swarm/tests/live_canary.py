@@ -633,7 +633,8 @@ def make_fixture(project: Path) -> None:
         path = project / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-    git = ["git", "-C", str(project), "-c", "user.name=canary", "-c", "user.email=canary@localhost", "-c", "commit.gpgsign=false"]
+    git = ["git", "-C", str(project), "-c", "user.name=canary", "-c", "user.email=canary@localhost",
+           "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
     for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "Fixture"]):
         subprocess.run([*git, *command], check=True, env=clean_env())  # nosec B603 B607: git with the fixture's own words, no shell
 

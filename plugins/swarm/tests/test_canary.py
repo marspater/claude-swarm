@@ -17,6 +17,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import engine  # noqa: E402 F401  drops the inherited GIT_* that would reach the fixture's Git
 import live_canary  # noqa: E402
 
 sys.path.insert(0, str(live_canary.BOARD.parent))
