@@ -43,6 +43,14 @@ class KeptRuns(unittest.TestCase):
         self.owes_proven("cap", live_canary.judge_cap_stop, live_canary.judge_successor, live_canary.judge_no_second_order)
 
 
+    def test_a_real_stream_says_when_each_turn_of_the_coordinator_began(self) -> None:
+        """The `task_started` lines of the `handover` run of 27 December 2026, as Claude Code 2.1.358 wrote them."""
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copy(HERE / "fixtures/canary/handover.stream.jsonl", folder)
+            turns = live_canary.coordinator_turns(live_canary.Run(Path(folder), Path(folder) / "handover", {}, [], []))
+        self.assertEqual([round(at - turns[0], 3) for at in turns], [0, 35.168, 47.526])
+
+
 class MadeUpLogs(unittest.TestCase):
     def test_every_judge_owes_each_of_its_words(self) -> None:
         live_canary.self_check()

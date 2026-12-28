@@ -419,7 +419,8 @@ def judge_final_waived(run: Run) -> Verdict:
 
 
 def coordinator_turns(run: Run) -> "list[float]":
-    """When each turn of the coordinator's agent began, by the session's own stream: the run's log tells no turn's start."""
+    """When each turn of the coordinator's agent began, by the session's own stream: the run's log tells no turn's start.
+    Claude Code 2.1.358 gives every `task_started` its `written_at`, but no kept run has a turn a command's end began."""
     return [datetime.strptime(entry["written_at"], "%Y-%m-%dT%H:%M:%S.%f%z").timestamp()
             for entry in lines_of(run.project.parent / (run.project.name + ".stream.jsonl"))
             if entry.get("subtype") == "task_started" and entry.get("subagent_type") == "swarm:coordinator"]
@@ -443,7 +444,8 @@ def judge_background_wake(run: Run) -> Verdict:
     starts = [at for at in coordinator_turns(run) if at >= ended]
     if not starts:
         if any(logged(step) >= int(ended) for step in steps):
-            return NOT_TRIGGERED, "no turn of the coordinator's began after the command: one was under way when it ended"
+            return NOT_TRIGGERED, "the coordinator took steps after the command, and the stream shows no turn begun since: "\
+                "one was under way when it ended, or the host reports no such start"
         silent = logged(run.events[-1]) - ended
         return (REFUTED if silent > WAKE_S else NOT_TRIGGERED), "no turn of the coordinator's in the %d s logged after the command" % max(silent, 0)
     # What began a turn is on its steps: the first of them is the first since a turn's end.
