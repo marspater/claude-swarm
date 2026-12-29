@@ -3,7 +3,7 @@
 
 `fixtures/canary/` holds what the judges read of the run of 27 December 2026 in which every claim was proven: the paths in
 it are shortened, nothing else is changed. A judge corrected later is tried on it here, not by paying for another run."""
-from __future__ import annotations  # CI runs Python 3.8
+from __future__ import annotations  # the engine supports Python 3.8
 
 import sys
 

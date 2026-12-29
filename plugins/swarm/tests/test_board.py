@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check for board.py: python3 test_board.py"""
-from __future__ import annotations  # CI runs Python 3.8: annotations such as dict[str, str] stay unevaluated
+from __future__ import annotations  # the engine supports Python 3.8: annotations such as dict[str, str] stay unevaluated
 
 import sys
 
