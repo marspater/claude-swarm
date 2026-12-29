@@ -78,7 +78,7 @@ UNITS = ("hooks/units.test.ts", "hooks/graph.test.tsx", "hooks/advisor.test.ts",
 LINT = r"(?:\.py|ruff\.toml|pyrightconfig\.json|pyright-baseline\.json)$"
 RUFF = "0.17.8"
 # Not mypy: it targets no Python under 3.10. Pyright holds the syntax to 3.8 but not the library: its stubs no longer say
-# what came in 3.9 or 3.10, so `str.removeprefix` passes here, and only the workflow's 3.8 job runs into it.
+# what came in 3.9 or 3.10, so `str.removeprefix` passes here and in CI, which starts at 3.13.
 PYRIGHT = "1.1.414"
 BASELINE = os.path.join(ROOT, "tests/pyright-baseline.json")
 TIMED = ("units", "host", "engine")  # their tests have time limits, so they take turns with other runs (`machine_turn`)
