@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, keptAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { COORDINATOR_TYPE } from './lease'
 import { LATEST } from './models'
 
@@ -216,6 +216,16 @@ test('two members settled at once are both kept, and a store that fails holds up
   isFailing = false
   await keepSpared(store, 'run\nd', true)
   expect(saved).toEqual({ 'run\na': true, 'run\nb': false, 'run\nd': true })
+})
+
+test('that a request carried the advisor is kept over a reload, where the member\'s model has since reached the advisor\'s', async () => {
+  let saved: unknown
+  const store = { get: async () => { await Promise.resolve(); return saved }, set: async (_: string, value: unknown) => { await Promise.resolve(); saved = value } }
+  await Promise.all([keepSpared(store, 'run\na', false), keepSpared(store, 'run\na', 'sent'), keepSpared(store, 'run\nb', false)])
+  expect(keptAdvisor(saved, 'run\na')).toBe('sent')
+  expect(carried(offering(undefined, OPUS), asked({ isSent: keptAdvisor(saved, 'run\na') === 'sent' }))).toMatchObject({ dropped: undefined, advisor: { model: OPUS } })
+  expect(keptAdvisor(saved, 'run\nb')).toBe(false)
+  for (const broken of [undefined, null, 'sent', { 'run\na': 'yes' }]) expect(keptAdvisor(broken, 'run\na')).toBeUndefined()
 })
 
 test('an advisor the conversation has called is never dropped from it', () => {

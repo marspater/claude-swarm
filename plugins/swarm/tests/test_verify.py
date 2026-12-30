@@ -9263,6 +9263,74 @@ class MovedPushTarget(Folders):
         self.git("switch", "-q", "--detach")
         self.assertIn("on no branch", verify.find_target(self.proj)["why"])
 
+    def test_a_target_is_the_one_ref_a_dry_run_of_the_push_names_or_none(self):
+        """`git push --dry-run` is the oracle: a ref is recorded only where it names that one, in one repository. It runs the
+        pre-push hook, so the engine never asks it."""
+        root = self._folder()
+        make = engine.git_in(root)
+        for name in ("origin", "fork"):
+            make("init", "-q", "--bare", "-b", "main", str(root / (name + ".git")))
+        git = engine.repository(root / "proj")
+        for name in ("origin", "fork"):
+            git("push", "-q", str(root / (name + ".git")), "main:main", "main:topic")
+        git("switch", "-q", "-c", "topic")
+        git("commit", "-q", "--allow-empty", "-m", "more")
+        git("remote", "add", "fork", str(root / "fork.git"))
+        config = root / "proj" / ".git" / "config"
+        bare = config.read_text()
+        head, usual, custom = "refs/heads/", "+refs/heads/*:refs/remotes/origin/*", "+refs/heads/*:refs/remotes/origin/upstream/*"
+        one = "refs/heads/topic:refs/heads/staging"
+        collide = [("remote.origin.fetch", "+refs/heads/%s:refs/remotes/origin/x" % name) for name in ("main", "topic")]
+        several, unnamed = "more than one destination", "Git names no one branch"
+
+        def pushes(*refspecs, fetch=usual):
+            return [("remote.origin.fetch", fetch)] + [("remote.origin.push", refspec) for refspec in refspecs]
+        # (settings, the upstream's branch, the branch the push goes to or why none is recorded, the remote)
+        cases = [([("remote.origin.fetch", fetch), ("push.default", mode)], merge, wanted, "origin")
+                 for fetch in (usual, custom) for merge in ("topic", "main") for mode, wanted in (
+                     ("simple", "topic" if merge == "topic" else unnamed), ("current", "topic"), ("upstream", merge),
+                     ("tracking", merge), ("matching", "topic"), ("nothing", unnamed))]
+        cases += [(pushes(*given), "topic", wanted, "origin") for given, wanted in (
+            ((one,), "staging"), (("+refs/heads/*:refs/heads/x/*",), "x/topic"), (("refs/heads/main:refs/heads/main", one), "staging"),
+            (("refs/heads/*:refs/heads/*", "^refs/heads/main"), "topic"), (("refs/heads/*:refs/heads/*", "^refs/heads/topic"), unnamed),
+            ((one, "refs/heads/topic:refs/heads/backup"), several), (("refs/heads/*:refs/heads/x/*", one), several),
+            ((":", one), several), (("HEAD:refs/heads/backup", one), several), (("topic:backup", one), several),
+            (("refs/heads/topic:staging",), unnamed), (("refs/heads/*:refs/for/*",), unnamed), (("refs/heads/main:refs/heads/main",), unnamed))]
+        cases += [([*pushes(), *more], merge, wanted, remote) for more, merge, wanted, remote in (
+            ([("remote.origin.url", str(root / "fork.git"))], "topic", several, "origin"),
+            ([("remote.origin.pushurl", str(root / (name + ".git"))) for name in ("origin", "fork")], "topic", several, "origin"),
+            ([("remote.origin.url", str(root / "fork.git")), ("remote.origin.pushurl", str(root / "origin.git"))], "topic", "topic", "origin"),
+            ([("push.default", "current"), ("branch.topic.pushRemote", "fork")], "main", "topic", "fork"),
+            ([("remote.pushDefault", "fork")], "main", "topic", "fork"),
+            ([("push.default", "upstream"), ("remote.pushDefault", "fork")], "topic", unnamed, "fork"),
+            ([("push.default", "upstream"), ("branch.topic.merge", "refs/heads/more")], "main", unnamed, "origin"),
+            ([("push.default", "upstream"), ("remote.origin.mirror", "true")], "main", unnamed, "origin"))]
+        cases += [(collide, "main", unnamed, "origin"), ([*collide, ("push.default", "current")], "main", "topic", "origin")]
+        for given, merge, wanted, remote in cases:
+            config.write_text(bare)
+            for key, value in [("remote.origin.url", str(root / "origin.git")), ("branch.topic.remote", "origin"),
+                               ("branch.topic.merge", head + merge), *given]:
+                git("config", "--add", key, value)
+            with self.subTest(given=given, merge=merge):
+                found = verify.find_target(root / "proj")
+                if wanted in (several, unnamed):
+                    self.assertNotIn("ref", found)
+                    self.assertIn(wanted, found["why"])
+                    continue
+                self.assertEqual((found.get("remote"), found.get("ref")), (remote, head + wanted), found)
+                said = git("push", "--dry-run", "--porcelain").splitlines()
+                self.assertEqual([line for line in said if line.startswith("To ")], ["To %s" % (root / (remote + ".git"))])
+                refs = [line.split("\t")[1].split(":") for line in said if line.count("\t") >= 2]
+                self.assertEqual([to for source, to in refs if source in ("HEAD", head + "topic")], [head + wanted])
+
+    def test_a_push_target_that_a_legacy_remotes_file_names_is_not_checked(self):
+        self._moving()
+        self.git("config", "--remove-section", "remote.origin")
+        (self.proj / ".git" / "remotes").mkdir()
+        (self.proj / ".git" / "remotes" / "origin").write_text(
+            "URL: %s\nPush: refs/heads/main:refs/heads/one\nPush: refs/heads/main:refs/heads/two\n" % self.remote)
+        self.assertNotIn("ref", verify.find_target(self.proj))
+
     def test_prepare_says_on_the_board_that_the_target_moved_and_says_it_once(self):
         self._moving()
         theirs = self._push(other="theirs\n")
@@ -9317,10 +9385,11 @@ class MovedPushTarget(Folders):
         script = self.root / "ssh"
         script.write_text("#!/bin/sh\nsleep 60 &\necho $! > %s\nwait\n" % shlex.quote(str(pid)))
         script.chmod(0o755)
-        self.git("config", "core.sshCommand", str(script))
+        self.git("config", "core.sshCommand", shlex.quote(str(script)))  # Git runs it in a shell
         self.git("remote", "set-url", "origin", "ssh://nowhere.invalid/x.git")
-        with mock.patch.object(verify, "REMOTE_TIMEOUT", 1.0):
+        with mock.patch.object(verify, "REMOTE_TIMEOUT", 3.0):
             self.assertEqual(verify.moved_target(self.proj, self._record())[0], "not checked")
+        self.assertTrue(pid.exists(), "ssh never started, so nothing was there to end")
         self.assertFalse(engine.outlives(pid, 5))
 
     def test_the_final_checks_compare_first(self):
@@ -9353,7 +9422,8 @@ class MovedPushTarget(Folders):
         self.assertFalse((self.board / "integration-merge").exists())
         table = self._table()
         self.assertNotEqual(table["candidate"], cand)
-        self.assertFalse(table.get("accepted") or table.get("verified_by"))
+        self.assertFalse(table.get("accepted"))
+        self.assertFalse(table.get("verified_by"))
         self.assertEqual(table["merged"]["commit"], made)
         self.assertNotIn("owed", self._record())
         tested = run(*self.gate, "test", table["candidate"], "v")
@@ -9378,6 +9448,46 @@ class MovedPushTarget(Folders):
         run(*self.post, "ready", "w", text="done")
         self.assertNotEqual(self._table()["candidate"], again)
         self.assertNotIn("merged", self._table(), "the follow-up is not that merge's candidate")
+
+    def test_a_push_that_arrives_as_the_checkout_moves_is_said_at_the_next_prepare(self):
+        """The remote is verified immediately before the checkout moves, and nothing holds it there."""
+        theirs, cand, _ = self._owed(other="theirs\n")
+        real, later = verify.git, [""]
+
+        def pushed_first(project, *args, **kwargs):
+            if args[:2] == ("merge", "--ff-only"):
+                later[0] = self._push(late="later\n")
+            return real(project, *args, **kwargs)
+        with mock.patch.object(verify, "git", side_effect=pushed_first), contextlib.redirect_stdout(io.StringIO()):
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        self.assertEqual(self._record()["merged"]["head"], theirs)
+        run(*self.post, "dispatch")
+        last = self._record()["last"]
+        self.assertEqual((last["at"], last["state"], last["head"]), ("prepare", "moved", later[0]))
+        note = self._notes()[-1]
+        self.assertIn("is at %s" % later[0][:12], note["text"])
+        self.assertIn("one merge already: tell the leader", note["text"])
+        self.assertEqual(note["to"], ["coordinator"])
+
+    def test_the_users_own_squash_setting_does_not_reach_the_merge(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        self.git("config", "branch.main.mergeOptions", "--squash")
+        done = self._merge(cand)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self._record()["merged"]["commit"])
+
+    def test_a_merge_the_checkout_does_not_stand_on_is_not_recorded(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        landed, hook = self.git("rev-parse", "HEAD"), self.proj / ".git" / "hooks" / "post-merge"
+        hook.parent.mkdir(exist_ok=True)
+        # The merge in the throwaway checkout runs it too, on a detached HEAD: only the user's own branch is moved.
+        hook.write_text("#!/bin/sh\ngit symbolic-ref -q HEAD >/dev/null && git reset -q --hard %s\nexit 0\n" % landed)
+        hook.chmod(0o755)
+        self.assertIn("no merge is recorded", self._merge(cand).stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), landed)
+        self.assertNotIn("merged", self._record())
+        hook.unlink()
+        self.assertEqual(self._merge(cand).returncode, 0, "the run still has its one merge")
 
     def test_a_merge_that_changes_no_file_is_a_new_candidate_too(self):
         _, cand, _ = self._owed()
@@ -9542,7 +9652,42 @@ class MovedPushTarget(Folders):
         git("push", "-q", "--force", "origin", "main")
         run(*self.post, "ready", "w", text="done")
         cand, _ = self._landed()
-        self.assertIn("was rewritten during the run", self._merge(cand).stderr)
+        self._is_the_leaders(cand, "was rewritten during the run")
+
+    def _is_the_leaders(self, cand, why):
+        """The merge of CAND is refused for WHY for good: it is owed no more, told once, and closes no run by its policy."""
+        self.assertEqual(self._record()["owed"]["candidate"], cand)
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn(why, self._merge(cand).stderr)
+        self.assertNotIn("owed", self._record())
+        self.assertEqual(len(self._notes(why)), 1)
+        self.assertIn("the leader has it", self._merge(cand).stderr)
+        self.assertEqual(len(self._notes(why)), 1)
+        state = json.loads((self.board / "members.json").read_text())
+        state.setdefault("policy", {})["close"] = "preapproved"
+        (self.board / "members.json").write_text(json.dumps(state))
+        said = run(*self.gate, "commit", cand, "-m", "land")
+        self.assertIn("how this work lands is the leader's to say", said)
+        self.assertNotIn("closed: by", said)
+        self.assertNotIn("owed", self._record())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_a_target_that_brings_a_submodule_is_the_leaders(self):
+        self._moving()
+        clone = self.root / "clone"
+        self.git("clone", "-q", str(self.remote), str(clone))
+        git = engine.git_in(clone)
+        git("update-index", "--add", "--cacheinfo", "160000,%s,vendor" % self.first)
+        git("-c", "user.name=Else", "-c", "user.email=else@example.com", "commit", "-q", "-m", "theirs")
+        git("push", "-q", "origin", "main")
+        run(*self.post, "ready", "w", text="done")
+        cand, _ = self._landed()
+        self._is_the_leaders(cand, "change vendor, a submodule")
+        self.assertEqual(self._record()["conflict"]["files"], ["vendor"])
+
+    def test_a_conflict_keeps_a_preapproved_close_waiting(self):
+        _, cand, _ = self._owed(file="theirs\n")
+        self._is_the_leaders(cand, "conflicts in file.txt")
 
     def test_an_owed_merge_keeps_a_preapproved_close_waiting(self):
         def preapproved(proj, title):

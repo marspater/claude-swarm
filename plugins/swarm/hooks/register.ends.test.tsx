@@ -189,7 +189,9 @@ test('what the leader was told is not told again after a reload, in a paused run
   led.list.push({ ...ASK, text: '@lead And which lexer?' })
   await led.clock.advance(8000)
   expect(led.seen.prompts).toHaveLength(2)
-  expect([led.seen.prompts[1]!.includes('And which lexer?'), led.seen.prompts[1]!.includes('c-1'), led.seen.prompts[1]!.includes('Which grammar?')]).toEqual([true, false, false])
+  expect(led.seen.prompts[1]).toContain('And which lexer?')
+  expect(led.seen.prompts[1]).not.toContain('c-1')
+  expect(led.seen.prompts[1]).not.toContain('Which grammar?')
 })
 
 for (const [what, change] of [
@@ -212,12 +214,46 @@ test('a prompt to the leader that was not taken is told again after a reload', a
   led.seen.isDropped = true
   led.list.push(ASK)
   await led.clock.advance(4000)
-  expect([led.seen.prompts.length > 0, disk.has(TOLD)]).toEqual([true, false])
+  expect(led.seen.prompts).not.toEqual([])
+  expect(disk.has(TOLD)).toBe(false)
   led.seen.isDropped = false
   const before = led.seen.prompts.length
   await reload($)
   await led.clock.advance(20_000)
   expect(led.seen.prompts).toHaveLength(before + 1)
+})
+
+test('a hold that ended and is set again in the same words is told again after a reload that came before it was told', async ($, on) => {
+  const { led, disk } = await watched($, on)
+  const parser = led.state.members.parser!
+  const hold = { paused: 'which API', paused_by: 'pause' }
+  Object.assign(parser, hold)
+  await led.clock.advance(20_000)
+  expect(disk.get(TOLD)).toContain('pause:@parser:which API')
+  delete parser.paused
+  delete parser.paused_by
+  await led.clock.advance(4000)
+  expect(disk.get(TOLD)).not.toContain('pause:@parser:which API')
+  Object.assign(parser, hold)
+  await reload($)
+  await led.clock.advance(20_000)
+  expect(led.seen.prompts.filter(text => text.includes('@parser is held: which API'))).toHaveLength(2)
+})
+
+test('a hold that ended while its prompt was under way is not kept as told', async ($, on) => {
+  const { led, disk } = await watched($, on)
+  const parser = led.state.members.parser!
+  const submitting = gate()
+  led.reach.submitHeld = submitting.wait()
+  Object.assign(parser, { paused: 'which API', paused_by: 'pause' })
+  await led.clock.advance(20_000)
+  expect(led.seen.prompts.filter(text => text.includes('@parser is held: which API'))).toHaveLength(1)
+  delete parser.paused
+  delete parser.paused_by
+  await led.clock.advance(4000)
+  submitting.open()
+  await led.clock.advance(4000)
+  expect(JSON.parse(disk.get(TOLD)!)).toMatchObject({ keys: [] })
 })
 
 test('a hold that ended and is set again in the same words is told again', async ($, on) => {

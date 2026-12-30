@@ -31,6 +31,8 @@ function sessionRun(on: On, members: Members, more: { calls?: () => Promise<unkn
 }
 
 for (const [command, isEdit] of [['echo x > src/parser.ts', true], ['cd src && sed -i "" s/a/b/ parser.ts', true], ['echo x > tmp/a', true],
+  // Git tracks a file in `src/dist`, and none in the other folders named like build output.
+  ['echo x > src/dist/code.ts', true], ['cd src && echo x > dist/new.ts', true], ['echo x > build/out.js', false],
   ['cd /tmp && echo x > a', false], ['rm -rf node_modules/.cache/a', false], ['swift test 2>&1 | tee /tmp/out', false], ['git status', false]] as const) {
   test(`a member's \`${command}\` ${isEdit ? 'is an edit' : 'is no edit'} for its step's charge`, async ($, on) => {
     on('turn.step', async function* (_, e) {
@@ -38,7 +40,8 @@ for (const [command, isEdit] of [['echo x > src/parser.ts', true], ['cd src && s
       return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
     })
     const led = await ledRun($, on)
-    led.state.members.parser!.paths = 'src/parser.ts,src/a,tmp/a,node_modules'
+    led.reach.tracked = ['/project:/project/src/dist/code.ts']
+    led.state.members.parser!.paths = 'src/parser.ts,src/a,src/dist,tmp/a,node_modules'
     await led.clock.advance(4000)
     expect((await bash($, command, 'a1')).deny).toBeUndefined()
     for await (const _ of $.turn.step({ turnId: 'a1-loop', index: 0, model: 'm', messageCount: 1, agentId: 'a1' })) void _
@@ -133,7 +136,9 @@ test('an agent of the run starts no member of it where this conversation coordin
   const clock = mock.clock(on)
   await settle(clock, $)
   const start = async (more: Record<string, unknown>): Promise<string> => (await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@parser: x', subagentType: 'swarm:worker', background: true, ...more } as never)).deny ?? ''
-  expect([await start({ parentAgentId: 'g1' }), await start({})].map(deny => deny.includes('Only the run\'s coordinator starts its members'))).toEqual([true, false])
+  const refusal = 'Only the run\'s coordinator starts its members'
+  expect(await start({ parentAgentId: 'g1' })).toContain(refusal)
+  expect(await start({})).not.toContain(refusal)
 })
 
 for (const typed of ['after the kill', 'while the kill runs'] as const) {
@@ -162,15 +167,16 @@ test('empty fields a model fills in are none, for the coordinator and for a memb
   const clock = mock.clock(on)
   await settle(clock, $)
   const board = async (input: Record<string, unknown>): Promise<string | undefined> => (await toolCall($, { tool: 'mcp__swarm__board', ...input } as ToolInput)).deny
-  expect([
-    await board({ action: 'status', options: [], slice: [] }), await board({ action: 'post', text: 'Go on.', slice: [], needs: [] }),
-    await board({ action: 'read', name: 'Parser', title: '', options: [], slice: [], agentId: 'a1' }), await board({ action: 'post', text: 'Done.', needs: [], agentId: 'a1' }),
-  ]).toEqual([undefined, undefined, undefined, undefined])
+  expect(await board({ action: 'status', options: [], slice: [] })).toBeUndefined()
+  expect(await board({ action: 'post', text: 'Go on.', slice: [], needs: [] })).toBeUndefined()
+  expect(await board({ action: 'read', name: 'Parser', title: '', options: [], slice: [], agentId: 'a1' })).toBeUndefined()
+  expect(await board({ action: 'post', text: 'Done.', needs: [], agentId: 'a1' })).toBeUndefined()
   expect(run.seen.commands.filter(command => command.startsWith('post '))).toEqual(['post coordinator --no-ask', 'post parser --no-ask'])
   // A slice that is given stays refused outside the coordinator's post.
   const slice = ['AUDIT.md:B7']
-  expect([await board({ action: 'status', slice }), await board({ action: 'read', slice, agentId: 'a1' }), await board({ action: 'post', text: 'Done.', slice, agentId: 'a1' })])
-    .toEqual([expect.stringContaining('slice'), expect.stringContaining('slice belongs to the coordinator'), expect.stringContaining('slice belongs to the coordinator')])
+  expect(await board({ action: 'status', slice })).toContain('slice')
+  expect(await board({ action: 'read', slice, agentId: 'a1' })).toContain('slice belongs to the coordinator')
+  expect(await board({ action: 'post', text: 'Done.', slice, agentId: 'a1' })).toContain('slice belongs to the coordinator')
 })
 
 test('a post from the pane whose run was let go while the board took it is no news of the next run\'s', async ($, on) => {
@@ -212,7 +218,8 @@ test('a silent member\'s wake that fails after its run was let go is no news of 
   waking.open()
   await clock.advance(1)
   const { context } = await bash($, 'ls')
-  expect(run.seen.restore === NEXT && ![...run.seen.prompts, ...context ?? []].join('\n').includes('@parser ended its turn')).toBe(true)
+  expect(run.seen.restore).toBe(NEXT)
+  expect([...run.seen.prompts, ...context ?? []].join('\n')).not.toContain('@parser ended its turn')
 })
 
 test('a coordinator asked for its record as the user kills its run is sent nothing after', async ($, on) => {
@@ -234,7 +241,9 @@ test('a coordinator asked for its record as the user kills its run is sent nothi
   handing.open()
   await started
   await clock.advance(1)
-  expect([run.seen.commands.includes('kill'), sends, run.seen.commands.filter(command => command.startsWith('claim'))]).toEqual([true, [], []])
+  expect(run.seen.commands).toContain('kill')
+  expect(sends).toEqual([])
+  expect(run.seen.commands.filter(command => command.startsWith('claim'))).toEqual([])
 })
 
 test('a kill\'s compaction that ends after /swarm:swarm was typed again leaves the new run\'s start known', async ($, on) => {

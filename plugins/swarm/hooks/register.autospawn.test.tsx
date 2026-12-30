@@ -323,17 +323,21 @@ test('auto_spawn on: green checks start a verifier with no turn of the coordinat
   Object.assign(led.state.members, { broken: null })
   led.list.push({ agent: 'coordinator', to: ['ui', 'coordinator'], text: '@ui @coordinator CANDIDATE c1', ask: false, route: 'hooks-start', requests: 'c1', check: { candidate: 'c1', token: 't', state: 'green' } })
   await poll(led)
-  expect([asked.map(one => [one.subagent_type ?? one.subagentType, one.model]), recorded(led), led.sends]).toEqual([[['swarm:verifier', 'opus']], ['started ui u1  isolated=0'], []])
+  expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model])).toEqual([['swarm:verifier', 'opus']])
+  expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
+  expect(led.sends).toEqual([])
   // Nor later, while it works: the post stays unread past the time a held one waits.
   await poll(led, 330)
-  expect([asked.length, led.sends]).toEqual([1, []])
+  expect(asked).toHaveLength(1)
+  expect(led.sends).toEqual([])
   // The next one is refused.
   isRefused = true
   led.agents.pop()
   led.state.members.ui = { role: 'verifier', model: 'opus', last_read_seq: 0 }
   item.seq = 3
   await poll(led, 10)
-  expect([asked.length, spawnWakes(led)]).toEqual([2, 1])
+  expect(asked).toHaveLength(2)
+  expect(spawnWakes(led)).toBe(1)
 })
 
 for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, { role: 'verifier', predecessor: 'check' }]) {

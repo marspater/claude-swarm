@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 import errno
 import fcntl
 import filecmp
+from fnmatch import fnmatchcase
 import functools
 import hashlib
 import io
@@ -6190,14 +6191,20 @@ def remote_git(project: Path, limit: float, *args: str) -> "bytes | None":
     return out if process.returncode == 0 else None
 
 
-def setting(project: Path, key: str) -> str:
-    """The last value the Git setting KEY has in PROJECT, or ""."""
-    return os.fsdecode(git(project, "config", "--get", key, optional=True) or b"").strip()
+def settings(project: Path, key: str) -> "list[str]":
+    """Every value the Git setting KEY has in PROJECT, the one that counts last."""
+    return os.fsdecode(git(project, "config", "--get-all", key, optional=True) or b"").splitlines()
+
+
+def push_urls(project: Path, remote: str) -> "list[str]":
+    """The URLs a push to REMOTE goes to, each of them. Never recorded or printed: one may hold a credential."""
+    return os.fsdecode(git(project, "remote", "get-url", "--push", "--all", remote, optional=True) or b"").splitlines()
 
 
 def remote_url(project: Path, remote: str) -> str:
-    """The URL a push to REMOTE goes to, or "". Never recorded or printed: it may hold a credential."""
-    return os.fsdecode(git(project, "remote", "get-url", "--push", remote, optional=True) or b"").strip()
+    """The one URL a push to REMOTE goes to, or "", which no Git command reaches: with several there is no one target."""
+    urls = push_urls(project, remote)
+    return urls[0] if len(urls) == 1 else ""
 
 
 def branch_of(project: Path) -> str:
@@ -6224,6 +6231,41 @@ def remote_heads(project: Path, remote: str, refs: "list[str]") -> "tuple[dict[s
     return heads, default
 
 
+def may_push(refspec: str, branch: str) -> bool:
+    """Whether the push REFSPEC may send BRANCH, a full ref. A source written short (`HEAD`, `topic`, `:`) counts as one that
+    may: Git reads it by rules of its own."""
+    source = refspec.lstrip("+").partition(":")[0]
+    return not refspec.startswith("^") and (not source.startswith("refs/") or fnmatchcase(branch, source))
+
+
+def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str]":
+    """(the ref of REMOTE that `git push` sends BRANCH to, ""), or ("", why that is no one ref for certain)."""
+    short = branch[len("refs/heads/"):]
+    unnamed = "Git names no one branch that a push of %s goes to" % short
+    pushes = settings(project, "remote.%s.push" % remote)
+    reach = sum(may_push(one, branch) for one in pushes)
+    if reach > 1 or len(push_urls(project, remote)) > 1:
+        return "", "a push of %s goes to more than one destination" % short
+    said = os.fsdecode(git(project, "for-each-ref", "--format=%(push)%00%(push:remoteref)%00%(upstream:remotename)", branch, optional=True) or b"")
+    tracking, named, upstream = (said.rstrip("\n").split("\0") + ["", "", ""])[:3]
+    if settings(project, "remote.%s.mirror" % remote)[-1:] not in ([], ["false"]):
+        return "", unnamed  # it sends every ref there is and takes away the others, whatever `%(push)` says
+    # `%(push:remoteref)` answers for a remote's push refspecs alone, and `%(push)` names the ref that tracks the
+    # destination here, whose name a fetch refspec chose: the destination itself is what push.default makes it.
+    mode, merges = (settings(project, "push.default") or ["simple"])[-1], settings(project, "branch.%s.merge" % short)
+    if pushes or named:
+        ref = named if reach else ""  # else named by a legacy `.git/remotes` file, whose other lines are not read
+    elif not tracking:
+        ref = ""
+    elif mode in ("upstream", "tracking"):
+        ref = merges[0] if len(merges) == 1 and upstream == remote else ""
+    elif mode in ("current", "matching") or (mode == "simple" and (upstream != remote or merges == [branch])):
+        ref = branch
+    else:
+        ref = ""
+    return (ref, "") if ref.startswith("refs/heads/") else ("", unnamed)
+
+
 def find_target(project: Path) -> "dict[str, Any]":
     """Where the branch PROJECT's checkout is on pushes: {branch, remote, ref, head}, HEAD "" while the remote holds no
     such branch. What cannot be told is left out, with `why`: without `remote` there is nothing to ask at all."""
@@ -6232,16 +6274,12 @@ def find_target(project: Path) -> "dict[str, Any]":
     branch = branch_of(project)
     if not branch:
         return {"why": "the checkout is on no branch"}
-    # Git's own answer, never a guess from the upstream: it reads push.default, the branch's and the remote's push
-    # settings and a remote's push refspec, and names nothing where a push of this branch has no one destination.
-    said = os.fsdecode(git(project, "for-each-ref", "--format=%(push:remotename)%00%(push)%00%(push:remoteref)", branch, optional=True) or b"")
-    remote, tracking, named = (said.rstrip("\n").split("\0") + ["", "", ""])[:3]
-    if not remote or not remote_url(project, remote):
+    remote = os.fsdecode(git(project, "for-each-ref", "--format=%(push:remotename)", branch, optional=True) or b"").strip()
+    if not remote or not push_urls(project, remote):
         return {"branch": branch, "why": "the branch has no remote to push to"}
-    prefix = "refs/remotes/%s/" % remote
-    ref = named or ("refs/heads/" + tracking[len(prefix):] if tracking.startswith(prefix) else "")
+    ref, why = pushed_ref(project, branch, remote)
     if not ref:
-        return {"branch": branch, "remote": remote, "why": "Git names no one branch that a push of %s goes to" % branch[len("refs/heads/"):]}
+        return {"branch": branch, "remote": remote, "why": why}
     read = remote_heads(project, remote, [ref])
     if read is None:
         return {"branch": branch, "remote": remote, "why": "the remote could not be read when the plan was made"}
@@ -6384,8 +6422,13 @@ def settle_landed(run: Path, project: Path, candidate: "dict[str, Any]") -> None
         record["merged"]["landed"] = True
         with suppress(OSError):
             save_target(run, record)
-    owed = compare_target(run, project, "commit", candidate).get("owed")
+    record = compare_target(run, project, "commit", candidate)
+    owed = record.get("owed")
     if not owed:
+        if record.get("conflict") and not record.get("merged") and (record.get("last") or {}).get("state") != "not moved":
+            say("PUSH TARGET: the engine cannot merge %s %s, and how this work lands is the leader's to say. The run stays "
+                "open until then" % (record["remote"], record["ref"]))
+            return
         close_landed(run)
         return
     say("PUSH TARGET MOVED: %s %s is at %s, so a push would be refused. The run stays open for its one merge of it, once no "
@@ -6431,7 +6474,9 @@ def refuse_merge(run: Path, project: Path, candidate: "dict[str, Any]") -> None:
 def merge_target(run: Path, project: Path, identifier: str, message: str) -> None:
     """The run's one merge of the push target that moved, into the work accepted candidate IDENTIFIER landed. It is made
     in a throwaway checkout and the user's is fast-forwarded to it, so a conflict, or a stop midway, leaves nothing half
-    merged there. The caller has the merged tree prepared as a new candidate."""
+    merged there. The remote's head is verified immediately before the checkout moves, not held through it: a push that
+    arrives later is said on the board by the next comparison, the new candidate's `prepare`. The caller has the merged
+    tree prepared as that candidate."""
     if finish_merge(run, project):
         return
     with board_lock(run):
@@ -6452,7 +6497,8 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
     if "owed" not in record:
         last, clash = record.get("last") or {}, record.get("conflict") or {}
         if clash and clash["head"] == last.get("head"):
-            raise ValueError("%s conflicts with the accepted work in %s, and the leader has it" % (clash["head"][:12], ", ".join(map(shown, clash["files"]))))
+            raise ValueError("the engine cannot merge %s into the accepted work%s, and the leader has it" % (
+                clash["head"][:12], " (%s)" % ", ".join(map(shown, clash["files"])) if clash["files"] else ""))
         raise ValueError("the push target is %s%s: there is nothing to merge. `commit %s` compares again" % (
             last.get("state", "not checked"), " (%s)" % last["why"] if last.get("why") else "", identifier))
     owed = record["owed"]
@@ -6460,23 +6506,27 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
                    remote_url(project, owed["remote"]), owed["ref"]) is None
             or git(project, "cat-file", "-e", owed["head"] + "^{commit}", optional=True) is None):
         raise ValueError("%s %s could not be fetched: nothing was merged. Run this again once the remote answers" % (owed["remote"], owed["ref"]))
-    refuse_moved_on(project, owed, (git(project, "rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}", optional=True) or b"").decode().strip())
+    refuse_moved_on(owed, (git(project, "rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}", optional=True) or b"").decode().strip())
     if record["head"] and git(project, "merge-base", "--is-ancestor", record["head"], owed["head"], optional=True) is None:
-        raise ValueError("%s %s was rewritten during the run: %s no longer holds %s, and a merge would bring back what was taken "
-                         "out. Tell the leader" % (owed["remote"], owed["ref"], owed["head"][:12], record["head"][:12]))
+        put_to_leader(run, record, "rewritten", "%s %s was rewritten during the run: %s no longer holds %s, and a merge would "
+                      "bring back what was taken out. Nothing was merged." % (owed["remote"], owed["ref"], owed["head"][:12], record["head"][:12]), [])
     made = build_merge(run, project, record, message)
     with board_lock(run, patient=True):
         if candidate_for(run, project, identifier) != candidate:
             raise ValueError("the accepted candidate changed during the merge")
         refuse_merge(run, project, candidate)  # again: the remote and the hooks took their time
         now = remote_heads(project, owed["remote"], [owed["ref"]])
-        refuse_moved_on(project, owed, now[0].get(owed["ref"], "") if now else "")
+        refuse_moved_on(owed, now[0].get(owed["ref"], "") if now else "")
         record["making"] = {**owed, "onto": owed["commit"], "commit": made}
         save_target(run, record)
         try:
-            git(project, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", made)
+            # `--no-squash`: a branch.<name>.mergeOptions of the user's would stage the merge and leave HEAD where it was.
+            git(project, "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", made)
         except ValueError as error:
             raise ValueError(f"{error}\nnothing was merged: move them aside and run this again") from None
+        if head_of(project) != made:  # a hook moved it on: the run's one merge is the commit that was made, or none
+            raise ValueError("the checkout is at %s, not at %s, the merge that was made: no merge is recorded. Tell the leader" % (
+                head_of(project)[:12], made[:12]))
         adopt_merge(run, record)
     written = pending_changes(project)
     if written:
@@ -6484,17 +6534,31 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
             "would take them: %s" % ", ".join(shown(os.fsdecode(name)) for name in written[:5]), sys.stderr)
 
 
-def refuse_moved_on(project: Path, owed: "dict[str, Any]", head: str) -> None:
-    """Raises unless HEAD, what the remote holds now, is the head the merge is owed of: one made of an older head would
-    spend the run's one merge and leave the checkout behind its target. Nothing is recorded, so the next try compares anew."""
+def refuse_moved_on(owed: "dict[str, Any]", head: str) -> None:
+    """Raises unless HEAD, what the remote held when it was just asked, is the head the merge is owed of: one made of an
+    older head would spend the run's one merge and leave the checkout behind its target. It says nothing of a push that
+    arrives after the answer. Nothing is recorded, so the next try compares anew."""
     if head != owed["head"]:
         raise ValueError("%s %s %s while the merge was made: nothing was merged. Run `commit` again: it compares anew and prints "
                          "the merge that is owed now" % (owed["remote"], owed["ref"], "moved on to %s" % head[:12] if head else "could not be read"))
 
 
+def put_to_leader(run: Path, record: "dict[str, Any]", state: str, why: str, files: "list[str]") -> NoReturn:
+    """Raises WHY the merge RECORD owes cannot be made of the head the target has now, once the leader is told. `conflict`
+    then holds that head, so it is owed no more, and the run is not closed by its policy meanwhile."""
+    owed = record["owed"]
+    post_note(run, why + " How this work lands is the leader's to say.", is_for_lead=True)
+    # After the post: stopped between the two, the next try posts again and the leader is told either way.
+    record["conflict"] = {"head": owed["head"], "commit": owed["commit"], "files": files[:20]}
+    del record["owed"]
+    save_target(run, record)
+    event(run, "push-target", at="merge", state=state, head=owed["head"], files=files[:20])
+    raise ValueError(why + " It is on the board for the leader: resolve nothing yourself") from None
+
+
 def build_merge(run: Path, project: Path, record: "dict[str, Any]", message: str) -> str:
     """The commit that merges the target RECORD owes into the accepted work, made in a checkout of its own that is gone
-    afterwards. A conflict is recorded and put to the leader."""
+    afterwards. A conflict, or a change the checkout cannot take, is recorded and put to the leader."""
     owed, home = record["owed"], run / TARGET_CHECKOUT
     git(project, "worktree", "remove", "--force", "--force", str(home), optional=True)  # one an earlier try was stopped in, locked or not
     try:
@@ -6509,21 +6573,16 @@ def build_merge(run: Path, project: Path, record: "dict[str, Any]", message: str
             why = ("The merge of %s %s (%s) into the accepted work (%s) conflicts in %s. It was given up: the checkout stands on the "
                    "accepted commit, with nothing half merged, and nothing is pushed." % (
                        owed["remote"], owed["ref"], owed["head"][:12], owed["commit"][:12], ", ".join(map(shown, files[:20]))))
-            post_note(run, why + " How this work lands is the leader's to say.", is_for_lead=True)
-            # After the post: stopped between the two, the next try posts again and the leader is told either way.
-            record["conflict"] = {"head": owed["head"], "commit": owed["commit"], "files": files[:20]}
-            del record["owed"]
-            save_target(run, record)
-            event(run, "push-target", at="merge", state="conflict", head=owed["head"], files=files[:20])
-            raise ValueError(why + " It is on the board for the leader: resolve nothing yourself") from None
+            put_to_leader(run, record, "conflict", why, files)
         made, found = head_of(home), repository(project)
         run_data = found[1] if found else []
         entries = (git(home, "diff", "--no-renames", ALL_SUBMODULES, "--raw", "-z", owed["commit"], made) or b"").split(b"\0")
-        barred = [shown(os.fsdecode(name)) for meta, name in zip(entries[::2], entries[1::2])
+        barred = [os.fsdecode(name) for meta, name in zip(entries[::2], entries[1::2])
                   if is_run_data(name, run_data) or b"160000" in meta.lstrip(b":").split()[:2]]
         if barred:
-            raise ValueError("the target's commits change %s, a submodule or Swarm's run data, which the checkout cannot take "
-                             "unseen. Nothing was merged: tell the leader" % ", ".join(barred[:5]))
+            put_to_leader(run, record, "barred", "The commits of %s %s (%s) change %s, a submodule or Swarm's run data, which the "
+                          "checkout cannot take unseen. Nothing was merged." % (
+                              owed["remote"], owed["ref"], owed["head"][:12], ", ".join(map(shown, barred[:5]))), barred)
         return made
     finally:
         git(project, "worktree", "remove", "--force", str(home), optional=True)

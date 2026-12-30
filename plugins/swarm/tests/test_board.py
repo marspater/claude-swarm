@@ -7439,7 +7439,8 @@ class PieceHandover(unittest.TestCase):
         run(d, "read", "w")
         out = run(d, "ready", "w", "--no-ask", "--re=2", "--uncovered=" + json.dumps(["the tail"]), stdin="the second one")
         assert "takes over what you left uncovered" in out, out
-        assert "@x" in woken(d) and "@after" not in woken(d), woken(d)
+        assert "@x" in woken(d), woken(d)
+        assert "@after" not in woken(d), woken(d)
 
     def test_replace_member_refuses_before_it_writes(self):
         d = run(os.path.join(engine.folder(self), ".swarm", "direct"), "init", "Direct").strip()
@@ -10496,15 +10497,42 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--stop")
         assert (table(d)["check"]["tier"], table(d)["verified_by"]) == ("final", "v"), "stopping them voided the pass"
 
-    def test_final_checks_green_after_a_blocked_verdict_ask_the_coordinator_and_not_that_verifier_again(self):
-        d, _ = self._final_run("accept=user", final="sleep 2")
+    def _blocked_in_final(self, *policy, then=()):
+        """A pass withdrawn by @v's blocked verdict while the final check runs, the board command THEN, and the check let
+        go: (run, the post that says it passed)."""
+        release = os.path.join(engine.folder(self), "release")
+        d, _ = self._final_run(*policy, final="until test -e %s; do sleep 0.05; done" % shlex.quote(release))
+        self.addCleanup(write, release, "")  # after the run's own cleanup, so before it: that one waits for the check
         cand = table(d)["candidate"]
         verdict(d, "v", "pass", candidate=cand)
         until(lambda: (table(d)["check"].get("tier"), table(d)["check"].get("state")) == ("final", "running"))
         verdict(d, "v", "blocked", candidate=cand, note="the suite cannot run here")
-        said = until(lambda: [p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"])[-1]
+        if then:
+            run(d, *then)
+        write(release, "")
+        return d, until(lambda: [p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"])[-1]
+
+    def test_the_retry_after_a_blocked_verdict_names_the_verifier_that_can_take_it(self):
+        for policy, then in ((("fresh_verifier=on",), ()), ((), ("replace", "v", "v-2"))):
+            with self.subTest(policy=policy, then=then):
+                d, said = self._blocked_in_final(*policy, then=then)
+                assert "@v's blocked verdict" in said["text"], said["text"]
+                assert "a post to @v-2, which took its place, and start it if it has no agent yet" in said["text"], said["text"]
+                run(d, "post", "coordinator", "--no-ask", stdin="@v-2 the suite runs here now: your verdict on the candidate again")
+                assert board_posts(d)[-1]["to"] == ["v-2"], board_posts(d)[-1]
+                until(lambda: "@v-2" in woken(d))  # once the dispatch owed to a fresh one is served
+        # with an agent there is nothing to start, and with no successor there is nobody to post to
+        _, said = self._blocked_in_final(then=("replace", "v", "v-2", "id=a3"))
+        assert "a post to @v-2, which took its place.\n" in said["text"], said["text"]
+        _, said = self._blocked_in_final(then=("member", "v", "killed=1", "why=done"))
+        assert "replace one (replace v NEW), and ask that one for the verdict: @v is retired" in said["text"], said["text"]
+
+    def test_final_checks_green_after_a_blocked_verdict_ask_the_coordinator_and_not_that_verifier_again(self):
+        d, said = self._blocked_in_final("accept=user")
         assert (said["to"], said.get("requests"), said["check"]["state"]) == (["coordinator"], None, "green"), said
-        assert "@v's blocked verdict" in said["text"] and "post your verdict" not in said["text"], said["text"]
+        assert "@v's blocked verdict" in said["text"], said["text"]
+        assert "post your verdict" not in said["text"], said["text"]
+        assert "ask for the verdict by a post to @v.\n" in said["text"], said["text"]
         assert "through #%d" % said["seq"] not in "".join(line for line in run(d, "wake").splitlines() if line.startswith("@v ")), run(d, "wake")
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
         # once: a later command finds the check posted
@@ -12736,11 +12764,15 @@ class M2BoardTests(unittest.TestCase):
     def test_the_merge_of_a_moved_push_target_is_owed_by_verifys_record_alone(self):
         d, _ = self._passed_shared("detached_checks=off accept=user")
         assert json.loads(run(d, "attention", "--json"))["merge_owed"] is None
-        for record, owed in (({"owed": {"candidate": "c0ffee"}}, "c0ffee"), ({"owed": None}, None), ({"owed": {"candidate": 7}}, None), ([], None)):
+        whole = {"candidate": "c0ffee", "commit": "1" * 40, "remote": "origin", "ref": "refs/heads/main", "head": "2" * 40}
+        for record, owed in (({"owed": whole}, "c0ffee"), ({"owed": {"candidate": "c0ffee"}}, None), ({"owed": whole, "last": []}, None),
+                             ({"owed": None}, None), ({"owed": {**whole, "candidate": 7}}, None), ([], None)):
             with open(os.path.join(d, "push-target.json"), "w", encoding="utf-8") as f:
                 json.dump(record, f)
             att = json.loads(run(d, "attention", "--json"))
-            assert att["merge_owed"] == owed and not (owed and att["resting"]), (record, att)
+            assert att["merge_owed"] == owed, (record, att)
+            assert not (owed and att["resting"]), (record, att)
+            assert verify.target_record(verify.Path(d)).get("owed", {}).get("candidate") == owed, record  # one reading for both
 
     def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")
@@ -17376,9 +17408,11 @@ class BoardEdges(unittest.TestCase):
             run(d, "read", name)
         run(d, "member", "w", "paths=src/core")
         entry = saved(d)["members"]["w"]
-        assert len(board_posts(d)) == 2 and "assigned_at" not in entry, (board_posts(d)[2:], entry)
+        assert len(board_posts(d)) == 2, board_posts(d)[2:]
+        assert "assigned_at" not in entry, entry
         assert entry["handled"] == ["src", "docs/a.md"], entry
-        assert self._report(d)["members"]["w"]["ready"] and woken(d) == [], woken(d)
+        assert self._report(d)["members"]["w"]["ready"], self._report(d)["members"]["w"]
+        assert woken(d) == [], woken(d)
         # the member that receives them is told: its own report covers none of them
         run(d, "member", "next", "paths=lib,docs/a.md")
         assert (board_posts(d)[-1]["subject"], board_posts(d)[-1]["to"]) == ("next", ["next"]), board_posts(d)[-1]
@@ -17391,7 +17425,8 @@ class BoardEdges(unittest.TestCase):
                 run(d, "ready", "x", stdin="done")
                 run(d, "ready", "w", stdin="done")
                 run(d, "member", "w", *change)
-                assert board_posts(d)[-1].get("subject") == "w" and saved(d)["members"]["w"]["assigned_at"] == 2, board_posts(d)[-1]
+                assert board_posts(d)[-1].get("subject") == "w", board_posts(d)[-1]
+                assert saved(d)["members"]["w"]["assigned_at"] == 2, saved(d)["members"]["w"]
         # a READY the coordinator sent back does not stand
         d = self._run("w id=w1 paths=src", name="edges-sent-back")
         run(d, "ready", "w", stdin="done")
@@ -17541,6 +17576,40 @@ class BoardEdges(unittest.TestCase):
         assert "lifted the token budget pause of @w" in run(d, "limit", "member_budget=0")
         assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
 
+    def test_a_budget_lifted_under_a_member_at_work_wakes_it_once(self):
+        """`resume NAME` finds no pause any more, so the member that stopped mid-work was addressed by nothing."""
+        def spent(name, *members):
+            d = self._run("w id=w1", *members, name=name)
+            for one in ("w", *(entry.split()[0] for entry in members)):
+                run(d, "post", "coordinator", "--no-ask", "--brief=" + one, stdin="@%s BRIEF\nWrite the parser." % one)
+                run(d, "read", one)
+            run(d, "limit", "--raise", "budget=", "member_budget=1000")  # no run budget, so no share of one caps a member
+            return d
+
+        def charge(d, turn, agent):
+            key = hashlib.sha256(("swarm-agent:" + agent).encode()).hexdigest()
+            return json.loads(run(d, "account", "%064x" % turn, key, "3000"))
+
+        d = spent("lifted", "done id=d1", "free id=f1")
+        run(d, "ready", "done", stdin="done")
+        assert charge(d, 1, "w1")["member_paused"] == "w"
+        assert charge(d, 2, "d1")["member_paused"] == "done"
+        assert woken(d) == [], woken(d)
+        run(d, "limit", "member_budget=0")
+        assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
+        # neither the one that had reported nor the one no budget stopped
+        assert board_posts(d)[-1]["to"] == ["w"], board_posts(d)[-1]
+        assert woken(d) == ["@w"], woken(d)
+        # A paused run wakes nobody: its own resume tells whoever stopped, once.
+        d = spent("lifted-paused")
+        charge(d, 1, "w1")
+        run(d, "pause", "the user is away")
+        before = len(board_posts(d))
+        run(d, "limit", "member_budget=0")
+        assert len(board_posts(d)) == before, board_posts(d)[before:]
+        run(d, "resume")
+        assert [p["to"] for p in board_posts(d)[before:]] == [["w"]], board_posts(d)[before:]
+
     def test_a_member_on_call_breaks_no_limit_of_the_run(self):
         state = {"limits": {"max_effort": "medium"}, "members": {
             "coordinator": {"role": "coordinator"}, "w": {"role": "worker", "effort": "high", "on_call": "1"}}}
@@ -17628,7 +17697,8 @@ class BoardEdges(unittest.TestCase):
             reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             try:
                 writer.join(5)
-                assert not held and not os.read(reader, 100), name
+                assert not held, name
+                assert not os.read(reader, 100), name
             finally:
                 os.close(reader)
                 os.remove(path)

@@ -5124,6 +5124,17 @@ test('bashWriteTargets: GNU\'s shortened options, patch\'s backup names and a fi
   }
 })
 
+test('bashWriteTargets: a long option of rsync cut short is the one macOS\'s rsync takes it for, and any `--del…` fills the folder whole', () => {
+  for (const option of ['--files-from l', '--files-fr l', '--files-from=l', '--files-fr=l', '-d --delete', '-d --del', '-d --delete-after']) {
+    expect([option, bashWriteTargets(`rsync ${option} src dest`, '/project').trees]).toEqual([option, expect.arrayContaining(['/project/dest'])])
+  }
+  for (const command of ['rsync a dest', 'rsync --exclude --files-from a dest', 'rsync --exclude --delete a dest']) expect([command, bashWriteTargets(command, '/project').trees ?? []]).toEqual([command, []])
+  for (const option of ['--remove-source-files', '--remove-source']) expect([option, bashWriteTargets(`rsync ${option} src/a.txt /tmp/b`, '/project').targets]).toEqual([option, expect.arrayContaining(['/project/src/a.txt'])])
+  // An option that would take a write away is read by its whole name alone.
+  expect(bashWriteTargets('rsync --dry-run a dest', '/project').targets).toEqual([])
+  expect(bashWriteTargets('rsync --dry a dest', '/project').targets).toContain('/project/dest')
+})
+
 test('bashWriteTargets: a name arithmetic may set is not the path its line gave it', () => {
   for (const step of ['let "O = 5"', 'let O++', 'eval "let O++"', '[[ "O = 5" -eq 5 ]]', 'a[O++]=1', ': $[O=5]', '((O++))']) {
     const command = `O=/tmp/T/rv; ${step}; echo x > $O`

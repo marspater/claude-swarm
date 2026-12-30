@@ -1521,6 +1521,49 @@ def main(argv):
                 sys.exit("unknown member @%s; members: %s" % (name, " ".join("@" + n for n in members)))
             return name
 
+        def stopped_mid_work():
+            """The members a pause that is over stopped in the middle of their work. It refuses a member's next tool call,
+            so one at work ended its turn there and nothing addresses it. A member that is ready, blocked, waiting for a
+            confirmation or an answer, or already owed a wake needs no turn, so it is none of them."""
+            ready, reports = readiness(members, posts), latest_reports(posts)
+            asking = {asker for _, asker, _ in unanswered(members, posts)}
+            words = ((p, verdict_word(p)) for p in posts)
+            verified_seq = max((p["seq"] for p, w in words if w and not (w == "VERIFIED" and p.get("partial"))),
+                               default=0)  # a partial pass is not the run's
+            # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
+            # reviewing anything a pause could have stopped.
+            unverified = any(p["seq"] > verified_seq for n, p in ready.items() if members.get(n, {}).get("consult") != "1") and all(
+                name in ready for name, entry in team_of(members).items()
+                if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1")
+            # A candidate, partial ones included, whose reports are all still current: a verifier asked to test it
+            # that has posted no verdict on it was stopped in the middle of that review.
+            try:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
+                    candidate = json.load(f)
+            except (OSError, ValueError):
+                candidate = None
+            live = candidate_stands(candidate, ready)
+
+            def reviewing(name):  # answered only by a verdict after the latest request: a re-test is asked anew
+                tested = str(candidate.get("candidate")) if live else None
+                # A request to test it, as `answered` reads one: a note that only mentions the candidate asks nothing.
+                asked = max((p["seq"] for p in posts if tested and name in p["to"] and tested in p["text"]
+                             and REQUEST.search(p["text"])), default=0)
+                return bool(asked) and not any(
+                    p["seq"] > asked and p["agent"] == name and verdict_word(p)
+                    and (p.get("candidate") == tested or ("outcome" not in p and tested in p["text"].split("\n")[0]))
+                    # a NOT PASSED of workers this candidate does not hold leaves its review unfinished
+                    and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
+
+            return [name for name, member in team_of(members).items() if member.get("id") and not member.get("paused")
+                    and member.get("milestone_held") != "1" and member.get("checks_held") != "1"
+                    and name not in asking and (
+                (member.get("role") == "worker" and name not in ready and not unmet(member, members, ready)
+                 and reports.get(name, {}).get("kind") != "finding" and (not unread(name) or bool(member.get("told", {}).get("ended"))))
+                or (member.get("role") == "verifier" and (bool(member.get("told", {}).get("ended"))
+                                                          or (not unread(name) and (unverified or reviewing(name)))))
+            )]
+
         submitted = ""  # set by `post`: what names its submission, should it be cut short and typed again
 
         def post_message(sender, text, recipients, *, save_roster=False, told=True, void_rejects=None, **extra):
@@ -2053,11 +2096,19 @@ def main(argv):
 
         def blocked_post(table, mark, verifier):
             """Final checks that passed after VERIFIER withdrew its pass with a blocked verdict: whether that candidate
-            is tried again is the coordinator's word, so the verifier is not asked a second time by the engine."""
+            is tried again is the coordinator's word, so the verifier is not asked a second time by the engine. The post
+            names the one that can give a verdict now: under `fresh_verifier`, or after a `replace`, not VERIFIER."""
+            heir = successor(verifier, members)  # a retired verifier takes no post
+            entry = members.get(heir, {})
+            if entry.get("killed"):
+                step = "%s, and ask that one for the verdict: @%s is retired" % (put_in_place([heir], state), heir)
+            else:
+                step = "ask for the verdict by a post to @%s%s%s" % (
+                    heir, "" if heir == verifier else ", which took its place",
+                    "" if entry.get("id") else ", and start it if it has no agent yet")
             lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
             return post_message(COORDINATOR, "@coordinator The final checks of candidate %s passed, after @%s's blocked verdict "
-                                "withdrew its pass. Nothing is ready to accept, and @%s is not asked again: settle what blocked it, then "
-                                "ask for the verdict by a post to it.\n%s" % (mark["candidate"], verifier, verifier, lines),
+                                "withdrew its pass. Nothing is ready to accept: settle what blocked it, then %s.\n%s" % (mark["candidate"], verifier, step, lines),
                                 [COORDINATOR], told=False, check=mark)
 
         def green_post(table, mark, recipients=None, told=False):
@@ -2908,6 +2959,11 @@ def main(argv):
             if freed:
                 print("lifted the token budget pause of %s: no token budget stops it now"
                       % " and ".join("@" + name for name in freed))
+                # The resume of a paused run tells them. In one that goes on nothing else would: `resume NAME` finds no pause.
+                halted = [] if state.get("paused") or state.get("closed") else [name for name in stopped_mid_work() if name in freed]
+                if halted:
+                    posts.append(post_message(COORDINATOR, "%s Your pause is lifted. Go on from where it stopped you."
+                                              % " ".join("@" + name for name in halted), halted, save_roster=True))
             save(d, state)
             if rose_from:
                 event(d, "budget-auto", budget=budget, was=rose_from, used=total)
@@ -4905,47 +4961,7 @@ def main(argv):
                 if over_budget:
                     sys.exit(f"token budget spent ({total} of {budget}){envelope_note(state)}, so the run stays paused. Ask the user for a higher "
                              f"budget; once they name a figure, run limit --raise budget=<tokens>, then resume")
-                # A pause refuses a member's next tool call, so one in the middle of its work ended its turn there
-                # and nothing addresses it. Only those are told: a member that is ready, blocked, waiting for a
-                # confirmation or an answer, or already owed a wake needs no turn.
-                ready, reports = readiness(members, posts), latest_reports(posts)
-                asking = {asker for _, asker, _ in unanswered(members, posts)}
-                words = ((p, verdict_word(p)) for p in posts)
-                verified_seq = max((p["seq"] for p, w in words if w and not (w == "VERIFIED" and p.get("partial"))),
-                                   default=0)  # a partial pass is not the run's
-                # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
-                # reviewing anything a pause could have stopped.
-                unverified = any(p["seq"] > verified_seq for n, p in ready.items() if members.get(n, {}).get("consult") != "1") and all(
-                    name in ready for name, entry in team_of(members).items()
-                    if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1")
-                # A candidate, partial ones included, whose reports are all still current: a verifier asked to test it
-                # that has posted no verdict on it was stopped in the middle of that review.
-                try:
-                    with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
-                        candidate = json.load(f)
-                except (OSError, ValueError):
-                    candidate = None
-                live = candidate_stands(candidate, ready)
-
-                def reviewing(name):  # answered only by a verdict after the latest request: a re-test is asked anew
-                    tested = str(candidate.get("candidate")) if live else None
-                    # A request to test it, as `answered` reads one: a note that only mentions the candidate asks nothing.
-                    asked = max((p["seq"] for p in posts if tested and name in p["to"] and tested in p["text"]
-                                 and REQUEST.search(p["text"])), default=0)
-                    return bool(asked) and not any(
-                        p["seq"] > asked and p["agent"] == name and verdict_word(p)
-                        and (p.get("candidate") == tested or ("outcome" not in p and tested in p["text"].split("\n")[0]))
-                        # a NOT PASSED of workers this candidate does not hold leaves its review unfinished
-                        and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
-
-                halted = [name for name, member in team_of(members).items() if member.get("id") and not member.get("paused")
-                          and member.get("milestone_held") != "1" and member.get("checks_held") != "1"
-                          and name not in asking and (
-                    (member.get("role") == "worker" and name not in ready and not unmet(member, members, ready)
-                     and reports.get(name, {}).get("kind") != "finding" and (not unread(name) or bool(member.get("told", {}).get("ended"))))
-                    or (member.get("role") == "verifier" and (bool(member.get("told", {}).get("ended"))
-                                                              or (not unread(name) and (unverified or reviewing(name)))))
-                )]
+                ready, halted = readiness(members, posts), stopped_mid_work()
                 was_paused = state.pop("paused", None)
                 state.pop("paused_by", None)
                 state.pop("decision", None)

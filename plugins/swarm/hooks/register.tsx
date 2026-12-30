@@ -5,7 +5,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, verifyChecksDenial, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, plainVerifyMerge, runsVerifyChecks, runsVerifyMerge, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
-import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin, type AdvisorDrop } from './advisor'
+import { ADVISOR_SENT, ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, keptAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin, type AdvisorDrop, type AdvisorKept } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, AGENT_AT_REST, isHeldByOwnWork, membersOf } from './roster'
@@ -2095,6 +2095,12 @@ async function keptLeadTold($: EngineInterface, dir: string): Promise<readonly s
     return []
   }
 }
+/** Takes KEYS out of DIR's own record too, so that a reload does not take the same thing, set again, for one that was told. */
+async function forgetLeadTold($: EngineInterface, dir: string, keys: readonly string[]): Promise<void> {
+  const kept = await keptLeadTold($, dir)
+  const left = kept.filter(key => !keys.includes(key))
+  if (left.length < kept.length) await keepLeadTold($, dir, left)
+}
 /** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran, and AT when. */
 interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly waived?: Landing['waived']; readonly turn?: string; readonly at: number }
 // Kept until the run is told of, through its close too: the coordinator reads its own landing post in the turn that lands, which takes it out of
@@ -2323,7 +2329,8 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
       const { drop } = await $.prompt.submit({ text: wakeBody(`Swarm: The run needs you\nRun: ${title.replace(/\s+/g, ' ')}`, ...owedNow.map(one => one.text)) })
       if (drop) return untold()
       logEvent($, dir, 'wake', wake)
-      await keepLeadTold($, dir, told)
+      // A hold that ended while the prompt was under way was let go of; a run let go since keeps what was told as it was.
+      await keepLeadTold($, dir, epoch === generation ? told.filter(key => leadTold.has(key)) : told)
     } catch {
       untold()
     }
@@ -3365,8 +3372,11 @@ async function resolveWritten($: EngineInterface, abs: string, isName: boolean, 
 }
 
 const FOLDER_KIND = 'dir'
-/** What the roster refuses of the targets a Bash command WRITES, or nothing. */
-async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<{ deny?: string }> {
+/** A refusal, or whether the write lands in a folder named like a cache that is source all the same (see `isCacheWrite`). */
+interface CheckedWrite { readonly deny?: string; readonly isCacheNamedSource?: boolean }
+/** What the roster refuses of the targets a Bash command WRITES, or whether one is source in a folder named like a cache. */
+async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<CheckedWrite> {
+  let isCacheNamedSource = false
   const { targets, trees = [], folders = [], names = [], strays = [] } = writes
   for (const raw of targets) {
     // A copy's destination that is a folder is not written itself: the file that lands in it is a target of its own.
@@ -3375,8 +3385,9 @@ async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType
     if (kind === FOLDER_KIND) continue
     const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw), isStray: strays.includes(raw) })
     if (checked.deny) return checked
+    isCacheNamedSource ||= Boolean(checked.isCacheNamedSource)
   }
-  return {}
+  return { isCacheNamedSource }
 }
 
 // Git's own folder anywhere in a path, in any letter case. Matches ".git", ".git/hooks/pre-commit", "lib/x/.git/config"; rejects ".gitignore" and "a.git/x".
@@ -3442,7 +3453,7 @@ const gitFolderDenial = (who: Writer, path: string): string =>
  * build-output folder outside the member's paths=, and a refusal names how to ask for the file. `isTree`: the command
  * writes the whole folder, so a claim inside it is refused too.
  */
-async function checkMemberWritePath($: EngineInterface, who: Writer, target: WriteTarget): Promise<{ deny?: string }> {
+async function checkMemberWritePath($: EngineInterface, who: Writer, target: WriteTarget): Promise<CheckedWrite> {
   if (!target.raw || !who.cwd) return {}
   const isTree = Boolean(target.isTree)
   const normCwd = normalizePath(who.cwd)
@@ -3465,8 +3476,9 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
   const scope = worktreeScope(who, found)
-  const deny = repositoryRefusal(who, scope, target, await isCacheWrite($, scope, target, place))
-  return deny ? { deny } : {}
+  const isCache = await isCacheWrite($, scope, target, place)
+  const deny = repositoryRefusal(who, scope, target, isCache)
+  return deny ? { deny } : { isCacheNamedSource: !isCache && isCachePath(scope.rel) }
 }
 
 /**
@@ -3575,8 +3587,9 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
  * shared-checkout writer's foreground command, the checkout whose HEAD is read before and after it.
  */
 async function memberCall($: EngineInterface, call: MemberCall, activeDir: string, memberName: string, member: Roster[string], members: Roster):
-  Promise<Partial<Refusal> & { headWatch?: { checkout: string; name: string } }> {
+  Promise<Partial<Refusal> & CheckedWrite & { headWatch?: { checkout: string; name: string } }> {
   const { command } = call
+  let isCacheNamedSource = false
   const isIsolated = member.isolated === '1' || isolatedAgents.has(call.agentId)
   const isShared = inSharedCheckout(member, call.agentId)
   const checkout = activeDir.includes('/.swarm/') ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/')) : ''
@@ -3646,12 +3659,13 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       if (writes.settings) return { deny: settingsDenial(who, 'the file this command changes'), rule: 'path' }
       const refused = await refusedTarget($, who, writes)
       if (refused.deny) return { ...refused, rule: 'path' }
+      isCacheNamedSource = Boolean(refused.isCacheNamedSource)
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
     // command ends after this call does, so there is no after to read.
-    if (isShared && !call.isBackground) return { headWatch: { checkout, name: memberName } }
+    if (isShared && !call.isBackground) return { headWatch: { checkout, name: memberName }, isCacheNamedSource }
   }
-  return {}
+  return { isCacheNamedSource }
 }
 
 /**
@@ -4734,7 +4748,9 @@ async function refresh($: EngineInterface): Promise<void> {
       if (!reason) leadPause = ''
       // A pause or a hold that is over is let go of: the same one set again is news.
       const standing = new Set([`pause:${reason}`, ...Object.entries(state.members).map(([name, one]) => `pause:@${name}:${one.paused}`)].map(key => `${dir}\n${key}`));
-      [...leadTold].filter(id => id.startsWith(`${dir}\npause:`) && !standing.has(id)).forEach(id => leadTold.delete(id))
+      const over = [...leadTold].filter(id => id.startsWith(`${dir}\npause:`) && !standing.has(id))
+      over.forEach(id => leadTold.delete(id))
+      if (over.length) void forgetLeadTold($, dir, over)
       if (poll > pauseQuiet) pauseQuiet = 0
       // Mid-turn it rides on the coordinator's next tool result instead.
       // The clock is read first: between the last look at the revision and the prompt there is no wait.
@@ -6384,11 +6400,13 @@ const SHELL_FOLDER = '/.shell-folder'
 const SCRATCH_ROOTS = ['/dev/', '/tmp/', '/private/tmp/'] as const // NOSONAR typescript:S5443: prefixes a path is compared with, nothing is written there
 /**
  * Whether a member's call changed a file outside the scratch and cache folders: what `stall_steps` takes for an edit. A program that
- * writes files its command does not name is not seen, so the board asks such a member before it holds it.
+ * writes files its command does not name is not seen, so the board asks such a member before it holds it. ISCACHENAMEDSOURCE:
+ * the guard found that the command writes source in a folder that only its name makes a cache (a tracked `src/dist/`).
  */
-function changedFile(e: { readonly tool: string; readonly command?: unknown }, answer: ToolCallResult): boolean {
+function changedFile(e: { readonly tool: string; readonly command?: unknown }, answer: ToolCallResult, isCacheNamedSource: boolean): boolean {
   if (answer.deny !== undefined || answer.isError === true || answer.isReadOnly === true) return false
   if (e.tool !== 'Bash') return EDIT_TOOLS.has(e.tool)
+  if (isCacheNamedSource) return true
   try {
     return bashWriteTargets(String(e.command ?? ''), SHELL_FOLDER, '/tmp').targets.some(target =>
       !SCRATCH_ROOTS.some(root => target.startsWith(root)) && !isCachePath(pathWithin(SHELL_FOLDER, target) ?? target))
@@ -6443,8 +6461,8 @@ const memberMessages = new Set<string>()
 const advisorFamilies = new Map<string, Set<string>>()
 const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
-/** Whether each member's requests go without an advisor for its size or effort, as its first one settled it. */
-const advisorSpared = new Map<string, boolean>()
+/** Whether each member's requests go without an advisor for its size or effort, as its first one settled it, or that one carried it. */
+const advisorSpared = new Map<string, AdvisorKept>()
 /** Why each agent's last request went without the advisor it was offered, so that the run's log says it once. */
 const advisorDrops = new Map<string, AdvisorDrop>()
 // The host takes `$.store` only as the calls themselves, never as a value.
@@ -8237,6 +8255,8 @@ export const register: Register = on => {
     let pendingIncrement: PendingIncrement | undefined
     let budgetBefore = 0
     let nextCalled = false
+    // A member's command that writes source in a folder named like a cache (see `changedFile`).
+    let isCacheNamedSource = false
     let answer: Awaited<ReturnType<typeof next>>
     try {
       answer = await (async () => {
@@ -8470,6 +8490,7 @@ export const register: Register = on => {
                   const checked = await memberCall($, { agentId: memberId, tool: e.tool, target, command, isBackground: e.tool === 'Bash' && e.run_in_background === true }, activeDir, memberName, member, ownedRoster.members)
                   if (checked.deny !== undefined) return { deny: checked.deny, rule: checked.rule }
                   headWatch = checked.headWatch
+                  isCacheNamedSource = Boolean(checked.isCacheNamedSource)
                 }
               }
             }
@@ -8626,7 +8647,7 @@ export const register: Register = on => {
       (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
-    if (e.agentId !== undefined && memberId !== undefined && changedFile(e, answer)) recordToolCall(e.agentId, EDIT_MARK, 0)
+    if (e.agentId !== undefined && memberId !== undefined && changedFile(e, answer, isCacheNamedSource)) recordToolCall(e.agentId, EDIT_MARK, 0)
     return refusedAgain($, e, answer)
   }).catch(($, e, next) => toolCallFallback($, e, next, pendingIncrements))
 
@@ -8749,24 +8770,22 @@ export const register: Register = on => {
       return { deny: 'This member request would use a model family barred by the run.' }
     }
     const sparedKey = `${dir}\n${id}`
-    let wasSpared = id === undefined ? undefined : advisorSpared.get(id)
-    if (id !== undefined && wasSpared === undefined) {
-      const kept: unknown = await $.store.get(ADVISOR_SPARED).catch(() => undefined)
-      const before = kept && typeof kept === 'object' ? (kept as Record<string, unknown>)[sparedKey] : undefined
-      if (typeof before === 'boolean') wasSpared = before
+    const keepAdvisor = (agent: string, state: AdvisorKept): void => {
+      if (advisorSpared.get(agent) === state) return
+      advisorSpared.set(agent, state)
+      void keepSpared(sparedStore($), sparedKey, state)
     }
+    const before = id === undefined ? undefined : advisorSpared.get(id) ?? keptAdvisor(await $.store.get(ADVISOR_SPARED).catch(() => undefined), sparedKey)
     const rules = id === undefined ? undefined : memberRules({
-      name, type, member: caller, limits: state.limits, isSpared: wasSpared, isSent: advisorWireModels.has(id),
+      name, type, member: caller, limits: state.limits, isSpared: before === ADVISOR_SENT ? undefined : before, isSent: before === ADVISOR_SENT || advisorWireModels.has(id),
     })
-    if (id !== undefined && rules && advisorSpared.get(id) !== rules.isSpared) {
-      advisorSpared.set(id, rules.isSpared)
-      void keepSpared(sparedStore($), sparedKey, rules.isSpared)
-    }
+    if (id !== undefined && rules) keepAdvisor(id, rules.isSent ? ADVISOR_SENT : rules.isSpared)
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
       carriedAdvisor(requestAdvisor(id, turnAdvisor), state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
         if (!id) return
         advisorWireModels.set(id, model)
+        if (rules) keepAdvisor(id, ADVISOR_SENT)
         const families = advisorFamilies.get(id) ?? new Set<string>()
         families.add(familyOf(model))
         advisorFamilies.set(id, families)

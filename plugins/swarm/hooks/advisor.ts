@@ -28,20 +28,29 @@ export type AdvisorDrop = 'a small or low-effort piece' | 'no stronger than the 
 /** The advisor calls a member may make in one turn where the run names no limit: past it the API answers with an error block and the turn goes on. */
 const MEMBER_CALLS = 1
 export const ADVISOR_SPARED = 'advisor-spared'
+/** What is kept of a member's advisor: whether it goes without one, or that a request of its carried one (`isSent`). */
+export type AdvisorKept = boolean | 'sent'
+export const ADVISOR_SENT = 'sent'
+/** What SAVED, the record in the store, holds for KEY. */
+export function keptAdvisor(saved: unknown, key: string): AdvisorKept | undefined {
+  if (typeof saved !== 'object' || saved === null) return undefined
+  const kept: unknown = Object.entries(saved).find(([name]) => name === key)?.[1]
+  return typeof kept === 'boolean' || kept === ADVISOR_SENT ? kept : undefined
+}
 const SPARED_KEPT = 200
 let sparing: Promise<void> = Promise.resolve()
 /**
- * Keeps in STORE whether the agent KEY names goes without an advisor, past a reload of the hooks: a conversation under
- * way must not get another set of tools because its member's size was changed meanwhile. One write at a time: each puts
- * the whole record back, so two that read the same one would lose an entry.
+ * Keeps in STORE what the agent KEY names has of the advisor, past a reload of the hooks: a conversation under way must
+ * not get another set of tools because its member's size or the advisor's model was changed meanwhile. One write at a
+ * time: each puts the whole record back, so two that read the same one would lose an entry.
  */
-export function keepSpared(store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<unknown> }, key: string, isSpared: boolean): Promise<void> {
+export function keepSpared(store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<unknown> }, key: string, state: AdvisorKept): Promise<void> {
   const earlier = sparing
   sparing = (async () => {
     await earlier
     try {
       const kept = await store.get(ADVISOR_SPARED)
-      const entries = Object.entries({ ...(kept && typeof kept === 'object' ? kept : {}), [key]: isSpared })
+      const entries = Object.entries({ ...(kept && typeof kept === 'object' ? kept : {}), [key]: state })
       await store.set(ADVISOR_SPARED, Object.fromEntries(entries.slice(-SPARED_KEPT)))
     } catch {
       // The map in memory still holds it: only a reload would ask again.

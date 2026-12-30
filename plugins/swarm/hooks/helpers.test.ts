@@ -58,7 +58,9 @@ test('any question mark in a report\'s own words may ask, and none in code, a li
   const asking = ['Must I edit ListView? and its tests too.', 'The type is String?', 'it is c ? a : b', '```\nwhy?\n```\nmay I go on?',
     'the 5" panel: may I widen it? the 7" one stays', 'it said "no and may I go on? then "stop"']
   const silent = ['Done.', '`let a: String?`', '```\nlet a: String?\n```', 'the brief said "is it done?" and it is', 'see https://e.com/q?x=1']
-  expect([asking.map(holdsQuestion), silent.map(holdsQuestion)]).toEqual([asking.map(() => true), silent.map(() => false)])
+  // The words themselves, so that a failure names the ones misread.
+  expect(asking.filter(words => !holdsQuestion(words))).toEqual([])
+  expect(silent.filter(words => holdsQuestion(words))).toEqual([])
 })
 
 test('a member with no read mark that was told three times is no route for a wake, as the board reads it', () => {
@@ -67,7 +69,9 @@ test('a member with no read mark that was told three times is no route for a wak
 })
 
 test('a decimal with no unit is no figure a hundred times its size', () => {
-  expect([figuresIn('it cost $100.50 so far'), figuresIn('budget 2.5 tokens'), incrementsIn('raise it by 2,5 tokens')]).toEqual([[], [3], [3]])
+  expect(figuresIn('it cost $100.50 so far')).toEqual([])
+  expect(figuresIn('budget 2.5 tokens')).toEqual([3])
+  expect(incrementsIn('raise it by 2,5 tokens')).toEqual([3])
   expect(figuresIn('1.500.000 or 12 000 or 250_000 or 40,000')).toEqual([1_500_000, 12_000, 250_000, 40_000])
 })
 

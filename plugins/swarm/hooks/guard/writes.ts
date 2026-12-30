@@ -1561,9 +1561,10 @@ const someOf = (words: string[]): string[] | undefined => words.length ? words :
 const under = (folder: string | undefined, path: string): string =>
   !folder || path.startsWith('/') || path.startsWith('$') ? path : `${folder.replace(TRAILING_SLASHES, '')}/${path}`
 
-/** What a tool's words say: its operands, the values of the options named, and whether a flag is given, alone or in a cluster. */
+/** What a tool's words say: its operands, its options as typed, the values of those named, and whether a flag is given, alone or in a cluster. */
 interface ToolOptions {
   readonly operands: readonly string[]
+  readonly flags: readonly string[]
   readonly valuesOf: (...names: string[]) => string[]
   readonly has: (...flags: string[]) => boolean
 }
@@ -1582,8 +1583,10 @@ function readOptions(rest: readonly string[], short: string, long: readonly stri
   }
   return {
     operands,
+    flags: typed,
     valuesOf: (...names) => given.filter(([name]) => names.includes(name)).map(([, value]) => value),
-    has: (...flags) => typed.some(word => flags.some(flag => isIn(word, flag))),
+    // One with a value is asked for by its whole name, however it was typed: `--files-fr list` and `--files-from=list`.
+    has: (...flags) => given.some(([name]) => flags.includes(name)) || typed.some(word => flags.some(flag => isIn(word, flag))),
   }
 }
 
@@ -1671,11 +1674,13 @@ const RSYNC_VALUED: readonly string[] = [...RSYNC_FILES, '--rsh', '--exclude', '
   '--outbuf', '--protocol', '--stop-after', '--stop-at', '--max-alloc', '--early-input']
 /** What `rsync` writes: its last operand, as `cp` would, unless it is on another machine; its sources too when it removes them. */
 function rsyncWrites(rest: readonly string[]): string[] | undefined {
-  const { operands, valuesOf, has } = readOptions(rest, 'efTBM@', RSYNC_VALUED)
+  const { operands, flags, valuesOf, has } = readOptions(rest, 'efTBM@', RSYNC_VALUED)
   if (has('-n', '--dry-run', '--list-only')) return undefined
-  const sources = has('--remove-source-files') ? moved(operands.slice(0, -1).filter(path => !REMOTE_PATH.test(path))) : []
+  // macOS's rsync takes a long option cut short: read so where it adds a write, never where it takes one away (`--dry-run`).
+  const sources = flags.some(word => isLongOption(word, '--remove-source-files')) ? moved(operands.slice(0, -1).filter(path => !REMOTE_PATH.test(path))) : []
   const isLocal = operands.length > 1 && !REMOTE_PATH.test(operands.at(-1)!)
-  const isWhole = rest.some(word => RECURSIVE.test(word)) || has('--files-from', '--delete')
+  // Every `--del…` removes what the source lacks: `--del`, `--delete-after`.
+  const isWhole = rest.some(word => RECURSIVE.test(word)) || has('--files-from') || flags.some(word => word.startsWith('--del'))
   const landed = isLocal ? destinations('cp', [...(isWhole ? ['-r'] : []), END_OF_OPTIONS, ...operands]) : []
   return someOf([...sources, ...landed, ...valuesOf('-T', ...RSYNC_FILES)])
 }

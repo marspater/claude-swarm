@@ -64,10 +64,13 @@ def target_owed(d):
     """The candidate whose merge with a moved push target the run owes, by verify.py's own record, or None."""
     try:
         with open(os.path.join(d, "push-target.json"), encoding="utf-8") as f:
-            owed = json.load(f).get("owed")
-        return owed["candidate"] if isinstance(owed["candidate"], str) else None
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            record = json.load(f)
+    except (OSError, ValueError):
         return None
+    if not isinstance(record, dict) or "owed" not in record:
+        return None
+    import verify  # late: verify.py imports this package
+    return record["owed"]["candidate"] if verify.target_shaped(record) else None
 
 
 def attention(state, posts, d=None):
