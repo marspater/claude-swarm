@@ -45,6 +45,13 @@ def widens(previous, member, changes):
     return not new or any(not any(path_covers(claim, path) for claim in old) for path in new)
 
 
+def narrows(previous, member, changes):
+    """Whether a `member` command's CHANGES do nothing but take away some of the paths= that PREVIOUS, its entry before,
+    held. No paths left claims the whole project, and one on call goes back to work on any change: neither narrows."""
+    return (changes.keys() <= {"paths", "apart"} and previous.get("on_call") != "1" and bool(claims(member))
+            and member.get("lines") == previous.get("lines") and all(own_claim(previous, path) for path in claims(member)))
+
+
 def hold_milestones(state):
     """Derive member.milestone_held from state.milestones so it never drifts across saves."""
     milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
@@ -171,10 +178,10 @@ POLICY = {
     "fresh_verifier": (("on", "off"), "off"),
     # A pass whose verifier did not confirm that each fix's new test reaches the changed code is refused (`verdict`).
     "require_guarded": (("on", "off"), "off"),
-    # The hooks start a plain worker or a handover's successor that can act (`hooks_start`) instead of waking the
+    # The hooks start a plain worker, a verifier or a handover's successor that can act (`hooks_start`) instead of waking the
     # coordinator to: such wakes cost 124,840 tokens in the run of 2026-12-24. On since a live run (tests/live_canary.py
     # `handover`): a worker handed over at 140,590 tokens held, and the hooks started its successor two seconds after it
-    # was registered, in a run of 254,266 tokens. A verifier's successor started by the hooks has not been seen live.
+    # was registered, in a run of 254,266 tokens. A verifier started by the hooks has not been seen live.
     "auto_spawn": (("on", "off"), "on"),
     # The fails a piece may get since its last pass before the run pauses, whatever defects they name: one above the
     # pause for a defect that comes back (triage.py REWORK_PAUSE), which so fires first.
@@ -964,8 +971,6 @@ def validate_member(name, member, changes, members):
     if "model" in changes and changes["model"] not in {"", "inherit", *FAMILIES} and (
             any(c.isspace() for c in changes["model"]) or not any(f in changes["model"].lower() for f in FAMILIES)):
         raise ValueError("model must be inherit, a model family (%s), or a model ID containing one" % ", ".join(FAMILIES))
-    if name == COORDINATOR and {"id", "killed", "depends"} & changes.keys():
-        raise ValueError("the coordinator cannot be assigned an agent address, retired, or made dependent")
     if "killed" in changes and changes["killed"] != "1":
         raise ValueError("use killed=1 to retire a member, or replace to register a successor")
     if member.get("after_checks") and member.get("role") != "verifier" and {"role", "after_checks"} & changes.keys():
@@ -1037,9 +1042,9 @@ def effort_of(member):
 
 
 def hooks_start(state, name, testable=True):
-    """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model, or the
-    successor the engine registered by a handover (`handed_over`), worker or verifier, on the model the roster gives it.
-    Either on its type's own effort, since a start of theirs can name none, and in a run whose workers share the
+    """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model, or a
+    verifier, or the worker the engine registered by a handover (`handed_over`), on the model the roster gives it.
+    Each on its type's own effort, since a start of theirs can name none, and in a run whose workers share the
     checkout. One already started there says so: until then only the charter, which is prose, knows whether the run's
     writers are isolated. A writer with no paths= is the coordinator's to start, and so is any member of a roster over
     the run's limits. A verifier only while a candidate is TESTABLE. Mirrors hooks/lease.ts hooksStart, which reads
@@ -1055,10 +1060,10 @@ def hooks_start(state, name, testable=True):
     if effort_of(member) != DEFAULTS[kind][1]:
         return False
     # A start of theirs names a family, which the host runs on its newest model: an exact id or `inherit` it cannot give.
-    if any(one.get("handed_over") and one.get("replaced_by") == name for one in members.values()):
+    if kind == "verifier" or any(one.get("handed_over") and one.get("replaced_by") == name for one in members.values()):
         if model not in FAMILIES or (kind == "verifier" and not testable):
             return False
-    elif (kind, model) != ("worker", DEFAULTS["worker"][0]):
+    elif model != DEFAULTS[kind][0]:
         return False
     return (any(one.get("isolated") == "0" for one in members.values() if kind_of(one) == "worker")
             and not any(one.get("isolated") == "1" for one in members.values()))
@@ -1089,7 +1094,8 @@ def roster_counts(state):
 
 
 def family_limit_errors(state):
-    limits, team = state.get("limits", {}), team_of(state["members"])
+    limits = state.get("limits", {})
+    team = {name: entry for name, entry in team_of(state["members"]).items() if entry.get("on_call") != "1"}  # as in `roster_counts`
     errors = []
     ceiling = limits.get("max_effort")
     if ceiling in EFFORT_LEVELS:
@@ -1292,7 +1298,7 @@ def open_leftovers(name, members, posts):
         holder = successor(item.get("to"), members)
         entry = members.get(holder)
         return isinstance(entry, dict) and (not entry.get("killed") or any(
-            post["agent"] == holder and post.get("kind") in {"ready", "finding"} and post["seq"] > item.get("at", 0) for post in posts))
+            post["agent"] == holder and post.get("kind") in {"ready", "finding"} and post["seq"] > (item.get("at") or 0) for post in posts))
     return [(number, item["text"]) for number, item in enumerate(left["items"], 1) if not is_settled(item)]
 
 

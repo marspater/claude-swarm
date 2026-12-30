@@ -5,11 +5,11 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, Decision, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, namedIn, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, namedIn, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, hiddenInit, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, submitsInit, substitutions, UNREAD, unwrap, withoutRedirects, wakeMessage, wakeSequence } from './command'
 import { clipToFile } from './diet'
 import { EDITS, holdsWhole, projectPath } from './touched'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch, VERIFY_CHECKS_DENIAL } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, killsByName, mayWriteBash, handlers, ownClaim, programsOf, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsRoleChange, runsVerifyChecks, waitsOnLooseMatch, VERIFY_CHECKS_DENIAL } from './guard'
 import { BOARD_ACTIONS, HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
@@ -3779,6 +3779,146 @@ test('runsCommit reads the git commands that make a commit, and the ones that ma
   }
 })
 
+test('a shell option word with its value attached does not hide the script after it', () => {
+  // zsh and ksh read `-opipefail` as one option; bash reads the letters on and takes the next word (`-oe pipefail`).
+  for (const command of ["zsh -opipefail -c 'SCRIPT'", "zsh +opipefail -c 'SCRIPT'", "ksh -opipefail -c 'SCRIPT'", "zsh -oerrexit -oextendedglob -c 'SCRIPT'", "zsh -O -c 'SCRIPT'", "zsh --emulate sh -c 'SCRIPT'"]) {
+    expect([command, runsBoardApprove(command.replace('SCRIPT', 'python3 /p/board.py /r approve accept'))]).toEqual([command, true])
+    expect([command, bashWriteTargets(command.replace('SCRIPT', 'rm a'), '/project').targets]).toEqual([command, ['/project/a']])
+  }
+  expect(shellLaunch(['-oe', 'pipefail', '-c', 'x'], 'bash').code).toBe('x')
+  expect(shellLaunch(['-co', 'pipefail', 'x'], 'bash').code).toBe('x')
+  expect(shellLaunch(['--emulate', 'sh', '-c', 'x'], 'zsh').code).toBe('x')
+  // Neither the name's own letters nor zsh's `-O`, which takes no value, are read as an option that takes the script.
+  for (const option of ['-onoclobber', '-O']) expect([option, shellLaunch([option, 'run.sh'], 'zsh').file]).toEqual([option, 'run.sh'])
+  expect(shellLaunch(['-o', 'pipefail', 'run.sh', '-c', 'x'], 'zsh')).toEqual({ file: 'run.sh', operands: ['run.sh', '-c', 'x'], stdin: false })
+})
+
+test('an inline program that imports the board or the verifier by module name runs it', () => {
+  for (const program of ['import board; board.main()', 'import os, board', 'import board.commands as c', 'from board import main', 'from scripts import board', '__import__("board")', 'from importlib import import_module as i, import_module; import_module("board")', 'import runpy; runpy.run_module("board")']) {
+    for (const command of [`python3 -c '${program}'`, `python3 <<'EOF'\n${program}\nEOF`]) {
+      expect([command, actsAsAnother(command, 'w1', { last_read_seq: 0 }, '/r')]).toEqual([command, expect.stringContaining('typed plainly')])
+    }
+  }
+  expect(runsBoardApprove(`python3 -c 'import board; board.main(["x", "/r", "approve", "accept"])'`)).toBe(true)
+  expect(runsVerifyChecks(`python3 -c 'import verify; verify.main(["/r", "/p", "checks"])'`)).toBe(true)
+  for (const program of ['import chessboard', 'print("board")', 'd["board"] = 1', 'import board_x', 'import dashboard.board_view']) {
+    const command = `python3 -c '${program}'`
+    expect([command, runsVerifyChecks(command)]).toEqual([command, false])
+    expect([command, actsAsAnother(command, 'w1', { last_read_seq: 0 }, '/r')]).toEqual([command, undefined])
+  }
+})
+
+test('the pager man is given is a command it runs', async () => {
+  const $ = mockGuardEngine()
+  for (const command of ["man -P 'SCRIPT' ls", "man -P'SCRIPT' ls", "man -aP 'SCRIPT' ls", "man --pager='SCRIPT' ls", "man --pager 'SCRIPT' ls", "MANPAGER='SCRIPT' man ls", "env PAGER='SCRIPT' man ls"]) {
+    const given = (script: string): string => command.replace('SCRIPT', script)
+    expect([command, runsBoardApprove(given('python3 /p/board.py /r approve accept'))]).toEqual([command, true])
+    expect([command, bashWriteTargets(given('rm a'), '/project').targets]).toEqual([command, ['/project/a']])
+    expect([command, await commitsInSharedCheckout($, given('git commit -m x'), '/project')]).toEqual([command, true])
+  }
+  // a pager set apart from the man that runs it is spelled in none of man's words: the line is unread
+  for (const command of ["export MANPAGER='rm a'; man ls", "PAGER='rm a'; export PAGER; man ls"]) {
+    expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+  }
+  for (const command of ['man ls', 'man -P less ls', 'man -k commit', 'man git-commit']) {
+    expect([command, bashWriteTargets(command, '/project').targets, await commitsInSharedCheckout($, command, '/project')]).toEqual([command, [], false])
+  }
+})
+
+test('a script nested deeper than the readers go is unread, never passed over', async () => {
+  const nested = (depth: number, script: string): string => {
+    let command = script
+    for (let k = 0; k < depth; k++) command = `bash -c '${command.replaceAll("'", `'\\''`)}'`
+    return command
+  }
+  for (const depth of [1, 6, 7, 8, 9]) {
+    expect([depth, runsBoardApprove(nested(depth, 'python3 /p/board.py /r approve accept'))]).toEqual([depth, true])
+    const { targets, unreadable } = bashWriteTargets(nested(depth, 'rm a'), '/project')
+    expect([depth, unreadable || targets.includes('/project/a')]).toEqual([depth, true])
+  }
+  expect(await commitsInSharedCheckout(mockGuardEngine(), nested(10, 'git "com"mit -m x'), '/project')).toBe(true)
+  expect(scriptsRun(nested(7, 'ls'))).not.toContain(UNREAD)
+  expect(scriptsRun(nested(8, 'ls'))).toContain(UNREAD)
+})
+
+test('an init in any script the line runs, or behind a wrapper, is one', () => {
+  for (const command of ['echo $(python3 /p/board.py /r init)', "bash -c 'python3 /p/board.py /r init x'", 'eval "python3 /p/board.py /r init x"', "bash <<'EOF'\npython3 /p/board.py /r init x\nEOF",
+    'echo $(date); S=/p/board.py; echo $(python3 $S /r init x)', 'echo $(python3 /p/board.py /r "init" x)']) expect([command, hiddenInit(command)]).toEqual([command, true])
+  expect(submitsInit('nice python3 /p/board.py /r init x')).toBe(true)
+  for (const command of ["cat <<'EOF'\npython3 /p/board.py /r init x\nEOF", 'python3 /p/board.py /r post a "init x"', "echo 'board.py /r init x'"]) {
+    expect([command, hiddenInit(command) || submitsInit(command)]).toEqual([command, false])
+  }
+})
+
+test('a board call in a subshell keeps its last word clean of the bracket', () => {
+  expect(boardCalls('(python3 /p/board.py /r read w1)').map(call => [call.action, call.subarg])).toEqual([['read', 'w1']])
+  expect(actsAsAnother('(python3 /p/board.py /r read w1)', 'w1', { last_read_seq: 0 }, '/r')).toBeUndefined()
+  expect(actsAsAnother('(python3 /p/board.py /r read w2)', 'w1', { last_read_seq: 0 }, '/r')).toBeDefined()
+})
+
+test('an escaped or quoted `>` is a word, and `$$` opens no quote', () => {
+  // bash: `rm $'>' b` removes both files, and `$$'a\'` is the shell's number, then the text `a\`.
+  expect(withoutRedirects(shellWords("$'>out' b")).words).toHaveLength(2)
+  expect(bashWriteTargets("rm $'>' b", '/project').targets).toContain('/project/b')
+  for (const command of ["echo $$'\\'; rm a; echo '", "echo $$'a\\'; git commit -m x #'"]) {
+    expect([command, bashWriteTargets(command, '/project').unreadable, runsCommit(command)]).toEqual([command, true, true])
+  }
+  expect(bashWriteTargets("echo $$'a'", '/project').unreadable).toBe(false)
+})
+
+test('a quoted `true` before `||` never fails either', () => {
+  for (const first of ['true', "'true'", '"true"', 'tr\\ue']) {
+    const command = `${first} || python3 /p/board.py /r post a hi`
+    expect([command, turnCalls(command).length]).toEqual([command, 0])
+  }
+})
+
+test('sudo, xcrun and coproc hand on the command after them', () => {
+  for (const wrapper of ['sudo -R /tmp', 'sudo --chroot /tmp', 'sudo --chroot=/tmp', 'xcrun -sdk macosx', 'xcrun -toolchain X', 'coproc']) {
+    expect([wrapper, bashWriteTargets(`${wrapper} rm -rf a`, '/project').targets]).toEqual([wrapper, ['/project/a']])
+    expect([wrapper, runsBoardApprove(`${wrapper} python3 /p/board.py /r approve accept`)]).toEqual([wrapper, true])
+    expect([wrapper, runsCommit(`${wrapper} git commit -m x`)]).toEqual([wrapper, true])
+  }
+  for (const command of ['coproc { rm a; }', 'coproc JOB { rm a; }', 'coproc JOB (rm a)']) expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/project/a']])
+})
+
+test('a `$PWD` that anything on the line may set names no folder', () => {
+  const show = 'python3 /p/board.py "$PWD/.swarm/run-1" show'
+  const refusal = (first: string): string | undefined => actsAsAnother(`${first}; ${show}`, 'w1', { last_read_seq: 0 }, '/project/.swarm/run-1', '/project')
+  for (const first of ['read PWD <<< /x', 'eval "PWD=/x"', 'export "PWD=/x"', 'printf -v PWD /x', "P'W'D=/x", 'read -r a PWD <<< "a /x"', 'PWD=/x', 'unset PWD', ': ${PWD:=/x}', 'PWD+=/x']) {
+    expect([first, refusal(first)]).toEqual([first, expect.stringContaining('$PWD')])
+  }
+  for (const first of ['ls', 'echo "$PWD"', 'A=$PWD', '[ -d "$PWD" ]', 'cd /project']) expect([first, refusal(first)]).toEqual([first, undefined])
+})
+
+test('a `started` whose operand cannot be read may name the coordinator', () => {
+  expect(actsAsAnother('python3 /p/board.py /r started $N id exp', 'w1', { last_read_seq: 0 }, '/r')).toBeDefined()
+  for (const [command, isRole] of [['started $N id exp', true], ['started coordinator id exp', true], ['started w1 id exp', false], ['restarted', false]] as const) {
+    expect([command, runsRoleChange(`python3 /p/board.py /r ${command}`)]).toEqual([command, isRole])
+  }
+})
+
+test('a `--` after a plain verify action is that action\'s own', () => {
+  for (const [rest, isChecks] of [['/r /p test -- cand v', false], ['/r /p test cand v --', false], ['/r /p commit cand -m msg --', false],
+    ['-- /r /p checks cand', true], ['/r -- /p checks cand', true], ['/r /p -- checks cand', true], ['/r /p checks -- cand', true], ['/r /p $A -- cand', true]] as const) {
+    expect([rest, runsVerifyChecks(`python3 /p/verify.py ${rest}`)]).toEqual([rest, isChecks])
+  }
+})
+
+test('a capped member\'s git words may hold a quoted bracket or glob, and nothing the shell still expands', () => {
+  for (const words of ['"fix (parser)"', "'fix [a] {b} `x` $y'", '"a*b?"']) expect([words, capAllows(`git commit -m ${words}`, 'w', '/r')]).toEqual([words, true])
+  for (const words of ['"fix $x"', 'fix*', '*(e:x:)', '{--output=x,}', '"a"*', '"`x`"', '--outp=x', '--"output"=x', '--ext-d', '"$(x)"', "$'\\x2a'*"]) {
+    expect([words, capAllows(`git diff ${words}`, 'w', '/r')]).toEqual([words, false])
+  }
+})
+
+test('runsCommit and runsInlineProgram read the scripts a line runs and the texts it makes', () => {
+  for (const command of ["bash -c 'git commit -m x'", 'eval "git commit -m x"', "bash /dev/fd/0 <<< 'git commit -m x'", "zsh -opipefail -c 'git merge b'"]) expect([command, runsCommit(command)]).toEqual([command, true])
+  for (const command of ["bash -c 'git status'", "bash -c \"echo 'git commit'\""]) expect([command, runsCommit(command)]).toEqual([command, false])
+  for (const command of ["python3 <(echo 'x')", 'python3 /dev/fd/3 3< <(echo x)', 'node <(echo x)', 'python3 -- <(echo x)', 'python3 /proc/self/fd/0 < x.py']) expect([command, runsInlineProgram(command)]).toEqual([command, true])
+  for (const command of ['python3 x.py <(echo a)', 'diff <(ls a) <(ls b)', 'python3 x.py /dev/fd/3 3< a']) expect([command, runsInlineProgram(command)]).toEqual([command, false])
+})
+
 test('mayWriteBash reads a command that may write as the fallback must', () => {
   for (const command of ['echo x > src/a.ts', 'tee out.txt', 'git add src/a.ts', 'rm -rf build', 'sort -o out.txt in.txt',
     `python3 -c 'open("a", "w")'`, 'find . -delete',
@@ -3845,7 +3985,7 @@ const TOOL_WRITES: readonly (readonly [command: string, ...writes: string[]])[] 
   ['git config set --global user.name x', SETTINGS], ['git config --file /home/me/.gitconfig user.name x', '/home/me/.gitconfig'], ['git config -f a.cfg user.name x', '/p/a.cfg'],
   ['git config core.hooksPath /tmp/hooks', '/p/.git/config'], ['git config --local core.hooksPath /tmp/hooks', '/p/.git/config'], ['git config --unset core.hooksPath', '/p/.git/config'],
   ['git config -e', '/p/.git/config'], ['git config --worktree a.b c', '/p/.git/config.worktree'], ['git -C /tmp/r config user.name x', '/tmp/r/.git/config'],
-  ['git -C sub -C deep config a.b c', '/p/sub/deep/.git/config'], ['git --git-dir=/r/.git config a.b c', '/r/.git/config'], ['git config --system a.b c', '/etc/gitconfig'],
+  ['git -C sub -C deep config a.b c', '/p/sub/deep/.git/config'], ['git --git-dir=/r/.git config a.b c', '/r/.git/config'], ['git config --system a.b c', SETTINGS], ['git config --system core.hooksPath /tmp/hooks', SETTINGS],
   ["bash -c 'git config --global a.b c'", SETTINGS], ['find . -exec git config --global a.b c \\;', SETTINGS, '/p/.'],
   ['git config --get user.name'], ['git config user.name'], ['git config --global --list'], ['git config -l'], ['git config get user.name'], ['git config --global --get-regexp a b'], ['git status'],
   ['git clone /tmp/repo /home/me/.ssh', '/home/me/.ssh'], ['git clone --depth 1 https://h/o/lib.git', '/p/lib'], ['git clone git@h:o/lib.git/', '/p/lib'], ['git clone --bare https://h/o/lib', '/p/lib.git'],
@@ -4156,7 +4296,7 @@ test('bashWriteTargets: a name its own line gave a literal path is that path', (
     [`cd "/project"; O=${SCRATCH}/rv; mkdir -p $O; git -C app diff HEAD -- iina ':!iina/*.lproj' > $O/src.diff; git -C deps diff HEAD > $O/deps.diff; wc $O/*; grep -n skip .swarm/r/checks/a.log | head`,
       [`${SCRATCH}/rv`, `${SCRATCH}/rv/src.diff`, `${SCRATCH}/rv/deps.diff`]],
     [`cd "/project/app" && python3 - <<'EOF'\np = "a.js"\ns = open(p).read().replace(".filter((a) => a)", "")\nEOF\nnode test/a.js 2>&1 | grep '^  [0-9]\\.'; old=${SCRATCH}/old; rm -rf "$old"; mkdir -p "$old/app" "$old/deps"; git -C "/project/app" archive HEAD -o "$old/app.tar"; tar -xf "$old/app.tar" -C "$old/app"; echo "--- OLD"; TOOLING_ROOT="$old/app" node test/a.js 2>&1 | grep PASS; ls /tmp | grep -c x`,
-      [`${SCRATCH}/old`, `${SCRATCH}/old/app`, `${SCRATCH}/old/deps`]],
+      [`${SCRATCH}/old`, `${SCRATCH}/old/app`, `${SCRATCH}/old/deps`, `${SCRATCH}/old/app.tar`]],
     ['O=/tmp/T/a && P=/tmp/T/b && cp x "$O" && cp x ${P}/', ['/tmp/T/a', '/tmp/T/a/x', '/tmp/T/b/', '/tmp/T/b/x']],
     ['O=/tmp/T/a; mkdir -p $O && cd $O && touch b', ['/tmp/T/a', '/tmp/T/a/b']],
     // Spelled like any other path: one in the project is refused by its claim, not by its spelling.
@@ -4944,6 +5084,54 @@ test('bashWriteTargets: every shell, su -c, a multi-call binary and a git alias 
     const got = bashWriteTargets(command, '/project')
     expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: a shell given its input or a made text as the script is read or refused', () => {
+  for (const command of ["bash /dev/stdin <<< 'rm a'", "bash /dev/fd/0 <<< 'rm a'", "bash /proc/self/fd/0 <<< 'rm a'", "sh /dev/stdin <<'EOF'\nrm a\nEOF"]) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/project/a']])
+  }
+  for (const command of ["bash <(echo 'rm a')", 'zsh =(echo rm a)', "bash /dev/fd/3 3<<< 'rm a'", 'sudo sh <(printf x)', 'bash -- <(x)']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  for (const command of ['bash x.sh <(ls)', 'diff <(ls a) <(ls b)', "bash -c 'ls' <(ls)", 'cat /dev/fd/3 3< a']) expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, undefined])
+})
+
+test('bashWriteTargets: git\'s output options, worktree moves and shortened options name what they write', () => {
+  for (const [command, targets] of [
+    ['git diff --output=x', ['/project/x']], ['git -C sub log --output x -1', ['/project/sub/x']], ['git stash show --output=x', ['/project/x']], ['git archive -o x.tar HEAD', ['/project/x.tar']],
+    ['git archive -ox HEAD', ['/project/x']], ['git bundle create b HEAD', ['/project/b']], ['git format-patch -o out HEAD~1', ['/project/out']], ['git format-patch HEAD~1', ['/project/.']],
+    ['git format-patch --stdout HEAD~1', []], ['git bundle verify b', []], ['git diff -O order', []], ['git diff --output-indicator-new=x', []], ['git log -- --output=x', []], ['git diff --stat', []],
+    ['git worktree remove --force ../o', ['/project/../o']], ['git worktree move ../a ../b', ['/project/../a', '/project/../b']], ['git worktree list', []], ['git worktree prune', []],
+    ['git config --unse a.b', ['/project/.git/config']],
+  ] as const) expect([command, bashWriteTargets(command, '/project').targets, bashWriteTargets(command, '/project').unreadable]).toEqual([command, [...targets], false])
+  expect(bashWriteTargets('git config --glob a.b c', '/project').settings).toBe(true)
+  for (const command of ['git worktree remove o', 'git switch --orphan x', 'git switch -fc x', 'git switch --disc x', 'git checkout -qf', 'git checkout -fb x', 'git reset --har', 'git reset --kee', 'git rm --pathspec-from-f=l', 'git rm --pathspec-from-f l', 'git clean -fd -e -n', 'git clean -f -- -n', 'git clean -nd --no-dry-run']) {
+    expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+  }
+  for (const command of ['git switch x', 'git switch -c feat', 'git reset HEAD', 'git clean -nd', 'git clean --dry-run -d']) expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, false])
+})
+
+test('bashWriteTargets: GNU\'s shortened options, patch\'s backup names and a file named `-` are read', () => {
+  for (const [command, targets] of [
+    ['cp --target-dir run src/a.txt', ['/project/run', '/project/run/a.txt']], ['cp --target-dir=run src/a.txt', ['/project/run', '/project/run/a.txt']], ['sed --in-pla=.bak s/a/b/ st', ['/project/st', '/project/st.bak']],
+    ['sed --expr=s/a/b/ -i st', ['/project/st']], ['truncate --siz 0 f', ['/project/f']], ['chmod --refer=x a', ['/project/a']], ['cp --backup a /tmp/b', ['/tmp/b', '/tmp/b/a']],
+    ['rsync --backup a /tmp/b', ['/tmp/b']], ['rsync --partial a /tmp/b', ['/tmp/b']], ['rm -', ['/project/-']], ['touch -', ['/project/-']], ['tee -', ['/project/-']], ['split - out', ['/project/out']],
+  ] as const) for (const target of targets) expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, expect.arrayContaining([target])])
+  for (const [command, backup] of [['patch -b -B pre/ d/a', '/project/pre/d/a'], ['patch -b --prefix=pre/ d/a', '/project/pre/d/a'], ['patch -b -Y pre_ d/a', '/project/d/pre_a'], ['patch -b -z .bak d/a', '/project/d/a.bak'],
+    ['patch -b --suffix .bak d/a', '/project/d/a.bak'], ['patch -b -B p/ -z .bak a', '/project/p/a.bak'], ['patch -d d -B o/ a', '/project/d/o/a'], ['patch -B o/ -o out a', '/project/o/out']] as const) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, expect.arrayContaining([backup])])
+  }
+})
+
+test('bashWriteTargets: a name arithmetic may set is not the path its line gave it', () => {
+  for (const step of ['let "O = 5"', 'let O++', 'eval "let O++"', '[[ "O = 5" -eq 5 ]]', 'a[O++]=1', ': $[O=5]', '((O++))']) {
+    const command = `O=/tmp/T/rv; ${step}; echo x > $O`
+    expect([command, bashWriteTargets(command, '/project', '/tmp/T').unreadable]).toEqual([command, true])
+  }
+  for (const step of ['[[ -f $O ]]', '[[ -d "${O}" ]]', 'let N=5', '[ -f a ]']) {
+    const command = `O=/tmp/T/rv; ${step}; echo x > $O`
+    expect([command, bashWriteTargets(command, '/project', '/tmp/T').unreadable]).toEqual([command, false])
   }
 })
 

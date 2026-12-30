@@ -318,9 +318,11 @@ test('spend guards: a read-only member past the context ceiling may only report,
   const whole = `${'A finding of the audit. '.repeat(600)}Should the sweep go on?`
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${whole}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect([mirrored.length, Object.values(kept).includes(whole)]).toEqual([6, true])
-  // the question in them still starts the coordinator's turn while another member works
+  // the question in them still starts the coordinator's turn while another member works, and so does any question mark
   builderStatus = 'running'
   await clock.advance(2000)
+  const typed = await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${'A finding of the audit. '.repeat(600)}It returns Date? in both cases.</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
+  expect([mirrored.length, typed.drop]).toEqual([6, undefined])
   const asking = await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${whole} Now?</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect([mirrored.length, asking.drop]).toEqual([6, undefined])
   state.members.scout.last_read_seq = 2
@@ -3405,6 +3407,29 @@ test('a member woken for its mentions, a dropped hand-back, a rate-limit window 
   await $.classic.StopFailure({ error: 'invalid_request', agent_id: 'a2' })
   expect(events('api-failure')).toEqual([{ member: 'lexer', class: 'rate_limit' }, { member: 'coordinator', class: 'overloaded' }])
 })
+
+// A missed question waits unseen, so any question mark in a report's own words is heard: a type's costs a turn, and is accepted.
+for (const { words, isHeard } of [
+  { words: 'Must I edit ListView? and its tests are outside my paths.', isHeard: true },
+  { words: 'The type is String? and nothing else changed.', isHeard: true },
+  { words: 'The call is now:\n```\nlet name: String?\n```\nNothing else changed.', isHeard: false },
+  { words: 'The brief said "is it done?" and it is.', isHeard: false },
+]) {
+  test(`closing words that hold ${JSON.stringify(words)} are ${isHeard ? 'heard' : 'kept quiet'} while others work`, async ($, on) => {
+    const { seen, kept } = quietRun(on, 'parser', { replies: { post: 'posted #3 -> nobody\n' } })
+    await settle(mock.clock(on), $)
+    const report = `@coordinator ${words}\n${'detail '.repeat(100)}`
+    // Of a turn that only read the board, then of one that tried a write: kept in a file and posted, when they ask nothing.
+    await $.turn.start({ text: '', turnId: 'p1', agentId: 'a1' } as never)
+    expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' })).deny).toBeUndefined()
+    const read = await plainHandBack($, report)
+    expect([read.drop === undefined, Object.keys(kept).length]).toEqual([isHeard, isHeard ? 0 : 1])
+    await $.turn.start({ text: '', turnId: 'p2', agentId: 'a1' } as never)
+    expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'post', text: 'x'.repeat(12_500), agentId: 'a1' })).deny).toBeDefined()
+    expect((await plainHandBack($, report)).drop === undefined).toBe(isHeard)
+    expect(seen.prompts.some(text => text.includes(words.split('\n')[0]!))).toBe(isHeard)
+  })
+}
 
 test('a turn that read the board and then tried a write is heard, and one that only read asks aloud', async ($, on) => {
   const { seen, posted, kept } = quietRun(on, 'parser', { replies: { post: 'posted #3 -> nobody\n' } })

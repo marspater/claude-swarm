@@ -1,6 +1,6 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { actsAsAnother } from './guard'
+import { actsAsAnother, fallbackBashDenial } from './guard'
 import { RESTART_AT } from './lease'
 import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, LEAD_GUIDE, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
@@ -1877,6 +1877,58 @@ test('a verify.py command refused for a folder in a variable names the variable,
   expect(await deny(line('/project'))).toBeUndefined()
   // An action that is `checks`, or may be, is still told whose it is.
   for (const action of ['checks c1', '$ACT c1', '"$(cat a)" c1']) expect(await deny(line('"$PWD"', action)), action).toContain('verify.py checks is run by the board alone')
+})
+
+const OWED = { candidate: 'c1', commit: 'a'.repeat(40), remote: 'origin', ref: 'refs/heads/main', head: 'b'.repeat(40) }
+const MERGE = `python3 /p/verify.py ${OWNED} /project merge c1 -m 'Take in main'`
+test('verify.py merge passes only for the coordinator, while the run\'s own record owes it and no member is at work', async ($, on) => {
+  const { reach, agents, state } = await ledRun($, on)
+  const target = { text: JSON.stringify({ owed: OWED }) }
+  reach.fileOf = path => path === `${OWNED}/push-target.json` ? target.text : undefined
+  const deny = async (command = MERGE, agentId: string | undefined = 'c1') => (await toolCall($, { tool: 'Bash', command, ...(agentId && { agentId }) })).deny
+  const members = agents.filter(one => one.id !== 'c1')
+  const rest = (status: string): void => members.forEach(one => { one.status = status })
+  // A member at work, by any status that is no rest.
+  for (const status of ['running', 'pending', 'waiting']) {
+    rest(status)
+    expect([status, await deny()]).toEqual([status, expect.stringContaining('@parser, @lexer may be at work')])
+  }
+  rest('completed')
+  expect(await deny()).toBeUndefined()
+  expect(await deny(MERGE.replace(OWNED, `"${OWNED}"`))).toBeUndefined()
+  // The record decides, not the command: the same words are refused without it.
+  for (const text of [JSON.stringify({}), JSON.stringify({ owed: OWED, merged: OWED }), JSON.stringify({ owed: { ...OWED, candidate: 'c2' } }),
+    JSON.stringify({ owed: { ...OWED, head: 'main' } }), JSON.stringify({ owed: { ...OWED, commit: undefined } }), JSON.stringify({ owed: { ...OWED, ref: 'main' } })]) {
+    target.text = text
+    expect([text, await deny()]).toEqual([text, expect.stringContaining('owes no merge')])
+  }
+  for (const text of ['', '{"owed": ', 'null']) {
+    target.text = text
+    expect([text, await deny()]).toEqual([text, expect.stringContaining('could not check')])
+  }
+  target.text = JSON.stringify({ owed: OWED })
+  // One plain command naming this run, and nothing beside it.
+  for (const command of [`cd /x && ${MERGE}`, `${MERGE}; true`, `R=${OWNED}; python3 /p/verify.py "$R" /project merge c1 -m x`, 'python3 -m verify /r /p merge c1 -m x',
+    `python3 /p/verify.py ${OLD_RUN} /project merge c1 -m x`]) {
+    expect([command, await deny(command)]).toEqual([command, expect.stringContaining('Nothing ran')])
+  }
+  // Where the check itself fails, the fallback refuses it in a conversation that has a run.
+  expect([fallbackBashDenial(MERGE, true, true), fallbackBashDenial(MERGE, false, true)]).toEqual(['merge', undefined])
+  // Nobody else's: a member's, the leader's, another agent's.
+  expect(await deny(MERGE, 'a1')).toContain("the coordinator's")
+  expect((await toolCall($, { tool: 'Bash', command: MERGE })).deny).toBeDefined()
+  reach.isListLost = true
+  expect(await deny()).toContain('could not check')
+  reach.isListLost = false
+  expect(await deny()).toBeUndefined()
+  // A plain merge stays refused to all while one is owed, and the push that follows does not.
+  for (const agentId of ['c1', 'a1']) for (const command of ['git merge origin/main', 'git pull', 'git rebase origin/main']) {
+    expect([agentId, command, await deny(command, agentId)]).toEqual([agentId, command, expect.any(String)])
+  }
+  expect(await deny('git push origin main')).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'git push origin main' })).deny).toBeUndefined()
+  Object.assign(state, { closed: true })
+  expect(await deny()).toBeDefined()
 })
 
 test('guard: a member\'s board and verify commands are read through cd, env, python flags, quoting, shells and eval, and refused when hidden', async ($, on) => {
@@ -4310,6 +4362,31 @@ test('no coordinator is started for a run its conversation coordinates, a paused
   expect(started).toBe(0)
 })
 
+test('no coordinator is started before the board holds a brief for it, and both refusals name the call that posts one', async ($, on) => {
+  let started = 0
+  on('agent.spawn', () => ({ model: 'x', agentId: `c${++started}` }))
+  const { list, state, seen } = await ledRun($, on, {})
+  const [charter] = list.splice(0, 1, { agent: 'coordinator', to: ['coordinator'], text: '@coordinator BRIEF, by its words alone', ask: false })
+  const spawn = async () => (await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: x', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6' } as never)).deny
+  const named = await asked($, { tool: 'mcp__swarm__board', action: 'post', name: 'charter', brief: 'coordinator', text: '@coordinator BRIEF', ask: false })
+  expect(named.deny).toContain('not name. Nothing was posted. Send it again without name')
+  expect(named.deny).toContain('brief "coordinator"')
+  // with nobody in the role yet, the refusal is this conversation's in the log, the leader's: no coordinator made the call
+  expect(seen.commands.filter(command => command.startsWith('event refused')).at(-1)).toContain('"member":"lead"')
+  expect(await spawn()).toContain('action "post", brief "coordinator", ask false')
+  expect([started, state.members.coordinator!.id]).toEqual([0, undefined])
+  // Posted, the same call goes through.
+  list.push(charter!)
+  expect([await spawn(), started, state.members.coordinator!.id]).toEqual([undefined, 1, 'c1'])
+})
+
+test('a coordinator is started again on the charter the board holds, with nothing posted since its role was taken back', async ($, on) => {
+  on('agent.spawn', () => ({ model: 'x', agentId: 'c2' }))
+  const { state } = await ledRun($, on, { former: ['c1'], revoked: 'unreachable' })
+  expect((await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: x', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6' } as never)).deny).toBeUndefined()
+  expect(state.members.coordinator!.id).toBe('c2')
+})
+
 test('an agent that runs before its role is recorded waits for the record, and one never recorded is refused', async ($, on) => {
   let early: ReturnType<typeof asked> | undefined
   on('agent.spawn', () => {
@@ -5135,7 +5212,7 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   expect(started[0]!.subagent_type).toBe('swarm:coordinator')
   expect(started[0]!.description).toMatch(/^@coordinator: runs the board \[start \w+-\d+\]$/)
   expect(started[0]!.model).toBe('sonnet')  // the family: the host refuses a full id on a plugin's own spawn
-  for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
+  for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py' '${OWNED}'`, `verify.py' '${OWNED}' '/project'`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
   }
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c1' })).deny).toContain('no longer hold')

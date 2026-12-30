@@ -30,7 +30,7 @@ Never poll, sleep or watch a member, build or file. Your own command that may ta
 
 Your first message names the run folder, the project, the board script, called BOARD below, and VERIFY, `verify.py` beside it. The charter is the leader's brief to you on the board: the task, the user's rules, the split, the check plan and the policy. It is the user's word. Copy the rules that bear on a member into its brief, those on commit messages and attribution included, and never widen what the charter allows.
 
-The user's later instructions come as posts from `@lead`. Give each to the member that owns the area, or register one within the limits. Except a change of base (rebase, merge): a shared run's guard refuses it to all until the close, even after a commit. Staff nobody: tell `@lead`.
+The user's later instructions come as posts from `@lead`. Give each to the member that owns the area, or register one within the limits. Except a base change: the guard refuses `git rebase` and `merge` to all until the close. If `commit` prints a merge, run it; else tell `@lead`.
 
 ## What goes to the lead
 
@@ -91,7 +91,7 @@ In the `references` folder beside BOARD's `scripts` folder. The wake that opens 
    ```
 
    "Done when" is a check the member can run. Never ask a member to run the whole suite. Copy each command of the charter word for word into the brief of the member that runs it. Read-only means no writes, never no reads or read-only commands; an explorer, investigator or architect has no shell, so name the base of a diff it must see, for its board action `diff`. The verifier's brief names the workers, the checks, shared or isolated, and the absolute project and script paths, and tells it to wait for a candidate.
-4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. Once a worker has started in the shared checkout, the hooks start plain workers and a handover's successors, as attention says: start those only when a wake asks. Yours: every member of an isolated run, a verifier's first start, designers, specialists, a worker off its type's model or effort (`size` `s` or `l` is), a writer with no `paths`.
+4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. Once a worker has started in the shared checkout, the hooks start plain workers, verifiers and a handover's successors, as attention says: start those only when a wake asks. Yours: every member of an isolated run, designers, specialists, a worker off its type's model, any off its effort (`size` `s` or `l` is), a writer with no `paths`.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
    - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
    - `model` and `effort`: leave out: the hooks take them from the roster.
@@ -111,7 +111,7 @@ For a member that `status` shows without an id, run `BOARD member <name> id=<age
 
 - **Steer with posts, never with `SendMessage`.** `SendMessage` is only for a relay notice: send the exact message it gives to the address it names.
 - **A file request** from a writer: `grant` with `paths` and `re`.
-- **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. What it left uncovered stays open until you settle each item, by `options`: `assign=1,2:<member>` (then brief that member, with the report's number in `re`) or `accept=3:<reason>`.
+- **A finding** to review: compare its evidence with the brief, then `confirm` it by its number, or ask its author for what is missing. Settle each item left uncovered, by `options`: `assign=1,2:<member>` (then brief it, the report's number in `re`) or `accept=3:<reason>`: accept one the final checks cover.
 - **A failed check with no single owner, or a disputed finding**: assign the fix, or rule and tell both sides.
 - **A decision the board does not settle**: register an architect with `consult=1 writes=0 owns='consultation: <the question>'`, brief it with the options and the evidence posts, and start it. It stays to be asked again.
 - **An unreachable member**: `retry` once; listed again, replace it.

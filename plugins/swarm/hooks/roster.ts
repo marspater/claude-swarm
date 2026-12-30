@@ -197,7 +197,7 @@ export function acceptPolicy(state: {
 }): Policy['accept'] {
   const rawBase = state.policy?.accept
   const base: Policy['accept'] = rawBase === 'user' || rawBase === 'coordinator' || rawBase === 'preapproved' ? rawBase : 'coordinator'
-  const milestones = state.milestones ?? []
+  const milestones = (state.milestones ?? []).filter(isRecord)
   const active = state.milestone_boundary?.accepted
     ? milestones.find(m => m.name === state.milestone_boundary?.accepted)
     : milestones.find(m => m.stage === 'started')
@@ -241,10 +241,10 @@ export function contextStop(kind: string, policy?: Partial<Policy>): number | un
 }
 /** How long a prompt cache stays warm unread, in seconds (board/budget.py CACHE_TTL_SECONDS). */
 const CACHE_TTL_SECONDS = 300
-/** Whether MEMBER's last charged step is further back than its cache lasts (TTL) at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake, which knows the short cache alone. */
-export function coldWake(member: { readonly last_step_at?: unknown }, now: number, ttl = CACHE_TTL_SECONDS): boolean {
+/** Whether MEMBER's last charged step is further back than its cache lasts at NOW, in epoch seconds; one with none has no cache to lose. Mirrors board.py cold_wake. */
+export function coldWake(member: { readonly last_step_at?: unknown }, now: number): boolean {
   const last = member.last_step_at
-  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > ttl
+  return typeof last === 'number' && Number.isInteger(last) && last >= 1 && now - last > CACHE_TTL_SECONDS
 }
 /** Whether TEXT, a run's `verification-plan.json`, is a recorded plan: a list of the arguments `prepare` takes. Mirrors board/roster.py planned; a file that cannot be read is none. */
 export function isPlan(text: string): boolean {
@@ -296,6 +296,8 @@ const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(OWN_WORK)
 const isOwnWorkCause = (value: unknown): value is OwnWorkCause => typeof value === 'string' && OWN_WORK_CAUSES.has(value)
 
 const CHECKS_GREEN = 'green'
+// The route of green checks whose verifier the hooks start (board/wakes.py HOOKS_START): told, and no turn's worth.
+const HOOKS_START = 'hooks-start'
 
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
 // A check the start commit fails belongs to no worker and wakes nobody. One the board routed to its owner is that
@@ -309,7 +311,7 @@ function flaggedWake(post: PostOccasion['post'], rejectsReady: boolean | undefin
   if (post.check) {
     // Final checks that end green although one fails as the start commit does wait on this turn: only it lands them.
     const isLandable = post.check.state === CHECKS_GREEN
-    if ((post.route === 'failing-before' && !isLandable) || (post.route === 'one-owner' && rejectsReady === true)) return null
+    if (post.route === HOOKS_START || (post.route === 'failing-before' && !isLandable) || (post.route === 'one-owner' && rejectsReady === true)) return null
     return post.route ? 'route' : 'check'
   }
   if (post.ask === true) return post.granted === true ? null : 'unread'
@@ -408,7 +410,7 @@ function canReceiveTurn(name: string, member: Roster[string] | undefined, starta
   // Told `WAKE_ATTEMPTS` times with what it was told still unread: the wake reaches nothing, whatever its agent id
   // says (board.py ignored). The claim ledger is the hooks' own count of refusals, this one the engine's deliveries.
   const told = member.told
-  if (told !== undefined && told.times >= WAKE_ATTEMPTS && told.seq > member.last_read_seq) return false
+  if (told !== undefined && told.times >= WAKE_ATTEMPTS && told.seq > (member.last_read_seq ?? 0)) return false
   const attempts = member.wake_claim?.attempts
   return (typeof attempts === 'number' ? attempts : 0) < WAKE_ATTEMPTS
 }
@@ -1283,6 +1285,10 @@ export function parsePosts(board: string): Post[] {
 const UNREAD_ITEM = 'unread'
 /** The item that tells of a pause: a run paused at its end has none to tell. */
 const PAUSED_ITEM = 'paused'
+/** The members a roster just read holds. One cut short or edited by hand still draws what it holds: an entry that is no object is no member. */
+export const membersOf = (members: Roster | undefined): Roster =>
+  Object.fromEntries(entriesOf(members).filter(([, member]) => isRecord(member)))
+
 export function parse(
   dir: string,
   board: string,
@@ -1303,8 +1309,7 @@ export function parse(
     milestones?: unknown
     accepted_seq?: unknown
   } & BudgetState
-  // A roster cut short or edited by hand still draws what it holds: an entry that is no object is left out.
-  const roster: Roster = Object.fromEntries(entriesOf(state.members).filter(([, member]) => member && typeof member === 'object'))
+  const roster = membersOf(state.members)
   const posts = parsePosts(board)
   const activity = new Map<string, { sent: number; unread: number }>()
   const counts = (name: string) => {
@@ -1476,7 +1481,7 @@ export function parse(
     policy: normalizePolicy(report?.policy ?? (state as { policy?: Partial<Policy> }).policy),
     readyToAccept: report?.ready_to_accept ?? null,
     closedBy: report?.closed_by ?? null,
-    ...(Array.isArray((state as { milestones?: Milestone[] }).milestones) ? { milestones: (state as { milestones?: Milestone[] }).milestones } : {}),
+    ...(Array.isArray(state.milestones) ? { milestones: (state.milestones as Milestone[]).filter(isRecord) } : {}),
     milestoneBoundary: (state as { milestone_boundary?: MilestoneBoundary | null }).milestone_boundary ?? null,
     ...leadOf(state as { policy?: Partial<Policy>; members?: Roster }, report, agents),
   }

@@ -83,7 +83,7 @@ export const VERDICT_FIELDS = ACTION_FIELDS.filter(field => FIELD_ACTION[field] 
 // The board writes that end a member's report: what its turn may close on (see `closingWrite`).
 export const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise', 'verdict'])
 // A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
-export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict', 'handover'])
+export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'revise', 'post', 'verdict', 'handover'])
 // What answers without changing the board: the hive shows its caller inspecting.
 export const BOARD_READS = ['read', 'show', 'who', 'status', 'plan', 'attention', 'diff']
 export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/

@@ -51,6 +51,8 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
                 if post["seq"] > asked and (post.get("kind") in REPORT_KINDS or is_handback(post))]
         if not said or said[-1].get("kind") == "revise":
             return False
+        if any(post["seq"] > said[-1]["seq"] and name in rejected(post) for post in posts):  # sent back: it owes the rework
+            return False
     return True
 
 
@@ -93,7 +95,9 @@ def answer_boundary(member, posts, name):
     the gap, and `idle_complete` then called the run done). A time bound only, never a post number to reply to: the
     newest post at the change may be another member's."""
     mine = assigned(member, [post for post in posts if post.get("agent") == name])
-    return max([post["seq"] for post in mine] or [assignment_start(member)])
+    # An assignment never changed has no number of its own: it began with the first brief.
+    first = next((post["seq"] for post in posts if post.get("agent") == COORDINATOR and name in briefed(post)), 0)
+    return max([post["seq"] for post in mine] or [assignment_start(member) or first])
 
 
 def unmet(member, members, ready, reported=None):
@@ -317,8 +321,27 @@ def replies_in(args, posts):
     return list(dict.fromkeys(replies)), [arg for arg in args if not arg.startswith(ANSWERS_OPTION)]
 
 
+def askers(sender, seqs, members, posts):
+    """Whom SENDER's answer to the questions numbered SEQS reaches, named in it or not: whoever asked it, or the member
+    now in that one's place. The coordinator's answer settles any question."""
+    asked_by = [successor(p["agent"], members) for p in (posts[seq - 1] for seq in seqs)
+                if p.get("ask") and (sender == COORDINATOR or sender in (successor(to, members) for to in p["to"]))]
+    return [name for name in dict.fromkeys(asked_by) if name in members and name != sender and not members[name].get("killed")]
+
+
+def report_askers(sender, replies, members, posts):
+    """`askers` for a READY or REVISE of SENDER's that cites REPLIES: of the questions still open to it alone, as a report
+    may cite again what a post has answered."""
+    return askers(sender, [seq for seq, _, recipient in pending_questions(members, posts) if seq in replies and recipient == sender], members, posts)
+
+
 def unanswered(members, posts):
-    """Track pending questions per asker and recipient in board order."""
+    """`pending_questions` without a removed member's: it is waiting for nothing, so its questions close with it."""
+    return [one for one in pending_questions(members, posts) if not members.get(one[1], {}).get("killed")]
+
+
+def pending_questions(members, posts):
+    """[(number, asker, recipient)] of the questions nobody has answered, tracked per asker and recipient in board order."""
     pending = {}
     for post in posts:
         sender = post["agent"]
@@ -344,9 +367,7 @@ def unanswered(members, posts):
             target = successor(recipient, members)
             if asking and target in members and not members[target].get("killed"):
                 pending.setdefault((sender, target), {})[str(post["seq"])] = post["seq"]
-    # A removed member is waiting for nothing: its questions close with it.
-    return sorted((seq, asker, recipient) for (asker, recipient), seqs in pending.items() for seq in seqs.values()
-                  if not members.get(asker, {}).get("killed"))
+    return sorted((seq, asker, recipient) for (asker, recipient), seqs in pending.items() for seq in seqs.values())
 
 
 def is_team_ready(members: dict, ready: dict) -> bool:

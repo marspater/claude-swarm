@@ -33,9 +33,11 @@ from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, fi
 from board.goals import tied
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
+from board.journal import STAMP
+from board.lease import led_by_agent
 from board.roster import PROBE_FILE, briefed, own_claim, put_on_call
 from board.waiters import stop_checks
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, append_post, claims, close_by_policy, detached, event, is_held, gate_has_slot, land_milestone, TEST_FILE, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, policy_of, private, readiness, route_of, save, shown, successor, coverage_note, unsettled, withdrawn_in, writes
 
 NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -947,15 +949,19 @@ PY_DEFINITION = re.compile(r"(?:async\s+)?(?:def|class)\s+([A-Za-z]\w*)\b", re.A
 TS_EXPORT = re.compile(r"\s*export\s+(?:(?:default|declare|async|abstract)\s+)*(?:function\s*\*?\s*|class\s+|"
                        r"(?:const\s+enum|const|let|var|enum|type|interface)\s+)([A-Za-z_$][\w$]*)\b", re.ASCII)
 NAME = r"[A-Za-z_$][\w$]*"
-# Unindented lines only (top level). Swift: not private/fileprivate, which no modifier below matches. Rust: `pub`, also
+# Unindented lines only (top level), so Swift's modifiers are the ones a file-scope declaration takes: `static` or `override`
+# is none. Not private/fileprivate, but `private(set)`, which hides the setter alone. Rust: `pub`, also
 # `pub(crate)`. Go: a capital letter is the export, and a method (`func (r T) Name`) does not match.
 DEFINITIONS = {
-    ".swift": re.compile(r"(?:(?:public|open|internal|final|indirect|@\w+(?:\([^)]*\))?)\s+)*"
+    ".swift": re.compile(r"(?:(?:public|open|internal|package|final|indirect|dynamic|weak|unowned|nonisolated|(?:unowned|nonisolated)\(unsafe\)|"
+                         r"(?:fileprivate|private|internal|package)\(set\)|@\w+(?:\([^)]*\))?)\s+)*"
                          r"(?:func|class|struct|enum|protocol|actor|typealias|let|var)\s+([A-Za-z_]\w*)\b", re.ASCII),
     ".rs": re.compile(r"pub(?:\([^)]*\))?\s+(?:(?:async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*"
                       r"(?:fn|struct|enum|trait|type|const|static(?:\s+mut)?|mod)\s+([A-Za-z_]\w*)\b", re.ASCII),
     ".go": re.compile(r"(?:func|type|var|const)\s+([A-Z]\w*)\b", re.ASCII),
 }
+GO_NAMES = re.compile(r"(?:var|const)\s+(\w+(?:\s*,\s*\w+)+)", re.ASCII)
+TS_LIST = re.compile(r"export\s*(?:type\s*)?\{([^}]*)\}\s*;?\s*(?://.*)?$", re.ASCII)  # with a `from` it defines nothing
 
 
 def declared(*sources):
@@ -974,13 +980,24 @@ def is_python(name):
     return name.endswith((".py", ".pyi"))
 
 
-def defined_symbol(name, line):
-    match = DEFINITIONS.get(posixpath.splitext(name)[1], PY_DEFINITION if is_python(name) else TS_EXPORT).match(line)
-    return match[1] if match else None
+def defined_symbols(name, line):
+    """The public names LINE of the file NAME defines at the top level.
+    shortcut: not a Python constant, the second name of `export const a = 1, b = 2`, nor one of an export list that spans
+    lines; read them once a run is seen to break a caller of one."""
+    extension = posixpath.splitext(name)[1]
+    if extension == ".go" and (match := GO_NAMES.match(line)):
+        return [one for one in re.findall(r"\w+", match[1]) if one[0].isupper()]
+    if extension not in DEFINITIONS and not is_python(name) and (match := TS_LIST.match(line)):
+        return [part.split()[-1] for part in match[1].split(",") if part.split()[-1:] not in ([], ["default"])]
+    match = DEFINITIONS.get(extension, PY_DEFINITION if is_python(name) else TS_EXPORT).match(line)
+    return [match[1]] if match else []
 
 
 def comment_only(name, line):
-    return line.strip().startswith("#" if is_python(name) else ("//", "/*", "*"))
+    text = line.strip()
+    if name.endswith((".go", ".rs")) and re.match(r"\*+[\w(]", text):  # `*p = Helper()` assigns through a pointer
+        return False
+    return text.startswith("#" if is_python(name) else ("//", "/*", "*"))
 
 
 def mentions(clause, symbol):
@@ -1033,8 +1050,8 @@ def _ts_path_matches(path, stems, importer=None, definition=None):
             return bare in stems
         if is_rel and importer is not None:
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(importer), raw))
-            if not resolved.startswith("..") and "/" in resolved and "/" in def_mod and resolved != def_mod:
-                return False
+            if not resolved.startswith(".."):
+                return resolved == def_mod
     return raw.rsplit("/", 1)[-1] in stems
 
 
@@ -1108,7 +1125,7 @@ def py_imports(source, symbol, definition, exact=False, importer=None):
                         or (def_dir != "" and mod_path.endswith("/" + def_dir))))
                         or def_mod.endswith("/" + mod_path) or mod_path.endswith("/" + def_mod))
             return mod_path in stems
-        if "/" in mod_path and "/" in def_mod:
+        if "/" in mod_path:
             return mod_path == def_mod or def_mod.endswith("/" + mod_path)
         return (parts[-1] if parts else "") in stems
 
@@ -1196,23 +1213,26 @@ COMMENTS = r'(%s)|/\*(?s:.*?)(?:\*/|\Z)|//[^\n]*'
 
 
 def strip_comments(name, code):
-    """CODE of the Swift, Rust or Go file NAME without its comments, strings kept (Go raw strings, Swift triple-quoted blocks)."""
+    """CODE of the Swift, Rust or Go file NAME without its comments, strings kept (raw strings, Swift triple-quoted blocks)."""
     strings = r'"(?:\\.|[^"\\\n])*"'
     if name.endswith(".go"):
         strings += "|`[^`]*`"
     elif name.endswith(".swift"):
-        strings = r'"""(?s:.*?)(?:"""|\Z)|' + strings
+        strings = r'(?P<raw>#+)"(?s:.*?)"(?P=raw)|"""(?s:.*?)(?:"""|\Z)|' + strings
+    elif name.endswith(".rs"):
+        strings = r'\bb?r(?P<raw>#*)"(?s:.*?)"(?P=raw)|' + strings
     return re.sub(COMMENTS % strings, lambda m: m[1] or "", code)
 
 
 def imports_symbol(name, source, symbol, definition, exact=False, package=None, redefined=()):
     """Whether file NAME, holding SOURCE, plausibly refers to SYMBOL removed from the file DEFINITION. With EXACT,
     only an import that names the defining module counts: for a symbol another file defines too."""
-    code = "\n".join("" if comment_only(name, line) else line for line in source.split("\n"))
     if name.endswith((".swift", ".rs", ".go")):
-        code = strip_comments(name, code)
+        # Only the `//` lines go first: without the line that opens a block comment, the ones in it would read as code.
+        code = strip_comments(name, "\n".join("" if line.strip().startswith("//") else line for line in source.split("\n")))
         # Swift cannot name the module a mention comes from where a namesake is defined elsewhere: satisfied.
         return not (exact and name.endswith(".swift")) and refers_to(name, code, symbol, definition, exact, package, redefined)
+    code = "\n".join("" if comment_only(name, line) else line for line in source.split("\n"))
     if is_python(name):
         return py_imports(code, symbol, definition, exact, importer=name)
     stem = re.sub(r"(\.d)?\.[cm]?[jt]sx?$", "", definition.rsplit("/", 1)[-1])
@@ -1240,8 +1260,8 @@ def removed_public_symbols(diff, moved=None, source=None):
     removed, added, old, new, in_hunk, old_n, new_n = {}, {}, "", "", False, 0, 0
 
     def symbols(path, text, number, side):
-        if found := defined_symbol(path, text):
-            return [found]
+        if found := defined_symbols(path, text):
+            return found
         lines = source(side, path) if source and path.endswith(".go") and text.startswith("\t") else None
         return go_block_names(lines, number) if lines and number <= len(lines) else []
     for line in diff.split("\n"):
@@ -1310,27 +1330,37 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
     aside = set() if len(revisions) > 1 else {os.fsdecode(name) for name in set_aside(root, git(
         root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0"))}  # a check's output calls nothing
     hits = []
-    for hit in grep.stdout.decode(errors="replace").split("\n"):
-        name, _, rest = hit.partition("\0")
-        number, _, text = rest.partition("\0")
-        if name and number.isdigit() and name not in aside:
-            hits.append((name, number, text))
+    for name, number, text in re.findall(rb"([^\0]+)\0(\d+)\0([^\n]*)\n", grep.stdout):  # a path may hold a newline
+        if os.fsdecode(name) not in aside:
+            hits.append((os.fsdecode(name), number.decode(), text.decode(errors="replace")))
+
     def provides(name, symbol):
         """Whether the file a symbol left still gives it to its importers under that name: a Python module that
         imports it or binds the name at the top level, a TypeScript one that exports it. A TypeScript import alone
-        exports nothing, `sym as other` gives out another name, and a mention in a string or a call is none of that."""
+        exports nothing, `sym as other` gives out another name, and a mention in a string or a call is none of that.
+        A Rust one gives out what it names in a `pub use`. A star of either gives out what the module it names defines."""
         path = root / name
         if not path.is_file():
             return False
         code = "\n".join("" if comment_only(name, line) else line
                          for line in path.read_text(encoding="utf-8", errors="replace").split("\n"))
         sym = re.escape(symbol)
+        homes = {n for n, _, text in hits if n != name and symbol in defined_symbols(n, text)}
+
+        def star(statement):
+            return any(imports_symbol(name, statement, symbol, home, True) for home in homes)
         # Only an unindented line is module level: an import in a function body or an export in a `declare module`
         # block gives the module nothing.
         if is_python(name):
-            return (any(gives(m[2], symbol) for m in PY_FROM.finditer(code) if m[0][0] not in " \t")
+            return (any(star(m[0]) if m[2].strip() == "*" else gives(m[2], symbol)
+                        for m in PY_FROM.finditer(code) if m[0][0] not in " \t")
                     or re.search(r"^%s[ \t]*(?::[^=\n]*)?=" % sym, code, re.M | re.ASCII) is not None)
-        return any(gives(clause, symbol) for clause in re.findall(r"^export\s*(?:type\s*)?\{([^}]*)\}", code, re.M | re.ASCII))
+        if name.endswith(".rs"):
+            return any(path and (path[-1].split()[-1:] == [symbol] or path[-1] == "*" and star("use %s;" % "::".join(path)))
+                       for tree in re.findall(r"^pub(?:\([^)]*\))?\s+use\s+([^;]*);", code, re.M) for path in use_paths(tree))
+        return (any(gives(clause, symbol) for clause in re.findall(r"^export\s*(?:type\s*)?\{([^}]*)\}", code, re.M | re.ASCII))
+                or any(star("import { %s } from '%s'" % (symbol, module)) for module in re.findall(
+                    r"^export\s*(?:type\s*)?\*\s*from\s*['\"]([^'\"]*)", code, re.M)))
 
     by_symbol, elsewhere, redefined = {}, set(), {}
     for symbol, origin in ((symbol, origin) for symbol, names in removed.items() for origin in names):
@@ -1342,10 +1372,10 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
         # to): a caller may bind to that one, and a grep cannot tell a broken reference from a working one. What it
         # can tell is an import that names the module the symbol left, and that one is broken. Each module the symbol
         # left is asked for itself.
-        if symbol in moved or any(defined_symbol(name, text) == symbol for name, _, text in found):
+        if symbol in moved or any(symbol in defined_symbols(name, text) for name, _, text in found):
             elsewhere.add((symbol, origin))
             redefined[symbol] = {posixpath.dirname(n) for n, _, t in found if n.endswith(".go") and not n.endswith("_test.go")
-                                 and defined_symbol(n, t) == symbol}  # a test file is outside the package's build
+                                 and symbol in defined_symbols(n, t)}  # a test file is outside the package's build
         if found:
             by_symbol[symbol, origin] = found
     total = sum(map(len, by_symbol.values()))
@@ -1370,7 +1400,7 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
                 issues.append('%s:%s still refers to "%s", which the candidate removes from %s: update or remove this caller, '
                               "or declare it with `--declare=removed:%s` on the BOARD ready command (the board tool's `declares`) if the reference "
                               "is to another %s"
-                              % (name, number, symbol, origin, symbol, symbol))
+                              % (shown(name), number, symbol, shown(origin), symbol, symbol))
     return issues
 
 
@@ -1483,9 +1513,10 @@ def allowances(given):
     return list(dict.fromkeys(lines))
 
 
-def check_hygiene(run, homes, commit, recorded, allowed=()):
+def check_hygiene(run, project, homes, commit, recorded, allowed=()):
     """Raise when the candidate's change has a hygiene defect that neither its workers declared in their READY reports
-    nor the coordinator allowed (ALLOWED, what `allowances` returns). HOMES is (root, the commit its change is read
+    nor the coordinator allowed (ALLOWED, what `allowances` returns). PROJECT is the project folder, which RUN need not lie
+    in: `.swarm` may be a link. HOMES is (root, the commit its change is read
     against, what the fingerprint leaves out, what leads its paths) of each repository the candidate lies in: more than one only where COMMIT is None."""
     root, base = homes[0][:2]
     state, posts = read_board(run)
@@ -1503,7 +1534,7 @@ def check_hygiene(run, homes, commit, recorded, allowed=()):
               for issue in hygiene_issues(home, since, commit, sources, skip, removed, paths, prefix)]
     deleted = [prefix + name for home, since, skip, prefix in homes for name in deleted_tests(home, since, commit, skip)]
     paths.update(deleted)  # a binary one is in no line count
-    issues += deletion_issues(deleted, run.parent.parent, state["members"], {
+    issues += deletion_issues(deleted, project, state["members"], {
         post.get("subject", post["agent"]): post for post in posts if post["seq"] in reports}, allowed)
     # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
     for line in allowed:
@@ -1930,7 +1961,7 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     work = integration / project.relative_to(root)
     if not work.is_dir():
         raise ValueError("the requested project directory is missing in the candidate")
-    check_hygiene(run, [(integration, base, [run_data], "")], commit, recorded, allowed)
+    check_hygiene(run, project, [(integration, base, [run_data], "")], commit, recorded, allowed)
     return commit, work
 
 
@@ -1964,6 +1995,9 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
         candidate["final_checks"], candidate["final_classes"] = finals
     if probe is not None:
         candidate["revert_probe"] = {"command": probe}  # `revert_probe` adds what it found
+    merged = target_record(run).get("merged")
+    if merged and not merged.get("landed") and mode == "shared":
+        candidate["merged"] = merged
     return candidate
 
 
@@ -1999,7 +2033,7 @@ def shared_hygiene(run, project, recorded, allowed):
         homes = [(project / folder, work_base(project / folder, starts.get(folder)), held_skip(project / folder), folder + "/")
                  for folder in held_heads(project)]
     if homes:
-        check_hygiene(run, homes, None, recorded, allowed)
+        check_hygiene(run, project, homes, None, recorded, allowed)
 
 
 def read_previous(run):
@@ -2057,6 +2091,8 @@ def stands_again(previous, candidate, recorded, landed=False):
             and previous.get("allowed", []) == candidate.get("allowed", [])
             and list(previous.get("symlinks") or []) == list(candidate.get("symlinks") or [])
             and probe_command(previous) == probe_command(candidate)
+            # A merge that changed no file is a new candidate too, until one that holds it landed.
+            and candidate.get("merged") in (None, previous.get("merged"))
             and isinstance(previous.get("members"), list) and previous.get("inputs") == {
                 name: report for name, report in recorded.items() if name in previous["members"]})
 
@@ -2297,6 +2333,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
     SUBSET names the workers of a partial candidate, which is tested and never accepted.
     FINALS is the (commands, classes) of its final checks (`final_tier`). PROBE is its --revert-probe command."""
     identifier = uuid.uuid4().hex[:16]
+    finish_merge(run, project)
     with board_lock(run):
         recorded = inputs(run, mode, subset)
         if subset is None:
@@ -2328,6 +2365,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
                                                               candidate, recorded, entries, commit)
         if standing is not None:
             remove_integration(project, integration)
+            compare_target(run, project, "prepare", standing)
             print(json.dumps({"candidate": standing["candidate"], "path": standing.get("path"), "commit": standing.get("commit"),
                               "digest": standing["digest"], "partial": standing.get("partial", False), "standing": True}))
             return
@@ -2340,6 +2378,7 @@ def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", ont
         # sat idle. The plan's own prepare is followed by the board's queueing, which says so in its turn.
         print("note: no checks run for a candidate until they are queued. One the plan made is queued by the board; for "
               "one prepared by hand, run the board's checks action", file=sys.stderr)
+    compare_target(run, project, "prepare", candidate)
     print(json.dumps({"candidate": identifier, "path": str(work), "commit": commit,
                       "digest": candidate["digest"], "partial": candidate["partial"], **comparison}))
 
@@ -2783,7 +2822,8 @@ ENVIRONMENT_FAILURE = [re.compile(pattern, flags) for pattern, flags in (
     (r"Cargo\.toml.*(?:No such file or directory|os error 2)", re.I),
     # A shell that could not start a program, whatever exit code the command around it then gave.
     (r"^\S+: (?:(?:line )?\d+: )?\S+: (?:command not found|not found|No such file or directory|Permission denied)\s*$", re.M),
-    (r"^zsh: (?:command not found|no such file or directory|permission denied): ", re.M))]
+    # zsh names the program last: "zsh:1: command not found: x", in a script "run.sh:3: command not found: x".
+    (r"^(?:zsh(?::\d+)?: (?:command not found|no such file or directory|permission denied)|\S+:\d+: command not found): ", re.M))]
 
 
 def normalized_failure(output, roots):
@@ -3108,7 +3148,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             work = folder_in(baseline)
             if symlinks:
                 apply_symlinks(project, work, symlinks)
-            here = Path(candidate.get("worktree") or project)  # a shared candidate's checkout is the project's folder
+            # The top of each checkout: a project below it keeps the same path from there on both sides.
+            here = Path(candidate.get("worktree") or (repository(project) or (project,))[0])
             roots = [str(here), str(here.resolve()), str(baseline),  # NOSONAR pythonsecurity:S6549: resolved for its name alone, which is taken out of the logs compared
                      str(baseline.resolve()), str(candidate_output),
                      output_dir]
@@ -3183,7 +3224,9 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         return
     if not unattributed(run, candidate, failing):
         return
-    if not candidate.get("base") and (base := work_base(project, load_state(run).get("start"))) != "HEAD":
+    # Without the merge, when it holds one: a failure the target's commits brought is not one from before the work.
+    base = (candidate.get("merged") or {}).get("onto") or work_base(project, load_state(run).get("start"))
+    if not candidate.get("base") and base != "HEAD":
         candidate = {**candidate, "base": base}  # a shared checkout's HEAD may hold what a member committed
     results = as_ran(results)
     verdicts = placed(results, same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir,
@@ -3262,7 +3305,24 @@ def revert_probe(run: Path, project: Path, candidate: "dict[str, Any]", timeout:
     return {**asked, **ended}
 
 
+def merge_note(candidate: "dict[str, Any]") -> str:
+    """The merge CANDIDATE holds, as a line for its verifier, whose `git diff` shows none of it, or ""."""
+    merged = candidate.get("merged")
+    if not merged:
+        return ""
+    return ("This candidate holds one merge of %s %s, which moved during the run: %s joins the accepted work %s and the target's "
+            "%s. Review it too: `git diff %s %s` is what came in, `git show %s` how the two were joined."
+            % (merged["remote"], merged["ref"], merged["commit"][:12], merged["onto"][:12], merged["head"][:12],
+               merged["onto"][:12], merged["commit"][:12], merged["commit"][:12]))
+
+
 def revert_note(candidate: "dict[str, Any]") -> str:
+    """What CANDIDATE's verifier is told beside its checks: the merge it holds, and what its revert probe found; "" for
+    nothing."""
+    return "\n".join(filter(None, (merge_note(candidate), probe_note(candidate))))
+
+
+def probe_note(candidate: "dict[str, Any]") -> str:
     """What CANDIDATE's revert probe found, as a line for its verifier, or "" when it asks for nothing."""
     probe = candidate.get("revert_probe") or {}
     if probe.get("passes"):
@@ -3469,6 +3529,11 @@ def roster_claims(run):
             if may_be_editing(name, member, posts):
                 live.append((name, claim))
     return live, every
+
+
+def from_project(project: Path, root: Path, name: str) -> str:
+    """NAME, a path from ROOT, the top of PROJECT's checkout, as a claim names it: from the project folder."""
+    return os.path.relpath(root.resolve() / name, project.resolve())
 
 
 def claimed_now(claims, path):
@@ -3707,7 +3772,7 @@ def note_left(record: "dict[str, Any]", folder: Path, root: Path, command: str,
     budget = LeftBudget()
     live, _ = roster_claims(run) if run is not None else ([], [])
     for name in names:
-        if claimed_now(live, name):
+        if claimed_now(live, from_project(folder, root, name)):
             continue  # a member's own edit while it works, never this check's output
         record["left"][name] = {"digest": left_digest(root / name, budget), **by}
 
@@ -3898,9 +3963,11 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
     if mode == "isolated":
         return
     live, every = roster_claims(run)
+    root = (repository(project) or (project,))[0]
     try:
         # A file a member that may be editing claims is that member's work, never a check's output.
-        left = {path: info for path, info in probe_output_left(run, project).items() if not claimed_now(live, path)}
+        left = {path: info for path, info in probe_output_left(run, project).items()
+                if not claimed_now(live, from_project(project, root, path))}
     except GitTimeout:
         raise ValueError(
             "the project folder could not be read within %d seconds, so whether what a check run when the plan was "
@@ -3923,7 +3990,7 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
     if left:
         advice = ("remove a file it added, restore one it changed (git checkout -- FILE; one Git tracks is the user's to put back "
                   "where you may not) or have Git ignore the path"
-                  if not any(claimed_now(every, path) for path in left)
+                  if not any(claimed_now(every, from_project(project, root, path)) for path in left)
                   else "remove a file it added or have Git ignore the path, and leave a file a member claims to that "
                        "member: it is that member's work, never the check's")
         raise ValueError(
@@ -4544,8 +4611,9 @@ def as_ran(results: "list[dict[str, Any]]") -> "list[dict[str, Any]]":
 
 
 def ran_of(results):
-    """(command, exit code, log) of each check that ran, as the baseline comparison reads them."""
-    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] not in NOT_RUN]
+    """(command, exit code, log) of each check that ran, as the baseline comparison reads them. One that could not start
+    may have no log, and no exit either, which ends the comparison before it."""
+    return [(result["command"], result["exit"], Path(result["log"] or os.devnull)) for result in results if result["reason"] not in NOT_RUN]
 
 
 def note_result(run: Path, candidate: "dict[str, Any]", result: "dict[str, Any]") -> None:
@@ -4775,7 +4843,7 @@ def checks_in(run, project, identifier, token, state):
     """The candidate whose checks are TOKEN's and in STATE, read under the board's lock; Stale otherwise."""
     try:
         candidate = candidate_for(run, project, identifier)
-    except ValueError as error:
+    except (FileNotFoundError, ValueError) as error:
         raise Stale(str(error)) from None
     if load_state(run).get("closed"):
         raise Stale(RUN_CLOSED)
@@ -5025,7 +5093,7 @@ def clear_output(run: Path, project: Path, output: "dict[str, Any]", start: Tree
                 with suppress(OSError):
                     if output_entry(root / name, LeftBudget()) == output[name]:
                         (into / name).parent.mkdir(parents=True, exist_ok=True)
-                        os.rename(root / name, into / name)
+                        shutil.move(str(root / name), str(into / name))  # .swarm may be a link to another volume
                         moved.append(name)
     return sorted(moved)
 
@@ -5170,6 +5238,8 @@ def detached_checks(run, project, identifier, token):
         mark_running(run, identifier, token, None)
         start = tree_start(run, project, candidate, run / RUNNING_FILE)
     check_event(run, candidate)
+    if is_final:
+        compare_target(run, project, "final-checks", candidate)
     if order != sorted(order):
         event(run, "checks-order", candidate=identifier, order=[at + 1 for at in order])
     logs, number, output_dir = attempt_logs(run, candidate)
@@ -5745,7 +5815,8 @@ def unheld_work(run: Path, project: Path) -> "list[str]":
     other file made, changed or removed since `init` listed them (`note_outside`; a run begun before that record has
     the claims alone)."""
     held = held_repositories(project)
-    claimed = {path.strip().strip("/") for member in load_state(run)["members"].values() if isinstance(member, dict)
+    claimed = {path.strip().strip("/") for member in load_state(run)["members"].values()
+               if isinstance(member, dict) and may_have_written(member)
                for path in str(member.get("paths") or "").split(",")}
     named = {path for path in claimed if path and not any(path_covers(folder, path) or path_covers(path, folder) for folder in held)}
     try:
@@ -5823,6 +5894,8 @@ def stale_lock(lock, owner):
 
 
 def publish_index(root, live, original, private, parent, ref, revision, owner, recovery=None, within=None):
+    """Install PRIVATE as the index and, with REVISION, move REF to it. The RECOVERY record stays for the caller to drop once
+    the landing is noted: a stop in between leaves `recover-index` something to note it from."""
     # Respect Git's index lock. A concurrently staged change takes precedence over publishing our staging area.
     lock = live.with_name(live.name + ".lock")
     try:
@@ -5865,10 +5938,6 @@ def publish_index(root, live, original, private, parent, ref, revision, owner, r
                 raise ValueError(f"commit {revision} landed on {ref}, but the Git index could not be updated: {error}") from error
             raise
         published = True
-        # A held repository's commit is not the candidate's landing until `landed_in` names it: its record stays for
-        # the caller to drop after that, so a stop in between leaves `recover-index` something to note it from.
-        if recovery is not None and within is None:
-            recovery.unlink(missing_ok=True)
     finally:
         if not published:
             lock.unlink(missing_ok=True)
@@ -5978,13 +6047,12 @@ def recover_index(run, project, identifier):
         else:
             git(root, "-c", "core.splitIndex=false", "read-tree", revision, index=private)
             publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery, within)
-        # The commit that stopped before this landed the candidate: noted as it would have. The record goes last: a
-        # held repository's commit that could not be noted is still recoverable.
+        # The commit that stopped before this landed the candidate: noted as it would have.
         landed = note_landing(run, candidate, revision, within, record["parent"])
         recovery.unlink(missing_ok=True)
     say(f"RECOVERED INDEX {revision}")
     if landed:
-        close_landed(run)
+        settle_landed(run, project, candidate)
 
 
 def say(line: str, stream: "TextIO | None" = None) -> None:
@@ -6040,8 +6108,8 @@ def note_landing(run, candidate, revision, within=None, base=""):
     # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
     if candidate.get("landed") != revision or not candidate.get("landed_at"):
         candidate["landed"], candidate["landed_at"] = revision, int(time.time())
-    # The commit is published and its recovery record gone: failing here would hide a landing that happened. The two
-    # writes stand apart: a shared candidate without `landed` gives the board's fallback nothing to settle from.
+    # The commit is published: failing here would hide a landing that happened. The two writes stand apart: a shared
+    # candidate without `landed` gives the board's fallback nothing to settle from.
     try:
         save_candidate(run, candidate)
     except (OSError, ValueError) as error:
@@ -6096,6 +6164,376 @@ def commit_home(project, candidate, within):
     return home, held_skip(project / within)
 
 
+TARGET_FILE = "push-target.json"  # where the run's branch pushes, its head at the plan, and what became of it. The hooks read `owed`.
+TARGET_CHECKOUT = "integration-merge"  # the throwaway checkout, in the run's folder, the one merge is made in
+REMOTE_TIMEOUT = 10.0  # a remote that does not answer holds up a candidate no longer
+FETCH_TIMEOUT = 120.0
+
+
+def remote_git(project: Path, limit: float, *args: str) -> "bytes | None":
+    """What `git ARGS` that asks a remote printed, or None when it failed or ran past LIMIT seconds. It never asks for a
+    credential, and is ended with every process it started: an ssh left behind would hold the pipe open. What it said
+    on stderr is dropped, since that may name a URL with a credential in it."""
+    env = {**clean_env(), "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS_REQUIRE": "never",
+           "GCM_INTERACTIVE": "never"}
+    process = subprocess.Popen(["git", "-C", str(project), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+    try:
+        out = process.communicate(timeout=limit)[0]
+    except BaseException as error:  # an interrupt too: in a session of its own, none reaches it
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        if isinstance(error, subprocess.TimeoutExpired):
+            return None
+        raise
+    return out if process.returncode == 0 else None
+
+
+def setting(project: Path, key: str) -> str:
+    """The last value the Git setting KEY has in PROJECT, or ""."""
+    return os.fsdecode(git(project, "config", "--get", key, optional=True) or b"").strip()
+
+
+def remote_url(project: Path, remote: str) -> str:
+    """The URL a push to REMOTE goes to, or "". Never recorded or printed: it may hold a credential."""
+    return os.fsdecode(git(project, "remote", "get-url", "--push", remote, optional=True) or b"").strip()
+
+
+def branch_of(project: Path) -> str:
+    """The branch PROJECT's checkout is on, as a full ref, or ""."""
+    return os.fsdecode(git(project, "symbolic-ref", "-q", "HEAD", optional=True) or b"").strip()
+
+
+def head_of(checkout: Path) -> str:
+    return (git(checkout, "rev-parse", "HEAD") or b"").decode().strip()
+
+
+def remote_heads(project: Path, remote: str, refs: "list[str]") -> "tuple[dict[str, str], str] | None":
+    """({ref: its head} of the REFS that REMOTE holds, the branch its HEAD names or ""), or None when it cannot be read."""
+    out = remote_git(project, REMOTE_TIMEOUT, "ls-remote", "--symref", "--", remote_url(project, remote), "HEAD", *refs)
+    if out is None:
+        return None
+    heads, default = {}, ""
+    for line in os.fsdecode(out).splitlines():
+        value, _, name = line.partition("\t")
+        if name == "HEAD" and value.startswith("ref: "):
+            default = value[len("ref: "):]
+        elif name in refs:  # a pattern matches by the tail of a name, so other refs are listed too
+            heads[name] = value
+    return heads, default
+
+
+def find_target(project: Path) -> "dict[str, Any]":
+    """Where the branch PROJECT's checkout is on pushes: {branch, remote, ref, head}, HEAD "" while the remote holds no
+    such branch. What cannot be told is left out, with `why`: without `remote` there is nothing to ask at all."""
+    if repository(project) is None:
+        return {"why": "the project folder is no Git repository"}
+    branch = branch_of(project)
+    if not branch:
+        return {"why": "the checkout is on no branch"}
+    section = "branch.%s." % branch[len("refs/heads/"):]
+    fetched = setting(project, section + "remote")
+    remote = setting(project, section + "pushRemote") or setting(project, "remote.pushDefault") or fetched or "origin"
+    if not remote_url(project, remote):
+        return {"branch": branch, "why": "the branch has no remote to push to"}
+    upstream = setting(project, section + "merge") if remote == fetched else ""
+    read = remote_heads(project, remote, [branch, *([upstream] if upstream else [])])
+    if read is None:
+        return {"branch": branch, "remote": remote, "why": "the remote could not be read when the plan was made"}
+    heads, default = read
+    # A branch cut from the remote's default one has that as its upstream, and is pushed under its own name.
+    other = upstream and (setting(project, "push.default") in ("upstream", "tracking")
+                          or (branch not in heads and upstream in heads and upstream != default))
+    ref = upstream if other else branch
+    return {"branch": branch, "remote": remote, "ref": ref, "head": heads.get(ref, "")}
+
+
+def target_record(run: Path) -> "dict[str, Any]":
+    """The run's TARGET_FILE, or {} when it has none or it cannot be read."""
+    try:
+        record = json.loads((run / TARGET_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def save_target(run: Path, record: "dict[str, Any]") -> None:
+    atomic_write(run / TARGET_FILE, json.dumps(record) + "\n")
+
+
+def record_target(run: Path, project: Path) -> None:
+    """Record where the run's work is pushed, and the head there, as its plan is made. A later plan keeps the head the
+    first one read: what moved since then moved during the run."""
+    try:
+        kept = target_record(run)
+        if "ref" in kept and kept.get("branch") == branch_of(project):
+            return
+        record = find_target(project)
+        save_target(run, record)
+    except (OSError, ValueError) as error:  # never a reason to refuse a plan
+        record = {"remote": "", "why": "it could not be recorded: %s" % error}
+    event(run, "push-target", at="plan", state="recorded" if "ref" in record else "not checked", head=record.get("head"),
+          why=record.get("why"))
+    if "ref" not in record and "remote" in record:
+        print("PUSH TARGET not checked: %s. The run goes on, and cannot say whether the target moves" % record["why"])
+
+
+def moved_target(project: Path, record: "dict[str, Any]") -> "tuple[str, str, str]":
+    """("moved", "not moved" or "not checked", the head the remote holds now or "", why it was not checked)."""
+    if "ref" not in record:
+        return "not checked", "", record.get("why") or "no target is on record"
+    if branch_of(project) != record["branch"]:
+        return "not checked", "", "the checkout is not on %s, the branch of the plan" % record["branch"]
+    read = remote_heads(project, record["remote"], [record["ref"]])
+    if read is None:
+        return "not checked", "", "the remote could not be read"
+    head = read[0].get(record["ref"], "")
+    if head == record["head"]:
+        return "not moved", head, ""
+    if not head:
+        return "not checked", "", "the remote no longer holds that branch"
+    # The run's own push, or its merge: the checkout holds that head already.
+    if git(project, "merge-base", "--is-ancestor", head, "HEAD", optional=True) is not None:
+        return "not moved", head, ""
+    return "moved", head, ""
+
+
+def compare_target(run: Path, project: Path, at: str, candidate: "dict[str, Any]") -> "dict[str, Any]":
+    """Ask the remote whether the push target moved since the plan, record the answer (AT names the step) and say on the
+    board what is new in it. The record after it: `owed` in it, the merge the run may make now, is there only once shared
+    CANDIDATE landed. Never raises: what cannot be read is "not checked", and stops nothing."""
+    record = target_record(run)
+    if not record:  # no plan was recorded
+        return record
+    try:
+        state, head, why = moved_target(project, record)
+        record["last"] = {"at": at, "state": state, "head": head, "why": why}
+        record.pop("owed", None)
+        if (state == "moved" and candidate["mode"] == "shared" and candidate.get("landed") and not record.get("merged")
+                and (record.get("conflict") or {}).get("head") != head):
+            record["owed"] = {"candidate": candidate["candidate"], "commit": candidate["landed"], "remote": record["remote"],
+                              "ref": record["ref"], "head": head}
+        told = [state, head or why]
+        news = target_news(record, candidate) if state != "not moved" and "remote" in record and told != record.get("told") else ""
+        if news:
+            record["told"] = told
+        save_target(run, record)
+        event(run, "push-target", at=at, state=state, head=head, why=why)
+        if news:
+            post_note(run, news)
+    except (OSError, ValueError) as error:
+        # The hooks go by the file: one that could not be written must not leave an older `owed` to be acted on here.
+        record.pop("owed", None)
+        event(run, "push-target", at=at, state="not checked", why=str(error))
+    return record
+
+
+def target_news(record: "dict[str, Any]", candidate: "dict[str, Any]") -> str:
+    """What the last comparison in RECORD found, for the board: a move, or that it is not known."""
+    last, name = record["last"], "%s %s" % (record["remote"], record.get("ref") or record["branch"])
+    if last["state"] != "moved":
+        return "PUSH TARGET not checked: %s: %s. Whether it moved during the run is not known." % (name, last["why"])
+    if record.get("merged"):
+        then = "The run made its one merge already: tell the leader, who decides how this one lands."
+    elif candidate["mode"] != "shared":
+        then = "The engine merges a moved target in a shared run alone: tell the leader, who decides how this work lands."
+    else:
+        then = ("Change no base now: once an accepted candidate is committed, `commit` prints the command for the one merge the "
+                "engine makes of it.")
+    return "PUSH TARGET MOVED: %s was at %s when the plan was made and is at %s, which this checkout does not hold. %s" % (
+        name, record["head"][:12] or "no commit", last["head"][:12], then)
+
+
+def post_note(run: Path, text: str, is_for_lead: bool = False) -> None:
+    """Post TEXT in the coordinator's name to itself, read at its next turn and waking nobody by default; or, FOR LEAD,
+    as a question to the leader, where an agent coordinates the run."""
+    with board_lock(run, patient=True):
+        state, posts = load(run)
+        if state.get("closed"):
+            return
+        is_asked = is_for_lead and led_by_agent(state)
+        post = {"seq": len(posts) + 1, "agent": COORDINATOR, "text": ("@%s " % LEAD if is_asked else "") + text,
+                "time": time.strftime(STAMP), "to": [LEAD if is_asked else COORDINATOR], "ask": is_asked}
+        state["pending_post"] = post
+        save(run, state)
+        append_post(run, post)
+        del state["pending_post"]
+        save(run, state)
+
+
+def settle_landed(run: Path, project: Path, candidate: "dict[str, Any]") -> None:
+    """After shared CANDIDATE landed: say which merge the run owes when its push target moved, else close it by its policy."""
+    record = target_record(run)
+    if candidate.get("merged") and record.get("merged"):  # no later candidate is that merge's
+        record["merged"]["landed"] = True
+        with suppress(OSError):
+            save_target(run, record)
+    owed = compare_target(run, project, "commit", candidate).get("owed")
+    if not owed:
+        close_landed(run)
+        return
+    say("PUSH TARGET MOVED: %s %s is at %s, so a push would be refused. The run stays open for its one merge of it, once no "
+        "member is at work and the last piece has landed: %s %s %s %s merge %s -m '<message>'" % ((
+            owed["remote"], owed["ref"], owed["head"][:12]) + tuple(map(shlex.quote, (
+                "python3", os.path.abspath(__file__), str(run), str(project), str(candidate["candidate"]))))))
+
+
+def members_at_work(run: Path) -> "list[str]":
+    """The members of RUN that may be at work: one with a step and no end of its turn after it in the run's log, or one
+    that may be editing. ValueError when the log cannot be read, which says nothing of who is at rest."""
+    try:
+        stepped, ended = turns_in(run)
+    except OSError as error:
+        raise ValueError("the run's log cannot be read (%s), so who is at work is not known" % error) from None
+    state, posts = load(run, repair=False)
+    return sorted(name for name, member in state["members"].items() if name != COORDINATOR and not member.get("killed")
+                  and ((name in stepped and name not in ended) or may_be_editing(name, member, posts)))
+
+
+def refuse_merge(run: Path, project: Path, candidate: "dict[str, Any]") -> None:
+    """Raises while the checkout is not exactly what accepted CANDIDATE landed, or somebody may be changing it."""
+    if not candidate.get("accepted") or not candidate.get("landed"):
+        raise ValueError("candidate %s is not accepted and committed: the merge is made into accepted work alone" % candidate["candidate"])
+    if head_of(project) != candidate["landed"]:
+        raise ValueError("the checkout is not on %s, the commit candidate %s landed as" % (candidate["landed"][:12], candidate["candidate"]))
+    if operation_open(project):
+        raise ValueError("finish the Git operation already in progress before the merge")
+    changed = pending_changes(project)
+    if changed:
+        raise ValueError("the checkout holds changes no commit has: %s" % ", ".join(shown(os.fsdecode(name)) for name in changed[:5]))
+    check_current(run, candidate)
+    working = members_at_work(run)
+    if working:
+        raise ValueError("%s may be at work in the checkout: merge once every member's turn has ended" % ", ".join("@" + name for name in working))
+    # Asked before anything is merged: a merge no candidate can be prepared of would never be verified.
+    if planned(str(run)) is None:
+        raise ValueError("no plan is recorded, so nothing would prepare the merged tree as a candidate")
+    refuse_unsettled(*load(run))
+    inputs(run, "shared")
+
+
+def merge_target(run: Path, project: Path, identifier: str, message: str) -> None:
+    """The run's one merge of the push target that moved, into the work accepted candidate IDENTIFIER landed. It is made
+    in a throwaway checkout and the user's is fast-forwarded to it, so a conflict, or a stop midway, leaves nothing half
+    merged there. The caller has the merged tree prepared as a new candidate."""
+    if finish_merge(run, project):
+        return
+    with board_lock(run):
+        if load_state(run).get("closed"):
+            raise ValueError(RUN_CLOSED)
+        candidate = candidate_for(run, project, identifier)
+        if candidate["mode"] != "shared":
+            raise ValueError("the engine merges a moved push target in a shared run alone: tell the leader, who decides how "
+                             "this work lands")
+        record = target_record(run)
+        if "ref" not in record:
+            raise ValueError("no push target is on record (%s), so there is nothing to merge: plan again once the remote can be read" % (record.get("why") or "no plan was recorded"))
+        if record.get("merged"):
+            raise ValueError("the run made its one merge already (%s); `board.py %s dispatch` prepares its candidate. Tell the "
+                             "leader if the target moved again" % (record["merged"]["commit"][:12], run))
+        refuse_merge(run, project, candidate)
+    record = compare_target(run, project, "merge", candidate)  # it may have moved on since the merge was owed
+    if "owed" not in record:
+        last, clash = record.get("last") or {}, record.get("conflict") or {}
+        if clash and clash["head"] == last.get("head"):
+            raise ValueError("%s conflicts with the accepted work in %s, and the leader has it" % (clash["head"][:12], ", ".join(map(shown, clash["files"]))))
+        raise ValueError("the push target is %s%s: there is nothing to merge. `commit %s` compares again" % (
+            last.get("state", "not checked"), " (%s)" % last["why"] if last.get("why") else "", identifier))
+    owed = record["owed"]
+    if (remote_git(project, FETCH_TIMEOUT, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--",
+                   remote_url(project, owed["remote"]), owed["ref"]) is None
+            or git(project, "cat-file", "-e", owed["head"] + "^{commit}", optional=True) is None):
+        raise ValueError("%s %s could not be fetched: nothing was merged. Run this again once the remote answers" % (owed["remote"], owed["ref"]))
+    if record["head"] and git(project, "merge-base", "--is-ancestor", record["head"], owed["head"], optional=True) is None:
+        raise ValueError("%s %s was rewritten during the run: %s no longer holds %s, and a merge would bring back what was taken "
+                         "out. Tell the leader" % (owed["remote"], owed["ref"], owed["head"][:12], record["head"][:12]))
+    made = build_merge(run, project, record, message)
+    with board_lock(run, patient=True):
+        if candidate_for(run, project, identifier) != candidate:
+            raise ValueError("the accepted candidate changed during the merge")
+        refuse_merge(run, project, candidate)  # again: the remote and the hooks took their time
+        record["making"] = {**owed, "onto": owed["commit"], "commit": made}
+        save_target(run, record)
+        try:
+            git(project, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", made)
+        except ValueError as error:
+            raise ValueError(f"{error}\nnothing was merged: move them aside and run this again") from None
+        adopt_merge(run, record)
+    written = pending_changes(project)
+    if written:
+        say("note: the checkout holds changes the merge did not bring (a post-merge or post-checkout hook?), and the new candidate "
+            "would take them: %s" % ", ".join(shown(os.fsdecode(name)) for name in written[:5]), sys.stderr)
+
+
+def build_merge(run: Path, project: Path, record: "dict[str, Any]", message: str) -> str:
+    """The commit that merges the target RECORD owes into the accepted work, made in a checkout of its own that is gone
+    afterwards. A conflict is recorded and put to the leader."""
+    owed, home = record["owed"], run / TARGET_CHECKOUT
+    git(project, "worktree", "remove", "--force", "--force", str(home), optional=True)  # one an earlier try was stopped in, locked or not
+    try:
+        git(project, "worktree", "add", "--force", "--detach", str(home), owed["commit"])
+        try:
+            # Under the repository's own identity, signing and hooks, as a member's merge is: it lands on the user's branch.
+            git(home, "-c", "rerere.enabled=false", "merge", "--no-autostash", "--no-ff", "-m", message, owed["head"])
+        except ValueError as error:
+            files = [os.fsdecode(name) for name in (git(home, "diff", "--name-only", "--diff-filter=U", "-z") or b"").split(b"\0") if name]
+            if not files:
+                raise ValueError(f"the merge could not be made: {error}. Nothing was merged") from None
+            why = ("The merge of %s %s (%s) into the accepted work (%s) conflicts in %s. It was given up: the checkout stands on the "
+                   "accepted commit, with nothing half merged, and nothing is pushed." % (
+                       owed["remote"], owed["ref"], owed["head"][:12], owed["commit"][:12], ", ".join(map(shown, files[:20]))))
+            post_note(run, why + " How this work lands is the leader's to say.", is_for_lead=True)
+            # After the post: stopped between the two, the next try posts again and the leader is told either way.
+            record["conflict"] = {"head": owed["head"], "commit": owed["commit"], "files": files[:20]}
+            del record["owed"]
+            save_target(run, record)
+            event(run, "push-target", at="merge", state="conflict", head=owed["head"], files=files[:20])
+            raise ValueError(why + " It is on the board for the leader: resolve nothing yourself") from None
+        made, found = head_of(home), repository(project)
+        run_data = found[1] if found else []
+        entries = (git(home, "diff", "--no-renames", ALL_SUBMODULES, "--raw", "-z", owed["commit"], made) or b"").split(b"\0")
+        barred = [shown(os.fsdecode(name)) for meta, name in zip(entries[::2], entries[1::2])
+                  if is_run_data(name, run_data) or b"160000" in meta.lstrip(b":").split()[:2]]
+        if barred:
+            raise ValueError("the target's commits change %s, a submodule or Swarm's run data, which the checkout cannot take "
+                             "unseen. Nothing was merged: tell the leader" % ", ".join(barred[:5]))
+        return made
+    finally:
+        git(project, "worktree", "remove", "--force", str(home), optional=True)
+
+
+def finish_merge(run: Path, project: Path) -> bool:
+    """Record the merge an earlier try moved the checkout to and was stopped before recording. Whether there was one."""
+    with board_lock(run, patient=True):
+        record = target_record(run)
+        making = record.get("making")
+        if not making or head_of(project) != making["commit"]:
+            return False
+        adopt_merge(run, record)
+        return True
+
+
+def adopt_merge(run: Path, record: "dict[str, Any]") -> None:
+    """Record the merge RECORD says is in the making, which the checkout is on, as the run's one. Under the board lock."""
+    merged = record.pop("making")
+    state = load(run)[0]
+    state["start"] = merged["commit"]  # what the target's commits changed is no member's work
+    save(run, state)
+    record["merged"] = merged
+    record.pop("owed", None)
+    save_target(run, record)  # last: cut short before it, `finish_merge` does this again
+    event(run, "push-target", at="merge", state="merged", head=merged["head"], commit=merged["commit"])
+    say("MERGED %s %s (%s) into the accepted work as %s. It is a new candidate: its checks run again and its verifier reviews the "
+        "merge" % (merged["remote"], merged["ref"], merged["head"][:12], merged["commit"]))
+
+
+def operation_open(root):
+    """Whether a merge, a rebase, a cherry-pick or a revert stands half done in the repository ROOT."""
+    return any(Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", "--git-path", marker).rstrip(b"\n"))).exists()
+               for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"))
+
+
 def commit(run, project, identifier, message, within=None):
     """Land the immutable verified tree, and publish its index only after the ref update succeeds. WITHIN names the
     repository to commit in when the project folder is none itself and holds some (`held_repositories`)."""
@@ -6116,10 +6554,8 @@ def commit(run, project, identifier, message, within=None):
                 return
             root = found[0]
             parent, ref = ref_state(root)
-            for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
-                path = git(root, "rev-parse", "--path-format=absolute", "--git-path", marker)
-                if Path(os.fsdecode(path.rstrip(b"\n"))).exists():
-                    raise ValueError("finish the Git operation already in progress before committing")
+            if operation_open(root):
+                raise ValueError("finish the Git operation already in progress before committing")
             check_current(run, candidate, allow_closed=True)
             landing_guards(found, skip)
             live = Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip(b"\n")))
@@ -6214,7 +6650,7 @@ def commit(run, project, identifier, message, within=None):
                 nothing_to_commit = True
         if nothing_to_commit:
             if landed:
-                close_landed(run)
+                settle_landed(run, project, candidate)
             else:
                 say(held_landing(run, project, identifier, candidate) or "")
             return
@@ -6241,15 +6677,14 @@ def commit(run, project, identifier, message, within=None):
             except (OSError, ValueError) as error:  # only a held repository's commit raises here
                 raise ValueError(f"commit {revision} landed in {shown(within)}, but the run could not record it ({error}). "
                                  f"Record it with: {recover_command(run, project, candidate)}") from error
-            if within is not None:
-                recovery.unlink(missing_ok=True)
+            recovery.unlink(missing_ok=True)
         say(f"COMMITTED {identifier} {revision}" + (f" in {shown(within)}" if within is not None else ""))
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
             say(f"Post-commit hook failed: {error}", sys.stderr)
         if landed:
-            close_landed(run)
+            settle_landed(run, project, candidate)
         else:
             say(held_landing(run, project, identifier, candidate) or "")
 
@@ -6271,8 +6706,10 @@ def mark_accepted(state: dict, posts: list, candidate: dict, project: Path) -> N
         # A writer that claims no path handled what landed under nobody else's claim. A project Git cannot read lists
         # nothing: who handled a file is worth no refused acceptance.
         try:
-            own = [] if claims(member) else [path for path in changed_names(project, candidate, state.get("start"))
-                                             if not any(path_covers(claim, path) for claim in claimed)]
+            changed = [] if claims(member) else changed_names(project, candidate, state.get("start"), from_root=True)
+            root = (repository(project) or (project,))[0]
+            own = [path for path in (from_project(project, root, name) for name in changed)
+                   if not any(path_covers(claim, path) for claim in claimed)]
         except ValueError:
             own = []
         put_on_call(member, own)
@@ -6666,6 +7103,10 @@ def act():
     landed.add_argument("-m", "--message", required=True)
     landed.add_argument("--in", dest="within", metavar="FOLDER",
                         help="the repository to commit in, for a project folder that is none itself and holds some")
+    merging = actions.add_parser("merge", allow_abbrev=False,
+                                 help="merge the push target that moved during the run into the committed candidate, once a run")
+    merging.add_argument("candidate")
+    merging.add_argument("-m", "--message", required=True)
     actions.add_parser("recover-index", allow_abbrev=False).add_argument("candidate")
     args = parser.parse_args()
     project = args.project.resolve(strict=True)
@@ -6684,6 +7125,8 @@ def act():
         if asked is not None:
             quick, raw, gates, symlinks = asked.quick, asked.raw, asked.gates, asked.symlinks
             if asked.plan is not None:
+                if load_state(run).get("closed"):  # before a check runs in the folder: `prepare` would refuse only after
+                    raise ValueError(RUN_CLOSED)
                 start_cmds = quick + [cmd for _, cmd in gates if cmd not in quick]
                 apart = [cmd for _, cmd in gates if cmd not in quick]
                 # The plan's other checks too, each for a short time and after the rest.
@@ -6763,6 +7206,7 @@ def act():
                                                             ", ".join(names)) for command, names in rewriting.items()),
                             "The earlier plan still stands" if planned(str(run)) is not None else "No plan is recorded"))
                 record_plan(run, asked.plan, asked.probe)  # only now: a refused plan leaves the earlier one
+                record_target(run, project)
                 dispatching = True
             if not dispatching:
                 if asked.subset is None:  # no plan can hold a partial candidate, which is never accepted
@@ -6775,6 +7219,11 @@ def act():
             if not args.message.strip():
                 raise ValueError("the commit needs a message")
             commit(run, project, args.candidate, args.message, args.within)
+        elif args.action == "merge":
+            if not args.message.strip():
+                raise ValueError("the merge needs a message")
+            merge_target(run, project, args.candidate, args.message)
+            dispatching = True
         elif args.action == "recover-index":
             recover_index(run, project, args.candidate)
         else:

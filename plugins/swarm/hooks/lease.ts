@@ -5,7 +5,7 @@ import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, familyOf, sizedEffort } from './models'
-import type { Roster } from './roster'
+import { acceptPolicy, type Roster } from './roster'
 
 /** The agent type that may hold a run's coordinator role. */
 export const COORDINATOR_TYPE = 'swarm:coordinator'
@@ -150,7 +150,7 @@ export const LEAD_ITEM = 'lead-'
  * What a led RUN's Attention tab adds to the board's own items, for the person: what waits on them, and a run that came
  * back to its leader. Drawn by the pane alone: the hooks decide on the board's items, never on these.
  */
-export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed' | 'finished' | 'members'>): AttentionItem[] {
+export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'milestones' | 'milestoneBoundary' | 'posts' | 'landed' | 'finished' | 'members'>): AttentionItem[] {
   if (!run.lead || run.isClosed) return []
   const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `${LEAD_ITEM}${kind}`, member, seq, text: '' })
   const { state } = run.lead
@@ -158,7 +158,7 @@ export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept'
   const isLanded = run.policy?.close === 'user' && awaitsClose(run)
   return [
     ...(state.kind === 'returned' ? [item(state.why)] : []),
-    ...(run.readyToAccept && run.policy?.accept === 'user' ? [item('accept')] : []),
+    ...(run.readyToAccept && acceptPolicy({ policy: run.policy, milestones: run.milestones, milestone_boundary: run.milestoneBoundary }) === 'user' ? [item('accept')] : []),
     ...(isLanded ? [item('close', LEAD, closed?.seq)] : []),
     ...openAsks(run.posts).map(post => item('question', post.agent, post.seq)),
   ]
@@ -196,9 +196,9 @@ export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
 // The kinds of member the hooks start themselves. Specialists are the coordinator's: resumed by its SendMessage they keep their board tool.
 const HOOK_STARTED: readonly string[] = ['worker', 'verifier']
 /**
- * Whether the hooks may start NAME themselves, off the roster alone: a worker on its type's own model, or the successor
- * the engine registered by a handover on the family the roster names, on its type's own effort and in a shared checkout,
- * and never a writer with no paths=. As board.py `hooks_start` (parity `hooks_start`), which also reads the policy, the
+ * Whether the hooks may start NAME themselves, off the roster alone: a worker on its type's own model, or a verifier, or
+ * the worker the engine registered by a handover, on the family the roster names; on its type's own effort and in a
+ * shared checkout, and never a writer with no paths=. As board.py `hooks_start` (parity `hooks_start`), which also reads the policy, the
  * run's limits and, for a verifier, the candidate.
  */
 export function hooksStart(members: Roster, name: string): boolean {
@@ -210,8 +210,8 @@ export function hooksStart(members: Roster, name: string): boolean {
   const everyone = Object.values(members)
   const own = familyOf(DEFAULT_MODEL[kind] ?? '')
   const model = member.model || own
-  const isHandedOn = everyone.some(one => one.handed_over && one.replaced_by === name)
-  if (isHandedOn ? !Object.hasOwn(LATEST, model) : kind !== 'worker' || model !== own) return false
+  const isAnyFamily = kind === 'verifier' || everyone.some(one => one.handed_over && one.replaced_by === name)
+  if (isAnyFamily ? !Object.hasOwn(LATEST, model) : model !== own) return false
   return everyone.some(one => (one.profile || one.role || 'worker') === 'worker' && one.isolated === '0') && !everyone.some(one => one.isolated === '1')
 }
 
@@ -242,8 +242,9 @@ export function successorPrompt(run: { readonly dir: string; readonly project: s
   const charter = said.findLast(post => post.brief === COORDINATOR)
   const later = said.filter(post => post !== charter && post.seq > (charter?.seq ?? 0)).map(post => `#${post.seq}`)
   const limits = Object.entries(run.limits ?? {}).map(([name, value]) => `${name}=${value}`).join(', ')
+  const dir = shellQuote(run.dir)
   return [
-    `Run folder: ${run.dir}`, `Project: ${run.project}`, `BOARD: python3 ${run.scripts}/board.py ${run.dir}`, `VERIFY: python3 ${run.scripts}/verify.py ${run.dir} ${run.project}`,
+    `Run folder: ${run.dir}`, `Project: ${run.project}`, `BOARD: python3 ${shellQuote(`${run.scripts}/board.py`)} ${dir}`, `VERIFY: python3 ${shellQuote(`${run.scripts}/verify.py`)} ${dir} ${shellQuote(run.project)}`,
     '', 'You succeed an earlier coordinator of this run: its team is at work, so register, brief and start nobody twice.',
     record ? `Its handoff record: ${record}. Read that first.` : 'It left no handoff record.',
     ...(later.length ? [`The leader's later posts to it, which stand: ${later.join(', ')}. Read them with show.`] : []),

@@ -37,13 +37,19 @@ def stamp_of(text):
     return None
 
 
+def appending(path):
+    """The file PATH, made when there is none, open for text added at its end. A link there is refused: members can
+    write in the run folder, and one would send the lines to any file."""
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666), "a", encoding="utf-8")
+
+
 def event(d, kind, /, **fields):
     """One line of the run's debug log: what happened and when, for whoever reads a run afterwards (`export` prints
     it as the summary's timeline). Appended whole, under no lock, and never the reason a command fails."""
     try:
         if os.path.isfile(os.path.join(d, ROSTER_FILE)):
             line = json.dumps({"time": time.strftime(STAMP), "kind": kind, **fields})
-            with open(os.path.join(d, EVENTS_FILE), "a", encoding="utf-8") as f:
+            with appending(os.path.join(d, EVENTS_FILE)) as f:
                 # On a line of its own even after a write a crash cut short: a blank line is skipped by the reader.
                 f.write("\n" + line + "\n")
     except (OSError, TypeError, ValueError):
@@ -54,6 +60,20 @@ def logged_args(cmd, args):
     """ARGS as the log keeps them: every one, each cut short. A count cut hid a run's fourth check from its reader."""
     return [] if cmd in UNLOGGED_ARGS else [arg if len(arg) <= 160 else arg[:160] + "…" for arg in args
                                             if not arg.startswith("--binding=")]  # a conversation's key, as bind's
+
+
+@contextlib.contextmanager
+def refusal_logged(d, cmd):
+    """The `command-refused` line of a logged command that fails: its exit code, and the refusal's first line, cut as an
+    argument is and left out where the arguments are (UNLOGGED_ARGS), since a refusal may quote them."""
+    try:
+        yield
+    except (SystemExit, OSError, ValueError, KeyError, TypeError) as error:  # what board.py ends a command on
+        code = error.code if isinstance(error, SystemExit) else str(error)
+        if code:
+            why = [] if isinstance(code, int) else logged_args(cmd, code.strip().splitlines()[:1])
+            event(d, "command-refused", command=cmd, exit=code if isinstance(code, int) else 1, **({"why": why[0]} if why else {}))
+        raise
 
 
 def events_of(d):
@@ -146,6 +166,10 @@ def load_state(d):
     members = state.get("members") if isinstance(state, dict) else None
     if not isinstance(members, dict) or COORDINATOR not in members or not isinstance(state.get("title"), str):
         raise ValueError("invalid swarm roster")
+    # Every reader goes by these being objects, so a hand edit that is none is refused here by its name.
+    for what, held in (*members.items(), *((key, state.get(key, {})) for key in ("limits", "usage"))):
+        if not isinstance(held, dict):
+            raise ValueError("invalid swarm roster: %s in %s is no object" % (shown(what), ROSTER_FILE))
     return state
 
 
@@ -153,6 +177,10 @@ def is_post(post):
     if not (isinstance(post, dict) and type(post.get("seq")) is int
             and all(isinstance(post.get(key), str) for key in ("agent", "text", "time"))
             and ("to" not in post or (isinstance(post["to"], list) and all(isinstance(name, str) for name in post["to"])))):
+        return False
+    if (any(key in post and not (isinstance(post[key], list) and all(type(one) is kind for one in post[key]))
+            for key, kind in (("re", int), ("raised", dict)))
+            or not isinstance(post.get("answers", {}), dict) or not isinstance(post.get("brief", ""), str)):
         return False
     # Commits go on git's command line (`sync` merges them, the pane logs them): only full IDs. A post is kept without
     # the ones that are not, since they only say more about a report that stands without them.
@@ -247,7 +275,7 @@ def lock_flag(shared):
 
 
 def append_post(d, post):
-    with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
+    with appending(os.path.join(d, "board.jsonl")) as f:
         f.write(json.dumps(post) + "\n")
         f.flush()
         os.fsync(f.fileno())

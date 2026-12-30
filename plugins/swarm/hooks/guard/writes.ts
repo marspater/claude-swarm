@@ -2,8 +2,8 @@
 // it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, hasOutputRedirect, heldBoardNames, isOverlong, makesCommit, NAMES_COMMIT, type ParsedBoardCall, PRINTERS, printersMayRun, QUOTED_CHAR, RUNNERS, runsHeldInitStatement, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, suCommand, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
-import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, literalAssignment, literalWord, mayRebind, mayResplit, opensTmpDirUnquoted, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
+import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, hasOutputRedirect, heldBoardNames, INPUT_PATH, isOverlong, makesCommit, MAN, manPagers, NAMES_COMMIT, type ParsedBoardCall, PRINTERS, printersMayRun, QUOTED_CHAR, RUNNERS, runsHeldInitStatement, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, suCommand, TRAILING_SLASHES, UNREAD, unseenFiles, unwrap, withoutRedirects } from '../command'
+import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, isLongOption, literalAssignment, literalWord, mayRebind, mayResplit, opensTmpDirUnquoted, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
 
 /**
  * True when a shared writer's command may make a commit in the shared checkout: `git commit` and the other commands
@@ -314,7 +314,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
       // A shell reading its script from a pipe, a heredoc or its input, or from a file, runs text this does not follow.
       if (fromStdin || shell.stdin || args.some(arg => arg.startsWith('<'))) return !checkLimit && NAMES_COMMIT.test(command) ? HIT : end(here)
       // A script that a substitution or a variable names (`bash <(…)`, `sh "$F"`) is text this does not have.
-      if (shell.file === '_' || /[$`]/.test(shell.file ?? '')) return !checkLimit && NAMES_COMMIT.test(command) ? HIT : end(here)
+      if (shell.file === '_' || shell.file === UNREAD || /[$`]/.test(shell.file ?? '')) return !checkLimit && NAMES_COMMIT.test(command) ? HIT : end(here)
       return end(here)
     }
     if (name === 'eval') {
@@ -323,6 +323,10 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
       if ((/[$`]/.test(args.join(' ')) || args.includes('_')) && (mayCommit(args) || NAMES_COMMIT.test(command))) return HIT
       const ran = await run(args.join(' '), from, depth + 1)
       return ran.hit ? HIT : isChild ? end(here) : ran
+    }
+    if (name === MAN) {
+      for (const pager of manPagers(words)) if ((await run(pager, from, depth + 1)).hit) return HIT
+      return end(here)
     }
     if (name === 'find') {
       // What -exec and -ok run, and what -execdir and -okdir run in each found file's folder.
@@ -409,9 +413,9 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
   const copyFrames = (frames: Frame[]) => frames.map(frame => ({ ...frame, ends: [...frame.ends] }))
   // Reads a script from `from`: whether it commits, and where it may leave the shell when it ends well or badly.
   const run = async (script: string, from: Dirs, depth = 0): Promise<End> => {
-    if (depth > 8) return checkLimit || NAMES_COMMIT.test(script) ? HIT : { hit: false, ok: union(from, UNKNOWN), failed: union(from, UNKNOWN) }
+    if (depth > 8) return HIT
     const statements = scanShell(script)
-    // ponytail: depth and passes bound a script that nests or loops without end; past them the script is refused when it names a commit
+    // ponytail: depth and passes bound a script that nests or loops without end; past the depth the script is refused, past the passes when it names a commit
     let s: State = { op: ';', ok: from, failed: new Set(), listStart: from, pipeStart: from, carryOk: new Set(), carryFailed: new Set() }
     let frames: Frame[] = []
     // Each loop's passes so far: a loop is read again while its body leaves the shell somewhere new.
@@ -723,7 +727,7 @@ export function runsInlineProgram(command: string): boolean {
   return scriptsRun(command).some(script => script !== UNREAD && scanShell(script).some((stmt, k, all) => {
     if (stmt.unread) return false
     const typed = shellWords(unwrap(stmt.text).text)
-    const { words: bare, fed } = withoutRedirects(typed)
+    const { words: bare, fed } = withoutRedirects(unseenFiles(typed))
     const rtk = withoutRtk(bare)
     // An rtk form no reader here can place may run an interpreter's inline program among its words: refused as one.
     if (rtk.unknown) return true
@@ -740,8 +744,9 @@ export function runsInlineProgram(command: string): boolean {
 // A file opened as the input at the start of a word: "<x.py" and "0<x.py"; rejects "<<EOF", "<(ls)", "<&3" and "2<x".
 // https://regex101.com/?flavor=javascript&regex=%5E0%3F%3C%28%3F%21%5B%3C%28%26%3E%5D%29&flags=gm&testString=%3Cx.py%0A0%3Cx.py%0A%3C%3CEOF%0A%3C%28ls%29%0A%3C%263%0A2%3Cx
 const INPUT_FILE = /^0?<(?![<(&>])/
-// The scripts that are an interpreter's own input, and the runners whose `run` comes before the script.
-const INPUT_SCRIPTS: ReadonlySet<string> = new Set(['-', '/dev/stdin', '/dev/fd/0'])
+/** Whether WORD, given as a script, is an interpreter's own input or a text made when the line runs (`<(…)`, `/dev/fd/3`). */
+const isInputScript = (word: string): boolean => word === STDOUT || word === UNREAD || INPUT_PATH.test(word)
+// The runners whose `run` comes before the script.
 const SCRIPT_RUNNERS: ReadonlySet<string> = new Set(['bun', 'deno'])
 const RUN_WORD = 'run'
 // Python's option that names a module to run, alone or last in a cluster: "-m", "-Bm"; rejects "-c", "--m" and "m".
@@ -759,8 +764,8 @@ function readsProgram(option: RegExp, program: string, args: readonly string[], 
   const valued = INTERPRETER_VALUES.find(([name]) => name.test(program))?.[1] ?? []
   for (let k = 0; k < args.length; k++) {
     const word = args[k]!
-    if (option.test(word) || INPUT_SCRIPTS.has(word)) return true
-    if (word === END_OF_OPTIONS) return k + 1 < args.length ? INPUT_SCRIPTS.has(args[k + 1]!) : isFed
+    if (option.test(word) || isInputScript(word)) return true
+    if (word === END_OF_OPTIONS) return k + 1 < args.length ? isInputScript(args[k + 1]!) : isFed
     if (k === 0 && word === RUN_WORD && SCRIPT_RUNNERS.has(program)) continue
     if (!/^[-+]/.test(word)) return false
     if (MODULE_OPTION.test(word) && PYTHON_NAMES.some(name => program.startsWith(name))) return false
@@ -771,11 +776,12 @@ function readsProgram(option: RegExp, program: string, args: readonly string[], 
 }
 
 /**
- * Whether COMMAND runs a git command that makes a commit (`git commit`, `git merge`, `git -c alias.x=… x`), read off its
- * statements: a statement the reader cannot follow counts as one, as a commit it cannot see is still a commit.
+ * Whether COMMAND runs a git command that makes a commit (`git commit`, `git merge`, `git -c alias.x=… x`), read off the
+ * statements of every script it runs (`bash -c 'git commit'` among them): one the reader cannot follow counts as one, as
+ * a commit it cannot see is still a commit.
  */
 export function runsCommit(command: string): boolean {
-  return scanShell(command).some(stmt => {
+  return scriptsRun(command).some(script => script === UNREAD || scanShell(script).some(stmt => {
     if (stmt.unread) return true
     const rtk = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
     // An rtk form no reader here can place may run a commit among its words: refused as one.
@@ -788,7 +794,7 @@ export function runsCommit(command: string): boolean {
     let i = at + 1
     for (; i < words.length && words[i]!.startsWith('-'); i++) if (GIT_GLOBAL_VALUED.has(words[i]!)) i++
     return makesCommit(words[i] ?? '', words.slice(i + 1))
-  })
+  }))
 }
 
 // A command that writes a file by name, read off the text alone: the fallback's test when no reader of its own ran.
@@ -854,12 +860,16 @@ const GIT_NAMES_FILES = new Set(['rm', 'mv', 'restore'])
 // The git subcommands that rewrite the whole work tree, each with the arguments under which it does: any file in the
 // checkout, another member's among them, may be discarded, removed or stashed away. A dry run or a listing writes none.
 const GIT_WHOLE_TREE: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
-  clean: args => !args.some(w => w === '-n' || w === '--dry-run'),
+  clean: args => {
+    const { has } = readOptions(args, 'e', ['--exclude'])
+    return !has('-n', '--dry-run') || args.some(w => w.startsWith('--no-'))
+  },
   stash: args => args[0] !== 'list' && args[0] !== 'show',
-  reset: args => args.some(w => w === '--hard' || w === '--merge' || w === '--keep'),
+  reset: args => args.some(w => ['--hard', '--merge', '--keep'].some(name => isLongOption(w, name))),
   // Without `--` (read by name above): every file, or a forced switch.
-  checkout: args => args.some(w => w === '.' || w === '-f' || w === '--force'),
-  switch: args => args.some(w => w === '-f' || w === '--force' || w === '--discard-changes'),
+  checkout: args => args.includes('.') || readOptions(args, 'bB', []).has('-f') || args.some(w => isLongOption(w, '--force')),
+  // `--orphan` starts from an empty tree: every tracked file is removed.
+  switch: args => readOptions(args, 'cC', []).has('-f') || args.some(w => ['--force', '--discard-changes', '--orphan'].some(name => isLongOption(w, name))),
 }
 // `git checkout` options that make or detach a branch: no word after them is a file.
 const CHECKOUT_MAKES_BRANCH = new Set(['-b', '-B', '--orphan', '--detach', '-d'])
@@ -881,8 +891,8 @@ const marked = (word: string): { mark: string; word: string } => (MARKS.has(word
 const optional = <T>(words: T[] | undefined, f: (w: T[]) => string[]): string[] | undefined => words && f(words)
 // An option that makes a command take whole trees: "-r", "-Rf", "-a", "--recursive"; rejects "-f" and "--force".
 // Over-reads a file named "-r" after `--`.
-// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-QS-Zb-qs-z%5D%2A%5BrRa%5D%5BA-Za-z%5D%2A%7C--recursive%7C--archive%29%24&flags=gm&testString=-r%0A-Rf%0A-a%0A-fr%0A--recursive%0A-f%0A--force
-const RECURSIVE = /^(?:-[A-QS-Zb-qs-z]*[rRa][A-Za-z]*|--recursive|--archive)$/
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-QS-Zb-qs-z%5D%2A%5BrRa%5D%5BA-Za-z%5D%2A%7C--re%3F%7C--rec%5Ba-z%5D%2A%7C--ar%5Ba-z%5D%2A%29%24&flags=gm&testString=-r%0A-Rf%0A-a%0A-fr%0A--recursive%0A--rec%0A--archive%0A-f%0A--force%0A--reference
+const RECURSIVE = /^(?:-[A-QS-Zb-qs-z]*[rRa][A-Za-z]*|--re?|--rec[a-z]*|--ar[a-z]*)$/
 // `install -d`, alone or in a cluster. Matches "-d", "-vd"; rejects "-m" and "--mode".
 // https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Ad&flags=gm&testString=-d%0A-vd%0A-m%0A--mode
 const INSTALL_DIRECTORIES = /^-[A-Za-z]*d/
@@ -893,8 +903,8 @@ const MODE_FLAGS = /^-[RHLPfhvc]+$/
 // https://regex101.com/?flavor=javascript&regex=%5E--%5Ba-z-%5D%2B%28%3F%3A%3D.%2A%29%3F%24&flags=gm&testString=--verbose%0A--from%3Da%3Ab%0A-R%0Afile
 const LONG_OPTION = /^--[a-z-]+(?:=.*)?$/
 // chmod/chown told to take a whole tree. Matches "-R", "-fR", "--recursive"; rejects "-f" and "-r", which is a mode.
-// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BHLPfhvc%5D%2AR%5BRHLPfhvc%5D%2A%7C--recursive%29%24&flags=gm&testString=-R%0A-fR%0A--recursive%0A-f%0A-r
-const MODE_RECURSIVE = /^(?:-[HLPfhvc]*R[RHLPfhvc]*|--recursive)$/
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BHLPfhvc%5D%2AR%5BRHLPfhvc%5D%2A%7C--rec%5Ba-z%5D%2A%29%24&flags=gm&testString=-R%0A-fR%0A--recursive%0A--rec%0A-f%0A-r
+const MODE_RECURSIVE = /^(?:-[HLPfhvc]*R[RHLPfhvc]*|--rec[a-z]*)$/
 // sed's or perl's in-place option, alone, clustered or with a suffix. Matches "-i", "-ni", "-i.bak"; rejects "-e" and "--quiet".
 // Over-reads `perl -Mstrict`: its files are then checked, never let through.
 // https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Ai&flags=gm&testString=-i%0A-ni%0A-i.bak%0A-e%0A--quiet
@@ -1017,6 +1027,7 @@ function handsOnScript(words: readonly string[], at: number, fed: string | undef
     words.some((word, k) => k <= at && baseName(word) === wrapper && words.slice(k + 1).some(after => option.test(after)))
   if (wrapperScript('flock', FLOCK_COMMAND) || wrapperScript('env', ENV_SPLIT)) return true
   if (name === SU_COMMAND) return suCommand(rest) !== undefined
+  if (name === MAN) return Boolean(manPagers(words).length)
   if (!SHELLS.test(name)) return false
   const launch = shellLaunch(rest, name)
   return launch.code !== undefined || (launch.stdin && fed !== undefined)
@@ -1055,6 +1066,13 @@ function runsGitAlias(words: readonly string[], at: number): boolean {
   const subcommand = (rest[end] ?? '').toLowerCase()
   return settings.some(setting => GIT_ALIAS.exec(setting)?.[1]?.toLowerCase() === subcommand)
 }
+/** Whether STMT, whose command is at AT of WORDS, is a shell given a script no word spells: `bash <(…)`, `bash /dev/fd/3`. */
+function runsUnseenScript(stmt: Statement, words: readonly string[], at: number): boolean {
+  const name = baseName(words[at])
+  if (!SHELLS.test(name)) return false
+  const typed = unseenFiles(shellWords(closesAfter(unwrap(stmt.text, true).text).text))
+  return shellLaunch(typed.slice(typed.findIndex(word => baseName(word) === name) + 1), name).file === UNREAD
+}
 /**
  * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
  * `defined`, it gives a later command a body (`definesCommand`).
@@ -1067,7 +1085,7 @@ export type UnnamedCommand = 'expanded' | 'defined'
  */
 function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
   const at = executableIndex(words)
-  return namedWhenRun(words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
+  return namedWhenRun(words, at) || runsUnseenScript(stmt, words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
     expandsHeredocScript(stmt, words, at, fed)
 }
 // A function's head as its first word: "f()", "f(){", "f()(", "a.b-c()"; rejects "f", "()" and "x=f()".
@@ -1207,20 +1225,30 @@ function splitOptions(rest: readonly string[], valued: readonly string[] = [], o
       operands.push(...rest.slice(j + 1))
       break
     }
-    const option = word.startsWith('-') ? valuedOption(word, valued, ownValue) : undefined
-    if (word.startsWith('-')) flags.push(word)
+    // A lone `-` is an operand: `rm -` removes a file of that name, and `split - x` reads its input.
+    if (!word.startsWith('-') || word === STDOUT) {
+      operands.push(word)
+      continue
+    }
+    flags.push(word)
+    const option = valuedOption(word, valued, ownValue)
     if (option) given.push([option.name, option.value ?? rest[++j] ?? ''])
-    else if (!word.startsWith('-')) operands.push(word)
   }
   return { operands, values: new Map(given), given, flags }
 }
+
+// The long options that take no value and begin one that does (`--backup`, `--backup-dir`): whole as typed, never cut short.
+const WHOLE_FLAGS: ReadonlySet<string> = new Set(['--backup', '--checksum', '--compress', '--partial', '--pre', '--strip', '--version'])
+/** The one of VALUED that the long option NAME is, whole or cut short, as GNU's tools, git and curl take it (`--outp`). */
+const wholeOption = (name: string, valued: readonly string[]): string | undefined =>
+  valued.includes(name) ? name : WHOLE_FLAGS.has(name) ? undefined : valued.find(one => isLongOption(name, one))
 
 /** The option of VALUED that WORD gives, with the value WORD itself carries (`--size=0`, `-tdir`); none means the next word is it. */
 function valuedOption(word: string, valued: readonly string[], ownValue: string): { name: string; value?: string } | undefined {
   if (word.startsWith('--')) {
     const equals = word.indexOf('=')
-    const name = equals < 0 ? word : word.slice(0, equals)
-    if (!valued.includes(name)) return undefined
+    const name = wholeOption(equals < 0 ? word : word.slice(0, equals), valued)
+    if (name === undefined) return undefined
     return equals < 0 ? { name } : { name, value: word.slice(equals + 1) }
   }
   const letters = word.slice(1)
@@ -1235,8 +1263,8 @@ function valuedOption(word: string, valued: readonly string[], ownValue: string)
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%5C.%7B1%2C2%7D%5C%2F%2A%24&flags=gm&testString=.%0A..%0Asrc%2F..%0A.%2F%0Asrc%0Aa.b%0A...
 const HERE_OR_ABOVE = /(?:^|\/)\.{1,2}\/*$/
 // `cp -T`/`mv -T`: the destination is filled itself, never entered. Matches "-T", "-rT", "--no-target-directory"; rejects "-t" and "-r".
-// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-SU-Za-z%5D%2AT%5BA-Za-z%5D%2A%7C--no-target-directory%29%24&flags=gm&testString=-T%0A-rT%0A--no-target-directory%0A-t%0A-r
-const NO_TARGET_DIRECTORY = /^(?:-[A-SU-Za-z]*T[A-Za-z]*|--no-target-directory)$/
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-SU-Za-z%5D%2AT%5BA-Za-z%5D%2A%7C--no-t%5Ba-z-%5D%2A%29%24&flags=gm&testString=-T%0A-rT%0A--no-target-directory%0A--no-target-dir%0A-t%0A-r
+const NO_TARGET_DIRECTORY = /^(?:-[A-SU-Za-z]*T[A-Za-z]*|--no-t[a-z-]*)$/
 
 function linkedTargets(cmd: string, sources: readonly string[], dest: string): string[] {
   if (cmd !== 'ln') return []
@@ -1256,7 +1284,7 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   const { operands, values } = splitOptions(rest, ['-t', '--target-directory', ...(VALUED_OPTIONS[cmd] ?? [])])
   const into = values.get('-t') ?? values.get('--target-directory')
   // `install -d` makes every folder it names.
-  if (into === undefined && cmd === 'install' && rest.some(w => INSTALL_DIRECTORIES.test(w) || w === '--directory')) return operands
+  if (into === undefined && cmd === 'install' && rest.some(w => INSTALL_DIRECTORIES.test(w) || isLongOption(w, '--directory'))) return operands
   const singleLn = cmd === 'ln' && into === undefined && operands.length === 1
   const sources = singleLn || into !== undefined ? operands : operands.slice(0, -1)
   const dest = singleLn ? '.' : (into ?? operands.at(-1))
@@ -1292,9 +1320,9 @@ function modeOperands(rest: readonly string[]): string[] {
       files.push(...rest.slice(j + (needsMode ? 2 : 1)))
       break
     }
-    if (word === '--reference' || word.startsWith('--reference=')) {
+    if (isLongOption(word, '--reference')) {
       needsMode = false
-      if (word === '--reference') j++
+      if (!word.includes('=')) j++
     // Only the known flags are skipped: "-x" or "-rwx" is the mode.
     } else if (MODE_FLAGS.test(word) || LONG_OPTION.test(word)) continue
     else if (needsMode) needsMode = false
@@ -1307,7 +1335,7 @@ function modeOperands(rest: readonly string[]): string[] {
 function editedInPlace(rest: readonly string[], isSed = false): string[] | undefined {
   // BSD sed's `-i ''`: the empty word is the backup suffix, not the script.
   const words = rest.filter((w, j) => !(w === '' && rest[j - 1] === '-i'))
-  if (!words.some(w => IN_PLACE.test(w) || w.startsWith('--in-place'))) return undefined
+  if (!words.some(w => IN_PLACE.test(w) || isLongOption(w, IN_PLACE_LONG))) return undefined
   const { operands, values } = splitOptions(words, isSed ? ['-e', '-f', '--expression', '--file'] : ['-e', '-E', '-f', '--expression', '--file'], IN_PLACE_LETTER)
   // Without an option that gives the script, the first operand is the script.
   const files = values.size ? operands : operands.slice(1)
@@ -1336,7 +1364,7 @@ function bsdBackups(words: readonly string[], operands: readonly string[], hasSc
 /** The backup suffix an in-place option word gives (`-i.bak`, `--in-place=.orig`), or undefined when it gives none. */
 function inPlaceSuffix(word: string, isSed = false): string | undefined {
   const equals = word.indexOf('=')
-  if (word.startsWith(IN_PLACE_LONG)) return equals < 0 ? undefined : word.slice(equals + 1) || undefined
+  if (isLongOption(word, IN_PLACE_LONG)) return equals < 0 ? undefined : word.slice(equals + 1) || undefined
   if (!IN_PLACE.test(word)) return undefined
   const at = word.indexOf(IN_PLACE_LETTER)
   const valueLetters = isSed ? SED_VALUE_LETTERS : PERL_VALUE_LETTERS
@@ -1375,7 +1403,7 @@ function climbsAfterName(path: string): boolean {
  * Git folds as written and the guard after following links.
  */
 function gitPathsUnread(isElsewhere: boolean, isLiteral: boolean, args: readonly string[], files: readonly string[]): boolean {
-  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC))) ||
+  return isElsewhere || args.some(w => isLongOption(w, PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC))) ||
     files.some(climbsAfterName)
 }
 
@@ -1471,7 +1499,7 @@ const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
   ['dd', (_cmd, rest) => rest.filter(w => w.startsWith(DD_OUTPUT)).map(w => w.slice(DD_OUTPUT.length))],
   ['sed', (_cmd, rest) => editedInPlace(rest, true)],
   ['perl', (_cmd, rest) => editedInPlace(rest)],
-  ['git', (_cmd, rest) => gitSetup(rest) ?? optional(gitFiles(rest), tree)],
+  ['git', (_cmd, rest) => gitSetup(rest) ?? optional(gitFiles(rest), tree) ?? gitOutputs(rest)],
   ['find', (_cmd, rest) => optional(findRoots(rest), tree)],
   ['curl', (_cmd, rest) => curlWrites(rest)],
   ['wget', (_cmd, rest) => wgetWrites(rest)],
@@ -1544,12 +1572,7 @@ interface ToolOptions {
  * short is read as the one of LONG it begins, as GNU's tools and curl take it (`--outp x`).
  */
 function readOptions(rest: readonly string[], short: string, long: readonly string[]): ToolOptions {
-  const words = rest.map(word => {
-    const name = word.split('=', 1)[0]!
-    const whole = name.length > 3 && name.startsWith('--') && !long.includes(name) ? long.find(one => one.startsWith(name)) : undefined
-    return whole === undefined ? word : whole + word.slice(name.length)
-  })
-  const { operands, given, flags: typed } = splitOptions(words, [...[...short].map(letter => `-${letter}`), ...long])
+  const { operands, given, flags: typed } = splitOptions(rest, [...[...short].map(letter => `-${letter}`), ...long])
   const isIn = (word: string, flag: string): boolean => {
     if (flag.startsWith('--') || !word.startsWith('-') || word.startsWith('--')) return word === flag
     const letters = word.slice(1)
@@ -1665,8 +1688,15 @@ function patchWrites(rest: readonly string[]): string[] | undefined {
   const rejects = valuesOf('-r', '--reject-file').filter(file => file !== STDOUT)
   const outputs = valuesOf('-o', '--output')
   const files = outputs.length ? outputs.filter(file => file !== STDOUT) : operands.slice(0, 1).flatMap(file => [file, `${file}.orig`, `${file}.rej`])
+  // A backup's name: `-B` goes before the whole path, `-Y` before its last part, `-z` after it, alone or together.
+  const suffixes = valuesOf('-z', '--suffix')
+  const backups = (outputs.length ? files : operands.slice(0, 1)).flatMap(file => {
+    const base = baseName(file)
+    const prefixed = [...valuesOf('-B', '--prefix').map(prefix => prefix + file), ...valuesOf('-Y', '--basename-prefix').map(prefix => file.slice(0, file.length - base.length) + prefix + base)]
+    return [...prefixed, ...[file, ...prefixed].flatMap(name => suffixes.map(suffix => name + suffix))]
+  })
   if (!outputs.length && !files.length) return [UNREAD_WORD]
-  return someOf([...files, ...rejects].map(file => under(folder, file)))
+  return someOf([...files, ...backups, ...rejects].map(file => under(folder, file)))
 }
 
 const SORT_VALUED: readonly string[] = ['--key', '--field-separator', '--buffer-size', '--temporary-directory', '--parallel', '--batch-size', '--files0-from', '--random-source', '--compress-program']
@@ -1734,13 +1764,14 @@ function gitConfigWrites(args: readonly string[], folder: string | undefined, gi
   const [first = ''] = operands
   const isRead = has(...GIT_CONFIG_READS) || GIT_CONFIG_READ_WORDS.includes(first)
   // One key alone is read; a key with a value is set.
-  const isWrite = has(...GIT_CONFIG_WRITES) || GIT_CONFIG_WRITE_WORDS.includes(first) || (!isRead && operands.length > 1)
+  const isWrite = args.some(word => GIT_CONFIG_WRITES.some(name => word === name || isLongOption(word, name))) || GIT_CONFIG_WRITE_WORDS.includes(first) || (!isRead && operands.length > 1)
   if (!isWrite) return undefined
   const files = valuesOf('-f', '--file')
   if (files.length) return files.map(file => under(folder, file))
-  if (has('--global')) return [OWN_SETTINGS]
-  if (has('--system')) return ['/etc/gitconfig']
-  return [`${gitDir}/${has('--worktree') ? 'config.worktree' : 'config'}`]
+  const isScope = (name: string): boolean => args.some(word => isLongOption(word, name))
+  // The system file is the user's own on a Homebrew git, and its hooksPath reaches every repository.
+  if (isScope('--global') || isScope('--system')) return [OWN_SETTINGS]
+  return [`${gitDir}/${isScope('--worktree') ? 'config.worktree' : 'config'}`]
 }
 
 const GIT_INIT_VALUED: readonly string[] = ['--initial-branch', '--template', '--separate-git-dir', '--object-format', '--ref-format']
@@ -1752,7 +1783,7 @@ function cloneFolder(url: string, isBare: boolean): string {
   const name = last.endsWith(GIT_FOLDER_NAME) ? last.slice(0, -GIT_FOLDER_NAME.length) : last
   return isBare ? `${name}${GIT_FOLDER_NAME}` : name
 }
-/** What the git commands that set up a repository write: `config`, `init`, `clone` and `worktree add`; undefined for any other. */
+/** What the git commands that set up a repository write: `config`, `init`, `clone` and `worktree`'s `add`, `move` and `remove`; undefined for any other. */
 function gitSetup(rest: readonly string[]): string[] | undefined {
   const at = gitSubcommandIndex(rest)
   const { given } = splitOptions(rest.slice(0, at), [...GIT_GLOBAL_VALUED])
@@ -1769,10 +1800,40 @@ function gitSetup(rest: readonly string[]): string[] | undefined {
       if (url === undefined) return []
       return tree([made ?? cloneFolder(url, has('--bare', '--mirror')), ...valuesOf('--separate-git-dir')].map(path => under(folder, path)))
     },
-    worktree: () => args[0] === 'add' ? tree(readOptions(args.slice(1), 'bB', ['--reason']).operands.slice(0, 1).map(path => under(folder, path))) : undefined,
+    worktree: () => {
+      const count = WORKTREE_PATHS.get(args[0] ?? '')
+      if (count === undefined) return undefined
+      const paths = readOptions(args.slice(1), 'bB', ['--reason']).operands.slice(0, count)
+      // Git finds the worktree to move or remove by the end of its path too: `remove wt` may be `../wt`.
+      const isSuffix = args[0] !== 'add' && paths[0] !== undefined && !/^[./]/.test(paths[0])
+      return tree(isSuffix ? [UNREAD_WORD] : paths.map(path => under(folder, path)))
+    },
   }
   const sub = rest[at] ?? ''
   return Object.hasOwn(setups, sub) ? setups[sub]!() : undefined
+}
+
+// How many paths each `git worktree` command that writes names first: the new one, the one removed, the old and the new.
+const WORKTREE_PATHS: ReadonlyMap<string, number> = new Map([['add', 1], ['remove', 1], ['move', 2]])
+// The git commands whose `-o` names what they write, and those that fill a folder, this one when they name none.
+const GIT_OUTPUT_LETTER: ReadonlySet<string> = new Set(['archive', 'format-patch', 'bugreport', 'diagnose'])
+const GIT_FILLS_FOLDER: ReadonlySet<string> = new Set(['format-patch', 'bugreport', 'diagnose'])
+/** The file or folder a git command that changes no tracked file is told to print to (`diff --output=x`, `archive -o x`, `bundle create x`, `format-patch`). */
+function gitOutputs(rest: readonly string[]): string[] | undefined {
+  const at = gitSubcommandIndex(rest)
+  const sub = rest[at] ?? ''
+  const args = rest.slice(at + 1)
+  const folder = splitOptions(rest.slice(0, at), [...GIT_GLOBAL_VALUED]).given.filter(([name]) => name === '-C')
+    .reduce<string | undefined>((from, [, to]) => under(from, to), undefined)
+  if (sub === 'bundle') {
+    const [action, file = STDOUT] = readOptions(args, '', ['--version']).operands
+    return action === 'create' && file !== STDOUT ? [under(folder, file)] : undefined
+  }
+  const { valuesOf, has } = readOptions(args, GIT_OUTPUT_LETTER.has(sub) ? 'o' : '', ['--output', '--output-directory'])
+  const outputs = valuesOf('-o', '--output', '--output-directory')
+  if (!GIT_FILLS_FOLDER.has(sub)) return someOf(outputs.map(file => under(folder, file)))
+  if (!outputs.length && has('--stdout')) return undefined
+  return tree((outputs.length ? outputs : [HERE]).map(path => under(folder, path)))
 }
 
 /**

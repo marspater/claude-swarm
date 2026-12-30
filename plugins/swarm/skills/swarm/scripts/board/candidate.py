@@ -37,6 +37,13 @@ def candidate_stands(table: "dict | None", ready: dict) -> bool:
                     for name, seen in table["inputs"].items()))
 
 
+def verifier_due(member: dict, table: "dict | None", ready: dict) -> bool:
+    """Whether verifier MEMBER has something to test: the candidate on TABLE is one it could take now and stands. Not the
+    one its predecessor's blocked verdict was about (`retest`): whether that one is tried again is the coordinator's word."""
+    return (table is not None and actionable_candidate(table) is not None and candidate_stands(table, ready)
+            and member.get("retest") != table.get("candidate"))
+
+
 def landing_candidate(table: "dict | None", ready: dict, posts: "list[dict]") -> "str | None":
     """The candidate on the way to landing: it stands, its checks run or are green, and no verdict went against it. Its
     checks, its verdict or its accept is what the run waits for then. None for any other, a partial one among them: it is

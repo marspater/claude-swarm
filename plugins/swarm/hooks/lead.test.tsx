@@ -12,7 +12,7 @@ import { GROW_MS, SUCCESSION_MS, progressBar, successionMark } from './palette'
 import { BOARD, PANE, ROSTER, demoPane } from './register.fixtures'
 import { attentionSentence, compact, estimateRows, formatAttentionKind, pauseLine, visualWidth } from './text'
 import { easeInOutAt } from './motion'
-import { findKey, nameInk, type AnyRenderEvent } from './view'
+import { MilestoneLine, findKey, nameInk, type AnyRenderEvent } from './view'
 
 // The components are pure, so a table that hands back each element's name draws them as plain data.
 const $ = { ui: { resolve: () => ({ Box: 'Box', Text: 'Text', Svg: 'Svg', Button: 'Button' }) } } as unknown as EngineInterface
@@ -360,6 +360,11 @@ test('a card brightens under the pointer only where a press opens it', () => {
   const view = GoalsView($, DESKTOP, { goals, isUnavailable: false, columns: 60, onOpenPost: async () => undefined, isOpen: () => false, onToggle: () => undefined })
   const lit = allOf([leaderCard(), coordinatorCard(), view]).filter(one => 'hover' in one && one.hover)
   expect(lit.map(one => one.props?.key)).toEqual(['goal-parser'])
+})
+
+test('a milestone whose landed commit is no text is drawn, not thrown on', () => {
+  const milestones = [{ name: 'm1', scope: '', stage: 'accepted', landed: 123 }] as unknown as NonNullable<Swarm['milestones']>
+  expect(wordsOf(MilestoneLine($, DESKTOP, { milestones, mode: 'list' }))).toBe('✓ m1 landed 123')
 })
 
 test('no card shows an internal word or a missing value, at any width or stage, and a terminal is given no image', () => {
