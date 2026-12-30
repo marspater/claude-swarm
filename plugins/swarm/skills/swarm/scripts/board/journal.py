@@ -40,7 +40,7 @@ def stamp_of(text):
 def appending(path):
     """The file PATH, made when there is none, open for text added at its end. A link there is refused: members can
     write in the run folder, and one would send the lines to any file."""
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666), "a", encoding="utf-8")
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644), "a", encoding="utf-8")
 
 
 def event(d, kind, /, **fields):

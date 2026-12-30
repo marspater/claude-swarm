@@ -1974,7 +1974,9 @@ def main(argv):
             mark = {"candidate": table.get("candidate"), "token": check.get("token"), "state": check.get("state"), **tier_field(check)}
             if mark["state"] == "green" and mark.get("tier") and ready_to_accept(d, posts, table, policy_of(state), members):
                 return final_passed(table, mark)
-            if mark["state"] == "green":
+            if mark["state"] == "green" and mark.get("tier") and blocked_since(mark["candidate"]):
+                post = blocked_post(table, mark, blocked_since(mark["candidate"]))
+            elif mark["state"] == "green":
                 post = green_post(table, mark)
             elif mark["state"] == "code-failure" and rerun_no_owner(d, table, posts):
                 table["check"] = new_check(table, tries=check.get("tries", 1) + 1, reason="rerun")
@@ -2039,6 +2041,24 @@ def main(argv):
                                       [COORDINATOR], told=False, check=mark, route="failing-before"))
             event(d, "route", candidate=cand, finding=None, to=COORDINATOR, why="failing-before", token=mark["token"])
             ready_transition(table, table["verified_by"])
+
+        def blocked_since(cand):
+            """The verifier whose blocked verdict on candidate CAND is the newest word on it: no verdict and no check of
+            that candidate was posted after it. None otherwise: a later check of it is announced as any is."""
+            about = [p for p in posts if (p.get("check") or {}).get("candidate") == cand
+                     or (verdict_word(p) and p.get("candidate") in (None, cand))]
+            first = next((at for at, p in enumerate(about) if p.get("check")), len(about))
+            last = about[-1] if len(about) > first else {}
+            return last["agent"] if last.get("outcome") == "blocked" else None
+
+        def blocked_post(table, mark, verifier):
+            """Final checks that passed after VERIFIER withdrew its pass with a blocked verdict: whether that candidate
+            is tried again is the coordinator's word, so the verifier is not asked a second time by the engine."""
+            lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
+            return post_message(COORDINATOR, "@coordinator The final checks of candidate %s passed, after @%s's blocked verdict "
+                                "withdrew its pass. Nothing is ready to accept, and @%s is not asked again: settle what blocked it, then "
+                                "ask for the verdict by a post to it.\n%s" % (mark["candidate"], verifier, verifier, lines),
+                                [COORDINATOR], told=False, check=mark)
 
         def green_post(table, mark, recipients=None, told=False):
             """The one CANDIDATE post of green checks: every verifier, and the coordinator when one of them has no agent

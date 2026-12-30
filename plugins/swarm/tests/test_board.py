@@ -10496,6 +10496,31 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--stop")
         assert (table(d)["check"]["tier"], table(d)["verified_by"]) == ("final", "v"), "stopping them voided the pass"
 
+    def test_final_checks_green_after_a_blocked_verdict_ask_the_coordinator_and_not_that_verifier_again(self):
+        d, _ = self._final_run("accept=user", final="sleep 2")
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand)
+        until(lambda: (table(d)["check"].get("tier"), table(d)["check"].get("state")) == ("final", "running"))
+        verdict(d, "v", "blocked", candidate=cand, note="the suite cannot run here")
+        said = until(lambda: [p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"])[-1]
+        assert (said["to"], said.get("requests"), said["check"]["state"]) == (["coordinator"], None, "green"), said
+        assert "@v's blocked verdict" in said["text"] and "post your verdict" not in said["text"], said["text"]
+        assert "through #%d" % said["seq"] not in "".join(line for line in run(d, "wake").splitlines() if line.startswith("@v ")), run(d, "wake")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+        # once: a later command finds the check posted
+        run(d, "attention", "--json")
+        assert len([p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"]) == 1
+        # and the coordinator's own post still reaches the verifier
+        run(d, "post", "coordinator", "--no-ask", stdin="@v the suite runs here now: your verdict on the candidate again")
+        assert "v" in board_posts(d)[-1]["to"], board_posts(d)[-1]
+
+    def test_final_checks_green_after_a_fail_or_with_the_pass_standing_are_announced_as_before(self):
+        d, _ = self._final_run("accept=user", final="sleep 2")
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand)
+        said = until(lambda: [p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"])[-1]
+        assert "the pass of @v stands" in said["text"], said["text"]
+
     def test_final_checks_wait_for_every_verifier_that_owes_a_pass(self):
         final, times = self._counted("final")
         d, _ = self._final_run("each_verifier=on", final=final)
