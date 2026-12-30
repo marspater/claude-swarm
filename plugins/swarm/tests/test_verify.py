@@ -9576,6 +9576,29 @@ class MovedPushTarget(Folders):
         self.assertEqual((self._record()["merged"]["commit"], self._record()["merged"]["head"]), (made, theirs))
         self.assertEqual(json.loads((self.board / "members.json").read_text())["start"], made)
 
+    def test_another_branch_at_the_same_commit_does_not_take_the_merge(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        landed, real = self.git("rev-parse", "HEAD"), verify.build_merge
+
+        def then_switched(*args):
+            made = real(*args)
+            self.git("switch", "-q", "-c", "elsewhere")
+            return made
+        with mock.patch.object(verify, "build_merge", side_effect=then_switched), self.assertRaises(ValueError) as refused:
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        self.assertIn("not on refs/heads/main, the branch of the plan", str(refused.exception))
+        self.assertEqual((self.git("rev-parse", "HEAD"), "merged" in self._record()), (landed, False))
+        # stopped once the checkout moved, and found on another branch at that commit: not this run's merge until it is back
+        self.git("switch", "-q", "main")
+        with mock.patch.object(verify, "adopt_merge", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        self.git("switch", "-q", "-c", "aside")
+        self.assertFalse(verify.finish_merge(self.board, self.proj))
+        self.assertNotIn("merged", self._record())
+        self.git("switch", "-q", "main")
+        self.assertEqual(self._merge(cand).returncode, 0)
+        self.assertIn("merged", self._record())
+
     def test_a_merge_stopped_in_its_own_checkout_is_begun_again(self):
         _, cand, _ = self._owed(other="theirs\n")
         self.git("worktree", "add", "-q", "--detach", str(self.board / "integration-merge"))

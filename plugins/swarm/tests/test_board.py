@@ -12773,6 +12773,14 @@ class M2BoardTests(unittest.TestCase):
             assert att["merge_owed"] == owed, (record, att)
             assert not (owed and att["resting"]), (record, att)
             assert verify.target_record(verify.Path(d)).get("owed", {}).get("candidate") == owed, record  # one reading for both
+        assert board.triage.target_owed(None) is None  # the report made of a state alone, with no folder
+        with open(os.path.join(d, "push-target.json"), "w", encoding="utf-8") as f:
+            json.dump({"owed": whole}, f)
+        assert json.loads(run(d, "attention", "--json"))["merge_owed"] == "c0ffee"
+        run(d, "kill")
+        closed = json.loads(run(d, "attention", "--json"))
+        assert closed["merge_owed"] is None, closed  # a closed run owes nothing: the record stays as history
+        assert (closed.get("next_action") or {}).get("kind") != "merge", closed
 
     def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")

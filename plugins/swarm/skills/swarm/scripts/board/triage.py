@@ -62,6 +62,8 @@ def rework_pause(state, posts):
 
 def target_owed(d):
     """The candidate whose merge with a moved push target the run owes, by verify.py's own record, or None."""
+    if d is None:
+        return None
     try:
         with open(os.path.join(d, "push-target.json"), encoding="utf-8") as f:
             record = json.load(f)
@@ -376,7 +378,7 @@ def attention(state, posts, d=None):
         and cand_table.get("mode") == "shared" and commit_follows(d, cand_table)) else None
     # The merge of a push target that moved, owed once the candidate is committed (verify.py writes `owed`): refused
     # while a member is at work, so the run does not rest on it and the next wake names it.
-    merge_owed = target_owed(d)
+    merge_owed = None if state.get("closed") else target_owed(d)  # a closed run owes nothing: the record stays as history
     rests = not commit_owed and not merge_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last

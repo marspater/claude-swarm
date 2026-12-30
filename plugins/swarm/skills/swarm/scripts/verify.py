@@ -6238,6 +6238,21 @@ def may_push(refspec: str, branch: str) -> bool:
     return not refspec.startswith("^") and (not source.startswith("refs/") or fnmatchcase(branch, source))
 
 
+def default_ref(mode: str, branch: str, merges: "list[str]", upstream: str, remote: str, tracking: str) -> str:
+    """The ref push.default MODE sends BRANCH to on REMOTE where no push refspec names one, or "". UPSTREAM is the remote
+    of its upstream, MERGES that upstream's branches, TRACKING what `%(push)` says."""
+    # Pushed to another remote than it is fetched from, `simple` is `current`. An older Git names no `%(push)` for it.
+    if mode == "simple" and upstream and upstream != remote:
+        return branch
+    if not tracking:
+        return ""
+    if mode in ("upstream", "tracking"):
+        return merges[0] if len(merges) == 1 and upstream == remote else ""
+    if mode in ("current", "matching") or (mode == "simple" and (upstream != remote or merges == [branch])):
+        return branch
+    return ""
+
+
 def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str]":
     """(the ref of REMOTE that `git push` sends BRANCH to, ""), or ("", why that is no one ref for certain)."""
     short = branch[len("refs/heads/"):]
@@ -6246,23 +6261,17 @@ def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str]":
     reach = sum(may_push(one, branch) for one in pushes)
     if reach > 1 or len(push_urls(project, remote)) > 1:
         return "", "a push of %s goes to more than one destination" % short
-    said = os.fsdecode(git(project, "for-each-ref", "--format=%(push)%00%(push:remoteref)%00%(upstream:remotename)", branch, optional=True) or b"")
-    tracking, named, upstream = (said.rstrip("\n").split("\0") + ["", "", ""])[:3]
     if settings(project, "remote.%s.mirror" % remote)[-1:] not in ([], ["false"]):
         return "", unnamed  # it sends every ref there is and takes away the others, whatever `%(push)` says
+    said = os.fsdecode(git(project, "for-each-ref", "--format=%(push)%00%(push:remoteref)%00%(upstream:remotename)", branch, optional=True) or b"")
+    tracking, named, upstream = (said.rstrip("\n").split("\0") + ["", "", ""])[:3]
     # `%(push:remoteref)` answers for a remote's push refspecs alone, and `%(push)` names the ref that tracks the
     # destination here, whose name a fetch refspec chose: the destination itself is what push.default makes it.
-    mode, merges = (settings(project, "push.default") or ["simple"])[-1], settings(project, "branch.%s.merge" % short)
     if pushes or named:
         ref = named if reach else ""  # else named by a legacy `.git/remotes` file, whose other lines are not read
-    elif not tracking:
-        ref = ""
-    elif mode in ("upstream", "tracking"):
-        ref = merges[0] if len(merges) == 1 and upstream == remote else ""
-    elif mode in ("current", "matching") or (mode == "simple" and (upstream != remote or merges == [branch])):
-        ref = branch
     else:
-        ref = ""
+        ref = default_ref((settings(project, "push.default") or ["simple"])[-1], branch, settings(project, "branch.%s.merge" % short),
+                          upstream, remote, tracking)
     return (ref, "") if ref.startswith("refs/heads/") else ("", unnamed)
 
 
@@ -6515,6 +6524,7 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
         if candidate_for(run, project, identifier) != candidate:
             raise ValueError("the accepted candidate changed during the merge")
         refuse_merge(run, project, candidate)  # again: the remote and the hooks took their time
+        refuse_branch(project, record)
         now = remote_heads(project, owed["remote"], [owed["ref"]])
         refuse_moved_on(owed, now[0].get(owed["ref"], "") if now else "")
         record["making"] = {**owed, "onto": owed["commit"], "commit": made}
@@ -6532,6 +6542,12 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
     if written:
         say("note: the checkout holds changes the merge did not bring (a post-merge or post-checkout hook?), and the new candidate "
             "would take them: %s" % ", ".join(shown(os.fsdecode(name)) for name in written[:5]), sys.stderr)
+
+
+def refuse_branch(project: Path, record: "dict[str, Any]") -> None:
+    """Raises unless the checkout is on the branch of the plan: another one at the same commit would take the merge."""
+    if branch_of(project) != record["branch"]:
+        raise ValueError("the checkout is not on %s, the branch of the plan: nothing was merged. Switch back and run this again" % record["branch"])
 
 
 def refuse_moved_on(owed: "dict[str, Any]", head: str) -> None:
@@ -6593,7 +6609,8 @@ def finish_merge(run: Path, project: Path) -> bool:
     with board_lock(run, patient=True):
         record = target_record(run)
         making = record.get("making")
-        if not making or head_of(project) != making["commit"]:
+        # On another branch at the same commit it is not this run's merge: left as it is, for a return to the plan's branch.
+        if not making or head_of(project) != making["commit"] or branch_of(project) != record.get("branch"):
             return False
         adopt_merge(run, record)
         return True

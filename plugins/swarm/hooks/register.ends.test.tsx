@@ -4,7 +4,7 @@ import { ends, gate, ledRun, OWNED, PANE, toolCall, type On, type ToolInput } fr
 // The end of an agent's background command, and the notes kept for whoever coordinates, where the hooks were loaded
 // anew, another run is driven, or nobody has the role. And what the leader was told of a run, kept the same way.
 type Led = Awaited<ReturnType<typeof ledRun>>
-interface Watched { readonly led: Led; readonly disk: Map<string, string>; readonly runs: (agentId: string, task: string) => Promise<void>; readonly wakes: (agentId: string, prompt?: string) => Promise<string | undefined> }
+interface Watched { readonly led: Led; readonly disk: Map<string, string>; readonly slow: { write?: Promise<void> }; readonly runs: (agentId: string, task: string) => Promise<void>; readonly wakes: (agentId: string, prompt?: string) => Promise<string | undefined> }
 const NEXT = '/project/.swarm/next-20261228-100000'
 const notice = (task: string, fields = '<status>completed</status>'): string => `<task-notification>\n<task-id>${task}</task-id>\n${fields}\n</task-notification>`
 
@@ -13,7 +13,10 @@ async function watched($: Engine, on: On): Promise<Watched> {
   const disk = new Map<string, string>()
   const printed = { value: { stdout: '' } as Record<string, unknown> }
   on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
-  on('fs.write', (_, e) => {
+  // `slow.write`: no write of the leader's record lands before it settles.
+  const slow: Watched['slow'] = {}
+  on('fs.write', async (_, e) => {
+    if (e.path.endsWith('/lead-told.json')) await slow.write
     if (e.ifVersion === 0 && disk.has(e.path)) return { value: { isSet: false, version: 1 } }
     disk.set(e.path, e.text)
     return { value: { isSet: true, version: 1 } }
@@ -33,8 +36,10 @@ async function watched($: Engine, on: On): Promise<Watched> {
     tool_use_id: '', prompt, description: agentId === 'c1' ? '@coordinator: runs the board' : '@parser: parser', subagentType: agentId === 'c1' ? 'swarm:coordinator' : 'swarm:worker',
     provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
   } as never)).deny
-  return { led, disk, runs, wakes }
+  return { led, disk, slow, runs, wakes }
 }
+// More turns of the host than a reload takes to reach its read of the leader's record.
+const RELOAD_STEPS = 100
 const reload = ($: Engine): Promise<unknown> => $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
 /** c2 has the role in c1's place. */
 async function succeeds(led: Led): Promise<void> {
@@ -236,6 +241,38 @@ test('a hold that ended and is set again in the same words is told again after a
   expect(disk.get(TOLD)).not.toContain('pause:@parser:which API')
   Object.assign(parser, hold)
   await reload($)
+  await led.clock.advance(20_000)
+  expect(led.seen.prompts.filter(text => text.includes('@parser is held: which API'))).toHaveLength(2)
+})
+
+test('a reload that comes while a hold that ended is still being taken out of the record waits for it', async ($, on) => {
+  const { led, disk, slow } = await watched($, on)
+  const parser = led.state.members.parser!
+  const hold = { paused: 'which API', paused_by: 'pause' }
+  Object.assign(parser, hold)
+  await led.clock.advance(20_000)
+  const writing = gate()
+  slow.write = writing.wait()
+  delete parser.paused
+  delete parser.paused_by
+  await led.clock.advance(4000)
+  expect(disk.get(TOLD)).toContain('pause:@parser:which API')
+  Object.assign(parser, hold)
+  // A reload that does not wait reads the record as it still is, and only then does the write land.
+  let isRead = false
+  led.reach.fileOf = path => {
+    const text = disk.get(path)
+    if (path === TOLD) {
+      isRead = true
+      writing.open()
+    }
+    return text
+  }
+  const loaded = reload($)
+  // No poll falls in this: each step only gives the reload time to reach its read, which one that waits never does.
+  for (let step = 0; step < RELOAD_STEPS && !isRead; step++) await led.clock.advance(1)
+  writing.open()
+  await loaded
   await led.clock.advance(20_000)
   expect(led.seen.prompts.filter(text => text.includes('@parser is held: which API'))).toHaveLength(2)
 })

@@ -2069,6 +2069,9 @@ const leadTold = new Set<string>()
 const toldFile = (dir: string): string => `${dir}/lead-told.json`
 const logLostTold = ($: EngineInterface, dir: string, what: string, error: unknown): void =>
   logEvent($, dir, 'lead-told', { outcome: `${what}: ${error instanceof Error ? error.message : String(error)}` })
+// The record's writes and its read at a run's taking, one after the other: a key taken out is out before it is read back.
+let toldSaving: Promise<void> = Promise.resolve()
+const savingTold = (work: () => Promise<void>): Promise<void> => (toldSaving = toldSaving.then(work, work))
 /** Writes the keys of TOLD that are DIR's to its own record. */
 async function keepLeadTold($: EngineInterface, dir: string, told: readonly string[]): Promise<void> {
   try {
@@ -2096,10 +2099,12 @@ async function keptLeadTold($: EngineInterface, dir: string): Promise<readonly s
   }
 }
 /** Takes KEYS out of DIR's own record too, so that a reload does not take the same thing, set again, for one that was told. */
-async function forgetLeadTold($: EngineInterface, dir: string, keys: readonly string[]): Promise<void> {
-  const kept = await keptLeadTold($, dir)
-  const left = kept.filter(key => !keys.includes(key))
-  if (left.length < kept.length) await keepLeadTold($, dir, left)
+function forgetLeadTold($: EngineInterface, dir: string, keys: readonly string[]): Promise<void> {
+  return savingTold(async () => {
+    const kept = await keptLeadTold($, dir)
+    const left = kept.filter(key => !keys.includes(key))
+    if (left.length < kept.length) await keepLeadTold($, dir, left)
+  })
 }
 /** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran, and AT when. */
 interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly waived?: Landing['waived']; readonly turn?: string; readonly at: number }
@@ -2330,7 +2335,7 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
       if (drop) return untold()
       logEvent($, dir, 'wake', wake)
       // A hold that ended while the prompt was under way was let go of; a run let go since keeps what was told as it was.
-      await keepLeadTold($, dir, epoch === generation ? told.filter(key => leadTold.has(key)) : told)
+      await savingTold(() => keepLeadTold($, dir, epoch === generation ? told.filter(key => leadTold.has(key)) : told))
     } catch {
       untold()
     }
@@ -2853,7 +2858,7 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
   const owner = await withOwnership(async () => {
     const current = await read($, run)
     // Read before the run is this conversation's: from then on a poll tells what is not among it.
-    const told = current !== dir ? await keptLeadTold($, dir) : []
+    const told = current !== dir ? await toldSaving.then(() => keptLeadTold($, dir)) : []
     if (!valid() || (restoreGeneration !== undefined && restoreGeneration !== generation)) return undefined
     if (current !== dir) {
       resetMonitoring()
