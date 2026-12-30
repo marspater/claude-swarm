@@ -1,10 +1,12 @@
 """A run folder's files and locks: the journal of posts, the debug log, the raw roster and the saved runs."""
 import contextlib
 import datetime
+import errno
 import fcntl  # ponytail: POSIX only; swap in msvcrt.locking if Windows support is needed
 import json
 import os
 import re
+import stat
 import sys
 import time
 from typing import IO
@@ -38,9 +40,17 @@ def stamp_of(text):
 
 
 def appending(path):
-    """The file PATH, made when there is none, open for text added at its end. A link there is refused: members can
-    write in the run folder, and one would send the lines to any file."""
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644), "a", encoding="utf-8")
+    """The file PATH, made when there is none, open for text added at its end. Members can write in the run folder, so
+    what stands there is not trusted: a link is refused, since it would send the lines to any file, and so is anything
+    but a plain file, since a pipe nobody reads would hold the open, and the engine with it, for good."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a plain file", path)
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def event(d, kind, /, **fields):

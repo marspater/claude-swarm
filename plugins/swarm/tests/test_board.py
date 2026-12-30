@@ -17607,6 +17607,32 @@ class BoardEdges(unittest.TestCase):
                 write_one()
             assert os.path.getsize(victim) == 0, name
 
+    def test_a_pipe_put_where_a_log_goes_is_refused_and_holds_no_write(self):
+        d = self._run("w id=w1")
+        for name, write_one in (("events.jsonl", lambda: journal.event(d, "note")),
+                                ("board.jsonl", lambda: journal.append_post(d, {"seq": 99}))):
+            path = os.path.join(d, name)
+            if os.path.exists(path):
+                os.remove(path)
+            os.mkfifo(path)
+            ended = []
+
+            def write(act=write_one):
+                with contextlib.suppress(OSError):
+                    act()
+                ended.append(True)
+            writer = threading.Thread(target=write, daemon=True)
+            writer.start()
+            writer.join(5)
+            held = not ended  # read before the pipe gets a reader: that frees a writer it held, so the test ends either way
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                writer.join(5)
+                assert not held and not os.read(reader, 100), name
+            finally:
+                os.close(reader)
+                os.remove(path)
+
     def test_a_roster_or_a_post_of_the_wrong_shape_is_refused_by_name(self):
         d = self._run("w id=w1")
         good = saved(d)

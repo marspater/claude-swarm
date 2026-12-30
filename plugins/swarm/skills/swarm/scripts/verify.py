@@ -6232,21 +6232,20 @@ def find_target(project: Path) -> "dict[str, Any]":
     branch = branch_of(project)
     if not branch:
         return {"why": "the checkout is on no branch"}
-    section = "branch.%s." % branch[len("refs/heads/"):]
-    fetched = setting(project, section + "remote")
-    remote = setting(project, section + "pushRemote") or setting(project, "remote.pushDefault") or fetched or "origin"
-    if not remote_url(project, remote):
+    # Git's own answer, never a guess from the upstream: it reads push.default, the branch's and the remote's push
+    # settings and a remote's push refspec, and names nothing where a push of this branch has no one destination.
+    said = os.fsdecode(git(project, "for-each-ref", "--format=%(push:remotename)%00%(push)%00%(push:remoteref)", branch, optional=True) or b"")
+    remote, tracking, named = (said.rstrip("\n").split("\0") + ["", "", ""])[:3]
+    if not remote or not remote_url(project, remote):
         return {"branch": branch, "why": "the branch has no remote to push to"}
-    upstream = setting(project, section + "merge") if remote == fetched else ""
-    read = remote_heads(project, remote, [branch, *([upstream] if upstream else [])])
+    prefix = "refs/remotes/%s/" % remote
+    ref = named or ("refs/heads/" + tracking[len(prefix):] if tracking.startswith(prefix) else "")
+    if not ref:
+        return {"branch": branch, "remote": remote, "why": "Git names no one branch that a push of %s goes to" % branch[len("refs/heads/"):]}
+    read = remote_heads(project, remote, [ref])
     if read is None:
         return {"branch": branch, "remote": remote, "why": "the remote could not be read when the plan was made"}
-    heads, default = read
-    # A branch cut from the remote's default one has that as its upstream, and is pushed under its own name.
-    other = upstream and (setting(project, "push.default") in ("upstream", "tracking")
-                          or (branch not in heads and upstream in heads and upstream != default))
-    ref = upstream if other else branch
-    return {"branch": branch, "remote": remote, "ref": ref, "head": heads.get(ref, "")}
+    return {"branch": branch, "remote": remote, "ref": ref, "head": read[0].get(ref, "")}
 
 
 def target_record(run: Path) -> "dict[str, Any]":
@@ -6255,7 +6254,23 @@ def target_record(run: Path) -> "dict[str, Any]":
         record = json.loads((run / TARGET_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return record if isinstance(record, dict) else {}
+    return record if isinstance(record, dict) and target_shaped(record) else {}
+
+
+TARGET_TEXTS = {"owed": ("candidate", "commit", "remote", "ref", "head"), "making": ("commit", "onto", "remote", "ref", "head"),
+                "merged": ("commit", "remote", "ref", "head"), "conflict": ("head", "commit")}
+
+
+def target_shaped(record: "dict[str, Any]") -> bool:
+    """Whether RECORD holds what its readers take from it: a member can write in the run folder, and a record of
+    another shape is read as none, never as a target."""
+    texts = all(isinstance(record.get(key, ""), str) for key in ("branch", "remote", "ref", "head", "why"))
+    whole = "ref" not in record or all(isinstance(record.get(key), str) for key in ("branch", "remote", "ref", "head"))
+    parts = all(isinstance(record[part], dict) and all(isinstance(record[part].get(key), str) for key in keys)
+                for part, keys in TARGET_TEXTS.items() if part in record)
+    files = "conflict" not in record or (parts and isinstance(record["conflict"].get("files"), list)
+                                         and all(isinstance(name, str) for name in record["conflict"]["files"]))
+    return texts and whole and parts and files and isinstance(record.get("last", {}), dict)
 
 
 def save_target(run: Path, record: "dict[str, Any]") -> None:
@@ -6445,6 +6460,7 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
                    remote_url(project, owed["remote"]), owed["ref"]) is None
             or git(project, "cat-file", "-e", owed["head"] + "^{commit}", optional=True) is None):
         raise ValueError("%s %s could not be fetched: nothing was merged. Run this again once the remote answers" % (owed["remote"], owed["ref"]))
+    refuse_moved_on(project, owed, (git(project, "rev-parse", "--verify", "-q", "FETCH_HEAD^{commit}", optional=True) or b"").decode().strip())
     if record["head"] and git(project, "merge-base", "--is-ancestor", record["head"], owed["head"], optional=True) is None:
         raise ValueError("%s %s was rewritten during the run: %s no longer holds %s, and a merge would bring back what was taken "
                          "out. Tell the leader" % (owed["remote"], owed["ref"], owed["head"][:12], record["head"][:12]))
@@ -6453,6 +6469,8 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
         if candidate_for(run, project, identifier) != candidate:
             raise ValueError("the accepted candidate changed during the merge")
         refuse_merge(run, project, candidate)  # again: the remote and the hooks took their time
+        now = remote_heads(project, owed["remote"], [owed["ref"]])
+        refuse_moved_on(project, owed, now[0].get(owed["ref"], "") if now else "")
         record["making"] = {**owed, "onto": owed["commit"], "commit": made}
         save_target(run, record)
         try:
@@ -6464,6 +6482,14 @@ def merge_target(run: Path, project: Path, identifier: str, message: str) -> Non
     if written:
         say("note: the checkout holds changes the merge did not bring (a post-merge or post-checkout hook?), and the new candidate "
             "would take them: %s" % ", ".join(shown(os.fsdecode(name)) for name in written[:5]), sys.stderr)
+
+
+def refuse_moved_on(project: Path, owed: "dict[str, Any]", head: str) -> None:
+    """Raises unless HEAD, what the remote holds now, is the head the merge is owed of: one made of an older head would
+    spend the run's one merge and leave the checkout behind its target. Nothing is recorded, so the next try compares anew."""
+    if head != owed["head"]:
+        raise ValueError("%s %s %s while the merge was made: nothing was merged. Run `commit` again: it compares anew and prints "
+                         "the merge that is owed now" % (owed["remote"], owed["ref"], "moved on to %s" % head[:12] if head else "could not be read"))
 
 
 def build_merge(run: Path, project: Path, record: "dict[str, Any]", message: str) -> str:

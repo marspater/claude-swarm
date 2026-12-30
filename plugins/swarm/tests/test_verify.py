@@ -9237,19 +9237,27 @@ class MovedPushTarget(Folders):
         run(*self.gate, *self.plan)
         self.assertEqual(self._record()["head"], self.first)
 
-    def test_a_target_is_the_branch_a_push_goes_to(self):
+    def test_a_target_is_where_git_itself_pushes_the_branch_and_none_where_it_names_no_one_place(self):
         self._moving()
-        cut = dict(branch="refs/heads/topic", remote="origin", ref="refs/heads/topic", head="")
-        self.git("switch", "-q", "-c", "topic", "--track", "origin/main")
-        self.assertEqual(verify.find_target(self.proj), cut)  # cut from the default branch, pushed under its own name
-        self.git("push", "-q", "origin", "topic:shared", "topic:other/topic")
-        self.assertEqual(verify.find_target(self.proj), cut)  # another ref with the same tail is not it
-        self.git("config", "branch.topic.merge", "refs/heads/shared")
-        self.assertEqual(verify.find_target(self.proj), {**cut, "ref": "refs/heads/shared", "head": self.first})
+        self.git("push", "-q", "origin", "main:release")
+        self.git("fetch", "-q", "origin")
+        self.git("switch", "-q", "-c", "topic", "--track", "origin/release")
+        # Under Git's default a branch named otherwise than its upstream is pushed nowhere: no guess is made of it.
+        self.assertIn("Git names no one branch", verify.find_target(self.proj)["why"])
+        self.assertNotIn("ref", verify.find_target(self.proj))
+        self.git("config", "push.default", "current")  # under its own name, whatever its upstream is
+        own = dict(branch="refs/heads/topic", remote="origin", ref="refs/heads/topic", head="")
+        self.assertEqual(verify.find_target(self.proj), own)
+        self.git("push", "-q", "origin", "topic:other/topic")
+        self.assertEqual(verify.find_target(self.proj), own)  # another ref with the same tail is not it
         self.git("push", "-q", "origin", "topic")
-        self.assertEqual(verify.find_target(self.proj), {**cut, "head": self.first})
+        self.assertEqual(verify.find_target(self.proj), {**own, "head": self.first})
         self.git("config", "push.default", "upstream")
-        self.assertEqual(verify.find_target(self.proj)["ref"], "refs/heads/shared")
+        self.assertEqual(verify.find_target(self.proj), {**own, "ref": "refs/heads/release", "head": self.first})
+        self.git("config", "push.default", "nothing")
+        self.assertNotIn("ref", verify.find_target(self.proj))
+        self.git("config", "remote.origin.push", "refs/heads/topic:refs/heads/staging")  # the remote's own mapping comes first
+        self.assertEqual(verify.find_target(self.proj), {**own, "ref": "refs/heads/staging"})
         self.git("config", "remote.pushDefault", "fork")
         self.assertNotIn("remote", verify.find_target(self.proj))  # a remote with no URL
         self.git("switch", "-q", "--detach")
@@ -9491,6 +9499,39 @@ class MovedPushTarget(Folders):
         # the comparison made on the other branch took the owed merge away: `commit` again asks anew
         run(*self.gate, "commit", cand, "-m", "land")
         self.assertEqual(self._merge(cand).returncode, 0)
+
+    def test_a_target_that_moves_on_while_the_merge_is_made_is_not_merged_stale_and_spends_no_merge(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        landed, later = self.git("rev-parse", "HEAD"), [""]
+        for step in ("compare_target", "build_merge"):  # before the fetch, and between the merge and the checkout's move
+            real = getattr(verify, step)
+
+            def then_pushed(*args, real=real, step=step):
+                answer = real(*args)
+                later[0] = self._push(**{step: "later\n"})
+                return answer
+            with mock.patch.object(verify, step, side_effect=then_pushed), self.assertRaises(ValueError) as refused, \
+                    mock.patch.object(verify, "adopt_merge") as adopted, \
+                    mock.patch.object(verify, "remote_heads", wraps=verify.remote_heads) as asked:
+                verify.merge_target(self.board, self.proj, cand, "Take in main")
+            # the head that was fetched is refused before any merge is built; the other after one was, before the checkout moves
+            self.assertEqual((adopted.called, asked.call_count), (False, 1 if step == "compare_target" else 2))
+            self.assertIn("moved on to %s while the merge was made" % later[0][:12], str(refused.exception))
+            self.assertEqual((self.git("rev-parse", "HEAD"), "merged" in self._record()), (landed, False))
+        done = self._merge(cand)  # it compares anew, and merges the head the remote holds now
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self._record()["merged"]["head"], later[0])
+
+    def test_a_record_of_another_shape_is_read_as_none(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        good = self._record()
+        for broken in ({"ref": "refs/heads/main"}, {**good, "head": 7}, {**good, "owed": {"candidate": cand}}, {**good, "merged": "yes"},
+                       {**good, "conflict": {"head": "a", "commit": "b", "files": "x"}}, {**good, "last": []}):
+            (self.board / "push-target.json").write_text(json.dumps(broken))
+            self.assertEqual(verify.target_record(self.board), {}, broken)
+            self.assertEqual(verify.compare_target(self.board, self.proj, "prepare", self._table()), {}, broken)
+            self.assertIn("no push target is on record", self._merge(cand).stderr, broken)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_a_rewritten_target_is_not_merged(self):
         self._moving()
