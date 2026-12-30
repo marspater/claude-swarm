@@ -34,7 +34,8 @@ def conversation_phases(log: list, actor: str, landed: bool) -> "dict[str, int]"
     phase. A log written before the board did so is read by the marks it has: the first turn's end holds what that turn
     spent before the run, and a step past the last `accept` or `commit` of a run whose candidate landed came after it."""
     phases = dict.fromkeys(PHASE_WORDS, 0)
-    marked = any(entry.get("apart") == BEFORE for entry in log)
+    # A run that spent nothing before it was bound has no such step: its `host` line, newer than the marks, says the same.
+    marked = any(entry.get("apart") == BEFORE or entry["kind"] == "host" for entry in log)
     landing = max((at for at, entry in enumerate(log) if landed and entry["kind"] == "command"
                    and entry.get("tool") == "verify" and entry.get("command") in ("accept", "commit")), default=len(log))
     phase = STARTING
@@ -614,7 +615,7 @@ def check_costs(log: "list[dict]") -> "dict[str, object]":
         reason, took = entry.get("reason"), entry.get("seconds")
         one["output"] |= int(entry.get("output") is True)
         if reason is None:
-            took = math.ceil(took) if isinstance(took, (int, float)) else 0
+            took = math.ceil(took) if isinstance(took, (int, float)) and math.isfinite(took) else 0
             one["passes"], one["seconds"], one["slowest"] = one["passes"] + 1, one["seconds"] + took, max(one["slowest"], took)
             one["recovered"] += int(entry.get("recovered") is True)
         else:
@@ -884,9 +885,11 @@ def run_stats(path):
             break
         if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
             context = entry.get("held") if type(entry.get("held")) is int else None
-    seen = [stamp for stamp in map(stamp_of, [*(p["time"] for p in posts), *(e["time"] for e in log)]) if stamp is not None]
+    ran = log[:sum(1 for _ in until_close(log)) + 1]  # up to the close, its own line included
+    seen = [stamp for stamp in map(stamp_of, [*(p["time"] for p in posts), *(e["time"] for e in ran)]) if stamp is not None]
     failed = sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p and "gate" not in p)
     candidates, units = candidate_count(path), accepted_units(state, path)
+    held_steps = usage["steps"].get(COORDINATOR) if isinstance(usage.get("steps"), dict) else 0
     standings = (("killed", state.get("killed")), ("partial", isinstance(state.get("partial"), dict)), ("closed", state.get("closed")))
     return {
         "status": next((word for word, holds in standings if holds), "open"),
@@ -913,9 +916,9 @@ def run_stats(path):
         "refusals": sum(1 for e in log if e["kind"] == "refused"),
         "loop_guards": loop_guards(log),
         "elapsed_seconds": round(max(seen) - min(seen)) if seen else None,
-        "coordinator_steps": usage.get("steps", {}).get(COORDINATOR, 0) if isinstance(usage.get("steps"), dict) else 0,
-        "wakes": [(e.get("wake"), e.get("charged")) if e["kind"] == "step" else (e.get("trigger"), None)
-                  for e in log if e["kind"] in {"step", "wake"}],
+        "coordinator_steps": held_steps if type(held_steps) is int else 0,
+        "wakes": [(cause if isinstance(cause, str) else None, e["kind"] == "wake", bool(e.get("end")), e.get("charged"))
+                  for e in log if e["kind"] in {"step", "wake"} for cause in [e.get("wake" if e["kind"] == "step" else "trigger")]],
         "causes": finding_causes(posts), "turns": turn_outcomes(log), "candidates": candidate_count(path),
         "verifier_starts": verifier_starts(members), "ready_to_verdict_seconds": ready_waits(posts),
         "first_step_context": first_step_context(members, log), "compaction_floors": compaction_floors(log, conversation_of(state)),
@@ -954,7 +957,7 @@ def tool_stats(members, log):
     """Per-role tool call counts, bytes returned, and step coverage from step events."""
     by_role = {}
     for ev in log:
-        if ev.get("kind") != "step":
+        if ev.get("kind") != "step" or ev.get("end"):  # an end charge bills tokens and is no step
             continue
         actor = ev.get("actor")
         if ev.get("wake") == "advisor":
@@ -1048,7 +1051,7 @@ def reconstruction_cost(log: "list[dict]", succ: str, verifies: bool) -> "tuple[
                 return tokens, steps, True
             if type(ev.get("charged")) is int:
                 tokens += ev["charged"]
-            steps += 1
+            steps += not ev.get("end")
         elif kind == "command" and (judged_by if verifies else substantive_by)(ev, succ):
             return tokens, steps, True
     return tokens, steps, False
@@ -1218,12 +1221,12 @@ def stats(root, args):
             rows.append({"name": name, "status": "unreadable"})
     causes = {}
     for row in rows:
-        for cause, spent in row.pop("wakes", ()):
+        for cause, is_wake, is_end, spent in row.pop("wakes", ()):
             got = causes.setdefault(cause or "unknown", {"tokens": 0, "steps": 0, "wakes": 0})
-            if spent is None:
+            if is_wake:
                 got["wakes"] += 1
             else:
-                got["steps"] += 1
+                got["steps"] += not is_end
                 got["tokens"] += spent if type(spent) is int else 0
     tools_by_role = {}
     for row in rows:

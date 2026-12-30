@@ -9,7 +9,7 @@
  */
 export const DECIDED_ACTIONS = Object.freeze({
   board: Object.freeze(['init', 'member', 'limit', 'replace', 'confirm', 'pause', 'resume', 'retry', 'close', 'kill', 'prune', 'bind', 'post', 'grant', 'handover', 'milestone', 'checks', 'export', 'goals']),
-  verify: Object.freeze(['prepare', 'accept', 'commit']),
+  verify: Object.freeze(['prepare', 'accept', 'commit', 'merge']),
 } as const)
 /** The calls that only pass work on: a turn with one and no decision is `relayed` (tests/parity.json `relayed_actions`). */
 export const RELAYED_ACTIONS = Object.freeze({

@@ -4,12 +4,12 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, verifyChecksDenial, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
-import { ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, verifyChecksDenial, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, plainVerifyMerge, runsVerifyChecks, runsVerifyMerge, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
+import { ADVISOR_SENT, ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, keptAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin, type AdvisorDrop, type AdvisorKept } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, AGENT_AT_REST, isHeldByOwnWork } from './roster'
-import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, AGENT_AT_REST, isHeldByOwnWork, membersOf } from './roster'
+import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, holdsQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -19,7 +19,7 @@ import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from 
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
-import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, listAgents, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { GoalsView } from './goals'
 import { RunHeader, WaitBanner } from './header'
 import { MEMBER_GROUPS, PAUSE_KEY, bandLine, capitalised, coverageLines, goalCount, groupOf, landingText, noticeOf, runLine, standingOf, userWaits } from './status'
@@ -44,6 +44,8 @@ const NO_RUN_AGENT = 'swarm: agents run only inside a Swarm run the user started
 const NO_RUN_BOARD = 'There is no Swarm run here: the board tool works only inside a Swarm run the user started with /swarm:swarm.'
 
 
+/** PATH as a link opens it: a "#" or a "?" in a folder's name is part of the path, not the end of it. */
+const fileUrl = (path: string): string => `file://${path.split('/').map(encodeURIComponent).join('/')}`
 const TABS: Tab[] = ['goals', 'board', 'attention', 'members', 'graph']
 const REPLAY_FRAME_MS = 1200
 
@@ -551,7 +553,7 @@ const isLeading = (e: Caller): boolean => e.agentId === undefined && holderOf(ow
 /** The caller's id where it is to be held to a member's rules: undefined for the coordinator and for this conversation. */
 const memberIdOf = (e: Caller): string | undefined => actsAsCoordinator(e) ? undefined : e.agentId
 /** The caller's name in the run's log and the pane's moods, with no agent's name looked up. */
-const mainName = (): string => holderOf(ownedRoster) === undefined ? COORDINATOR : LEAD
+const mainName = (): string => holderOf(ownedRoster) === undefined && !isAgentLed(ownedRoster) ? COORDINATOR : LEAD
 const actorKey = (e: Caller): string => actsAsCoordinator(e) ? COORDINATOR : e.agentId ?? LEAD
 // The start of a coordinator's agent being recorded: its first call may come before the board has its address.
 let coordinatorStart: Promise<unknown> | undefined
@@ -632,19 +634,6 @@ const stepsOpen = new Map<string, Promise<void>>()
 // shortcut: a call whose step streams on for longer is judged on the step before it, as when no step is open; raise this if one slips.
 const STEP_WAIT_MS = 5000
 // As long as a board lookup may take.
-const LIST_WAIT_MS = 5000
-/** The host's agents. A list that does not answer in LIST_WAIT_MS fails as one that cannot be read does: no caller waits on it for good. */
-async function listAgents($: EngineInterface): Promise<AgentInfo[]> {
-  let timer: { cancel: () => void } | undefined
-  const late = new Promise<never>((_, reject) => {
-    timer = $.clock.after(LIST_WAIT_MS, () => reject(new Error(`the agent list gave no answer in ${LIST_WAIT_MS} ms`)))
-  })
-  try {
-    return await Promise.race([$.agent.list(), late])
-  } finally {
-    timer?.cancel()
-  }
-}
 /** Waits until the step a member's call belongs to is measured. Seen live: a Write ran at 50k held under a cap of 30k. */
 async function stepMeasured($: EngineInterface, agentId: string): Promise<void> {
   const open = stepsOpen.get(agentId)
@@ -682,7 +671,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
     return undefined
   }
   const isReadOnly = isVerifier || SPECIALISTS.includes(found[1].profile ?? '') || found[1].writes === '0'
-  if (!isReadOnly && tool === 'Bash' && command !== undefined && capAllows(command, found[0], ownedRoster?.dir, segment => isSafeMemberBoardBash(segment, found[0], found[1]), capCwd(found[1], agentId))) {
+  if (!isReadOnly && tool === 'Bash' && command !== undefined && capAllows(command, found[0], ownedRoster?.dir, segment => isSafeMemberBoardBash(segment, found[0], found[1], agentId), capCwd(found[1], agentId))) {
     return undefined
   }
   if (contextTold.get(agentId) !== 'stop') {
@@ -894,8 +883,9 @@ function coordinatorStartRefusal(state: CoordinatorState): string | undefined {
 /** Gives the started agent the coordinator's role on the board, and in the cached roster before anything else is read off it. */
 async function takeRole($: EngineInterface, dir: string, agentId: string, teammateId?: string): Promise<boolean> {
   const address = teammateId ?? agentId
+  const owner = generation
   const taken = await boardCommand($, dir, ['started', COORDINATOR, address, '']).catch(() => undefined)
-  if (taken?.exitCode !== 0) return false
+  if (taken?.exitCode !== 0 || owner !== generation) return false
   if (teammateId) learnTeammate($, agentId, teammateId)
   strangers.delete(agentId)
   agentRuns.set(agentId, dir)
@@ -916,7 +906,13 @@ async function coordinatorSpawn($: EngineInterface, e: AgentSpawnInput, next: (e
   const dir = await read($, run)
   if (!dir) return { deny: NO_RUN_AGENT }
   if (parseDescribedName(e.description) !== COORDINATOR || e.isTeammate === true) return { deny: 'Start the coordinator with a description that begins "@coordinator: ", and with no name.' }
-  return startRole($, dir, () => next({ ...e, model: COORDINATOR_MODEL, background: true }))
+  return startRole($, dir, async () => await hasCharter($, dir) ? next({ ...e, model: COORDINATOR_MODEL, background: true }) : { deny: NO_CHARTER })
+}
+const NO_CHARTER = 'The board holds no brief for the coordinator, so it was not started: it would read an empty board and end its turn to ask you for one. Post the charter first, with the board tool and no name: action "post", brief "coordinator", ask false, and a text that starts "@coordinator BRIEF". Then send this Agent call again.'
+/** Whether DIR's board holds a brief for the coordinator, by the post's own field. A board that cannot be read holds none; one that gives its newest posts alone began long ago. */
+async function hasCharter($: EngineInterface, dir: string): Promise<boolean> {
+  const posts = parsePosts(await readBoard($, dir).catch(() => ''))
+  return (posts[0]?.seq ?? 1) > 1 || posts.some(post => post.brief === COORDINATOR)
 }
 /**
  * Starts a coordinator's agent with LAUNCH and gives it the role, for the leader's Agent call and for the hooks' own
@@ -976,8 +972,8 @@ interface CommandWake { readonly dir: string | undefined; readonly agentId: stri
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
  * command's notification, or no message at all. Owned when a result of that very agent's named the command. With no
  * message and several of its commands still out, the one that ended is not known: TASK is none, and AMONG names them.
- * A command the host names of an agent the roster lists as a former coordinator is owned too, until it is settled: what
- * was known of it goes with a reload of these hooks, and the roster does not.
+ * A command the host names of an agent the roster lists as the coordinator, or as a former one, is owned too, until it is
+ * settled: what was known of it goes with a reload of these hooks, and the roster does not.
  * A message someone wrote is no such wake.
  */
 function commandWake(e: Pick<AgentSpawnInput, 'prompt' | 'subagentType' | 'resume'>): CommandWake | undefined {
@@ -991,11 +987,14 @@ function commandWake(e: Pick<AgentSpawnInput, 'prompt' | 'subagentType' | 'resum
   const started = task === undefined ? undefined : commandOwners.get(task)
   const status = STATUS_TAG.exec(e.prompt)?.[1]?.trim()
   const code = TASK_EXIT.exec(e.prompt)?.[1]
-  const isFormers = named !== undefined && !started && !settledCommands.has(named) && lostRole(ownedRoster, [agentId, teammates.get(agentId)])
-  return { dir: started ? started.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: among.length > 0 || started?.agentId === agentId || isFormers, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1], outcome: status ? `${status}${code === undefined ? '' : `, exit code ${code}`}` : '' }
+  const isRoles = named !== undefined && !started && !settledCommands.has(named) &&
+    (lostRole(ownedRoster, [agentId, teammates.get(agentId)]) || actsAsCoordinator({ agentId }))
+  // Of several, the run is known though the command is not: an agent's commands are all its own run's.
+  const known = started ?? commandOwners.get(among[0] ?? '')
+  return { dir: known ? known.dir : ownedRoster?.dir, agentId, isCoordinators: e.subagentType === COORDINATOR_TYPE, task, among, isOwned: Boolean(among.length) || started?.agentId === agentId || isRoles, command: started?.command ?? '', output: TASK_OUTPUT.exec(e.prompt)?.[1], outcome: status ? `${status}${code === undefined ? '' : `, exit code ${code}`}` : '' }
 }
-/** Whether the last coordinator handed over and the next has not taken the role yet, by the roster. */
-const isSuccessorDue = (): boolean => holderOf(ownedRoster) === undefined && ownedRoster?.members[COORDINATOR]?.revoked === ROLLOVER
+/** Whether the last coordinator of an open run handed over and the next has not taken the role yet, by the roster. */
+const isSuccessorDue = (): boolean => ownedRoster?.closed === false && holderOf(ownedRoster) === undefined && ownedRoster.members[COORDINATOR]?.revoked === ROLLOVER
 /**
  * The end of an agent's background command that the agent was not woken for, as the run it was started in keeps it: a
  * file a command, so that it outlives these hooks and a change of run, until whoever coordinates that run is told.
@@ -1029,7 +1028,10 @@ async function keepEnd($: EngineInterface, dir: string, end: CommandEnd): Promis
   }
 }
 /** What whoever coordinates the driven run is told of END, by that run's roster; undefined for an agent it no longer has. */
-function noteOfEnd({ task, agentId, command, outcome, output, why }: CommandEnd): string | undefined {
+function noteOfEnd(end: CommandEnd): string | undefined {
+  const { task, agentId } = end
+  // The agent's own words, or the host's of them: no control character of theirs reaches a prompt.
+  const [command, outcome, output, why] = [end.command, end.outcome, end.output, end.why].map(clean)
   const [name, member] = memberOfAgent(agentId) ?? []
   const isFormers = lostRole(ownedRoster, [agentId, teammates.get(agentId)])
   if (isFormers || name === COORDINATOR) {
@@ -1054,10 +1056,12 @@ function handEnd($: EngineInterface, dir: string, end: CommandEnd): void {
   endNotes.set(text, { dir, end })
   handNote($, text)
 }
-/** Keeps END in DIR's record, then hands it on if DIR is still the driven run: never to another's coordinator. One kept before was handed on then. */
+/** Keeps END in DIR's record, then hands it on if DIR is still the driven run: never to another's coordinator. One kept before was handed on then, or is now if its record is still untold. */
 async function passOnEnd($: EngineInterface, dir: string, end: CommandEnd): Promise<void> {
   const isNew = await keepEnd($, dir, end)
-  if (isNew !== false && !isEnding && ownedRoster?.dir === dir && !ownedRoster.closed) handEnd($, dir, end)
+  if (isEnding || ownedRoster?.dir !== dir || ownedRoster.closed) return
+  if (isNew === false) await handKeptEnds($, dir, generation)
+  else handEnd($, dir, end)
 }
 /** Marks told, in their run's record, the kept ends among NOTES, which a turn has now. */
 function tellEnds($: EngineInterface, notes: readonly string[]): void {
@@ -1093,8 +1097,10 @@ async function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }
     commandOwners.delete(wake.task)
     settledCommands.add(wake.task)
   }
-  if (deny === undefined || !ownedRoster || ownedRoster.closed) return
-  logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source: wake.task ?? wake.among.join(','), outcome: 'refused: whoever has the role is told', owned: true })
+  if (!ownedRoster || ownedRoster.closed) return
+  const source = wake.task ?? wake.among.join(',')
+  if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: COORDINATOR, trigger: 'command', source })
+  logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source, outcome: 'refused: whoever has the role is told', owned: true })
   if (wake.task !== undefined) return passOnEnd($, ownedRoster.dir, endOf(wake, wake.task, ''))
   // shortcut: one that names no task is told from memory alone, so a reload before it is told loses it; keep it once the host names it.
   const whose = lostRole(ownedRoster, [wake.agentId, teammates.get(wake.agentId)]) ? 'the coordinator before you' : 'the coordinator\'s'
@@ -1103,7 +1109,8 @@ async function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }
 /** The run WAKE's command was started in. After a reload only the board knows it, by the agent. */
 async function runOfWake($: EngineInterface, wake: CommandWake, deny: string | undefined): Promise<string | undefined> {
   if (wake.isOwned || deny === undefined || wake.task === undefined) return wake.dir
-  return await agentRun($, wake.agentId) || wake.dir
+  // A board that does not answer names no run: the end is then judged by the driven run's roster, never dropped.
+  return await agentRun($, wake.agentId).catch(() => '') || wake.dir
 }
 /** Logs WAKE as its member's, or, when it was refused, tells whoever coordinates: the host drops a refused one for good. */
 async function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }: AgentSpawnResult): Promise<void> {
@@ -1111,7 +1118,10 @@ async function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }
     const dir = await runOfWake($, wake, deny)
     // Another run's, whose coordinator hears of it as that run is driven again: whoever coordinates this one is told nothing.
     if (dir !== ownedRoster?.dir) {
-      if (dir !== undefined && deny !== undefined && wake.task !== undefined) await keepEnd($, dir, endOf(wake, wake.task, 'another run was driven when it ended.'))
+      if (dir === undefined || deny === undefined) return
+      if (wake.task !== undefined) await keepEnd($, dir, endOf(wake, wake.task, 'another run was driven when it ended.'))
+      // shortcut: a file a command needs its name, so its own run's log alone has it; keep it once the host names it.
+      else logEvent($, dir, 'command-end', { source: wake.among.join(','), outcome: 'not kept: another run was driven, and the host named none of several', owned: true })
       return
     }
     if (wake.among.length && ownedRoster && !ownedRoster.closed) {
@@ -1135,6 +1145,7 @@ async function settleCommandWake($: EngineInterface, wake: CommandWake, { deny }
     // The start stands as answered: thrown on, the handler's fallback would ask the host for it again.
   }
 }
+const MEMBER_START_DENIAL = 'Only the run\'s coordinator starts its members, never another agent. Tell it on the board, in a post that mentions @coordinator, whom you need and why.'
 /**
  * Starts or resumes the member E describes with NEXT, for the coordinator's Agent call and for a start of the hooks' own
  * alike: every refusal the roster, the limits, the budget and a pause ask for, then the address on the board. An agent the
@@ -1144,6 +1155,8 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
   // Seen live: the host's wake of a member whose own build had ended names no parent, and was refused as the leader's.
   const wake = commandWake(e)
   if (holderOf(ownedRoster) !== undefined && !actsAsCoordinator({ agentId: e.parentAgentId }) && !(wake?.isOwned && wake.dir === ownedRoster?.dir)) return { deny: LEADER_DENIAL }
+  // This conversation coordinates: a member that has the Agent tool, a general-purpose stand-in, starts no other member.
+  if (e.parentAgentId !== undefined && !e.resume && !actsAsCoordinator({ agentId: e.parentAgentId }) && ownedRoster?.closed === false) return { deny: MEMBER_START_DENIAL }
   if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
     return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
   }
@@ -1163,7 +1176,10 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
     milestone_boundary?: MilestoneBoundary | null
     policy?: Partial<Policy>
   } & BudgetState
-  const stateOf = async (dir: string) => JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunState
+  const stateOf = async (dir: string): Promise<RunState> => {
+    const saved = JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunState
+    return { ...saved, members: membersOf(saved.members) }
+  }
   // The start's own refusals, read again on the roster once the agent exists: the run paused or its budget spent,
   // or the member paused, while it started.
   const isHeld = (state: RunState, member: Roster[string]) => Boolean(state.paused || member.paused || isMilestoneHeld(member)) ||
@@ -2049,6 +2065,47 @@ let roleNotes: string[] = []
 let limitsTold: { readonly holder: string; readonly limits: Readonly<Record<string, string>> } | undefined
 // The leader's own: what it was told of already, a budget pause it is owed, and the hold a prompt to it takes.
 const leadTold = new Set<string>()
+// The same in the run's folder, so that it outlives these hooks: for the conversation that was told, and no other.
+const toldFile = (dir: string): string => `${dir}/lead-told.json`
+const logLostTold = ($: EngineInterface, dir: string, what: string, error: unknown): void =>
+  logEvent($, dir, 'lead-told', { outcome: `${what}: ${error instanceof Error ? error.message : String(error)}` })
+// The record's writes and its read at a run's taking, one after the other: a key taken out is out before it is read back.
+let toldSaving: Promise<void> = Promise.resolve()
+const savingTold = (work: () => Promise<void>): Promise<void> => (toldSaving = toldSaving.then(work, work))
+/** Writes the keys of TOLD that are DIR's to its own record. */
+async function keepLeadTold($: EngineInterface, dir: string, told: readonly string[]): Promise<void> {
+  try {
+    const keys = told.filter(id => id.startsWith(`${dir}\n`)).map(id => id.slice(dir.length + 1))
+    await $.fs.write(toldFile(dir), JSON.stringify({ session: await lookupKey($), keys }))
+  } catch (error) {
+    logLostTold($, dir, 'its record cannot be written, so a reload tells it again', error)
+  }
+}
+/** What this conversation was told of DIR before these hooks were loaded. One that cannot be read says nothing was: told twice is better than never. */
+async function keptLeadTold($: EngineInterface, dir: string): Promise<readonly string[]> {
+  try {
+    const text = await $.fs.read(toldFile(dir)).catch(async (error: unknown) => {
+      // Most runs have none yet.
+      if (await $.fs.exists(toldFile(dir)).catch(() => false)) throw error
+      return ''
+    })
+    if (!text) return []
+    const kept: unknown = JSON.parse(text)
+    if (typeof kept !== 'object' || kept === null || !('session' in kept) || !('keys' in kept) || !Array.isArray(kept.keys)) throw new Error('it is not such a record')
+    return kept.session === await lookupKey($) ? kept.keys.filter((key: unknown): key is string => typeof key === 'string').map(key => `${dir}\n${key}`) : []
+  } catch (error) {
+    logLostTold($, dir, 'its record cannot be read, so all of it is told again', error)
+    return []
+  }
+}
+/** Takes KEYS out of DIR's own record too, so that a reload does not take the same thing, set again, for one that was told. */
+function forgetLeadTold($: EngineInterface, dir: string, keys: readonly string[]): Promise<void> {
+  return savingTold(async () => {
+    const kept = await keptLeadTold($, dir)
+    const left = kept.filter(key => !keys.includes(key))
+    if (left.length < kept.length) await keepLeadTold($, dir, left)
+  })
+}
 /** A landing the leader has to hear of; TURN is the coordinator's turn it was first seen in, if one ran, and AT when. */
 interface LandingSeen { readonly key: string; readonly source: string; readonly candidate: string; readonly commit?: string | null; readonly waived?: Landing['waived']; readonly turn?: string; readonly at: number }
 // Kept until the run is told of, through its close too: the coordinator reads its own landing post in the turn that lands, which takes it out of
@@ -2103,7 +2160,8 @@ async function sendRoleWake($: EngineInterface): Promise<void> {
     if (roleTaken === sending) roleTaken = undefined
   }
   try {
-    const seq = String(wake.through)
+    // A wake built on an empty board names no post, and the board takes a claim of an existing post alone: the first will do.
+    const seq = String(wake.through || 1)
     const reserved = await boardCommand($, wake.dir, ['claim', COORDINATOR, wake.holder, seq])
     const token = reserved.stdout.trim()
     if (reserved.exitCode !== 0 || !CLAIM_TOKEN.test(token)) return
@@ -2145,8 +2203,11 @@ function handWake($: EngineInterface, text: string, to: Omit<RoleWake, 'text' | 
 }
 /** Takes the role from an agent no wake reaches, on the board before anybody else is woken for the run. The next poll does that. */
 async function loseRole($: EngineInterface, dir: string, holder: string, why: string): Promise<boolean> {
+  const owner = generation
   const lost = await boardCommand($, dir, ['revoke', holder, why]).catch(() => undefined)
   if (lost?.exitCode !== 0) return false
+  // Another run was taken meanwhile: its roster and its wakes are not this one's to touch.
+  if (owner !== generation) return true
   forgetRoleWakes(why === ROLLOVER)
   await syncOwnedState($, dir)
   $.clock.after(0, () => void refresh($))
@@ -2184,8 +2245,9 @@ const HANDOFF_MS = 300_000
 let handoffAt = 0
 /** Asks the agent HOLDER, at rest at its restart size, for its handoff record: once, by the roster's word. True when it was asked now. */
 async function askRecord($: EngineInterface, dir: string, holder: string, held: number, through: number, now: number): Promise<boolean> {
+  const owner = generation
   const asked = await boardCommand($, dir, ['handing', holder]).catch(() => undefined)
-  if (asked?.exitCode !== 0) return false
+  if (asked?.exitCode !== 0 || owner !== generation) return false
   handoffAt = now
   await syncOwnedState($, dir)
   // Awaited, so that the next poll finds its claim on the board: with none, that turn would read as over.
@@ -2252,6 +2314,7 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
   if (holderOf(ownedRoster) === undefined) noticeHold = leadHold
   const keys = owedNow.map(wake => `${dir}\n${wake.key}`)
   keys.forEach(key => leadTold.add(key))
+  const told = [...leadTold]
   wakeNext = [...new Set(owedNow.map(wake => wake.trigger))].join('+')
   wakeSource = owedNow.map(wake => wake.source).join(',')
   const wake = { member: LEAD, trigger: wakeNext, source: wakeSource }
@@ -2269,8 +2332,10 @@ async function tellLead($: EngineInterface, dir: string, title: string, wakes: r
       // Each run of whitespace in the title becomes one space: "my   run" becomes "my run"; "run" is unchanged.
       // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=my%20%20%20run%0Arun
       const { drop } = await $.prompt.submit({ text: wakeBody(`Swarm: The run needs you\nRun: ${title.replace(/\s+/g, ' ')}`, ...owedNow.map(one => one.text)) })
-      if (drop) untold()
-      else logEvent($, dir, 'wake', wake)
+      if (drop) return untold()
+      logEvent($, dir, 'wake', wake)
+      // A hold that ended while the prompt was under way was let go of; a run let go since keeps what was told as it was.
+      await savingTold(() => keepLeadTold($, dir, epoch === generation ? told.filter(key => leadTold.has(key)) : told))
     } catch {
       untold()
     }
@@ -2288,8 +2353,9 @@ const ATTENTION_WAKE = 'attention'
  * second. WAKE names the turn it starts, else the user's; one sent mid-turn or behind another wake names none.
  */
 async function submitHeld($: EngineInterface, text: string, failed: () => void, wake?: string): Promise<void> {
-  if (holderOf(ownedRoster) !== undefined) {
-    // The agent that coordinates is told by the next poll, claimed as every wake of its is.
+  // Halted, no successor starts until the resume, which may be what is asked for here: then it is this conversation's.
+  if (holderOf(ownedRoster) !== undefined || (isSuccessorDue() && !halted)) {
+    // The agent that coordinates, or the successor on its way, is told by the next poll, claimed as every wake of its is.
     roleNotes.push(text)
     $.clock.after(0, () => void refresh($))
     return
@@ -2648,6 +2714,8 @@ async function syncOwnedState(
     halted = !isClosed && (state.paused || isSpent)
       ? { dir, why: state.paused ? `paused (${state.paused})` : 'over its token budget' }
       : undefined
+    // A resume settles the notice of the pause it ended, wherever it was to be told.
+    if (!state.paused) pauseOwed = ''
     ownedRoster = state.members ? { dir, closed: isClosed, policy: (state as { policy?: Partial<Policy> }).policy, members: state.members } : undefined
   } else if (state.members && ownedRoster?.dir !== dir) {
     // Older than a pause set since, which stands; but with no roster of this run held, the member guard has none to read.
@@ -2789,10 +2857,13 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
   const valid = () => sEpoch === sessionEpoch && !isEnding
   const owner = await withOwnership(async () => {
     const current = await read($, run)
+    // Read before the run is this conversation's: from then on a poll tells what is not among it.
+    const told = current !== dir ? await toldSaving.then(() => keptLeadTold($, dir)) : []
     if (!valid() || (restoreGeneration !== undefined && restoreGeneration !== generation)) return undefined
     if (current !== dir) {
       resetMonitoring()
       strangers.clear()
+      told.forEach(key => leadTold.add(key))
     }
     closedRun = ''
     // A run taken back (a milestone boundary's bind) is charged again; the old ownership's pending was dropped with it.
@@ -2821,7 +2892,8 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
   await syncOwnedState($, dir, state, undefined, owner, rev)
   // Another run bound meanwhile: this one is no longer the conversation's to offer.
   if (sEpoch !== sessionEpoch || isEnding || owner !== generation) return
-  const isClosed = state?.closed === true
+  // By the roster as synced: the read above may be the one that failed.
+  const isClosed = ownedRoster?.dir === dir ? ownedRoster.closed : state?.closed === true
   if (!isClosed) void logHost($, dir)
   if (!isClosed) await handKeptEnds($, dir, owner)
   if (!isClosed) await $.ui.place({ id: openerOf(dir) }).catch(() => undefined)
@@ -2890,6 +2962,8 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
   return notes
 }
 
+/** Whether a call gave FIELD at all: a model fills what it has nothing for with an empty text or list. */
+const isGiven = (field: unknown): boolean => field !== undefined && !(typeof field === 'string' && !field.trim()) && !(Array.isArray(field) && !field.length)
 // The board actions open to every member, and each role's own reports: a verdict is a verifier's, readiness a worker's.
 const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'who', 'status', 'post', 'handover', 'diff', 'note']
 type ReportingRole = 'verifier' | 'worker'
@@ -2901,9 +2975,11 @@ const ROLE_REFUSAL: Readonly<Record<ReportingRole, string>> = {
   worker: 'Only a verifier gives a verdict.',
 }
 const SAFE_MEMBER_BOARD_ACTIONS = new Set([...MEMBER_BOARD_ACTIONS, ...ROLE_REPORTS.verifier, ...ROLE_REPORTS.worker])
-/** True only when a member's Bash command parses exclusively as safe own-member board.py commands targeting the installed script without output redirects. */
-function isSafeMemberBoardBash(command: string, memberName?: string, member?: Roster[string], expectedScript = pluginBoardScript): boolean {
-  if (!command.trim() || !memberName || !member || !expectedScript) return false
+/** True only when a member's Bash command parses exclusively as safe own-member board.py commands on its own run, targeting the installed script without output redirects. */
+function isSafeMemberBoardBash(command: string, memberName: string | undefined, member: Roster[string] | undefined, agentId: string, expectedScript = pluginBoardScript): boolean {
+  // With no run known, any run's folder would pass.
+  const dir = ownedRoster?.dir
+  if (!command.trim() || !memberName || !member || !expectedScript || !dir) return false
   try {
     if (substitutions(command).length > 0) return false
     const segments = scanShell(command)
@@ -2915,7 +2991,7 @@ function isSafeMemberBoardBash(command: string, memberName?: string, member?: Ro
       const script = shellWords(unwrap(text).text).find(word => /(?:^|\/)board\.py$/.test(word))
       if (!script || normalizePath(script) !== expectedScript) return false
     }
-    return actsAsAnother(command, memberName, member) === undefined
+    return actsAsAnother(command, memberName, member, dir, capCwd(member, agentId)) === undefined
   } catch {
     return false
   }
@@ -3301,8 +3377,11 @@ async function resolveWritten($: EngineInterface, abs: string, isName: boolean, 
 }
 
 const FOLDER_KIND = 'dir'
-/** What the roster refuses of the targets a Bash command WRITES, or nothing. */
-async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<{ deny?: string }> {
+/** A refusal, or whether the write lands in a folder named like a cache that is source all the same (see `isCacheWrite`). */
+interface CheckedWrite { readonly deny?: string; readonly isCacheNamedSource?: boolean }
+/** What the roster refuses of the targets a Bash command WRITES, or whether one is source in a folder named like a cache. */
+async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<CheckedWrite> {
+  let isCacheNamedSource = false
   const { targets, trees = [], folders = [], names = [], strays = [] } = writes
   for (const raw of targets) {
     // A copy's destination that is a folder is not written itself: the file that lands in it is a target of its own.
@@ -3311,8 +3390,9 @@ async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType
     if (kind === FOLDER_KIND) continue
     const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw), isStray: strays.includes(raw) })
     if (checked.deny) return checked
+    isCacheNamedSource ||= Boolean(checked.isCacheNamedSource)
   }
-  return {}
+  return { isCacheNamedSource }
 }
 
 // Git's own folder anywhere in a path, in any letter case. Matches ".git", ".git/hooks/pre-commit", "lib/x/.git/config"; rejects ".gitignore" and "a.git/x".
@@ -3378,7 +3458,7 @@ const gitFolderDenial = (who: Writer, path: string): string =>
  * build-output folder outside the member's paths=, and a refusal names how to ask for the file. `isTree`: the command
  * writes the whole folder, so a claim inside it is refused too.
  */
-async function checkMemberWritePath($: EngineInterface, who: Writer, target: WriteTarget): Promise<{ deny?: string }> {
+async function checkMemberWritePath($: EngineInterface, who: Writer, target: WriteTarget): Promise<CheckedWrite> {
   if (!target.raw || !who.cwd) return {}
   const isTree = Boolean(target.isTree)
   const normCwd = normalizePath(who.cwd)
@@ -3401,8 +3481,9 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
   const scope = worktreeScope(who, found)
-  const deny = repositoryRefusal(who, scope, target, await isCacheWrite($, scope, target, place))
-  return deny ? { deny } : {}
+  const isCache = await isCacheWrite($, scope, target, place)
+  const deny = repositoryRefusal(who, scope, target, isCache)
+  return deny ? { deny } : { isCacheNamedSource: !isCache && isCachePath(scope.rel) }
 }
 
 /**
@@ -3422,8 +3503,8 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
 /** Whether a call is a Bash of the member's own safe board commands, by the roster of DIR as last read. */
 function reportsAsItself(tool: string, command: string, agentId: string, dir: string): boolean {
   if (tool !== 'Bash' || ownedRoster?.dir !== dir) return false
-  const [name, member] = Object.entries(ownedRoster.members).find(([, one]) => one.id === agentId) ?? []
-  return name !== undefined && member !== undefined && isSafeMemberBoardBash(command, name, member)
+  const [name, member] = memberOfAgent(agentId) ?? []
+  return isSafeMemberBoardBash(command, name, member, agentId)
 }
 
 const ROSTER_UNREAD = 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.'
@@ -3511,8 +3592,9 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
  * shared-checkout writer's foreground command, the checkout whose HEAD is read before and after it.
  */
 async function memberCall($: EngineInterface, call: MemberCall, activeDir: string, memberName: string, member: Roster[string], members: Roster):
-  Promise<Partial<Refusal> & { headWatch?: { checkout: string; name: string } }> {
+  Promise<Partial<Refusal> & CheckedWrite & { headWatch?: { checkout: string; name: string } }> {
   const { command } = call
+  let isCacheNamedSource = false
   const isIsolated = member.isolated === '1' || isolatedAgents.has(call.agentId)
   const isShared = inSharedCheckout(member, call.agentId)
   const checkout = activeDir.includes('/.swarm/') ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/')) : ''
@@ -3582,12 +3664,13 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       if (writes.settings) return { deny: settingsDenial(who, 'the file this command changes'), rule: 'path' }
       const refused = await refusedTarget($, who, writes)
       if (refused.deny) return { ...refused, rule: 'path' }
+      isCacheNamedSource = Boolean(refused.isCacheNamedSource)
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
     // command ends after this call does, so there is no after to read.
-    if (isShared && !call.isBackground) return { headWatch: { checkout, name: memberName } }
+    if (isShared && !call.isBackground) return { headWatch: { checkout, name: memberName }, isCacheNamedSource }
   }
-  return {}
+  return { isCacheNamedSource }
 }
 
 /**
@@ -4171,11 +4254,14 @@ function leadWakes(full: Swarm, state: Parameters<typeof decisionOf>[0] & { read
   ]
 }
 
+/** The mood of the member the roster has at ADDRESS: kept by its agent's id, which a native teammate's address is not. */
+const moodAt = (address: string): Mood | undefined => moods.get(address) ?? moods.get([...teammates].findLast(([, one]) => one === address)?.[0] ?? '')
+
 // What each member is doing now, by the mood its last tool call set keyed by member: the run's own mood is one member's
 // of them, so a poll where one member's work moved and another's did not can leave that mood where it was, with no file
 // changed for the poll to notice.
 function memberMoods(members: readonly Member[]): string {
-  return JSON.stringify(members.map(member => [member.name, moods.get(member.role === 'coordinator' ? 'coordinator' : member.id ?? '') ?? '']))
+  return JSON.stringify(members.map(member => [member.name, moodAt(member.role === 'coordinator' ? 'coordinator' : member.id ?? '') ?? '']))
 }
 
 function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
@@ -4196,6 +4282,7 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
  * next turn ended so too, or no wake reaches it. Gives whether one is still to be asked or to answer.
  */
 async function heedSilence($: EngineInterface, dir: string, items: readonly AttentionItem[], roster: Roster, agents: AgentInfo[], now: number, mayAsk: boolean, report: Report | undefined): Promise<boolean> {
+  const owner = generation
   const silent = new Map(items.filter(item => item.kind === 'silent').map(item => [`${item.member}#${item.seq}`, item]))
   // One asked and at work again is kept: its next silence is the second.
   silences = new Map([...silences].filter(([key, one]) => silent.has(key) || one.asked).map(([key, one]) => [key, silent.has(key) ? one : { ...one, since: undefined }]))
@@ -4232,6 +4319,8 @@ async function heedSilence($: EngineInterface, dir: string, items: readonly Atte
     silences.set(key, asked)
     const { isDelivered } = await $.session.send({ to: member.id.includes('@') ? teammateName(member.id) : { agentId: member.id }, text: owesLine(report, item.member) + silentAsk(item.seq) })
       .catch(() => ({ isDelivered: false }))
+    // Another run was taken meanwhile: its coordinator is told nothing of this one's member.
+    if (owner !== generation) return false
     if (isDelivered) logEvent($, dir, 'wake', { member: item.member, trigger: 'silent', source: `#${item.seq}` })
     else tell(key, asked, item.text)
   }
@@ -4328,7 +4417,7 @@ async function refresh($: EngineInterface): Promise<void> {
         runEdge = { dir: '' }
         edgesAsked = ''
         strangers.clear()
-        await update($, run, () => '')
+        await update($, run, value => value === dir ? '' : value)
       }
       if (!browsed) closeTalk($)
       if ((await read($, swarm)).dir) {
@@ -4344,7 +4433,8 @@ async function refresh($: EngineInterface): Promise<void> {
     // The candidate's record: a change of its detached checks reruns the attention report, whose `check` reads it.
     const [board, agents, verification] = await Promise.all([readBoard($, dir), listAgents($), $.fs.read(`${dir}/verification.json`).catch(() => '')])
     if (epoch !== generation) return
-    const state = JSON.parse(rosterText) as { binding?: string; policy?: Partial<Policy>; members: Roster; paused?: string; paused_by?: string; closed?: boolean; killed?: string; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[] } & BudgetState
+    const saved = JSON.parse(rosterText) as { binding?: string; policy?: Partial<Policy>; members: Roster; paused?: string; paused_by?: string; closed?: boolean; killed?: string; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[] } & BudgetState
+    const state = { ...saved, members: membersOf(saved.members) }
     if (owned && state.binding && state.binding !== await lookupKey($)) {
       if (epoch !== generation || isEnding) return
       dropRunPending(dir)
@@ -4362,8 +4452,9 @@ async function refresh($: EngineInterface): Promise<void> {
     const isSpent = budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state)
     // The run this conversation drove keeps its retired members refused after the close; budget pauses end with it.
     const drove = owned || (dir !== '' && dir === closedRun)
-    // Asked anew at every write and prompt below: a pause set during any wait since makes this roster the older one.
-    const isFresh = () => rev >= appliedRev
+    // Asked anew at every write and prompt below: a pause set during any wait since makes this roster the older one, and a
+    // run taken or let go since, which counts its revisions anew, makes it another's.
+    const isFresh = () => epoch === generation && rev >= appliedRev
     if (isFresh()) {
       appliedRev = syncedRev = rev
       const stops = drove ? rosterIds(state.members, agents, rosterRead) : undefined
@@ -4502,6 +4593,7 @@ async function refresh($: EngineInterface): Promise<void> {
       }
     }
     if (await read($, loadError)) await update($, loadError, () => '')
+    if (epoch !== generation || isEnding) return
     const policy = currentPolicy(dir)
     const allUnread = owned && !state.closed
       ? full.posts.filter(post => post.seq > Math.max(state.members.coordinator?.last_read_seq ?? 0, shownPosts.through) &&
@@ -4645,6 +4737,7 @@ async function refresh($: EngineInterface): Promise<void> {
         })
       }
     }
+    if (epoch !== generation || isEnding) return
     if (owned) {
       const reason = state.closed || state.paused_by === 'milestone-boundary' ? '' : state.paused ?? ''
       if (reason === '') budgetPauseNotifiedFor = ''
@@ -4658,6 +4751,11 @@ async function refresh($: EngineInterface): Promise<void> {
         pauseOwed = ''
       }
       if (!reason) leadPause = ''
+      // A pause or a hold that is over is let go of: the same one set again is news.
+      const standing = new Set([`pause:${reason}`, ...Object.entries(state.members).map(([name, one]) => `pause:@${name}:${one.paused}`)].map(key => `${dir}\n${key}`));
+      const over = [...leadTold].filter(id => id.startsWith(`${dir}\npause:`) && !standing.has(id))
+      over.forEach(id => leadTold.delete(id))
+      if (over.length) void forgetLeadTold($, dir, over)
       if (poll > pauseQuiet) pauseQuiet = 0
       // Mid-turn it rides on the coordinator's next tool result instead.
       // The clock is read first: between the last look at the revision and the prompt there is no wait.
@@ -4685,6 +4783,7 @@ async function refresh($: EngineInterface): Promise<void> {
         })
       }
     }
+    if (epoch !== generation || isEnding) return
     if (owned && !state.closed && state.milestone_boundary) {
       const boundary = state.milestone_boundary
       const recAbs = `${dir}/${boundary.record}`
@@ -4762,7 +4861,10 @@ async function refresh($: EngineInterface): Promise<void> {
       if (landingsFrom?.dir !== dir) landingsFrom = { dir, seq: full.posts.at(-1)?.seq ?? 0 }
       const { seq } = landingsFrom
       const closes = closesOf(full.posts.filter(post => post.seq > seq || allUnread.includes(post)), policy)
-      await tellLead($, dir, full.title, leadWakes(full, state, policy, landingsDue(full, policy, closes, running, now), running))
+      const due = landingsDue(full, policy, closes, running, now)
+      // While a landing waits for the turn that made it, so does all else: one prompt tells it, not one for each.
+      const isLandingHeld = [...landingsSeen.keys()].filter(id => id.startsWith(`${dir}\n`)).length > due.length
+      if (!isLandingHeld) await tellLead($, dir, full.title, leadWakes(full, state, policy, due, running))
       if (epoch !== generation || isEnding) return
     }
     // A landing still held when the run closed is told after it; a kill is the user's own word, and wakes nobody.
@@ -4942,7 +5044,7 @@ async function refresh($: EngineInterface): Promise<void> {
       // A carried page the board did not mark: the coordinator's next tool call is owed the read again. Below the page's
       // last post even when an earlier call had told it through there already: restored to that, it was never told again.
       const unmarked = (): void => {
-        if (epoch === generation && hinted === answerThrough) hinted = Math.min(told.hinted, answerThrough - 1)
+        if (epoch === generation && hinted === answerThrough) hinted = Math.max(0, Math.min(told.hinted, answerThrough - 1))
       }
       void handWake($, wakeBody(`Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}`, inlined.text),
         { dir, holder, through: lastSeq, carried: carried?.through, trigger, source, notes })
@@ -5184,7 +5286,7 @@ function othersWork(end: TurnEnd): boolean {
  */
 async function keepFromBusy($: EngineInterface, e: { readonly agentId: string; readonly parentAgentId?: string; readonly text: string }): Promise<string | undefined> {
   const holder = holderOf(ownedRoster)
-  if (halted || holder === undefined || e.parentAgentId === undefined || !actsAsCoordinator({ agentId: e.parentAgentId }) || hasQuestion(e.text)) return undefined
+  if (halted || holder === undefined || e.parentAgentId === undefined || !actsAsCoordinator({ agentId: e.parentAgentId }) || holdsQuestion(e.text)) return undefined
   const end = await turnEnd($, { origin: { kind: 'peer' }, text: `<agent-message from="${e.agentId}">` })
   const write = end && closingWrite(end)
   const beside = end && (write?.seq ?? readOnlyAfter(end))
@@ -5267,7 +5369,7 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   const back = { e, end, body, report: unframed(body), others }
   // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
   // reason): kept in a file, the question would wait unseen.
-  const asks = hasQuestion(back.report)
+  const asks = holdsQuestion(back.report)
   const write = closingWrite(end)
   // Longer than a post, they are the report itself and stay one file, whatever they ask: `keepHandback` wakes for a question.
   if (write && (!asks || back.report.length > TEXT_LIMIT)) {
@@ -5302,7 +5404,7 @@ async function keepHandback($: EngineInterface, back: HandBack, seq: number, rep
   // One turn's end per post, as for a task notification: a member that ended on it again tells the coordinator.
   const key = `${end.dir}\n${end.name}`
   const used = boardDrops.get(key)
-  const quiet = !halted && others && !hasQuestion(report) && (!owed.count || isOwedRoutine) && !(used?.seq === seq && used.kinds.has('peer'))
+  const quiet = !halted && others && !holdsQuestion(report) && (!owed.count || isOwedRoutine) && !(used?.seq === seq && used.kinds.has('peer'))
   const pointer = pointerTo(kept)
   if (quiet) {
     if (used?.seq === seq) used.kinds.add('peer')
@@ -5320,8 +5422,8 @@ async function postHandback($: EngineInterface, back: HandBack): Promise<Mirrore
   // Nor when a post the coordinator must read is unread and not yet told: the "Unread board mentions" notice starts its
   // turn within seconds anyway. Seen live: a verifier's "No change" hand-back right after a worker's READY, two turns.
   // The one place the hooks read a post's words for a question: a turn's closing words carry no `ask` field, so the
-  // hand-back's `--ask` comes from them, and fails closed to asking when they hold a question mark that asks.
-  const asks = hasQuestion(report)
+  // hand-back's `--ask` comes from them, and fails closed to asking when they hold any question mark.
+  const asks = holdsQuestion(report)
   const quiet = !halted && snapshot?.dir === end.dir && member.consult !== '1' && !asks &&
     (others || (!!owed.count && !isOwedRoutine && owed.last > prompted))
   const newest = end.posts.findLast(post => post.agent === name)
@@ -5896,7 +5998,7 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   if (!isOurs()) return { text: 'The Swarm run is closed.' }
   // At once, with no await since the board answered: a tool call the coordinator makes while the diagnostics run is
   // refused, unless the turn the kill landed in has ended meanwhile.
-  const armed = landedMidTurn && coordinatorTurnsEnded === turnsEnded
+  const armed = isLatest() && landedMidTurn && coordinatorTurnsEnded === turnsEnded
   if (armed) isKillTurn = true
   // The board names each member it retired, with its agent: the guard refuses them from here on, before the roster is read.
   const retiredNow = new Map([...result.stdout.matchAll(/^@([\w.-]+) (\S+)$/gm)].map(([, name, id]) => [name!, id!]))
@@ -6129,7 +6231,8 @@ function milestoneCompacted($: EngineInterface, owed: OwedCompaction, milestone:
 /** A compaction that stood (SKIP undefined) or that a hook vetoed, which is final. */
 function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip: string | undefined): void {
   if (owed.epoch !== sessionEpoch || isEnding) return
-  if (owedCompaction === owed) owedCompaction = undefined
+  const isOwed = owedCompaction === owed
+  if (isOwed) owedCompaction = undefined
   settledCompaction(owed)
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
   if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
@@ -6139,8 +6242,9 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
     leadGuide = 'lost'
     awaitingFloor = true
   }
-  // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
-  if (skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) {
+  // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating, and so does
+  // a /swarm:swarm typed since, which took the owed one away.
+  if (skip === undefined && isOwed && owed.epoch === sessionEpoch && owed.instructions === undefined) {
     sawSwarmCommand = false
     resumeAsked = undefined
   }
@@ -6295,16 +6399,22 @@ async function repeatedCall($: EngineInterface, e: { readonly agentId?: string; 
     return `Swarm could not check whether this call repeats an earlier one (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator with the board tool.`
   }
 }
+// Where a command's relative targets are read from, as its shell's own folder is not known here: a folder of no other name,
+// so that none of them reads as a scratch root's.
+const SHELL_FOLDER = '/.shell-folder'
 const SCRATCH_ROOTS = ['/dev/', '/tmp/', '/private/tmp/'] as const // NOSONAR typescript:S5443: prefixes a path is compared with, nothing is written there
 /**
- * Whether a member's call changed a file outside the scratch folders: what `stall_steps` takes for an edit. A program that
- * writes files its command does not name is not seen, so the board asks such a member before it holds it.
+ * Whether a member's call changed a file outside the scratch and cache folders: what `stall_steps` takes for an edit. A program that
+ * writes files its command does not name is not seen, so the board asks such a member before it holds it. ISCACHENAMEDSOURCE:
+ * the guard found that the command writes source in a folder that only its name makes a cache (a tracked `src/dist/`).
  */
-function changedFile(e: { readonly tool: string; readonly command?: unknown }, answer: ToolCallResult): boolean {
+function changedFile(e: { readonly tool: string; readonly command?: unknown }, answer: ToolCallResult, isCacheNamedSource: boolean): boolean {
   if (answer.deny !== undefined || answer.isError === true || answer.isReadOnly === true) return false
   if (e.tool !== 'Bash') return EDIT_TOOLS.has(e.tool)
+  if (isCacheNamedSource) return true
   try {
-    return bashWriteTargets(String(e.command ?? ''), '', '/tmp').targets.some(target => !SCRATCH_ROOTS.some(root => target.startsWith(root)))
+    return bashWriteTargets(String(e.command ?? ''), SHELL_FOLDER, '/tmp').targets.some(target =>
+      !SCRATCH_ROOTS.some(root => target.startsWith(root)) && !isCachePath(pathWithin(SHELL_FOLDER, target) ?? target))
   } catch {
     return false
   }
@@ -6356,8 +6466,10 @@ const memberMessages = new Set<string>()
 const advisorFamilies = new Map<string, Set<string>>()
 const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
-/** Whether each member's requests go without an advisor, as its first one settled it or a later one dropped it. */
-const advisorSpared = new Map<string, boolean>()
+/** Whether each member's requests go without an advisor for its size or effort, as its first one settled it, or that one carried it. */
+const advisorSpared = new Map<string, AdvisorKept>()
+/** Why each agent's last request went without the advisor it was offered, so that the run's log says it once. */
+const advisorDrops = new Map<string, AdvisorDrop>()
 // The host takes `$.store` only as the calls themselves, never as a value.
 const sparedStore = ($: EngineInterface): Parameters<typeof keepSpared>[0] => ({ get: key => $.store.get(key), set: (key, value) => $.store.set(key, value) })
 /** The members with an answered call whose tokens the board has not taken yet: the next charge is that call's, and counts. */
@@ -6614,7 +6726,7 @@ async function account(
       runEdge = { dir: '' }
       edgesAsked = ''
       strangers.clear()
-      await update($, run, () => '')
+      await update($, run, value => value === dir ? '' : value)
     }
     return amount
   }
@@ -6727,6 +6839,7 @@ async function account(
 // never refused (see the tool.call guard), or the host asks for it again and again at the member's full context.
 const HAND_BACK = 'Make no other tool call but one: if your findings are not on the board yet, put them there now, which is taken while the run is paused: use the board\'s post action, asking nothing (ask false; --no-ask in a board command), with handback true (--handback in a board command) and a text that mentions @coordinator (everything you have found so far, what you covered, what you did not). Use ready instead only if the whole assignment is done. Then end your turn now with your final report (SubagentHandback, if you were told to use it).'
 const MEMBER_PAUSED = `This Swarm member is paused: it is held for a decision, has spent its own token budget or has passed its limit on advisor calls, so this tool call was not run. ${HAND_BACK} The coordinator decides whether you go on.`
+const haltedDenial = (why: string): string => `This Swarm run is ${why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.`
 /** The refusal the roster alone settles, with no lookup that can fail: a retired member, or one paused on its own budget. */
 function stoppedMember(agentId: string, reporting = false): string | undefined {
   const address = teammates.get(agentId)
@@ -6756,14 +6869,14 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
   const address = teammates.get(agentId)
   const found = Object.entries(ownedRoster?.members ?? {}).find(([name, member]) => name !== 'coordinator' && member.id !== undefined && (member.id === agentId || member.id === address))
   if (halted && (agentRuns.get(agentId) === halted.dir || (found !== undefined && ownedRoster?.dir === halted.dir)) && !reporting) {
-    return `This Swarm run is ${halted.why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.`
+    return haltedDenial(halted.why)
   }
   // A check that failed or ran out of time lets no known member edit or run arbitrary Bash unchecked; only safe
   // own-member board commands pass so it can report.
   const isMember = agentRuns.has(agentId) || found !== undefined
   const command = e.tool === 'Bash' ? String(e.command) : ''
   if (isMember && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' ||
-      (e.tool === 'Bash' && !isSafeMemberBoardBash(command, found?.[0], found?.[1])))) {
+      (e.tool === 'Bash' && !isSafeMemberBoardBash(command, found?.[0], found?.[1], agentId)))) {
     return 'Swarm could not check this call against the run\'s roster in time, so it was refused. Try it once more; if it is refused again, report this sentence to the coordinator.'
   }
   return undefined
@@ -6776,7 +6889,45 @@ const CHECKS_STOP = '--stop'
 const CHECKS_WAKE = ` The run's own checks need no wait and no PID: the board wakes you when they end, and \`board.py <run> checks ${CHECKS_STOP}\` ends them now.`
 const COORDINATOR_BASH_UNCHECKED = `Swarm could not check this command against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
 
-const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
+const MERGE_UNCHECKED = 'Nothing ran: Swarm could not check whether this run owes the merge `verify.py merge` makes. Run it once more, alone and with each word typed plainly; if it is refused again, tell the leader.'
+// A whole commit id, of SHA-1 or SHA-256. Matches 40 or 64 lowercase hex digits; rejects "HEAD" and a short id.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B0-9a-f%5D%7B40%7D%7C%5B0-9a-f%5D%7B64%7D%29%24&flags=gm&testString=HEAD%0A0123abcd
+const WHOLE_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+type PushTarget = { readonly owed?: { readonly candidate?: unknown; readonly commit?: unknown; readonly ref?: unknown; readonly head?: unknown }; readonly merged?: unknown }
+/** The candidate the run owes a merge into, by the engine's record of its push target (`push-target.json`, `compare_target` in verify.py), or undefined. */
+function owedMerge({ owed, merged }: PushTarget): string | undefined {
+  if (!owed || merged !== undefined) return undefined
+  const { candidate, commit, ref, head } = owed
+  const isWhole = typeof commit === 'string' && WHOLE_COMMIT.test(commit) && typeof head === 'string' && WHOLE_COMMIT.test(head)
+  return isWhole && typeof ref === 'string' && ref.startsWith('refs/') && typeof candidate === 'string' ? candidate : undefined
+}
+/**
+ * Why a command that may run `verify.py merge` is refused, or undefined for the one merge the run's own record owes:
+ * the coordinator's, of the run it drives, with no member at work. Whatever cannot be read refuses.
+ */
+async function mergeDenial($: EngineInterface, e: Caller, command: string): Promise<string | undefined> {
+  if (!actsAsCoordinator(e)) return 'Nothing ran: verify.py merge is the coordinator\'s.'
+  try {
+    const dir = await read($, run)
+    const typed = plainVerifyMerge(command)
+    if (!dir || !typed) return MERGE_UNCHECKED
+    const [named, driven] = await Promise.all([typed.run, dir].map(path => resolveRealPath($, normalizePath(path), true)))
+    if (!named || named !== driven) return 'Nothing ran: verify.py merge names another run than the one this conversation drives.'
+    const owed = owedMerge(JSON.parse(await $.fs.read(`${dir}/push-target.json`)) as PushTarget)
+    if (owed === undefined || owed !== typed.candidate) {
+      return 'Nothing ran: the run\'s record owes no merge of its push target into this candidate. It is owed once the candidate is committed and the target moved, and once a run: `verify.py commit` compares again and prints the command when it is.'
+    }
+    const { members, closed } = JSON.parse(await $.fs.read(`${dir}/members.json`)) as { readonly members: Roster; readonly closed?: boolean }
+    if (closed) return MERGE_UNCHECKED
+    const agents = await listAgents($)
+    const busy = Object.entries(members).filter(([name, member]) => name !== COORDINATOR &&
+      ['running', 'pending', 'waiting'].includes(findAgent(agents, member.id)?.status ?? '')).map(([name]) => `@${name}`)
+    return busy.length ? `Nothing ran: ${busy.join(', ')} may be at work in the checkout. Run the merge once every member's turn has ended.` : undefined
+  } catch {
+    return MERGE_UNCHECKED
+  }
+}
+const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, merge: MERGE_UNCHECKED, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
 
 /** Why a Bash command is refused in a run an agent coordinates: it changes who coordinates, is this conversation's and does what the agent does, or is the agent's and posts as another. A reader that throws refuses. */
 function roleDenial(e: Caller, command: string): string | undefined {
@@ -6899,7 +7050,7 @@ async function refusal($: EngineInterface, agentId: string | undefined, reportin
     if (sEpoch !== sessionEpoch || owner !== generation || isEnding) return undefined
     if (dir && active && dir !== active) return OVER
     if (dir !== halted?.dir || reporting) return undefined
-    return `This Swarm run is ${halted.why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.`
+    return haltedDenial(halted.why)
   } catch {
     return undefined // a check that failed stops nobody's tools
   }
@@ -6920,8 +7071,18 @@ async function pauseAware<T>($: EngineInterface, calls: ParsedBoardCall[], agent
   }
 }
 
-/** After a coordinator's tool call: what its board commands read of the posts owed it, and the notes it is owed. */
-async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, calls: ParsedBoardCall[], isRelay: boolean, raw: ToolCallResult, result: R, isCut = false): Promise<R> {
+/**
+ * Whether PRINTED is a board page with posts left out. A whole-board show cut to its newest page printed none of the
+ * older posts: they are not marked as seen. Nor is a read that stopped at a page with more to come the end of what the
+ * coordinator is owed.
+ */
+// Each cut line, at a line's start. Matches "Earlier posts are left out" and "3 more post(s) remain."; rejects "no more post(s) remain.".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3AEarlier%20posts%20are%20left%20out%7C%5Cd%2B%20more%20post%5C%28s%5C%29%20remain%5C.%29&flags=gm&testString=Earlier%20posts%20are%20left%20out%0A3%20more%20post%28s%29%20remain.%0Ano%20more%20post%28s%29%20remain.
+const isCutPage = (printed: string): boolean => /^(?:Earlier posts are left out|\d+ more post\(s\) remain\.)/m.test(printed)
+/** The newest post the last poll read, or 0. */
+const newestKnown = (): number => snapshot?.posts.at(-1)?.seq ?? 0
+/** After a coordinator's tool call: what its board commands read of the posts owed it, and the notes it is owed. SHOWN_TO is the last post known before the call ran: a poll since may know one it did not print. */
+async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, calls: ParsedBoardCall[], isRelay: boolean, raw: ToolCallResult, result: R, isCut: boolean, shownTo: number): Promise<R> {
   if (raw.deny !== undefined || raw.isError !== undefined) return result
   try {
     const dir = await read($, run)
@@ -6944,8 +7105,8 @@ async function coordinatorNotes<R extends ToolCallResult>($: EngineInterface, ca
       const one = /--post=(\d+)/.exec(c.rest)
       const who = c.subarg
       if (one) shownPosts.posts.add(Number(one[1]))
-      else if (who === undefined) shownPosts.through = Math.max(shownPosts.through, snapshot?.posts.at(-1)?.seq ?? 0)
-      else for (const post of snapshot?.posts ?? []) if (post.agent === who || post.to.includes(who)) shownPosts.posts.add(post.seq)
+      else if (who === undefined) shownPosts.through = Math.max(shownPosts.through, shownTo)
+      else for (const post of snapshot?.posts ?? []) if (post.seq <= shownTo && (post.agent === who || post.to.includes(who))) shownPosts.posts.add(post.seq)
       owedSeqs = owedSeqs.filter(seq => seq > shownPosts.through && !shownPosts.posts.has(seq))
       owed = owedSeqs.length === 0 ? NONE : { ...owed, count: owedSeqs.length, first: owedSeqs[0]!, last: owedSeqs.at(-1)! }
     }
@@ -7171,10 +7332,8 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
         if (retiredNames.length > 0 && ownedRoster && ownedRoster.dir === resolvedSyncDir && !ownedRoster.closed) {
           const liveAgents = await listAgents($).catch(() => [])
           const zombieNotices: string[] = []
-          // Every process's working folder, read once for the command however many members it retires. lsof exits 1
-          // when it could not read every process and still lists the rest; -b keeps it off a mount that does not answer.
-          const listing = await $.process.run(['lsof', '-b', '-w', '-a', '-d', 'cwd', '-Fpn'], { timeoutMs: 5000 })
-            .then(listed => listed.stdout, () => '')
+          // Every process's working folder, read once for the command however many members it retires; undefined with no scan.
+          const listing = await workingFolders($).catch(() => undefined)
           const replaced = new Set(calls.filter(c => c.action === 'replace').map(c => c.subarg?.trim()))
           for (const oldName of retiredNames) {
             const entry = memberNamed(ownedRoster.members, oldName)
@@ -7183,8 +7342,10 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
               zombieNotices.push(`Swarm: @${oldName} was retired, but agent ${live.id} is still ${live.status}. Stop it before spawning a successor.`)
             }
             // Refusing its tools stops the agent, not a build it had already launched.
-            const left = entry?.killed && entry.id ? await leftRunning($, entry.id, listing) : []
-            if (left.length > 0) {
+            const left = entry?.killed && entry.id && listing !== undefined ? await leftRunning($, entry.id, listing) : []
+            if (listing === undefined && entry?.killed && entry.id && entry.isolated === '1') {
+              zombieNotices.push(`Swarm: @${oldName} was retired, but lsof gave no list of processes, so what it left running in its worktree (agent-${entry.id}) is unknown. Look for a process whose working folder is there before its successor builds.`)
+            } else if (left.length) {
               zombieNotices.push(`Swarm: @${oldName} was retired, but ${left.length} process${left.length === 1 ? '' : 'es'} it started ${left.length === 1 ? 'is' : 'are'} still running in its worktree: ${left.map(one => `${one.pid} (${one.command})`).join(', ')}. Unless the user wants ${left.length === 1 ? 'it' : 'them'} to finish, stop ${left.length === 1 ? 'it' : 'them'}: kill ${left.map(one => one.pid).join(' ')}`)
             } else if (replaced.has(oldName) && entry?.killed && entry.id && entry.isolated !== '1' &&
                 entry.role === 'worker' && entry.writes !== '0' && !['explorer', 'investigator', 'architect'].includes(entry.profile ?? '')) {
@@ -7494,16 +7655,16 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
     const why = paused ? `paused (${paused})` : 'over its token budget'
     if (dir === await read($, run)) halted = { dir, why }
     // The one action a pause leaves open: the report of what the member found, which nothing else saves.
-    if (!PAUSE_REPORTS.has(e.action)) return { deny: `This Swarm run is ${why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.` }
+    if (!PAUSE_REPORTS.has(e.action)) return { deny: haltedDenial(why) }
   }
   if (!closed && member.paused && !PAUSE_REPORTS.has(e.action)) return { deny: MEMBER_PAUSED }
   // A member's own name says nothing more: it acts as itself either way. Seen live: every member's first call was
   // `read` with its own name, refused (2026-12-07). Another's name is still the coordinator's to give.
   // A leading @ on a name. "@parser" -> "parser"; "parser" and "a@b" are unchanged.
   // https://regex101.com/?flavor=javascript&regex=%5E%40&flags=gm&testString=%40parser%0Aparser%0Aa%40b
-  if (typeof e.name === 'string' && e.name.trim().replace(/^@/, '') === name) e = { ...e, name: undefined }
+  if (typeof e.name === 'string' && e.name.trim().replace(/^@/, '').toLowerCase() === name) e = { ...e, name: undefined }
   const { action } = e
-  const setup = (['title', 'name', 'newName', 'options', 'out', 'brief', 'slice'] as const).filter(field => e[field] !== undefined)
+  const setup = (['title', 'name', 'newName', 'options', 'out', 'brief', 'slice'] as const).filter(field => isGiven(e[field]))
   if (setup.length > 0) return { deny: `${setup.join(', ')} ${setup.length === 1 ? 'belongs' : 'belong'} to the coordinator's actions: a member acts as itself, on its own posts.` }
   const shown = showArgs(e)
   if ('deny' in shown) return shown
@@ -7513,7 +7674,8 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
     // A member's report the other role gives says which one this member has; any other action is unknown.
     return { deny: SAFE_MEMBER_BOARD_ACTIONS.has(action) ? ROLE_REFUSAL[role] : 'Unknown board action.' }
   }
-  const misplaced = ACTION_FIELDS.filter(field => FIELD_ACTION[field] !== action && e[field] !== undefined)
+  // `slice` is the coordinator's, and was judged above.
+  const misplaced = ACTION_FIELDS.filter(field => field !== 'slice' && FIELD_ACTION[field] !== action && e[field] !== undefined)
   const [first] = misplaced
   if (first) return { deny: `${misplaced.join(', ')} ${misplaced.length === 1 ? 'belongs' : 'belong'} to the ${FIELD_ACTION[first]} action.` }
   // The board resolves HEAD in the checkout it runs in, which is not the member's own: only a full id is taken here.
@@ -7542,7 +7704,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   // A member's own closing report, by field: the board then counts it as its report, as it does the hooks' hand-back.
   if (e.handback !== undefined && typeof e.handback !== 'boolean') return { deny: 'handback is true when this post is your closing report, false or left out when not.' }
   if (e.handback) args.push('--handback')
-  if (action === 'post' && e.needs !== undefined) {
+  if (action === 'post' && isGiven(e.needs)) {
     if (e.ask !== true) return { deny: 'needs requires ask: true.' }
     if (!Array.isArray(e.needs) || e.needs.length === 0 || e.needs.some(one => typeof one !== 'string' || !one.trim())) {
       return { deny: 'needs is a nonempty list of project-relative file paths.' }
@@ -7593,6 +7755,8 @@ const when = <T,>(on: unknown, ...items: T[]): T[] => on ? items : []
 const READ_VIEWS: readonly string[] = ['--headers', '--all']
 // The views as the board tool's options are written: ["--headers"] and ["--all"].
 const READ_VIEW_OPTIONS = READ_VIEWS.map(view => `["${view}"]`).join(' and ')
+// Seen twice: the leader's charter was refused for its `name`, and the coordinator was started on an empty board.
+const POST_NAMES_NOBODY = ' Nothing was posted. Send it again without name: a post reaches the members its text names with @, and one that briefs somebody says whom in brief, as in brief "coordinator" with a text that starts "@coordinator BRIEF".'
 // The coordinator drives the run this conversation owns, or makes one with init.
 async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const { action } = e
@@ -7607,11 +7771,11 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // A leading @ on a name. "@parser" -> "parser"; "parser" and "a@b" are unchanged.
   // https://regex101.com/?flavor=javascript&regex=%5E%40&flags=gm&testString=%40parser%0Aparser%0Aa%40b
   if (!needs.includes('name') && !may.includes('name') && typeof e.name === 'string' && e.name.trim().replace(/^@/, '').toLowerCase() === 'coordinator') e = { ...e, name: undefined }
-  const given = BOARD_FIELDS.filter(field => e[field] !== undefined && !(typeof e[field] === 'string' && (e[field] as string).trim() === ''))
+  const given = BOARD_FIELDS.filter(field => isGiven(e[field]))
   const missing = needs.filter(field => !given.includes(field as typeof given[number]))
   const extra = given.filter(field => !needs.includes(field) && !may.includes(field))
   if (missing.length > 0 || extra.length > 0) {
-    return { deny: `${action} takes ${[...needs, ...may.map(field => `${field} (optional)`)].join(', ') || 'no fields'}${missing.length ? `; ${missing.join(', ')} missing` : ''}${extra.length ? `; not ${extra.join(', ')}` : ''}.` }
+    return { deny: `${action} takes ${[...needs, ...may.map(field => `${field} (optional)`)].join(', ') || 'no fields'}${missing.length ? `; ${missing.join(', ')} missing` : ''}${extra.length ? `; not ${extra.join(', ')}` : ''}.${action === 'post' && extra.includes('name') ? POST_NAMES_NOBODY : ''}` }
   }
   const one = (value: string | undefined) => value?.trim().replace(/^@/, '').toLowerCase() ?? ''
   const name = one(e.name)
@@ -7705,7 +7869,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   if (action === 'grant' && (!e.paths?.trim() || /[\n\r\0\\]/.test(e.paths))) {
     return { deny: 'grant takes paths as a nonempty comma-separated list of relative paths.' }
   }
-  const slices = action === 'post' ? sliceArgs(e.slice) : []
+  const slices = action === 'post' ? sliceArgs(given.includes('slice') ? e.slice : undefined) : []
   if ('deny' in slices) return slices
   if (slices.length && !briefed) return { deny: 'slice goes with brief: it says what the briefed member reads.' }
   const grantAsked = action === 'grant' ? questionArgs(e) : []
@@ -7747,15 +7911,14 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
   const done = await pauseAware($, [call], e.agentId, async () => {
     const postText = action === 'post' ? text : undefined
+    const shownTo = newestKnown()
     const answer = await boardAnswer($, dir, args, action === 'handover' ? JSON.stringify(deadEnds ?? {}) : postText, e, () => void refresh($), page)
-    // A whole-board show cut to its newest page printed none of the older posts: they are not marked as seen.
-    // Nor is a read that stopped at a page with more to come the end of what the coordinator is owed.
-    const isCut = 'result' in answer && (answer.result.startsWith('Earlier posts are left out') || /^\d+ more post\(s\) remain\./m.test(answer.result))
+    const isCut = 'result' in answer && isCutPage(answer.result)
     // The roster sync and a new run's bind come first: what is owed then is this run's and current.
     // A board command typed in Bash is noted after it ran (turnCalls); one made through this tool is noted here.
     if ('result' in answer) noteTurnCall(boardTurnCall(call))
     const ran = await boardCallsRan($, undefined, [call], 'result' in answer ? answer.result : '', answer)
-    return isLeader ? ran : coordinatorNotes($, [call], false, answer, ran, isCut)
+    return isLeader ? ran : coordinatorNotes($, [call], false, answer, ran, isCut, shownTo)
   }).catch(error => {
     giveIncrements(increments)
     throw error
@@ -7947,6 +8110,7 @@ export const register: Register = on => {
     advisorWireModels.clear()
     advisorUsers.clear()
     advisorSpared.clear()
+    advisorDrops.clear()
     advisorAnswered.clear()
     aloneTold.clear()
     advisorTaken.clear()
@@ -8096,6 +8260,8 @@ export const register: Register = on => {
     let pendingIncrement: PendingIncrement | undefined
     let budgetBefore = 0
     let nextCalled = false
+    // A member's command that writes source in a folder named like a cache (see `changedFile`).
+    let isCacheNamedSource = false
     let answer: Awaited<ReturnType<typeof next>>
     try {
       answer = await (async () => {
@@ -8166,6 +8332,10 @@ export const register: Register = on => {
       if (memberId === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL, rule: 'approve' }
       const role = command && isAgentLed(ownedRoster) ? roleDenial(e, command) : undefined
       if (role) return { deny: role, rule: 'role' }
+      if (command && runsVerifyMerge(command) && (isRestoreOwed || closedRun || await read($, run))) {
+        const deny = await mergeDenial($, e, command)
+        if (deny) return { deny, rule: 'merge' }
+      }
       if (command && e.agentId !== undefined && memberId === undefined && (hiddenInit(command) || submitsInit(command, calls) || calls.some(c => c.action === 'init'))) return { deny: INIT_IS_THE_LEADERS, rule: 'init' }
       if (memberId === undefined && e.tool === 'Bash') {
         const deny = await bashLimitDenial($, command, calls)
@@ -8311,6 +8481,8 @@ export const register: Register = on => {
               // A roster read just now may have retired it.
               const stoppedNow = stoppedMember(memberId, reporting)
               if (stoppedNow) return { deny: stoppedNow, rule: 'stopped' }
+              // Nor a pause: the check before this one knew no roster yet, as after a reload.
+              if (guarded && halted?.dir === activeDir && !reporting) return { deny: haltedDenial(halted.why), rule: 'stopped' }
               // Nor is a Swarm agent the lookup names no run for a stranger: a failed lookup, and one that two open runs
               // answer to, read the same.
               if (!guarded && !placed && await looksLikeMember($, memberId)) return { deny: ROSTER_UNREAD, rule: 'roster-unread' }
@@ -8323,6 +8495,7 @@ export const register: Register = on => {
                   const checked = await memberCall($, { agentId: memberId, tool: e.tool, target, command, isBackground: e.tool === 'Bash' && e.run_in_background === true }, activeDir, memberName, member, ownedRoster.members)
                   if (checked.deny !== undefined) return { deny: checked.deny, rule: checked.rule }
                   headWatch = checked.headWatch
+                  isCacheNamedSource = Boolean(checked.isCacheNamedSource)
                 }
               }
             }
@@ -8336,7 +8509,7 @@ export const register: Register = on => {
         }
         // Fail closed for a known member of the owned run; only safe own-member board commands pass so it can report.
         if (guarded === undefined) throw error
-        if (e.tool !== 'Bash' || !isSafeMemberBoardBash(command, guarded[0], guarded[1], normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`))) {
+        if (e.tool !== 'Bash' || !isSafeMemberBoardBash(command, guarded[0], guarded[1], e.agentId ?? '', normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`))) {
           return { deny: `Swarm could not check @${guarded[0]}'s call against the run's roster (${error instanceof Error ? error.message : String(error)}), so it was refused. Report this sentence to the coordinator.`, rule: 'unchecked' }
         }
       }
@@ -8348,6 +8521,7 @@ export const register: Register = on => {
       const pointed = mayMake ? await pointedRun($) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
       if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS, rule: 'limit' }
+      const shownTo = newestKnown()
       const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
@@ -8455,8 +8629,8 @@ export const register: Register = on => {
       const printer = memberId !== undefined && e.tool === 'Bash' && !calls.length && ownedRoster?.closed === false ? memberOfAgent(memberId)?.[0] : undefined
       if (printer && ownedRoster) result = await clippedForMember($, result, ownedRoster.dir, printer, e.tool_use_id)
       if (!actsAsCoordinator(e)) return result
-      if (e.agentId !== undefined && e.tool === 'Bash') result = clippedOutput(result)
-      return coordinatorNotes($, calls, isWakeRelay(e), raw, result)
+      const clipped = e.agentId !== undefined && e.tool === 'Bash' ? clippedOutput(result) : result
+      return coordinatorNotes($, calls, isWakeRelay(e), raw, clipped, Boolean(calls.length) && (clipped !== result || isCutPage(printedOut)), shownTo)
     })()
     } catch (error) {
       if (typeof e.tool_use_id === 'string') pendingIncrements.delete(e.tool_use_id)
@@ -8478,7 +8652,7 @@ export const register: Register = on => {
       (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
-    if (e.agentId !== undefined && memberId !== undefined && changedFile(e, answer)) recordToolCall(e.agentId, EDIT_MARK, 0)
+    if (e.agentId !== undefined && memberId !== undefined && changedFile(e, answer, isCacheNamedSource)) recordToolCall(e.agentId, EDIT_MARK, 0)
     return refusedAgain($, e, answer)
   }).catch(($, e, next) => toolCallFallback($, e, next, pendingIncrements))
 
@@ -8557,7 +8731,6 @@ export const register: Register = on => {
     const dir: string = (id && agentRuns.get(id)) || ownedPath
     if (!dir) return withBody(pinned())
     const epoch = sessionEpoch
-    const at = await $.clock.now()
     // Resolve the optional host identity before reading the policy used for this send.
     const live = id && !memberOfAgent(id) ? findAgent(await listAgents($), id) : undefined
     const state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as BudgetState & { members: Roster; closed?: boolean }
@@ -8602,32 +8775,29 @@ export const register: Register = on => {
       return { deny: 'This member request would use a model family barred by the run.' }
     }
     const sparedKey = `${dir}\n${id}`
-    let wasSpared = id === undefined ? undefined : advisorSpared.get(id)
-    if (id !== undefined && wasSpared === undefined) {
-      const kept: unknown = await $.store.get(ADVISOR_SPARED).catch(() => undefined)
-      const before = kept && typeof kept === 'object' ? (kept as Record<string, unknown>)[sparedKey] : undefined
-      if (typeof before === 'boolean') wasSpared = before
+    const keepAdvisor = (agent: string, state: AdvisorKept): void => {
+      if (advisorSpared.get(agent) === state) return
+      advisorSpared.set(agent, state)
+      void keepSpared(sparedStore($), sparedKey, state)
     }
+    const before = id === undefined ? undefined : advisorSpared.get(id) ?? keptAdvisor(await $.store.get(ADVISOR_SPARED).catch(() => undefined), sparedKey)
     const rules = id === undefined ? undefined : memberRules({
-      name, type, member: caller, limits: state.limits, held: Math.max(heldBy.get(id) ?? 0, Number(caller?.held) || 0),
-      now: at / MS_PER_SECOND, isSpared: wasSpared, hasLongCache: cacheLifetimes.get(`${dir}\n${name}`) === '1h',
+      name, type, member: caller, limits: state.limits, isSpared: before === ADVISOR_SENT ? undefined : before, isSent: before === ADVISOR_SENT || advisorWireModels.has(id),
     })
-    if (id !== undefined && rules && advisorSpared.get(id) !== rules.isSpared) {
-      advisorSpared.set(id, rules.isSpared)
-      void keepSpared(sparedStore($), sparedKey, rules.isSpared)
-    }
+    if (id !== undefined && rules) keepAdvisor(id, rules.isSent ? ADVISOR_SENT : rules.isSpared)
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
       carriedAdvisor(requestAdvisor(id, turnAdvisor), state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
         if (!id) return
         advisorWireModels.set(id, model)
+        if (rules) keepAdvisor(id, ADVISOR_SENT)
         const families = advisorFamilies.get(id) ?? new Set<string>()
         families.add(familyOf(model))
         advisorFamilies.set(id, families)
-      }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, () => {
-        if (!id) return
-        advisorSpared.set(id, true)
-        void keepSpared(sparedStore($), sparedKey, true)
+      }, rules?.maxUses ?? (id ? advisorCap(caller, state.limits) : undefined), rules, why => {
+        if (!id || advisorDrops.get(id) === why) return
+        advisorDrops.set(id, why)
+        logEvent($, dir, 'advisor-dropped', { member: name, agent: id, why })
       }))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 
@@ -9084,6 +9254,7 @@ export const register: Register = on => {
     advisorWireModels.clear()
     advisorUsers.clear()
     advisorSpared.clear()
+    advisorDrops.clear()
     advisorAnswered.clear()
     aloneTold.clear()
     advisorTaken.clear()
@@ -9378,6 +9549,7 @@ export const register: Register = on => {
         phaseRefs = refs
       }
       killedRun = ''
+      isKillTurn = false
       await invoke($)
       if (!owedCompaction?.milestone) owedCompaction = undefined
     }
@@ -10093,6 +10265,8 @@ export const register: Register = on => {
                 $.ui.toast(TOASTS.postFailed(clean(posted.stderr).trim()))
                 return
               }
+              // The run may have changed while the board answered: its coordinator is told of no other run's post.
+              if (shown.dir !== await read($, run)) return
               const seq = /^posted #(\d+)/m.exec(posted.stdout)?.[1]
               const note = seq
                 ? `The user posted #${seq} to the board in your name from the Swarm pane. Read it before going on: the board's show --post=${seq}`
@@ -10610,7 +10784,7 @@ export const register: Register = on => {
         // The state's own words where the roster has none (never written back into `member.detail`): the row under
         // "owns …" is never blank. The mood is the one the member's last tool call set, read at this redraw.
         const fallbackDetail = detail === '' ? statusLine(effectiveStatus, {
-          mood: moods.get(isCoordinator ? 'coordinator' : member.id ?? ''),
+          mood: moodAt(isCoordinator ? 'coordinator' : member.id ?? ''),
           nudged: member.lastNudged,
           retiredAt: member.retiredAt,
           why: member.why,
@@ -10731,7 +10905,7 @@ export const register: Register = on => {
                   // The link keeps its width and its one line; the path beside it gives way and is cut at its end.
                   // Left to share the row, the path squeezed the link's two words onto two lines (seen 2026-12-25).
                   <Box key="handover" flexDirection="row" columnGap="xs" alignItems="center" minWidth={0}>
-                    <Box flexShrink={0}><Link href={`file://${encodeURI(handoverFile)}`} label={`handover\u00a0${member.handover}`} /></Box>
+                    <Box flexShrink={0}><Link href={fileUrl(handoverFile)} label={`handover\u00a0${member.handover}`} /></Box>
                     <Box flexShrink={1} minWidth={0}><Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text></Box>
                   </Box>
                 )}
@@ -10749,7 +10923,7 @@ export const register: Register = on => {
             {!HeaderArt && fallbackDetail !== '' && <Text size="caption" dimColor wrap="truncate-end">{fallbackDetail}</Text>}
             {!HeaderArt && handoverFile && (
               <Box flexDirection="row" columnGap="xs" alignItems="center">
-                <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
+                <Link href={fileUrl(handoverFile)} label={`handover ${member.handover}`} />
                 <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
               </Box>
             )}

@@ -5,6 +5,7 @@ import sys
 sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin folder
 from pathlib import Path
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -3266,7 +3267,7 @@ class DiffHygiene(Folders):
             allowed = verify.allowances(list(flags[1::2]) or None)
             recorded = verify.inputs(board, mode)
             if mode == "isolated":
-                verify.check_hygiene(board, [(proj, base, [verify.repository(proj)[1]], "")], commit[0], recorded, allowed)
+                verify.check_hygiene(board, proj, [(proj, base, [verify.repository(proj)[1]], "")], commit[0], recorded, allowed)
             else:
                 verify.shared_hygiene(board, proj, recorded, allowed)
         except ValueError as error:
@@ -3544,6 +3545,84 @@ class DiffHygiene(Folders):
         changed = self._issues({"pkg/lib.go": lib, "pkg/app.go": app % "Alpha"}, {"pkg/lib.go": lib.replace("Alpha = 1", "Alpha = 9")})
         self._passes(changed, "changed in place")
 
+    def test_each_modifier_a_swift_file_scope_takes_leaves_the_declaration_public(self):
+        for kind in ("package func", "nonisolated func", "nonisolated(unsafe) var", "dynamic func", "weak var", "unowned let",
+                     "unowned(unsafe) let", "private(set) var", "public fileprivate(set) var", "internal(set) var", "package(set) var"):
+            self.assertEqual(verify.defined_symbols("Lib.swift", kind + " thing"), ["thing"], kind)
+        for hidden in ("private var", "fileprivate func", "private nonisolated func", "    package func"):
+            self.assertEqual(verify.defined_symbols("Lib.swift", hidden + " thing"), [], hidden)
+
+    def test_a_removed_name_of_an_export_list_or_a_go_list_is_a_removed_symbol(self):
+        ts: "dict[str, str | None]" = {"src/lib.ts": "const one = 1, two = 2\nexport { one, two as deux }\n", "src/app.ts": "import { deux } from './lib'\n"}
+        self._removed_symbol_case(ts, {"src/lib.ts": "const one = 1\nexport { one }\n"}, "deux", "src/app.ts:1")
+        go = {"pkg/lib.go": "package pkg\n\nvar Alpha, Beta = 1, 2\n", "pkg/app.go": "package pkg\n\nvar _ = Beta\n"}
+        self._removed_symbol_case(go, {"pkg/lib.go": "package pkg\n\nvar Alpha = 1\n"}, "Beta", "pkg/app.go:3")
+        # The list wrapped over several lines still gives its names out.
+        self._passes(self._issues(ts, {"src/lib.ts": "const one = 1, two = 2\nexport {\n  one,\n  two as deux,\n}\n"}), "wrapped")
+        for name, line, names in (("a.ts", "export { one as default }", []), ("a.ts", "export { one } from './b'", []),
+                                  ("a.ts", "export type { One, };", ["One"]), ("a.go", "var x, Y = 1, 2", ["Y"])):
+            self.assertEqual(verify.defined_symbols(name, line), names, line)
+
+    def test_a_namesake_module_at_the_root_is_not_the_one_a_symbol_left(self):
+        """A relative import and a dotted one name their module by its path, so a file of the same name at the root is no
+        other name for it."""
+        ts = {"util.ts": "export const helper = 1\n", "src/util.ts": "export const helper = 1\n"}
+        py = {"util.py": "def helper(): pass\n", "pkg/util.py": "def helper(): pass\n"}
+        for files, gone, caller, line in ((ts, "util.ts", "src/app.ts", "import { helper } from './util'\n"),
+                                          (py, "util.py", "app.py", "from pkg.util import *\nhelper()\n")):
+            self._passes(self._issues({**files, caller: line}, {gone: "\n"}), caller)
+        self._passes(self._issues({**ts, "app.ts": "import { helper } from './util'\n"}, {"src/util.ts": "\n"}), "the root's own")
+        self._refused(self._issues({**ts, "src/app.ts": "import { helper } from '../util'\n"}, {"util.ts": "\n"}), "its own", "src/app.ts:1")
+
+    def test_a_symbol_moved_behind_a_star_or_a_pub_use_still_resolves(self):
+        for old, new, defined, star, caller in (
+                ("pkg/api.py", "pkg/impl.py", "def helper(): pass\n", "from .impl import *\n", ("app.py", "from pkg.api import helper\n")),
+                ("src/api.ts", "src/impl.ts", "export const helper = 1\n", "export * from './impl'\n",
+                 ("src/app.ts", "import { helper } from './api'\n")),
+                ("src/api.rs", "src/imp.rs", "pub fn helper() {}\n", "pub use crate::imp::helper;\n",
+                 ("src/app.rs", "use crate::api::helper;\n")),
+                ("src/api.rs", "src/imp.rs", "pub fn helper() {}\n", "pub use crate::imp::*;\n",
+                 ("src/app.rs", "use crate::api::helper;\n"))):
+            files: "dict[str, str | None]" = {old: defined, caller[0]: caller[1]}
+            mention = "# helper\n" if old.endswith(".py") else "// helper\n"
+            self._passes(self._issues(files, {old: mention + star, new: defined}), (old, star))
+            if "*" in star:  # of a module that does not define it, it gives out nothing
+                other = self._issues(files, {old: mention + star, new: defined.replace("helper", "another")})
+                self._refused(other, ("another", star), 'still refers to "helper"')
+
+    def test_a_caller_in_a_path_with_a_newline_is_named_and_not_a_crash(self):
+        refused = self._issues({"lib.py": "def helper(): pass\n", "we\nird.py": "from lib import helper\n"}, {"lib.py": "\n"})
+        self._refused(refused, "newline", 'still refers to "helper"')
+
+    def test_a_write_through_a_pointer_is_code_and_the_body_of_a_block_comment_is_not(self):
+        for name, lib, gone, live, body in (
+                ("lib.go", "package p\n\nfunc Helper() int { return 1 }\n", "package p\n",
+                 "package p\n\nfunc f(p *int) {\n\t*p = Helper()\n}\n", "package p\n\n/* Then\nHelper()\n * Helper()\n*/\nvar x = 1\n"),
+                ("lib.rs", "pub fn helper() {}\n", "\n", "fn f(p: &mut i32) {\n    *p = crate::lib::helper();\n}\n",
+                 "/* Then\nuse crate::lib::helper;\n * use crate::lib::helper;\n*/\n")):
+            files, app = {name: lib}, "app." + name.split(".")[1]
+            self._refused(self._issues({**files, app: live}, {name: gone}), (name, "live"), "still refers to")
+            self._passes(self._issues({**files, app: body}, {name: gone}), (name, "in a comment"))
+
+    def test_a_raw_string_ends_at_its_own_delimiter(self):
+        for name, source in (("a.rs", 'let s = r#"a " /* "#; helper();'), ("a.rs", 'let s = r"\\"; helper(); // "'),
+                             ("a.swift", 'let s = #"a " /* "#; helper()')):
+            self.assertIn("helper()", verify.strip_comments(name, source), source)
+
+    def test_a_deleted_test_is_its_claimers_where_the_run_folder_is_a_link(self):
+        repo = self._folder()
+        engine.repository(repo, {"package/tests/test_a.py": "a\n"})
+        project = repo / "package"
+        (project / ".swarm").symlink_to(self._folder(), target_is_directory=True)
+        _, post, gate = started(project, "Linked")
+        for args in (("a", "paths=tests/test_a.py"), ("b", "paths=src"), ("v", "role=verifier")):
+            run(*post, "member", *args)
+        (project / "tests" / "test_a.py").unlink()
+        run(*post, "ready", "a", text="deleted")
+        run(*post, "ready", "b", "--declare=deleted:package/tests/test_a.py", text="done")
+        refused = attempt(*gate, "prepare", "shared", "--check=true")
+        self._refused(refused, "another's word", "@a package/tests/test_a.py is a test file")
+
     def test_a_rust_glob_import_of_the_module_a_symbol_left_is_a_reference(self):
         lib = "pub fn helper() {}\nfn kept() {}\n"
         gone = "fn kept() {}\n"
@@ -3817,7 +3896,7 @@ class DiffHygiene(Folders):
         assert not verify.imports_symbol("c.py", "from other import sym\n", "sym", "pkg/m.py", True)
         assert verify.names_failure("FAILED tests/t.py::test_x") and not verify.names_failure("x " * 100000 + "ERROR")
         # Through a namespace, only the module the symbol left counts.
-        assert verify.imports_symbol("c.ts", "import * as api from './m'\napi.sym()\n", "sym", "src/m.ts", True)
+        assert verify.imports_symbol("src/c.ts", "import * as api from './m'\napi.sym()\n", "sym", "src/m.ts", True)
         assert not verify.imports_symbol("c.ts", "import * as api from './other'\napi.sym()\n", "sym", "src/m.ts", True)
         # index.* and __init__.py resolve against their module path when exact=True.
         for source, expected in (
@@ -3948,6 +4027,35 @@ class BaselineDiff(Folders):
         assert waived is False, (after, reason)
         for text in why:
             assert text in reason, (after, text, reason)
+
+    def test_a_project_below_its_repositorys_top_fails_there_as_on_the_base(self):
+        """Its path stands in the output of both sides: from the top of each checkout, the project's folder included."""
+        command = 'echo "FAILED $PWD/test_x.py::test_a"; exit 1'
+        top = self._folder()
+        g = engine.repository(top, {"package/test_x.py": "assert 1 == 2\n"})
+        checkout = self._folder() / "candidate"
+        g("worktree", "add", "-q", "--detach", str(checkout))
+        for mode, worktree in (("shared", None), ("isolated", str(checkout))):
+            run_dir, project = self._folder(), top / "package"
+            at = Path(worktree or top) / "package"
+            log = run_dir / "check.log"
+            log.write_text("FAILED %s/test_x.py::test_a\n" % at)
+            candidate = {"candidate": "c1", "path": str(at), "mode": mode, "project": str(project), "base": g("rev-parse", "HEAD"),
+                         "commit": g("rev-parse", "HEAD") if worktree else None, "worktree": worktree}
+            verdicts = verify.same_on_base(run_dir, project, candidate, [(command, 1, log)], 30, time.monotonic() + 60, run_dir)
+            self.assertTrue(verdicts[0][0], (mode, verdicts))
+
+    def test_a_program_zsh_cannot_start_is_an_environment_failure(self):
+        for said in ("zsh:1: command not found: mytool", "zsh: command not found: mytool", "zsh:1: no such file or directory: ./tool",
+                     "zsh:12: permission denied: ./tool", "/work/run.sh:3: command not found: mytool"):
+            self.assertTrue(verify.environment_failure("before\n" + said + "\n"), said)
+        self.assertFalse(verify.environment_failure("app.py:3: permission denied: the user may not read this\n"))
+
+    def test_a_check_that_could_not_start_has_no_log_to_compare(self):
+        ran = verify.ran_of([{"command": "a", "exit": None, "log": None, "reason": "cannot-run"},
+                             {"command": "b", "exit": 1, "log": "/b.log", "reason": "exit"}])
+        self.assertEqual([(command, code) for command, code, _ in ran], [("a", None), ("b", 1)])
+        self.assertEqual(verify.same_on_base(Path("/"), Path("/"), {}, ran, 1, 1, "/"), {}, "nothing after it is compared")
 
     def test_baseline_replays_only_completed_checks_before_a_timeout(self):
         with mock.patch.dict(os.environ, {"SWARM_VERIFY_TIMEOUT": "0.5"}):
@@ -5100,8 +5208,58 @@ class LandingDataLoss(Folders):
             raise Read()
 
         with mock.patch.object(verify, "load", spy), self.assertRaises(Read):
-            verify.check_hygiene(board, [(proj, "HEAD", [], "")], None, {})
+            verify.check_hygiene(board, proj, [(proj, "HEAD", [], "")], None, {})
         assert seen == ["held"], seen
+
+    def test_a_commit_stopped_before_it_was_noted_is_noted_by_recover_index(self):
+        proj, g = self._repo()
+        (proj / "file.txt").write_text("v2\n")
+        board, post, gate = team(proj, "Stopped")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        with mock.patch.object(verify, "note_landing", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            verify.commit(board, proj, cand, "land")
+        self.assertIsNone(json.loads((board / "verification.json").read_text()).get("landed"))
+        self.assertIn("RECOVERED INDEX", run(*gate, "recover-index", cand))
+        self.assertEqual(json.loads((board / "verification.json").read_text())["landed"], g("rev-parse", "HEAD"))
+        self.assertFalse(verify.recovery_file(board, cand).exists())
+
+    def test_a_plan_for_a_closed_run_is_refused_before_its_checks_run(self):
+        proj, _ = self._repo()
+        board, _, gate = team(proj, "Closed")
+        state = json.loads((board / "members.json").read_text())
+        (board / "members.json").write_text(json.dumps({**state, "closed": True}))
+        refused = attempt(*gate, "prepare", "shared", "--check", "unit:touch ran.txt", "--quick-check", "touch ran.txt", "--when-ready")
+        self.assertIn(verify.RUN_CLOSED, refused.stderr)
+        self.assertFalse((proj / "ran.txt").exists())
+        self.assertFalse((board / verify.START_FILE).exists())
+
+    def test_a_claim_covers_a_file_of_a_project_below_its_repositorys_top(self):
+        """Claims are named from the project folder, and Git names what changed from the repository's top."""
+        top = self._folder()
+        engine.repository(top, {"package/src/a.txt": "one\n"})
+        project = top / "package"
+        board, post, _ = started(project, "Below")
+        run(*post, "member", "w", "id=w-1", "paths=src")
+        run(*post, "member", "free", "id=f-1")
+        for name in ("src/a.txt", "mine.txt"):
+            (project / name).write_text("two\n")
+        record = {"left": {}, "pending": {}}
+        verify.note_left(record, project, top, "probe", board)
+        self.assertEqual(list(record["left"]), ["package/mine.txt"])
+        (project / "mine.txt").unlink()
+        entry = {"digest": verify.left_digest(project / "src/a.txt"), "command": "probe"}
+        verify.write_leftovers(project, board, {"left": {"package/src/a.txt": entry}, "pending": {}})
+        verify.refuse_probe_output(board, project, "shared")
+        # Who goes on call handled what landed under nobody's claim, by the same names.
+        (project / "mine.txt").write_text("two\n")
+        for name in ("w", "free"):
+            run(*post, "ready", name, text="done")
+        state, posts = verify.load(board)
+        inputs = {name: [seq, ""] for seq, name in enumerate(("w", "free"), len(posts) - 1)}
+        with mock.patch.object(verify, "put_on_call") as put:
+            verify.mark_accepted(state, posts, {"inputs": inputs, "mode": "shared"}, project)
+        self.assertEqual([call.args[1] for call in put.call_args_list], [[], ["mine.txt"]])
 
     def test_a_commit_refuses_a_file_the_index_still_holds_as_a_link(self):
         proj, g = self._repo()
@@ -6213,6 +6371,22 @@ class DetachedChecks(Folders):
                          "a record nobody can read says nothing of what was there")
         self.assertEqual(verify.clear_output(board, self.proj, output, start._replace(recorded={"recorded.txt"}), into), ["made.txt"])
         self.assertEqual([name for name in names if (self.proj / name).exists()], ["changed.txt", "recorded.txt", "tracked.txt"])
+
+    def test_new_files_move_to_a_run_folder_on_another_volume(self):
+        board, cand = self._run("true")
+        (self.proj / "made.txt").write_text("made\n")
+        output = {"made.txt": verify.output_entry(self.proj / "made.txt", verify.LeftBudget())}
+        start = verify.tree_start(board, self.proj, verify.candidate_for(board, self.proj, cand), board / "verification.json")
+        with mock.patch.object(os, "rename", side_effect=OSError(errno.EXDEV, "Invalid cross-device link")):
+            self.assertEqual(verify.clear_output(board, self.proj, output, start, board / "into"), ["made.txt"])
+        self.assertEqual((board / "into" / "made.txt").read_text(), "made\n")
+        self.assertFalse((self.proj / "made.txt").exists())
+
+    def test_checks_of_a_candidate_whose_record_is_gone_are_stale(self):
+        board, cand = self._run("true")
+        (board / "verification.json").unlink()
+        with self.assertRaises(verify.Stale):
+            verify.checks_in(board, self.proj, cand, "token", "queued")
 
     def test_output_set_aside_before_the_checks_is_never_moved(self):
         board, _, check, _ = self._ended(self.STUCK)
@@ -8896,6 +9070,13 @@ class HeldRepositories(Folders):
         assert core("show", "HEAD:file.txt") == "v2"
         assert self._attention(post)["landed"]["candidate"] == cand
 
+    def test_what_a_reader_was_pointed_at_is_no_work_outside_the_repositories(self):
+        proj = self._folder()
+        board, post, _ = started(proj, "Readers")
+        run(*post, "member", "w", "paths=notes")
+        run(*post, "member", "reader", "writes=0", "paths=docs")
+        assert verify.unheld_work(board, proj) == ["notes"], verify.unheld_work(board, proj)
+
     def test_a_repository_inside_a_held_one_is_that_ones_own(self):
         proj = self._folder()
         for folder in ("app", "app/vendor/lib", "deep/er/tool", ".swarm/run"):
@@ -8988,6 +9169,569 @@ class HeldRepositories(Folders):
         accepted = run(*gate, "accept", cand)
         assert "tell the user of docs/new.md, edited.md, removed.md" in accepted, accepted
         assert "kept.md" not in accepted, accepted
+
+
+class MovedPushTarget(Folders):
+    """The branch a run pushes to gains a commit during the run: it is seen, and the engine merges it once."""
+
+    def _moving(self, check="true"):
+        """A shared run with a plan of CHECK in a repository whose main is pushed to `origin`, and @w's work ready."""
+        self.root = self._folder()
+        self.remote, self.proj = self.root / "remote.git", self.root / "proj"
+        engine.git_in(self.root)("init", "-q", "--bare", "-b", "main", str(self.remote))
+        self.git = engine.repository(self.proj, {
+            "file.txt": "v1\n", "other.txt": "v1\n", "test_a.py": "def test_a():\n    assert True\n\n\ndef test_b():\n    assert True\n"})
+        self.git("remote", "add", "origin", str(self.remote))
+        self.git("push", "-q", "-u", "origin", "main")
+        self.first = self.git("rev-parse", "HEAD")
+        self.board, self.post, self.gate = team(self.proj, "Moved")
+        self.plan = ("prepare", "shared", "--when-ready", "--check", check)
+        run(*self.gate, *self.plan)
+        (self.proj / "file.txt").write_text("the run's\n")
+
+    def _push(self, **files):
+        """Somebody else's commit of FILES (by stem) on the remote's main: its id."""
+        clone = Path(tempfile.mkdtemp(dir=self.root)) / "clone"
+        self.git("clone", "-q", str(self.remote), str(clone))
+        git = engine.git_in(clone)
+        for name, text in files.items():
+            (clone / (name + ".txt")).write_text(text)
+        git("add", ".")
+        git("-c", "user.name=Else", "-c", "user.email=else@example.com", "-c", "commit.gpgsign=false", "commit", "-q",
+            "--allow-empty", "-m", "theirs")
+        git("push", "-q", "origin", "HEAD:main")
+        return git("rev-parse", "HEAD")
+
+    def _record(self):
+        return json.loads((self.board / "push-target.json").read_text())
+
+    def _table(self):
+        return json.loads((self.board / "verification.json").read_text())
+
+    def _notes(self, words="PUSH TARGET"):
+        posts = [json.loads(line) for line in (self.board / "board.jsonl").read_text().splitlines()]
+        return [one for one in posts if words in one["text"]]
+
+    def _landed(self):
+        """@v passes the candidate on the table and it is accepted and committed: (its id, what `commit` said)."""
+        cand = self._table()["candidate"]
+        run(*self.post, "verdict", "v", text=passing(run(*self.gate, "test", cand, "v").splitlines()[-1]))
+        run(*self.gate, "accept", cand)
+        return cand, run(*self.gate, "commit", cand, "-m", "land")
+
+    def _owed(self, **files):
+        """A run whose work landed after somebody else pushed FILES: (their commit, the candidate, what `commit` said)."""
+        self._moving()
+        theirs = self._push(**files)
+        run(*self.post, "ready", "w", text="done")
+        return (theirs, *self._landed())
+
+    def _merge(self, cand):
+        return attempt(*self.gate, "merge", cand, "-m", "Take in main")
+
+    def test_the_plan_records_the_target_and_its_head_and_a_later_plan_keeps_them(self):
+        self._moving()
+        record = self._record()
+        self.assertEqual((record["remote"], record["ref"], record["head"]), ("origin", "refs/heads/main", self.first))
+        self._push(other="theirs\n")
+        run(*self.gate, *self.plan)
+        self.assertEqual(self._record()["head"], self.first)
+
+    def test_a_target_is_where_git_itself_pushes_the_branch_and_none_where_it_names_no_one_place(self):
+        self._moving()
+        self.git("push", "-q", "origin", "main:release")
+        self.git("fetch", "-q", "origin")
+        self.git("switch", "-q", "-c", "topic", "--track", "origin/release")
+        # Under Git's default a branch named otherwise than its upstream is pushed nowhere: no guess is made of it.
+        self.assertIn("Git names no one branch", verify.find_target(self.proj)["why"])
+        self.assertNotIn("ref", verify.find_target(self.proj))
+        self.git("config", "push.default", "current")  # under its own name, whatever its upstream is
+        own = dict(branch="refs/heads/topic", remote="origin", ref="refs/heads/topic", head="")
+        self.assertEqual(verify.find_target(self.proj), own)
+        self.git("push", "-q", "origin", "topic:other/topic")
+        self.assertEqual(verify.find_target(self.proj), own)  # another ref with the same tail is not it
+        self.git("push", "-q", "origin", "topic")
+        self.assertEqual(verify.find_target(self.proj), {**own, "head": self.first})
+        self.git("config", "push.default", "upstream")
+        self.assertEqual(verify.find_target(self.proj), {**own, "ref": "refs/heads/release", "head": self.first})
+        self.git("config", "push.default", "nothing")
+        self.assertNotIn("ref", verify.find_target(self.proj))
+        self.git("config", "remote.origin.push", "refs/heads/topic:refs/heads/staging")  # the remote's own mapping comes first
+        self.assertEqual(verify.find_target(self.proj), {**own, "ref": "refs/heads/staging"})
+        self.git("config", "remote.pushDefault", "fork")
+        self.assertNotIn("remote", verify.find_target(self.proj))  # a remote with no URL
+        self.git("switch", "-q", "--detach")
+        self.assertIn("on no branch", verify.find_target(self.proj)["why"])
+
+    def test_a_target_is_the_one_ref_a_dry_run_of_the_push_names_or_none(self):
+        """`git push --dry-run` is the oracle: a ref is recorded only where it names that one, in one repository. It runs the
+        pre-push hook, so the engine never asks it."""
+        root = self._folder()
+        make = engine.git_in(root)
+        for name in ("origin", "fork"):
+            make("init", "-q", "--bare", "-b", "main", str(root / (name + ".git")))
+        git = engine.repository(root / "proj")
+        for name in ("origin", "fork"):
+            git("push", "-q", str(root / (name + ".git")), "main:main", "main:topic")
+        git("switch", "-q", "-c", "topic")
+        git("commit", "-q", "--allow-empty", "-m", "more")
+        git("remote", "add", "fork", str(root / "fork.git"))
+        config = root / "proj" / ".git" / "config"
+        bare = config.read_text()
+        head, usual, custom = "refs/heads/", "+refs/heads/*:refs/remotes/origin/*", "+refs/heads/*:refs/remotes/origin/upstream/*"
+        one = "refs/heads/topic:refs/heads/staging"
+        collide = [("remote.origin.fetch", "+refs/heads/%s:refs/remotes/origin/x" % name) for name in ("main", "topic")]
+        several, unnamed = "more than one destination", "Git names no one branch"
+
+        def pushes(*refspecs, fetch=usual):
+            return [("remote.origin.fetch", fetch)] + [("remote.origin.push", refspec) for refspec in refspecs]
+        # (settings, the upstream's branch, the branch the push goes to or why none is recorded, the remote)
+        cases = [([("remote.origin.fetch", fetch), ("push.default", mode)], merge, wanted, "origin")
+                 for fetch in (usual, custom) for merge in ("topic", "main") for mode, wanted in (
+                     ("simple", "topic" if merge == "topic" else unnamed), ("current", "topic"), ("upstream", merge),
+                     ("tracking", merge), ("matching", "topic"), ("nothing", unnamed))]
+        cases += [(pushes(*given), "topic", wanted, "origin") for given, wanted in (
+            ((one,), "staging"), (("+refs/heads/*:refs/heads/x/*",), "x/topic"), (("refs/heads/main:refs/heads/main", one), "staging"),
+            (("refs/heads/*:refs/heads/*", "^refs/heads/main"), "topic"), (("refs/heads/*:refs/heads/*", "^refs/heads/topic"), unnamed),
+            ((one, "refs/heads/topic:refs/heads/backup"), several), (("refs/heads/*:refs/heads/x/*", one), several),
+            ((":", one), several), (("HEAD:refs/heads/backup", one), several), (("topic:backup", one), several),
+            (("refs/heads/topic:staging",), unnamed), (("refs/heads/*:refs/for/*",), unnamed), (("refs/heads/main:refs/heads/main",), unnamed))]
+        cases += [([*pushes(), *more], merge, wanted, remote) for more, merge, wanted, remote in (
+            ([("remote.origin.url", str(root / "fork.git"))], "topic", several, "origin"),
+            ([("remote.origin.pushurl", str(root / (name + ".git"))) for name in ("origin", "fork")], "topic", several, "origin"),
+            ([("remote.origin.url", str(root / "fork.git")), ("remote.origin.pushurl", str(root / "origin.git"))], "topic", "topic", "origin"),
+            ([("push.default", "current"), ("branch.topic.pushRemote", "fork")], "main", "topic", "fork"),
+            ([("remote.pushDefault", "fork")], "main", "topic", "fork"),
+            ([("push.default", "upstream"), ("remote.pushDefault", "fork")], "topic", unnamed, "fork"),
+            ([("push.default", "upstream"), ("branch.topic.merge", "refs/heads/more")], "main", unnamed, "origin"),
+            ([("push.default", "upstream"), ("remote.origin.mirror", "true")], "main", unnamed, "origin"))]
+        cases += [(collide, "main", unnamed, "origin"), ([*collide, ("push.default", "current")], "main", "topic", "origin")]
+        for given, merge, wanted, remote in cases:
+            config.write_text(bare)
+            for key, value in [("remote.origin.url", str(root / "origin.git")), ("branch.topic.remote", "origin"),
+                               ("branch.topic.merge", head + merge), *given]:
+                git("config", "--add", key, value)
+            with self.subTest(given=given, merge=merge):
+                found = verify.find_target(root / "proj")
+                if wanted in (several, unnamed):
+                    self.assertNotIn("ref", found)
+                    self.assertIn(wanted, found["why"])
+                    continue
+                self.assertEqual((found.get("remote"), found.get("ref")), (remote, head + wanted), found)
+                said = git("push", "--dry-run", "--porcelain").splitlines()
+                self.assertEqual([line for line in said if line.startswith("To ")], ["To %s" % (root / (remote + ".git"))])
+                refs = [line.split("\t")[1].split(":") for line in said if line.count("\t") >= 2]
+                self.assertEqual([to for source, to in refs if source in ("HEAD", head + "topic")], [head + wanted])
+
+    def test_a_push_target_that_a_legacy_remotes_file_names_is_not_checked(self):
+        self._moving()
+        self.git("config", "--remove-section", "remote.origin")
+        (self.proj / ".git" / "remotes").mkdir()
+        (self.proj / ".git" / "remotes" / "origin").write_text(
+            "URL: %s\nPush: refs/heads/main:refs/heads/one\nPush: refs/heads/main:refs/heads/two\n" % self.remote)
+        self.assertNotIn("ref", verify.find_target(self.proj))
+
+    def test_prepare_says_on_the_board_that_the_target_moved_and_says_it_once(self):
+        self._moving()
+        theirs = self._push(other="theirs\n")
+        run(*self.post, "ready", "w", text="done")
+        last = self._record()["last"]
+        self.assertEqual((last["at"], last["state"], last["head"]), ("prepare", "moved", theirs))
+        note, = self._notes()
+        self.assertIn("MOVED: origin refs/heads/main was at %s" % self.first[:12], note["text"])
+        self.assertEqual((note["agent"], note["to"], note["ask"]), ("coordinator", ["coordinator"], False))
+        self.assertNotIn("owed", self._record(), "nothing is accepted yet")
+        (self.proj / "file.txt").write_text("the run's again\n")
+        run(*self.post, "ready", "w", text="done")
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_a_target_that_did_not_move_is_no_news_and_the_runs_own_push_is_no_move(self):
+        self._moving()
+        run(*self.post, "ready", "w", text="done")
+        self.assertEqual(self._record()["last"]["state"], "not moved")
+        cand, _ = self._landed()
+        self.git("push", "-q", "origin", "main")
+        self.assertIn("Nothing to commit", run(*self.gate, "commit", cand, "-m", "land"))
+        self.assertEqual((self._record()["last"]["at"], self._record()["last"]["state"]), ("commit", "not moved"))
+        self.assertEqual(self._notes(), [])
+        self.assertIn("nothing to merge", self._merge(cand).stderr)
+
+    def test_an_unreadable_remote_is_not_checked_and_stops_nothing(self):
+        self._moving()
+        self.remote.rename(self.root / "gone.git")
+        run(*self.post, "ready", "w", text="done")
+        self.assertEqual(self._record()["last"]["state"], "not checked")
+        note, = self._notes()
+        self.assertIn("not checked: origin refs/heads/main: the remote could not be read", note["text"])
+        self.assertNotIn(str(self.remote), note["text"])
+        cand, said = self._landed()
+        self.assertIn("COMMITTED", said)
+        self.assertIn("not checked (the remote could not be read)", self._merge(cand).stderr)
+
+    def test_a_plan_made_with_no_readable_remote_goes_on_and_never_reads_as_unmoved(self):
+        self._moving()
+        (self.board / "push-target.json").unlink()
+        away = self.root / "gone.git"
+        self.remote.rename(away)
+        self.assertIn("PUSH TARGET not checked", run(*self.gate, *self.plan))
+        away.rename(self.remote)
+        run(*self.post, "ready", "w", text="done")
+        self.assertEqual(self._record()["last"]["state"], "not checked")
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_a_remote_that_never_answers_is_ended_with_what_it_started(self):
+        self._moving()
+        pid = self.root / "pid"
+        script = self.root / "ssh"
+        script.write_text("#!/bin/sh\nsleep 60 &\necho $! > %s\nwait\n" % shlex.quote(str(pid)))
+        script.chmod(0o755)
+        self.git("config", "core.sshCommand", shlex.quote(str(script)))  # Git runs it in a shell
+        self.git("remote", "set-url", "origin", "ssh://nowhere.invalid/x.git")
+        with mock.patch.object(verify, "REMOTE_TIMEOUT", 3.0):
+            self.assertEqual(verify.moved_target(self.proj, self._record())[0], "not checked")
+        self.assertTrue(pid.exists(), "ssh never started, so nothing was there to end")
+        self.assertFalse(engine.outlives(pid, 5))
+
+    def test_the_final_checks_compare_first(self):
+        self._moving()
+        run(*self.post, "ready", "w", text="done")
+        cand = self._table()["candidate"]
+        theirs = self._push(other="theirs\n")
+        record = {**self._table(), "final_checks": ["true"], "final_classes": ["unit"], "detached": True}
+        (self.board / "verification.json").write_text(json.dumps(record))
+        token = DetachedChecks._queue(self.board, tier="final")
+        seen = []
+        with mock.patch.object(verify, "run_checks", side_effect=lambda *a, **k: seen.append(self._record()["last"]) or ([], None)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(Exception):
+            verify.detached_checks(self.board, self.proj, cand, token)
+        self.assertEqual([(one["at"], one["state"], one["head"]) for one in seen], [("final-checks", "moved", theirs)])
+        self.assertEqual(len(self._notes()), 1)
+
+    def test_the_merge_is_a_new_candidate_that_is_checked_reviewed_and_landed_without_a_close(self):
+        theirs, cand, said = self._owed(other="theirs\n")
+        landed = self.git("rev-parse", "HEAD")
+        self.assertEqual(self._record()["owed"], {"candidate": cand, "commit": landed, "remote": "origin", "ref": "refs/heads/main",
+                                                  "head": theirs})
+        self.assertIn(" merge %s -m " % cand, said)
+        done = self._merge(cand)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        made = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("log", "-1", "--format=%P %s"), "%s %s Take in main" % (landed, theirs))
+        self.assertEqual(((self.proj / "file.txt").read_text(), (self.proj / "other.txt").read_text()), ("the run's\n", "theirs\n"))
+        self.assertEqual(self.git("status", "--porcelain", "--", ":!.swarm"), "")
+        self.assertFalse((self.board / "integration-merge").exists())
+        table = self._table()
+        self.assertNotEqual(table["candidate"], cand)
+        self.assertFalse(table.get("accepted"))
+        self.assertFalse(table.get("verified_by"))
+        self.assertEqual(table["merged"]["commit"], made)
+        self.assertNotIn("owed", self._record())
+        tested = run(*self.gate, "test", table["candidate"], "v")
+        self.assertIn("git diff %s %s" % (landed[:12], made[:12]), tested)
+        again, said = self._landed()
+        self.assertEqual(again, table["candidate"])
+        self.assertIn("Nothing to commit", said)
+        self.assertEqual(self._table()["landed"], made)
+        self.assertFalse(json.loads((self.board / "members.json").read_text()).get("closed"))
+        self.git("push", "-q", "origin", "main")  # whoever pushes finds it a fast-forward
+        self._push(other="again\n")
+        run(*self.gate, "commit", again, "-m", "land")
+        self.assertIn("nothing has changed since", run(*self.post, "dispatch"))
+        self.assertIn("one merge already", self._notes()[-1]["text"])
+        self.assertNotIn("owed", self._record())
+        second = self._merge(again)
+        self.assertEqual(second.returncode, 1)
+        self.assertIn("made its one merge already", second.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), made)
+        (self.proj / "file.txt").write_text("a follow-up\n")
+        run(*self.post, "post", "coordinator", "--brief=w", "--ask", text="@w more")
+        run(*self.post, "ready", "w", text="done")
+        self.assertNotEqual(self._table()["candidate"], again)
+        self.assertNotIn("merged", self._table(), "the follow-up is not that merge's candidate")
+
+    def test_a_push_that_arrives_as_the_checkout_moves_is_said_at_the_next_prepare(self):
+        """The remote is verified immediately before the checkout moves, and nothing holds it there."""
+        theirs, cand, _ = self._owed(other="theirs\n")
+        real, later = verify.git, [""]
+
+        def pushed_first(project, *args, **kwargs):
+            if args[:2] == ("merge", "--ff-only"):
+                later[0] = self._push(late="later\n")
+            return real(project, *args, **kwargs)
+        with mock.patch.object(verify, "git", side_effect=pushed_first), contextlib.redirect_stdout(io.StringIO()):
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        self.assertEqual(self._record()["merged"]["head"], theirs)
+        run(*self.post, "dispatch")
+        last = self._record()["last"]
+        self.assertEqual((last["at"], last["state"], last["head"]), ("prepare", "moved", later[0]))
+        note = self._notes()[-1]
+        self.assertIn("is at %s" % later[0][:12], note["text"])
+        self.assertIn("one merge already: tell the leader", note["text"])
+        self.assertEqual(note["to"], ["coordinator"])
+
+    def test_the_users_own_squash_setting_does_not_reach_the_merge(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        self.git("config", "branch.main.mergeOptions", "--squash")
+        done = self._merge(cand)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self._record()["merged"]["commit"])
+
+    def test_a_merge_the_checkout_does_not_stand_on_is_not_recorded(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        landed, hook = self.git("rev-parse", "HEAD"), self.proj / ".git" / "hooks" / "post-merge"
+        hook.parent.mkdir(exist_ok=True)
+        # The merge in the throwaway checkout runs it too, on a detached HEAD: only the user's own branch is moved.
+        hook.write_text("#!/bin/sh\ngit symbolic-ref -q HEAD >/dev/null && git reset -q --hard %s\nexit 0\n" % landed)
+        hook.chmod(0o755)
+        self.assertIn("no merge is recorded", self._merge(cand).stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), landed)
+        self.assertNotIn("merged", self._record())
+        hook.unlink()
+        self.assertEqual(self._merge(cand).returncode, 0, "the run still has its one merge")
+
+    def test_a_merge_that_changes_no_file_is_a_new_candidate_too(self):
+        _, cand, _ = self._owed()
+        self.assertEqual(self._merge(cand).returncode, 0)
+        self.assertNotEqual(self._table()["candidate"], cand)
+
+    def test_what_the_target_changed_is_no_work_of_the_runs(self):
+        """A commit of the target that takes a test away is no reason to refuse the candidate of the merge."""
+        self._moving()
+        clone = self.root / "clone"
+        self.git("clone", "-q", str(self.remote), str(clone))
+        git = engine.git_in(clone)
+        git("rm", "-q", "test_a.py")
+        git("-c", "user.name=Else", "-c", "user.email=else@example.com", "commit", "-q", "-m", "theirs")
+        git("push", "-q", "origin", "main")
+        run(*self.post, "ready", "w", text="done")
+        cand, _ = self._landed()
+        done = self._merge(cand)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(self._table()["candidate"], cand)
+
+    def test_a_check_the_merge_broke_did_not_fail_before_it(self):
+        check = "grep -q v1 other.txt"
+        self._moving(check=check)
+        self._push(other="theirs\n")
+        run(*self.post, "ready", "w", text="done")
+        cand, _ = self._landed()
+        self.assertEqual(self._merge(cand).returncode, 0)
+        table = self._table()
+        log = self.board / "checks" / "x.log"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text("other.txt\n")
+        result = {"command": check, "reason": "exit", "returncode": 1, "exit": 1, "log": str(log)}
+        with mock.patch.object(verify, "same_on_base", return_value={}) as measured, \
+                mock.patch.object(verify, "unattributed", return_value="unchanged-file"):
+            verify.same_on_start(self.board, self.proj, table, [result], 30, time.monotonic() + 60, None)
+        self.assertEqual(measured.call_args[0][2]["base"], table["merged"]["onto"])
+
+    def test_a_final_check_the_merge_broke_is_not_waived(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        self.assertEqual(self._merge(cand).returncode, 0)
+        cand = self._table()["candidate"]
+        record = {**self._table(), "final_checks": ["grep -q v1 other.txt"], "final_classes": ["unit"], "detached": True}
+        (self.board / "verification.json").write_text(json.dumps(record))
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.detached_checks(self.board, self.proj, cand, DetachedChecks._queue(self.board))
+            (self.board / "verification.json").write_text(json.dumps({**self._table(), "first_check": self._table()["check"]}))
+            verify.detached_checks(self.board, self.proj, cand, DetachedChecks._queue(self.board, tier="final"))
+        check = self._table()["check"]
+        self.assertEqual((check["tier"], check["state"], check["results"][0]["reason"]), ("final", "code-failure", "exit"), check)
+
+    def test_a_conflict_stops_with_nothing_half_merged_and_goes_to_the_leader(self):
+        theirs, cand, _ = self._owed(file="theirs\n")
+        state = json.loads((self.board / "members.json").read_text())
+        state.setdefault("policy", {})["coordinator"] = "agent"
+        (self.board / "members.json").write_text(json.dumps(state))
+        landed, table = self.git("rev-parse", "HEAD"), self._table()
+        done = self._merge(cand)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("conflicts in file.txt", done.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), landed)
+        self.assertEqual(self.git("status", "--porcelain", "--", ":!.swarm"), "")
+        self.assertFalse(verify.operation_open(self.proj))
+        self.assertFalse((self.board / "integration-merge").exists())
+        self.assertNotIn("integration-merge", self.git("worktree", "list"))
+        self.assertEqual(self._table(), table)
+        record = self._record()
+        self.assertEqual(record["conflict"], {"head": theirs, "commit": landed, "files": ["file.txt"]})
+        self.assertNotIn("owed", record)
+        post, = self._notes("conflicts in")
+        self.assertEqual((post["to"], post["ask"]), (["lead"], True))
+        again = self._merge(cand)  # it is the leader's now: no second try, no second post
+        self.assertIn("the leader has it", again.stderr)
+        self.assertEqual(len(self._notes("conflicts in")), 1)
+
+    def test_a_merge_stopped_after_the_checkout_moved_is_taken_up_again(self):
+        theirs, cand, _ = self._owed(other="theirs\n")
+        with mock.patch.object(verify, "adopt_merge", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        made = self.git("rev-parse", "HEAD")
+        self.assertNotIn("merged", self._record())
+        self.assertEqual(verify.compare_target(self.board, self.proj, "prepare", self._table())["making"]["commit"], made)
+        done = self._merge(cand)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), made)
+        self.assertEqual((self._record()["merged"]["commit"], self._record()["merged"]["head"]), (made, theirs))
+        self.assertEqual(json.loads((self.board / "members.json").read_text())["start"], made)
+
+    def test_another_branch_at_the_same_commit_does_not_take_the_merge(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        landed, real = self.git("rev-parse", "HEAD"), verify.build_merge
+
+        def then_switched(*args):
+            made = real(*args)
+            self.git("switch", "-q", "-c", "elsewhere")
+            return made
+        with mock.patch.object(verify, "build_merge", side_effect=then_switched), self.assertRaises(ValueError) as refused:
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        self.assertIn("not on refs/heads/main, the branch of the plan", str(refused.exception))
+        self.assertEqual((self.git("rev-parse", "HEAD"), "merged" in self._record()), (landed, False))
+        # stopped once the checkout moved, and found on another branch at that commit: not this run's merge until it is back
+        self.git("switch", "-q", "main")
+        with mock.patch.object(verify, "adopt_merge", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            verify.merge_target(self.board, self.proj, cand, "Take in main")
+        self.git("switch", "-q", "-c", "aside")
+        self.assertFalse(verify.finish_merge(self.board, self.proj))
+        self.assertNotIn("merged", self._record())
+        self.git("switch", "-q", "main")
+        self.assertEqual(self._merge(cand).returncode, 0)
+        self.assertIn("merged", self._record())
+
+    def test_a_merge_stopped_in_its_own_checkout_is_begun_again(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        self.git("worktree", "add", "-q", "--detach", str(self.board / "integration-merge"))
+        self.assertEqual(self._merge(cand).returncode, 0)
+
+    def test_the_merge_is_refused_while_the_state_does_not_allow_it(self):
+        self._moving()
+        self._push(other="theirs\n")
+        run(*self.post, "ready", "w", text="done")
+        cand = self._table()["candidate"]
+        self.assertIn("not accepted and committed", self._merge(cand).stderr)
+        cand, _ = self._landed()
+        head = self.git("rev-parse", "HEAD")
+        (self.proj / "other.txt").write_text("in the way\n")
+        self.assertIn("no commit has: other.txt", self._merge(cand).stderr)
+        self.git("checkout", "-q", "--", "other.txt")
+        log = (self.board / "events.jsonl").read_bytes()
+        board_module.event(str(self.board), "step", actor="v")
+        self.assertIn("@v may be at work", self._merge(cand).stderr)
+        (self.board / "events.jsonl").write_bytes(b"torn\n")
+        self.assertIn("cannot be read", self._merge(cand).stderr)
+        (self.board / "events.jsonl").write_bytes(log)
+        kept = (self.board / "push-target.json").read_bytes()
+        (self.board / "push-target.json").write_text("{")
+        self.assertIn("nothing to merge: plan again once the remote can be read", self._merge(cand).stderr)
+        (self.board / "push-target.json").write_bytes(kept)
+        self.git("switch", "-q", "-c", "elsewhere")
+        self.assertIn("not on refs/heads/main", self._merge(cand).stderr)
+        self.git("switch", "-q", "main")
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        # the comparison made on the other branch took the owed merge away: `commit` again asks anew
+        run(*self.gate, "commit", cand, "-m", "land")
+        self.assertEqual(self._merge(cand).returncode, 0)
+
+    def test_a_target_that_moves_on_while_the_merge_is_made_is_not_merged_stale_and_spends_no_merge(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        landed, later = self.git("rev-parse", "HEAD"), [""]
+        for step in ("compare_target", "build_merge"):  # before the fetch, and between the merge and the checkout's move
+            real = getattr(verify, step)
+
+            def then_pushed(*args, real=real, step=step):
+                answer = real(*args)
+                later[0] = self._push(**{step: "later\n"})
+                return answer
+            with mock.patch.object(verify, step, side_effect=then_pushed), self.assertRaises(ValueError) as refused, \
+                    mock.patch.object(verify, "adopt_merge") as adopted, \
+                    mock.patch.object(verify, "remote_heads", wraps=verify.remote_heads) as asked:
+                verify.merge_target(self.board, self.proj, cand, "Take in main")
+            # the head that was fetched is refused before any merge is built; the other after one was, before the checkout moves
+            self.assertEqual((adopted.called, asked.call_count), (False, 1 if step == "compare_target" else 2))
+            self.assertIn("moved on to %s while the merge was made" % later[0][:12], str(refused.exception))
+            self.assertEqual((self.git("rev-parse", "HEAD"), "merged" in self._record()), (landed, False))
+        done = self._merge(cand)  # it compares anew, and merges the head the remote holds now
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self._record()["merged"]["head"], later[0])
+
+    def test_a_record_of_another_shape_is_read_as_none(self):
+        _, cand, _ = self._owed(other="theirs\n")
+        good = self._record()
+        for broken in ({"ref": "refs/heads/main"}, {**good, "head": 7}, {**good, "owed": {"candidate": cand}}, {**good, "merged": "yes"},
+                       {**good, "conflict": {"head": "a", "commit": "b", "files": "x"}}, {**good, "last": []}):
+            (self.board / "push-target.json").write_text(json.dumps(broken))
+            self.assertEqual(verify.target_record(self.board), {}, broken)
+            self.assertEqual(verify.compare_target(self.board, self.proj, "prepare", self._table()), {}, broken)
+            self.assertIn("no push target is on record", self._merge(cand).stderr, broken)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_rewritten_target_is_not_merged(self):
+        self._moving()
+        clone = self.root / "clone"
+        self.git("clone", "-q", str(self.remote), str(clone))
+        git = engine.git_in(clone)
+        git("-c", "user.name=Else", "-c", "user.email=else@example.com", "commit", "-q", "--amend", "-m", "rewritten")
+        git("push", "-q", "--force", "origin", "main")
+        run(*self.post, "ready", "w", text="done")
+        cand, _ = self._landed()
+        self._is_the_leaders(cand, "was rewritten during the run")
+
+    def _is_the_leaders(self, cand, why):
+        """The merge of CAND is refused for WHY for good: it is owed no more, told once, and closes no run by its policy."""
+        self.assertEqual(self._record()["owed"]["candidate"], cand)
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn(why, self._merge(cand).stderr)
+        self.assertNotIn("owed", self._record())
+        self.assertEqual(len(self._notes(why)), 1)
+        self.assertIn("the leader has it", self._merge(cand).stderr)
+        self.assertEqual(len(self._notes(why)), 1)
+        state = json.loads((self.board / "members.json").read_text())
+        state.setdefault("policy", {})["close"] = "preapproved"
+        (self.board / "members.json").write_text(json.dumps(state))
+        said = run(*self.gate, "commit", cand, "-m", "land")
+        self.assertIn("how this work lands is the leader's to say", said)
+        self.assertNotIn("closed: by", said)
+        self.assertNotIn("owed", self._record())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+
+    def test_a_target_that_brings_a_submodule_is_the_leaders(self):
+        self._moving()
+        clone = self.root / "clone"
+        self.git("clone", "-q", str(self.remote), str(clone))
+        git = engine.git_in(clone)
+        git("update-index", "--add", "--cacheinfo", "160000,%s,vendor" % self.first)
+        git("-c", "user.name=Else", "-c", "user.email=else@example.com", "commit", "-q", "-m", "theirs")
+        git("push", "-q", "origin", "main")
+        run(*self.post, "ready", "w", text="done")
+        cand, _ = self._landed()
+        self._is_the_leaders(cand, "change vendor, a submodule")
+        self.assertEqual(self._record()["conflict"]["files"], ["vendor"])
+
+    def test_a_conflict_keeps_a_preapproved_close_waiting(self):
+        _, cand, _ = self._owed(file="theirs\n")
+        self._is_the_leaders(cand, "conflicts in file.txt")
+
+    def test_an_owed_merge_keeps_a_preapproved_close_waiting(self):
+        def preapproved(proj, title):
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", title, "detached_checks=off",
+                             "close=preapproved")).resolve()
+            return board, [sys.executable, SCRIPTS / "board.py", board], [sys.executable, SCRIPTS / "verify.py", board, proj]
+        with mock.patch.dict(globals(), started=preapproved):
+            _, cand, said = self._owed(other="theirs\n")
+        self.assertNotIn("closed: by", said)
+        self.assertEqual(self._merge(cand).returncode, 0)
+        self.assertIn("closed: by the run's policy", self._landed()[1])
+
+    def test_an_isolated_run_is_told_and_its_merge_refused(self):
+        self._moving()
+        record = {**self._record(), "last": {"state": "moved", "head": "b" * 40, "why": ""}}
+        self.assertIn("in a shared run alone", verify.target_news(record, {"mode": "isolated"}))
+        (self.board / "verification.json").write_text(json.dumps({"candidate": "c1", "project": str(self.proj), "mode": "isolated",
+                                                                  "path": str(self.proj)}))
+        with mock.patch.object(verify, "candidate_for", return_value={"candidate": "c1", "mode": "isolated"}), \
+                self.assertRaisesRegex(ValueError, "in a shared run alone"):
+            verify.merge_target(self.board, self.proj, "c1", "m")
 
 
 if __name__ == "__main__":

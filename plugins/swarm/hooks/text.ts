@@ -155,7 +155,18 @@ const OPTIONAL = /(?<![@A-Za-z0-9_])[A-Z][A-Z0-9_]*[a-z][A-Za-z0-9_]*\?(?=[ \t]+
 // A clause, past its leading blanks and mentions, opened by a word that asks. In one,
 // "May I edit ListView? and its tests too." is a question, so its optional type is not masked. Each name and
 // separator run ends where its class does, so a failed word backtracks into nothing: `@xmay` is one mention.
-const INTERROGATIVE = /[ \t]*(?![ \t])(?:@[A-Za-z0-9_-]+(?![A-Za-z0-9_-])[ \t,:]*(?![ \t,:]))*(?:may|can|could|should|shall|will|would|do|does|did|is|are|was|were|has|have|had|which|what|who|whom|whose|where|when|why|how)(?![A-Za-z0-9_])/iy
+// Matches "Must I edit" → "Must" and "@coordinator don't we" → "@coordinator don't"; rejects "it takes Date" and "mustard".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%20%5Ct%5D%2A%28%3F%21%5B%20%5Ct%5D%29%28%3F%3A%40%5BA-Za-z0-9_-%5D%2B%28%3F%21%5BA-Za-z0-9_-%5D%29%5B%20%5Ct%2C%3A%5D%2A%28%3F%21%5B%20%5Ct%2C%3A%5D%29%29%2A%28%3F%3A%28%3F%3Amay%7Ccan%7Ccould%7Cshould%7Cshall%7Cwill%7Cwould%7Cdo%7Cdoes%7Cdid%7Cis%7Care%7Cwas%7Cwere%7Chas%7Chave%7Chad%7Cmust%7Cmight%7Cneed%7Cam%7Cought%29%28%3F%3An%5B%27%E2%80%99%5Dt%29%3F%7Cwon%5B%27%E2%80%99%5Dt%7Cshan%5B%27%E2%80%99%5Dt%7Cwhich%7Cwhat%7Cwho%7Cwhom%7Cwhose%7Cwhere%7Cwhen%7Cwhy%7Chow%29%28%3F%21%5BA-Za-z0-9_%5D%29&flags=gim&testString=Must%20I%20edit%0A%40coordinator%20don%27t%20we%0Ait%20takes%20Date%0Amustard
+const INTERROGATIVE = /[ \t]*(?![ \t])(?:@[A-Za-z0-9_-]+(?![A-Za-z0-9_-])[ \t,:]*(?![ \t,:]))*(?:(?:may|can|could|should|shall|will|would|do|does|did|is|are|was|were|has|have|had|must|might|need|am|ought)(?:n['’]t)?|won['’]t|shan['’]t|which|what|who|whom|whose|where|when|why|how)(?![A-Za-z0-9_])/iy
+// A quotation that opens after a blank and closes on a word's end, so two stray marks never hide the words between them.
+// 'he said "why?" twice' → '"why?"'; rejects 'the 5" panel: may I widen it? the 7" one stays'.
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5E%5Cs%28%5D%29%22%28%3F%3D%5CS%29%5B%5E%22%5Cn%5D%2A%28%3F%3C%3D%5CS%29%22%28%3F%21%5B%5Cw%22%5D%29&flags=g&testString=he%20said%20%22why%3F%22%20twice%0Athe%205%22%20panel%3A%20may%20I%20widen%20it%3F%20the%207%22%20one%20stays
+const QUOTATION = /(?<![^\s(])"(?=\S)[^"\n]*(?<=\S)"(?![\w"])/g
+/**
+ * Whether a closing report may ask something: any question mark in its own words, a type's (`String?`) and a ternary's
+ * included. A question missed there waits unseen, which costs a run; a turn spent on none costs only that turn.
+ */
+export const holdsQuestion = (text: string): boolean => unquoted(text).replace(QUOTATION, ' ').includes('?')
 export const hasQuestion = (text: string) => {
   // A question quoted whole on one line is somebody else's, told as part of a report: it asks nothing.
   // Whole spans are taken in order, so a closing quote never opens the next one.
@@ -402,11 +413,10 @@ function scanFigures(text: string): { value: number; index: number; length: numb
     const raw = found[1]!
     const unit = (found[2] ?? '').toLowerCase()
     // With a unit, comma-grouped thousands ("2,000k", "1,200,000k") stay integers while European decimals ("2,5 mln", "0,125M") convert `,` to `.`.
-    const value = unit === ''
-      ? Number(raw.replace(/[ ,._]/g, ''))
-      : /^[1-9]\d{0,2}(?:,\d{3})+$/.test(raw)
-        ? Number(raw.replace(/,/g, ''))
-        : Number(raw.replace(/[ _]/g, '').replace(',', '.'))
+    // Without one, three digits behind any separator are thousands: "1.500.000" and "12 000" match; "100.50" and "2,5" are decimals.
+    // https://regex101.com/?flavor=javascript&regex=%5B%20%2C._%5D%5Cd%7B3%7D%24&flags=gm&testString=1.500.000%0A12%20000%0A100.50%0A2%2C5
+    const isGrouped = (unit ? /^[1-9]\d{0,2}(?:,\d{3})+$/ : /[ ,._]\d{3}$/).test(raw)
+    const value = Number(isGrouped ? raw.replace(/[ ,._]/g, '') : raw.replace(/[ _]/g, '').replace(',', '.'))
     return { value: Math.round(value * (unit === '' ? 1 : unit === 'k' || unit === 'thousand' ? 1e3 : 1e6)), index: found.index, length: found[0].length }
   })
 }
@@ -728,7 +738,7 @@ export function formatToolCounts(counts: ReadonlyMap<string, readonly [number, n
 
 /** Compaction instructions for a milestone boundary, keeping the record JSON verbatim (clipped at 8k). */
 export function milestoneCompact(recordJson: string, recordPath: string, nextName: string, acceptedName: string): string {
-  const clipped = recordJson.length > RECORD_CLIP ? `${recordJson.slice(0, RECORD_CLIP - 1)}…` : recordJson
+  const clipped = recordJson.length > RECORD_CLIP ? `${head(recordJson, RECORD_CLIP - 1)}…` : recordJson
   return [
     `Compact for milestone ${nextName} after milestone ${acceptedName} landed.`,
     'Keep the user\'s task, instructions, limits and preferences in their own words.',

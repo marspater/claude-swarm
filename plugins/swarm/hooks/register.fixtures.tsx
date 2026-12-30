@@ -785,8 +785,8 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
   // `isListLost`: the agent list cannot be read. `listHeld`: it is answered only once this settles, as `recordHeld` holds the candidate's record.
   // `fileOf`: what a file of another run holds. `isStopLost`: a stopped agent runs on.
   // `charged`: what the board's answer to a charge adds, which it may work out as it is asked.
-  // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
-  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; submitHeld?: Promise<void>; recordHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
+  // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes. `tracked`: what Git tracks, as `lsFiles` takes it.
+  const reach: { tracked?: readonly string[]; isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean; isListLost?: boolean; listHeld?: Promise<void>; submitHeld?: Promise<void>; recordHeld?: Promise<void>; fileOf?: (path: string) => string | undefined; isStopLost?: boolean; charged?: () => Record<string, unknown> | undefined } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
@@ -799,6 +799,8 @@ export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record
     return reach.isLost ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('process.run', async (_, e) => {
+    const listed = lsFiles(e.argv, reach.tracked)
+    if (listed) return listed
     const stdout = engine.board(e)
     const [action, ...args] = e.argv.slice(3)
     const lease = state.members.coordinator!

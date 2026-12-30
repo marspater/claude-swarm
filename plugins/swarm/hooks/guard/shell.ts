@@ -67,8 +67,8 @@ export const PREFIXES = new Map<string, Wrapper>([
   ['xcrun', { valued: '', flags: 'rlnkv', long: { sdk: true, toolchain: true, run: false, log: false, 'no-cache': false, 'kill-cache': false, verbose: false } }],
   ['stdbuf', { valued: 'ioe', flags: '', long: { input: true, output: true, error: true } }],
   ['caffeinate', { valued: 'tw', flags: 'dimsu' }],
-  ['sudo', { valued: 'ugCDhprtTU', flags: 'AbBEeHiKklnPSsVv', chdir: 'D', away: 'i', long: {
-    user: true, group: true, 'close-from': true, chdir: true, host: true, prompt: true, role: true, type: true, 'command-timeout': true,
+  ['sudo', { valued: 'ugCDhprRtTU', flags: 'AbBEeHiKklnPSsVv', chdir: 'D', away: 'i', long: {
+    user: true, group: true, 'close-from': true, chdir: true, chroot: true, host: true, prompt: true, role: true, type: true, 'command-timeout': true,
     'other-user': true, askpass: false, background: false, bell: false, edit: false, 'preserve-env': false, 'set-home': false, login: false,
     'remove-timestamp': false, 'reset-timestamp': false, list: false, 'non-interactive': false, 'preserve-groups': false, stdin: false,
     shell: false, version: false, validate: false } }],
@@ -90,9 +90,9 @@ export const PREFIXES = new Map<string, Wrapper>([
   ['chronic', { valued: '', flags: 'ev', long: { stderr: false, verbose: false } }],
   ['unbuffer', { valued: '', flags: 'p' }],
 ])
-// Commands that print or read their words, or set the shell's own state, and run none of them.
+// Commands that print or read their words, or set the shell's own state, and run none of them. Not `man`: its pager is a command.
 export const INERT = new Set(['echo', 'printf', 'cat', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'test', '[', '[[', 'true', 'false', ':', 'type', 'which',
-  'man', 'head', 'tail', 'wc', 'export', 'declare', 'typeset', 'local', 'readonly', 'set', 'unset', 'read', 'shift', 'let', 'shopt', 'wait'])
+  'head', 'tail', 'wc', 'export', 'declare', 'typeset', 'local', 'readonly', 'set', 'unset', 'read', 'shift', 'let', 'shopt', 'wait'])
 
 // pgrep's options that take a value of their own: the word after one is no pattern and no flag.
 export const PGREP_VALUED = 'dFgGPstuU'
@@ -189,7 +189,9 @@ function skipWrapperFlags(
   let changesDir = false
   let sawFlockCommand = false
   while (words[at]?.startsWith('-')) {
-    const flag = words[at++]!
+    const typed = words[at++]!
+    // xcrun takes its long options behind one dash too (`-sdk macosx`).
+    const flag = name === 'xcrun' && typed.length > 2 && !typed.startsWith('--') ? `-${typed}` : typed
     if (flag === '--') break
     if (name === 'flock' && flockInlineScript([flag], 0)) sawFlockCommand = true
     const parsed = flag.startsWith('--')
@@ -271,6 +273,11 @@ const UNSPELLED = '?'
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%5B%7B1%2C2%7D%7C%5B%5Cw.%2B-%5D%7B1%2C40%7D%29%24&flags=gm&testString=flutter%0Ag%2B%2B%0Apython3.12%0A%5B%0Aa%20b%0A%24X%0ATOKEN%3Dx
 const PROGRAM_NAME = /^(?:\[{1,2}|[\w.+-]{1,40})$/
 const LONG_OPTION = '--'
+/** Whether WORD is the long option NAME, whole or cut short, as GNU's tools and git take it: "--glob" and "--global=x" for "--global". */
+export function isLongOption(word: string, name: string): boolean {
+  const typed = word.split('=', 1)[0]!
+  return typed.length > LONG_OPTION.length && typed.startsWith(LONG_OPTION) && name.startsWith(typed)
+}
 /**
  * Whether BEFORE, the word before the one read as the program, is a wrapper's long option that may take that word as
  * its value (`time --output FILE cmd`): one given without `=` that no wrapper lists as taking none. The word after it
@@ -550,6 +557,8 @@ function afterQuoted(text: string, i: number): number {
   }
   if (ch === '\\') return i + 1 < text.length ? i + 2 : -1
   if (ch === '"') return endPlusOne(guardedQuoteEnd(text, i))
+  // `$$` is the shell's own number: a quote after it is a plain one in bash (a `$$'…'` read two ways is unread already).
+  if (ch === '$' && text[i + 1] === '$') return i + 2
   if (ch === '$' && text[i + 1] === "'") return endPlusOne(ansiQuoteEnd(text, i + 1))
   if (ch === "'") return endPlusOne(text.indexOf("'", i + 1))
   return i
@@ -650,7 +659,11 @@ const VARIABLE_PRINTERS: ReadonlySet<string> = new Set(['printf', 'print'])
 // another, which it does not follow: "${f[$i]:=x}"; rejects "${f}" and "${f:-x}". A "$" ends each try, so a run of "${" costs linear time.
 // https://regex101.com/?flavor=javascript&regex=%5C%24%5C%7B%5B%5E%7D%24%5D%2A%5B%3D%28%24%5D&flags=gm&testString=%24%7Bf%3A%3Dx%7D%0A%24%7B%28P%29g%3A%3A%3Dx%7D%0A%24%7Bf%5B%24i%5D%3A%3Dx%7D%0A%24%7Bf%7D%0A%24%7Bf%3A-x%7D
 const ASSIGNING_EXPANSION = /\$\{[^}$]*[=($]/
-const ARITHMETIC = '(('
+// What the shell reads as arithmetic, where a bare name may be set: "((f++))", "[[ 'f = 5' -eq 5 ]]", "$[f=5]" and a
+// subscript, "a[f++]=1"; rejects "[ -f x ]" and "(f)".
+// https://regex101.com/?flavor=javascript&regex=%5C%28%5C%28%7C%5C%5B%5C%5B%7C%5B%24%5Cw%5D%5C%5B&flags=gm&testString=%28%28f%2B%2B%29%29%0A%5B%5B%20f%20-eq%205%20%5D%5D%0A%24%5Bf%3D5%5D%0Aa%5Bf%2B%2B%5D%3D1%0A%5B%20-f%20x%20%5D%0A%28f%29
+const ARITHMETIC = /\(\(|\[\[|[$\w]\[/
+const LET = 'let'
 
 /** Whether STMT may give the variable NAME another value. Over-reads: the command is then refused, never let through. */
 export function mayRebind(stmt: Statement, name: string): boolean {
@@ -670,9 +683,9 @@ export function mayRebind(stmt: Statement, name: string): boolean {
   // The same under a name built when the line runs (`read $G`, `unset "$G"`, `wait -np"$G"`), which may be this one.
   if (words.some((word, at) => (VARIABLE_SETTERS.has(word) && !LOOPS.has(word)) || (sets && VARIABLE_PRINTERS.has(word))
     ? words.slice(at + 1).some(isBuiltName) : false)) return true
-  // NAME with no `$` before it, inside arithmetic, which may set it (`((f++))`). Matches "f"; rejects "$f" and "of".
-  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24%5D%29f%28%3F%21%5Cw%29&flags=gm&testString=f%0A%24f%0Aof
-  return stmt.text.includes(ARITHMETIC) && new RegExp(String.raw`(?<![\w$])${name}(?!\w)`).test(stmt.text)
+  // NAME with no `$` before it, inside arithmetic, which may set it (`((f++))`, `let "f = 5"`). Matches "f"; rejects "$f", "${f}" and "of".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24%5D%7C%5C%24%5C%7B%29f%28%3F%21%5Cw%29&flags=gm&testString=f%0A%24f%0A%24%7Bf%7D%0Aof
+  return (ARITHMETIC.test(stmt.text) || words.includes(LET)) && new RegExp(String.raw`(?<![\w$]|\$\{)${name}(?!\w)`).test(stmt.text)
 }
 
 // An `IFS=` that lasts one `read` alone, as in `while IFS= read -r line`: it splits nothing else on the line. Only where

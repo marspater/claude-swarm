@@ -11,7 +11,7 @@ from collections import Counter
 from common import git
 
 from .goals import goals_by_state
-from .journal import COORDINATOR, STAMP, SWARM_DIR, events_of
+from .journal import COMMIT, COORDINATOR, STAMP, SWARM_DIR, events_of
 from .metrics import printed, run_stats
 from .posts import rejected
 from .roster import claims, successor
@@ -58,8 +58,8 @@ def plugin_version() -> str:
 
 
 def full_commit(value: object) -> str:
-    """VALUE when it is a commit's 40 hex characters, else ''."""
-    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) else ""
+    """VALUE when it is a full commit ID, else ''."""
+    return value if isinstance(value, str) and COMMIT.fullmatch(value) else ""
 
 
 def installed_commit(root: str) -> str:

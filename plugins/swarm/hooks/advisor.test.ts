@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { ADVISOR_HELD, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, keptAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { COORDINATOR_TYPE } from './lease'
 import { LATEST } from './models'
 
@@ -107,17 +107,16 @@ test('a member keeps the cap it started with: a limit set later would rewrite it
 
 const SONNET = LATEST.sonnet!
 const asked = (over: Partial<Parameters<typeof memberRules>[0]> = {}) =>
-  memberRules({ name: 'core', type: 'swarm:worker', member: { role: 'worker', id: 'a1', last_read_seq: 1 }, limits: {}, held: 0, now: 10_000, hasLongCache: false, ...over })
+  memberRules({ name: 'core', type: 'swarm:worker', member: { role: 'worker', id: 'a1', last_read_seq: 1 }, limits: {}, isSent: false, ...over })
 const SMALL = { role: 'worker', id: 'a1', last_read_seq: 1, size: 's' }
-const COLD = { role: 'worker', id: 'a1', last_read_seq: 1, last_step_at: 9_000 }
 const offering = (messages: unknown[] = [{ role: 'user', content: 'go' }], model = SONNET, advisor: Record<string, unknown> = { name: 'advisor', type: 'advisor_20260301', model: OPUS }) =>
   JSON.stringify({ model, tools: [{ name: 'Read' }, advisor], messages })
-/** What a member's request carries of the advisor, filtered as the handler does, and whether it was dropped midway. */
+/** What a member's request carries of the advisor, filtered as the handler does, and why it goes without one. */
 const carried = (body: string, rules = asked()) => {
-  let isDropped = false
-  const sent = filterAdvisor(body, [], OPUS, undefined, undefined, undefined, rules?.maxUses, rules, () => { isDropped = true })
+  let dropped: string | undefined
+  const sent = filterAdvisor(body, [], OPUS, undefined, undefined, undefined, rules?.maxUses, rules, why => { dropped = why })
   const tools = (JSON.parse(sent) as { tools: { name: string; model?: string; max_uses?: number }[] }).tools
-  return { sent, isDropped, advisor: tools.find(tool => tool.name === 'advisor') }
+  return { sent, dropped, advisor: tools.find(tool => tool.name === 'advisor') }
 }
 
 test('a member may call the advisor once a turn with no limit set, and the coordinator as often as it likes in either mode', () => {
@@ -170,18 +169,37 @@ test('no later declaration brings back an advisor the member goes without, nor i
   }
 })
 
-test('a large cold conversation loses an advisor nothing in it holds on to, and for good', () => {
-  const cold = asked({ member: COLD, held: ADVISOR_HELD + 1 })
-  expect(carried(offering(), cold)).toMatchObject({ isDropped: true, advisor: undefined })
-  // every later request goes without it, warm and thinking or not
-  expect(carried(offering([{ role: 'assistant', content: [{ type: 'thinking' }] }]), asked({ isSpared: true })).advisor).toBeUndefined()
-  for (const [why, rules] of [
-    ['at the size', asked({ member: COLD, held: ADVISOR_HELD })], ['warm', asked({ member: { ...COLD, last_step_at: 9_900 }, held: 200_000 })],
-    ['cached for an hour', asked({ member: { ...COLD, last_step_at: 10_000 - 3600 }, held: 200_000, hasLongCache: true })], ['never stepped', asked({ held: 200_000 })],
-  ] as const) expect([why, carried(offering(), rules).advisor?.max_uses]).toEqual([why, 1])
-  // the hour is over too
-  const past = asked({ member: { ...COLD, last_step_at: 10_000 - 3601 }, held: 200_000, hasLongCache: true })
-  expect(carried(offering(), past)).toMatchObject({ isDropped: true, advisor: undefined })
+test('a conversation that was sent with the advisor keeps it: no size, model or message of its newest request takes it away', () => {
+  // Seen 2026-12-28: a member that held 130k and read as cold lost it on a request that carried its newest message alone
+  // (`thread: continue`), where the thinking under the tools does not show; its next whole request was written again.
+  const seen = asked({ isSent: true })
+  const sent = [
+    offering([{ role: 'assistant', content: [{ type: 'thinking' }] }]),
+    JSON.stringify({ model: SONNET, thread: { type: 'continue' }, messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'ok' }] }] }),
+    offering([{ role: 'user', content: 'a wake' }]),
+  ].map(body => {
+    let dropped: string | undefined
+    const request = JSON.parse(filterAdvisor(body, [], OPUS, undefined, undefined, undefined, 1, seen, why => { dropped = why })) as { tools?: { name: string }[] }
+    return [request.tools?.some(tool => tool.name === 'advisor'), dropped]
+  })
+  expect(sent).toEqual([[true, undefined], [undefined, undefined], [true, undefined]])
+  // Nor does a size that is set only now, or a model that reaches the advisor's.
+  expect(carried(offering(), asked({ member: SMALL, isSent: true }))).toMatchObject({ dropped: undefined, advisor: { max_uses: 1 } })
+  // What is kept over a reload of the hooks says so too.
+  expect(asked({ member: SMALL, isSent: true })?.isSpared).toBe(false)
+  expect(carried(offering(undefined, OPUS), seen)).toMatchObject({ dropped: undefined, advisor: { model: OPUS } })
+})
+
+test('a member that goes without the advisor it was offered says why', () => {
+  expect(carried(offering(), asked({ member: SMALL })).dropped).toBe('a small or low-effort piece')
+  expect(carried(offering(undefined, OPUS)).dropped).toBe('no stronger than the member\'s own model')
+  // a bar of the user's holds whatever was sent before
+  let dropped: string | undefined
+  expect(filterAdvisor(offering(), ['opus'], undefined, undefined, undefined, undefined, 1, asked({ isSent: true }), why => { dropped = why })).not.toContain('advisor')
+  expect(dropped).toBe('barred by the run\'s limits')
+  expect(carried(offering()).dropped).toBeUndefined()
+  // a request that was offered none loses none
+  expect(carried(JSON.stringify({ model: SONNET, tools: [], messages: [] }), asked({ member: SMALL })).dropped).toBeUndefined()
 })
 
 test('two members settled at once are both kept, and a store that fails holds up no later one', async () => {
@@ -200,8 +218,17 @@ test('two members settled at once are both kept, and a store that fails holds up
   expect(saved).toEqual({ 'run\na': true, 'run\nb': false, 'run\nd': true })
 })
 
-test('an advisor the conversation still refers to is never dropped from it', () => {
-  const cold = asked({ member: COLD, held: 200_000 })
+test('that a request carried the advisor is kept over a reload, where the member\'s model has since reached the advisor\'s', async () => {
+  let saved: unknown
+  const store = { get: async () => { await Promise.resolve(); return saved }, set: async (_: string, value: unknown) => { await Promise.resolve(); saved = value } }
+  await Promise.all([keepSpared(store, 'run\na', false), keepSpared(store, 'run\na', 'sent'), keepSpared(store, 'run\nb', false)])
+  expect(keptAdvisor(saved, 'run\na')).toBe('sent')
+  expect(carried(offering(undefined, OPUS), asked({ isSent: keptAdvisor(saved, 'run\na') === 'sent' }))).toMatchObject({ dropped: undefined, advisor: { model: OPUS } })
+  expect(keptAdvisor(saved, 'run\nb')).toBe(false)
+  for (const broken of [undefined, null, 'sent', { 'run\na': 'yes' }]) expect(keptAdvisor(broken, 'run\na')).toBeUndefined()
+})
+
+test('an advisor the conversation has called is never dropped from it', () => {
   const inside = (block: unknown) => offering([{ role: 'assistant', content: [{ type: 'text', text: 'on it' }, block] }])
   const traces = {
     call: { type: 'server_tool_use', name: 'advisor', input: {} },
@@ -209,15 +236,8 @@ test('an advisor the conversation still refers to is never dropped from it', () 
     refusal: { type: 'advisor_tool_result', content: { type: 'advisor_tool_result_error', error_code: 'max_uses_exceeded' } },
     nested: { type: 'tool_result', content: [{ type: 'group', content: { type: 'advisor' } }] },
   }
-  for (const [name, block] of Object.entries(traces)) {
-    expect([name, carried(inside(block), cold)]).toMatchObject([name, { isDropped: false, advisor: { max_uses: 1 } }])
-    // a call may still be open, so neither do the other rules take its tool away
-    expect([name, carried(inside(block), asked({ member: SMALL })).advisor?.max_uses]).toEqual([name, 1])
-  }
-  // thinking written with the tool there is void without it, and a reference names a tool that must exist
-  for (const block of [{ type: 'thinking' }, { type: 'redacted_thinking' }, { type: 'tool_result', content: [{ type: 'tool_reference', tool_name: 'advisor' }] }]) {
-    expect([block.type, carried(inside(block), cold).advisor?.max_uses]).toEqual([block.type, 1])
-  }
+  // A call may still be open: without its tool the API refuses the request.
+  for (const [name, block] of Object.entries(traces)) expect([name, carried(inside(block), asked({ member: SMALL })).advisor?.max_uses]).toEqual([name, 1])
 })
 
 test('a refused call past the cap leaves the member\'s next request as it was', () => {

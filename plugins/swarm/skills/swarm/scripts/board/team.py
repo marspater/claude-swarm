@@ -8,7 +8,7 @@ import time
 from common import path_covers
 
 from .handover import handover_due, is_spent, record_of, seen_as
-from .journal import COORDINATOR, event, run_file, stamp_of
+from .journal import COORDINATOR, appending, event, run_file, stamp_of
 from .posts import ledger
 from .roster import claims, handlers, successor
 from .slices import notes_path
@@ -32,7 +32,7 @@ def add_touch(d: str, fields: dict) -> None:
     if (how not in TOUCHES or not name or not path or len(path) > 400 or os.path.isabs(path) or ".." in path.split("/")
             or not os.path.isdir(d) or os.path.islink(file) or (os.path.exists(file) and os.path.getsize(file) > TOUCHED_BYTES)):
         return
-    with open(file, "a", encoding="utf-8") as f:
+    with appending(file) as f:
         f.write(json.dumps({"time": fields["time"], "member": name, "how": how, "path": path}) + "\n")
 
 

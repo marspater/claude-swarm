@@ -62,7 +62,7 @@ RULES = (
     (r"tests/parity\.json$", ("parity", "units")),
     (r"skills/swarm/scripts/board/roster\.py$", ("board", "verify", "units")),  # its POLICY keys are the hooks' too
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
-    (r"hooks/(?:units|advisor|phases|handback)\.test\.ts$|hooks/graph\.test\.tsx$", ("types", "units")),
+    (r"hooks/(?:units|advisor|phases|handback|helpers)\.test\.ts$|hooks/graph\.test\.tsx$", ("types", "units")),
     (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
     (r"hooks/register\.fixtures\.tsx$", ("types", "host", "validate")),
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
@@ -74,7 +74,7 @@ RULES = (
 # The pure TypeScript tests, in one bun run: the host binary is not needed, and the workflow's plugin job runs the same
 # list (`selector` fails when the two drift, since a unit test the workflow never names proves nothing in CI).
 UNITS = ("hooks/units.test.ts", "hooks/graph.test.tsx", "hooks/advisor.test.ts", "hooks/phases.test.ts",
-         "hooks/handback.test.ts")
+         "hooks/handback.test.ts", "hooks/helpers.test.ts")
 LINT = r"(?:\.py|ruff\.toml|pyrightconfig\.json|pyright-baseline\.json)$"
 RUFF = "0.17.8"
 # Not mypy: it targets no Python under 3.10. Pyright holds the syntax to 3.8 but not the library: its stubs no longer say
@@ -143,7 +143,7 @@ def changed(base):
     names = git("diff", "--name-only", "--no-renames", "-z", "--relative", base or "HEAD", "--", ".").split("\0")
     names += git("ls-files", "--others", "--exclude-standard", "-z", "--", ".").split("\0")
     up = git("rev-parse", "--show-cdup").strip()
-    above = (":(top).github/workflows", ":(top)ARCHITECTURE.md")
+    above = (":(top).github/workflows", ":(top)ARCHITECTURE.md", ":(top).claude-plugin")
     found = git("diff", "--name-only", "--no-renames", "-z", base or "HEAD", "--", *above).split("\0")
     found += git("ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", *above).split("\0")
     names += [up + name for name in found if name]
@@ -817,6 +817,7 @@ def selector():
         "skills/swarm/references/rework.md": ("validate",),
         "../../.github/workflows/swarm-checks.yml": ("selector",),
         "../../ARCHITECTURE.md": ("rules",),
+        "../../.claude-plugin/marketplace.json": ("validate",),
     }
     wrong = ["%s picks %s, not %s" % (path, picked, checks) for path, checks in expected.items()
              if (picked := next(found for pattern, found in RULES if re.match(pattern, path))) != checks]
@@ -937,6 +938,11 @@ def selector():
         installed = re.findall(tool + r"==([0-9.]+)", workflow)
         if installed != [version, version]:
             wrong.append("the workflow installs %s %s in its two Python jobs, not %s twice" % (tool, installed, version))
+    # As a unit test it never names: a step taken out proves nothing in CI from then on, and no check goes red.
+    for step, times in (("claude plugin test .", 1), ("claude plugin validate --strict .", 2), ("tests/check.py --authors", 1),
+                        ('actionlint" -color', 1)):
+        if len(re.findall(r"^[^#\n]*" + re.escape(step), workflow, re.M)) != times:
+            wrong.append("the workflow does not run `%s` in %d step(s)" % (step, times))
     held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
     try:
         # A board edit narrowed to one test does not hold the parity test: the vectors' own check still runs.
@@ -1397,6 +1403,8 @@ def main(argv):
                 output = "\n".join(line for line in output.split("\n") if not line.startswith("(pass)"))
             else:
                 passed, output, took = command([binary, "plugin", "validate", "."])
+                listed, said, more = command([binary, "plugin", "validate", "../.."])  # the marketplace manifest above it
+                passed, output, took = passed and listed, output + ("" if listed else "\n" + said), took + more
                 # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
                 passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
                 # The plugin's own text: a later phase whose reference is not in the plugin opens a wake that carries nothing.

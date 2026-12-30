@@ -62,6 +62,12 @@ class MadeUpLogs(unittest.TestCase):
         live_canary.self_check()
         live_canary.file_check()
 
+    def test_a_session_is_stopped_at_each_ceiling_and_by_a_signal(self) -> None:
+        """The rest of what `live_canary.py check` runs: shell scripts stand in for the sessions, and nothing is spent."""
+        for check in (live_canary.fixture_check, live_canary.ceiling_check, live_canary.end_check, live_canary.signal_check):
+            with self.subTest(check=check.__name__):
+                check()
+
     def wake_verdict(self, turns: "list[float]", steps: "list[tuple[float, str]]") -> "live_canary.Verdict":
         """On a command that ran from second 0 to 40, with the coordinator's TURNS and the first step of each that took one."""
         def stamp(second: float) -> datetime:

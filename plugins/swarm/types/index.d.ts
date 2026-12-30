@@ -81,7 +81,7 @@ export type Policy = {
   fresh_verifier?: 'on' | 'off'
   /** A pass that does not say every fix's new test was confirmed to reach its code is refused. */
   require_guarded?: 'on' | 'off'
-  /** The hooks start a plain worker that can act (board.py `hooks_start`) instead of waking the coordinator to. */
+  /** The hooks start a plain worker or a verifier that can act (board.py `hooks_start`) instead of waking the coordinator to. */
   auto_spawn?: 'on' | 'off'
   /** The fails a piece may get since its last pass, whatever they name, before the run pauses. */
   rework_cap?: '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
@@ -176,7 +176,7 @@ export type Post = {
   handback?: true
   /** The members a coordinator's post briefs, comma-joined (`post --brief`). */
   brief?: string
-  /** A board post about a candidate's detached checks, and where a failed one was routed (`one-owner`, `no-owner`…). */
+  /** A board post about a candidate's detached checks, and where it was routed (`one-owner`, `no-owner`, `hooks-start`…). */
   check?: Pick<CandidateCheck, 'candidate' | 'token' | 'state'>
   route?: string
   /** A board post about a worker's failed READY gate. */

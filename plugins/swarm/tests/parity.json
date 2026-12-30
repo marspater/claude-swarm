@@ -1534,6 +1534,46 @@
  ],
  "question": [
   {
+   "text": "Must I edit ListView? and its tests too.",
+   "expect": true
+  },
+  {
+   "text": "might this return Date? in both",
+   "expect": true
+  },
+  {
+   "text": "@coordinator need I keep Date? or nil",
+   "expect": true
+  },
+  {
+   "text": "am I to keep Date? or nil",
+   "expect": true
+  },
+  {
+   "text": "ought it to return Date? in both",
+   "expect": true
+  },
+  {
+   "text": "don't we want ListView? and its tests",
+   "expect": true
+  },
+  {
+   "text": "Won\u2019t that break Date? in both",
+   "expect": true
+  },
+  {
+   "text": "shan't I keep Date? or nil",
+   "expect": true
+  },
+  {
+   "text": "isn't it Date? in both",
+   "expect": true
+  },
+  {
+   "text": "mustard is Date? in both",
+   "expect": false
+  },
+  {
    "text": "which one?",
    "expect": true
   },
@@ -1908,7 +1948,7 @@
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
  "finding_fields": ["id", "revision", "status", "evidence", "cause", "path", "missed"],
- "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export", "goals"], "verify": ["prepare", "accept", "commit"]},
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export", "goals"], "verify": ["prepare", "accept", "commit", "merge"]},
  "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},
@@ -1983,6 +2023,7 @@
   {"name": "18_approval_commit", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "approval": {"what": "commit"}}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "approval"},
   {"name": "19a_check_route", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "check": {"candidate": "c1", "token": "t", "state": "code-failure"}, "route": "no-owner"}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "route"},
   {"name": "19b_check_green", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "check": {"candidate": "c1", "token": "t", "state": "green"}}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "check"},
+  {"name": "19f_check_green_the_hooks_start_the_verifier", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "check": {"candidate": "c1", "token": "t", "state": "green"}, "route": "hooks-start"}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": null},
   {"name": "19c_check_route_failing_before", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "check": {"candidate": "c1", "token": "t", "state": "code-failure"}, "route": "failing-before"}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": null},
   {"name": "19e_final_checks_green_failing_before", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "check": {"candidate": "c1", "token": "t", "state": "green", "tier": "final"}, "route": "failing-before"}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "route"},
   {"name": "19d_check_route_unchanged", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "check": {"candidate": "c1", "token": "t", "state": "code-failure"}, "route": "unchanged-file"}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "route"},
@@ -2318,7 +2359,16 @@
   {"name": "a_plain_worker", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "worker", "paths": "docs"}}, "expect": true},
   {"name": "a_plain_worker_on_opus", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "worker", "paths": "docs", "model": "opus"}}, "expect": false},
   {"name": "a_worker_sized_large", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "worker", "paths": "docs", "size": "l"}}, "expect": false},
-  {"name": "a_plain_verifier", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier"}}, "expect": false},
+  {"name": "a_plain_verifier", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier"}}, "expect": true},
+  {"name": "a_verifier_on_opus", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier", "model": "opus"}}, "expect": true},
+  {"name": "a_verifier_the_coordinator_replaced", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "v": {"role": "verifier", "killed": "1", "replaced_by": "n"}, "n": {"role": "verifier"}}, "expect": true},
+  {"name": "a_verifier_on_an_exact_id", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier", "model": "claude-opus-5-5"}}, "expect": false},
+  {"name": "a_verifier_on_the_coordinators_model", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier", "model": "inherit"}}, "expect": false},
+  {"name": "a_verifier_at_another_effort", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier", "effort": "high"}}, "expect": false},
+  {"name": "a_verifier_sized_large", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier", "size": "l"}}, "expect": false},
+  {"name": "a_verifier_paused", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier", "paused": "budget"}}, "expect": false},
+  {"name": "a_verifier_in_an_isolated_run", "members": {"w": {"role": "worker", "isolated": "1", "model": "sonnet", "effort": "medium"}, "n": {"role": "verifier"}}, "expect": false},
+  {"name": "a_verifier_before_a_start_shows_the_checkout", "members": {"w": {"role": "worker"}, "n": {"role": "verifier"}}, "expect": false},
   {"name": "a_worker_handed_on_on_opus", "members": {"w": {"role": "worker", "isolated": "0", "model": "opus", "effort": "medium", "killed": "1", "replaced_by": "n", "handed_over": "ready"}, "n": {"role": "worker", "paths": "docs", "model": "opus", "effort": "medium"}}, "expect": true},
   {"name": "a_verifier_handed_on", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "v": {"role": "verifier", "killed": "1", "replaced_by": "n", "handed_over": "heavy"}, "n": {"role": "verifier", "model": "opus"}}, "expect": true},
   {"name": "a_verifier_handed_on_on_fable", "members": {"w": {"role": "worker", "isolated": "0", "model": "sonnet", "effort": "medium"}, "v": {"role": "verifier", "killed": "1", "replaced_by": "n", "handed_over": "heavy"}, "n": {"role": "verifier", "model": "fable"}}, "expect": true},

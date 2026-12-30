@@ -208,10 +208,10 @@ def relative_word(word, roots):
         if word.startswith(root + "/"):
             word = word[len(root) + 1:]
             break
-    if os.path.isabs(word) or not ("/" in word or "." in word[1:]):
+    if os.path.isabs(word) or not ("/" in word or "." in word):
         return None
     word = os.path.normpath(word)
-    return None if word == "." or word.startswith("..") else word
+    return None if word in (".", "..") or word.startswith("../") else word
 
 
 def shown(path):

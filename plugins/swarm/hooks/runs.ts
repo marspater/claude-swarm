@@ -1,5 +1,5 @@
 // What the hooks ask board.py, git and a run's folder, through the engine: nothing here keeps state of its own.
-import type { EngineInterface } from 'claude-code'
+import type { AgentInfo, EngineInterface } from 'claude-code'
 
 import { RUN, TRAILING_SLASHES, runsNamed } from './command'
 import { normalizePath, resolveRealPath } from './guard'
@@ -297,7 +297,9 @@ export async function boardAnswer($: EngineInterface, dir: string, args: string[
     // `show` has no page of its own: the newest posts are kept, from the start of a line.
     const kept = result.stdout.slice(-page)
     const nl = kept.indexOf('\n')
-    let body = nl >= 0 ? kept.slice(nl + 1) : kept
+    const whole = kept.slice(nl + 1)
+    // One line longer than the page has no start in it: its end is shown rather than nothing.
+    let body = whole.trim() ? whole : kept
     if (body.length > 0 && body.charCodeAt(0) >= 0xdc00 && body.charCodeAt(0) <= 0xdfff) body = body.slice(1)
     return { result: `Earlier posts are left out: the history is longer than one page. Narrow it with a member filter, or open one post with seq.\n${body}` }
   }
@@ -327,6 +329,19 @@ export type TakenRun =
   | { readonly state: 'unread' }
 const UNREAD_RUN = Object.freeze({ state: 'unread' } as const satisfies TakenRun)
 const RUN_UNDER_WAY = Object.freeze({ state: 'under-way' } as const satisfies TakenRun)
+const LIST_WAIT_MS = 5000
+/** The host's agents. A list that does not answer in LIST_WAIT_MS fails as one that cannot be read does: no caller waits on it for good. */
+export async function listAgents($: EngineInterface): Promise<AgentInfo[]> {
+  let timer: { cancel: () => void } | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = $.clock.after(LIST_WAIT_MS, () => reject(new Error(`the agent list gave no answer in ${LIST_WAIT_MS} ms`)))
+  })
+  try {
+    return await Promise.race([$.agent.list(), late])
+  } finally {
+    timer?.cancel()
+  }
+}
 /**
  * Apart from `standingBudget`, where an unread roster stands for no budget: here the caller holds the run to the user's
  * word, and must not take an unread one for a run that names no figure. IS_OWED: its hold is still owed from when it
@@ -341,7 +356,7 @@ export async function takenRun($: EngineInterface, dir: string, isOwed = false):
     // word `member id=` takes from anyone, so only one the host started an agent under counts, by its id or its teammate address (the roster keeps the address where there is one); a host that cannot be
     // asked vouches for none, and the run is held to the user's word.
     const ids = Object.values(isObject(parsed.members) ? parsed.members : {}).flatMap(member => isObject(member) && typeof member.id === 'string' && member.id ? [member.id] : [])
-    if (!isOwed && ids.length && (await $.agent.list().catch(() => [])).some(agent => ids.includes(agent.id) || (agent.teammateId !== undefined && ids.includes(agent.teammateId)))) return RUN_UNDER_WAY
+    if (!isOwed && ids.length && (await listAgents($).catch(() => [])).some(agent => ids.includes(agent.id) || (agent.teammateId !== undefined && ids.includes(agent.teammateId)))) return RUN_UNDER_WAY
     const limits = isObject(parsed.limits) ? parsed.limits : {}
     return { state: 'made', budget: budgetOf({ limits }), envelope: envelopeOf({ limits }), isAllocated: Boolean(parsed.auto_budget) }
   } catch {

@@ -30,7 +30,10 @@ def hold_checks(d, state):
     """Derive member.checks_held: a verifier that waits for the detached checks is woken for a candidate and nothing
     else (`deliver` reads the field as it reads milestone_held), so a note, a REVISE or a resume leaves it asleep.
     Released while an unaccepted candidate waits for its verdict and this verifier has given none, and while the
-    coordinator has a question open to it."""
+    coordinator has a question open to it. A charge (`account`) saves a roster whose posts nobody loaded: read as an
+    empty board they would hold or release the wrong ones, so the fields stay as the last load left them."""
+    if os.path.abspath(str(d)) not in LOADED_POSTS:
+        return False
     members = state.get("members") if isinstance(state.get("members"), dict) else {}
     asked = {recipient for _, asker, recipient in unanswered(members, loaded_posts(d)) if asker == COORDINATOR}
     table = None if state.get("closed") else table_of(d)

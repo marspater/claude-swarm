@@ -6,7 +6,7 @@ import re
 from common import GitTimeout, atomic_write, git
 
 from .journal import run_file
-from .text import shown
+from .text import fenced, shown
 
 SLICE_FLAG = "--slice="
 SLICE_USAGE = "--slice takes a document and what to take from it, as --slice=AUDIT.md:B7,B10 or --slice=AUDIT.md:L40-95"
@@ -17,9 +17,6 @@ LINES = re.compile(r"L(\d+)-(\d+)")
 # A Markdown heading. Matches "## B7 Seek" -> ("##"); rejects "#tag" and "    # code".
 # https://regex101.com/?flavor=python&regex=%20%7B0%2C3%7D%28%23%7B1%2C6%7D%29%28%3F%3A%5Cs%7C%24%29&flags=gm&testString=%23%23%20B7%20Seek%0A%23tag%0A%20%20%20%20%23%20code
 HEADING = re.compile(r" {0,3}(#{1,6})(?:\s|$)")
-# A code fence. Matches "```py" and "~~~"; rejects "``x``".
-# https://regex101.com/?flavor=python&regex=%5Cs%2A%28%60%7B3%2C%7D%7C~%7B3%2C%7D%29&flags=gm&testString=%60%60%60py%0A~~~%0A%60%60x%60%60
-FENCE = re.compile(r"\s*(`{3,}|~{3,})")
 # A list item. Matches "  - B7: x" -> ("  ") and "3. x" -> (""); rejects "-x" and "3.5 s".
 # https://regex101.com/?flavor=python&regex=%28%5Cs%2A%29%28%3F%3A%5B-%2A%2B%5D%7C%5Cd%2B%5B.%29%5D%29%5Cs&flags=gm&testString=%20%20-%20B7%3A%20x%0A3.%20x%0A-x%0A3.5%20s
 ITEM = re.compile(r"(\s*)(?:[-*+]|\d+[.)])\s")
@@ -27,19 +24,9 @@ ITEM = re.compile(r"(\s*)(?:[-*+]|\d+[.)])\s")
 
 def headings(lines: "list[str]") -> "dict[int, int]":
     """{index: level} of the headings of LINES, those inside a code fence left out."""
-    found, fence = {}, ""
-    for at, line in enumerate(lines):
-        mark = FENCE.match(line)
-        if fence:
-            if mark and mark[1].startswith(fence):
-                fence = ""
-        elif mark:
-            fence = mark[1]
-        else:
-            head = HEADING.match(line)
-            if head:
-                found[at] = len(head[1])
-    return found
+    quoted = fenced(lines)
+    heads = ((at, HEADING.match(line)) for at, line in enumerate(lines) if at not in quoted)
+    return {at: len(head[1]) for at, head in heads if head}
 
 
 def indent(line: str) -> int:

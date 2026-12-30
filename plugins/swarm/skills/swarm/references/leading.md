@@ -43,7 +43,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **Pass the user's words on, one post each.** An instruction, a correction or an answer goes to the coordinator as one post that starts with `@coordinator`, `ask: false`, with `re: [N]` when it answers a post of the coordinator's. Keep the user's meaning and figures exact, and add nothing they did not say. Several instructions in one message are one post. Never post to a member: the coordinator would not know of it.
 
-**Order no change of base while a shared run is open.** The guard refuses a rebase or a branch merge to every member until the close: do it before `init` or after the close, and tell the user which.
+**Order no change of base while a shared run is open.** The guard refuses a rebase or a branch merge to everyone: do it before `init` or after the close, and tell the user which. When the push target moved during the run, the engine merges it once into the committed work, as a new candidate: push after that one lands. A conflict comes to you as a question. In an isolated run the move is reported and no merge is made: landing on the moved target is yours. A checkout already behind its target when the plan is made is not reported: bring it up to date before `init`.
 
 **What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
 

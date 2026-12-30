@@ -8,8 +8,8 @@ from .budget import (
     used_by,
 )
 from .candidate import (
-    LIVE_CHECK, QUEUED_STALE_S, actionable_candidate, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
-    recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
+    LIVE_CHECK, QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
+    recent_stale_pass, resting, table_of, verification_running, verifier_due, waiter_running, waiting_verifiers,
 )
 from .commits import commit_follows
 from .goals import finished_view, goals_view, landed_view, unowned_goals, unsettled
@@ -58,6 +58,21 @@ def rework_pause(state, posts):
         if seqs[-1] == seq and len(seqs) >= limit:
             return FAILED_SINCE_ACCEPT % (name, len(seqs)) + " (rework_cap=%d)" % limit, name
     return "", None
+
+
+def target_owed(d):
+    """The candidate whose merge with a moved push target the run owes, by verify.py's own record, or None."""
+    if d is None:
+        return None
+    try:
+        with open(os.path.join(d, "push-target.json"), encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or "owed" not in record:
+        return None
+    import verify  # late: verify.py imports this package
+    return record["owed"]["candidate"] if verify.target_shaped(record) else None
 
 
 def attention(state, posts, d=None):
@@ -197,7 +212,7 @@ def attention(state, posts, d=None):
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
             startable.add(name)
-            by_hooks = hooks_start(state, name, actionable_candidate(table_of(d) if d is not None else None) is not None)
+            by_hooks = hooks_start(state, name, verifier_due(member, table_of(d) if d is not None else None, ready))
             # The hooks try once for a brief. A try that failed leaves the start to the coordinator until a new one comes.
             failed = by_hooks and member.get("start_failed") == owed[0]
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
@@ -361,7 +376,10 @@ def attention(state, posts, d=None):
     commit_owed = (cand_table or {}).get("candidate") if (
         isinstance(cand_table, dict) and cand_table.get("accepted") and not cand_table.get("landed")
         and cand_table.get("mode") == "shared" and commit_follows(d, cand_table)) else None
-    rests = not commit_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
+    # The merge of a push target that moved, owed once the candidate is committed (verify.py writes `owed`): refused
+    # while a member is at work, so the run does not rest on it and the next wake names it.
+    merge_owed = None if state.get("closed") else target_owed(d)  # a closed run owes nothing: the record stays as history
+    rests = not commit_owed and not merge_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
     # investigator's report, a wake ran `board pause` and nothing else.
@@ -391,6 +409,7 @@ def attention(state, posts, d=None):
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
               "commit_owed": commit_owed,
+              "merge_owed": merge_owed,
               # The candidate whose checks, verdict, accept or commit is due: a coordinator is not replaced meanwhile. None once its pass no longer holds.
               "landing": commit_owed or (None if closed or outdated else landing_candidate(cand_table, ready, posts)),
               # What the run's result does not cover, by field: the leader's wake at the landing carries it, and at the
@@ -432,6 +451,7 @@ NEXT_ACTIONS = {
     "checks": "clear the candidate's checks, which ended with nothing to judge ({where})",
     "gate": "have the gate's member report READY again ({where})",
     "dispatch": "run dispatch to prepare the planned candidate",
+    "goal": "give the goal nobody owns to a member, or record where it stands",
 }
 
 
@@ -470,6 +490,10 @@ def next_action(report):
             return {"kind": "commit", "member": COORDINATOR, "seq": 0,
                     "text": "commit the accepted candidate %s by each command its acceptance printed (accept again "
                             "prints what is left): the checkout holds it uncommitted until then" % owed}
+        if report.get("merge_owed"):
+            return {"kind": "merge", "member": COORDINATOR, "seq": 0,
+                    "text": "the push target moved: once no member is at work, merge it into the landed candidate %s "
+                            "with verify.py merge (commit again prints the command)" % report["merge_owed"]}
         if asking:
             return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the hooks start the members that can act"}
         return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}

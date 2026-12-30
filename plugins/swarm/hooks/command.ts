@@ -586,8 +586,11 @@ function statementsOf(command: string): Statement[] {
     }
     if (ch === "'" && dollar === i - 1) {
       // $'…' takes escapes, so \' does not end it.
+      const open = i
       for (i++; i < command.length && command[i] !== "'"; i++) if (command[i] === '\\') i++
-      if (i >= command.length) unread = true
+      // In `$$'a\'` bash reads `$$` and then a plain quote, which its backslash does not escape; zsh reads `$'…'`.
+      const isPlainInBash = command[open - 2] === '$' && command.slice(open, i).includes('\\')
+      if (i >= command.length || isPlainInBash) unread = true
       continue
     }
     if (ch === "'" || ch === '"') {
@@ -737,9 +740,11 @@ export const CASE_PATTERN = new RegExp(`^${CASE_ARMS}\\s*`)
 const SHELL_WORD = `(?:"[^"]*"|'[^']*'|\\\\.|[^\\s"'\\\\])+`
 const prefixOptions = (valued: string, long = '') =>
   `(?:\\s+(?:-[^\\s\\-${valued}]*[${valued}](?=\\s)\\s+${SHELL_WORD}|${long && `--(?:${long})(?=\\s)\\s+${SHELL_WORD}|`}-\\S+))*`
-const WRAPPER = new RegExp(`^(?:[({!]|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
+// zsh's and bash's `coproc CMD` and `coproc NAME { …; }`: the command after it runs beside the shell.
+const COPROC = String.raw`coproc(?=\s|$)(?:\s+[A-Za-z_]\w*(?=\s*[({]))?`
+const WRAPPER = new RegExp(`^(?:[({!]|${COPROC}|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
   `exec(?=\\s|$)${prefixOptions('a')}|time(?=\\s|$)${prefixOptions('of')}|env(?=\\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|case\\s+(?:"[^"]*"|'[^']*'|\\S+)\\s+in(?=\\s|$)|${CASE_ARMS}(?!\\s*\\d*[<>]))\\s*`)
-const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
+const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|${COPROC}|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
   String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)|${CASE_ARMS}(?!\s*\d*[<>]))\s*`)
 
 // The two patterns read in place from an index (sticky), without their `^`: taking one wrapper off a copy of the text at
@@ -884,7 +889,7 @@ function wordsOf(text: string, mark: boolean): string[] {
       if (word !== undefined) words.push(finishedWord(word, isBare))
       word = undefined
     } else {
-      if (word === undefined) isBare = !WORD_QUOTES.includes(ch)
+      if (word === undefined) isBare = !WORD_QUOTES.includes(ch) && !(ch === DOLLAR && folded[at + 1] === SINGLE_QUOTE)
       const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
       word = read.word
       last = read.last
@@ -941,8 +946,8 @@ export function namedIn(action: string, args: readonly string[]): string | undef
 export function boardCalls(command: string): ParsedBoardCall[] {
   const results: ParsedBoardCall[] = []
   for (const { text, piped } of scanShell(command)) {
-    // `env`, `nohup`, `if` and their like stand before the call without changing what it is.
-    const segment = unwrap(text).text
+    // `env`, `nohup`, `if` and their like stand before the call without changing what it is, nor does a subshell's `)`.
+    const segment = closesAfter(unwrap(text).text).text.trimEnd()
     const match = BOARD_CALL.exec(segment)
     if (!match) continue
     const words = shellWords(segment)
@@ -982,7 +987,7 @@ export function ranStatements(command: string): string[] {
   const statements = scanShell(command)
   return statements.flatMap((s, at) => {
     const before = statements[at - 1]
-    const isSkipped = before?.next === '||' && NEVER_FAILS.has((before.plain ?? before.text).trim())
+    const isSkipped = before?.next === '||' && NEVER_FAILS.has(shellWords(before.plain ?? before.text).join(' '))
     return isSkipped ? [] : [s.plain ?? s.text, ...(s.inner ?? []).flatMap(ranStatements)]
   })
 }
@@ -1189,6 +1194,23 @@ export function suCommand(args: readonly string[]): string | undefined {
   }
   return undefined
 }
+export const MAN = 'man'
+// The variables man takes its pager from, set before it: "MANPAGER=x" → ("x"), "PAGER=x" → ("x"); rejects "GIT_PAGER=x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3AMAN%29%3FPAGER%3D%28%5B%5Cs%5CS%5D%2A%29%24&flags=gm&testString=MANPAGER%3Dx%0APAGER%3Dx%0AGIT_PAGER%3Dx
+// man's pager variable named anywhere: "export MANPAGER=x" and "PAGER"; rejects "GIT_PAGER" and "PAGERS".
+const PAGER_NAME = /(?<!\w)(?:MAN)?PAGER(?!\w)/
+const PAGER_VARIABLE = /^(?:MAN)?PAGER=([\s\S]*)$/
+// man's pager option, alone or last in a cluster, with what is attached: "-P" → (""), "-aPless" → ("less"), "--pager=x" → ("x"); rejects "-p" and "--pager-x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-Za-z%5D%2A%3FP%7C--pager%28%3F%3A%3D%7C%24%29%29%28%5B%5Cs%5CS%5D%2A%29%24&flags=gm&testString=-P%0A-aPless%0A--pager%3Dx%0A-p%0A--pager-x
+const PAGER_OPTION = /^(?:-[A-Za-z]*?P|--pager(?:=|$))([\s\S]*)$/
+/** The commands a `man` statement's WORDS give as its pager, each of which man hands to `sh -c`: `-P x`, `--pager=x`, `MANPAGER=x`. */
+export function manPagers(words: readonly string[]): string[] {
+  return words.flatMap((word, k) => {
+    const option = PAGER_OPTION.exec(word)
+    const script = option ? option[1] || words[k + 1] : PAGER_VARIABLE.exec(word)?.[1]
+    return script ? [script] : []
+  })
+}
 // The options that carry a shell's own inline script: fish takes one on -C/--init-command as well as on -c/--command,
 // and every other shell in SHELLS reads its script from -c alone. A name under no key reads its script on an option
 // this cannot name, so its words are unread rather than a script file (`fish -C 'rm x'` read as a file nothing opens).
@@ -1198,14 +1220,38 @@ const SHELL_CODE: ReadonlyMap<string, readonly string[]> = new Map<string, reado
   ...['sh', 'bash', 'rbash', 'dash', 'ash', 'ksh', 'mksh', 'pdksh', 'lksh', 'oksh', 'zsh', 'yash', 'posh', 'csh', 'tcsh']
     .map((name): [string, readonly string[]] => [name, POSIX_CODE]),
 ])
+// The shells whose `-o` always takes the next word (`bash -oe pipefail`); any other also reads the rest of its own (`zsh -opipefail`).
+const NEXT_WORD_OPTIONS: ReadonlySet<string> = new Set(['sh', 'bash', 'rbash', 'dash', 'ash'])
+const OPTION_WORD = /^[-+]./
+// The long options of a shell, bash's and zsh's, whose value is the next word.
+const SHELL_LONG_VALUED: ReadonlySet<string> = new Set(['--rcfile', '--init-file', '--emulate'])
+// A script file that is the shell's own input: "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"; rejects "/dev/fd/3" and "x.sh".
+// https://regex101.com/?flavor=javascript&regex=%5E%2Fdev%2F%28%3F%3Astdin%7Cfd%2F0%29%24%7C%5E%2Fproc%2Fself%2Ffd%2F0%24&flags=gm&testString=%2Fdev%2Fstdin%0A%2Fdev%2Ffd%2F0%0A%2Fproc%2Fself%2Ffd%2F0%0A%2Fdev%2Ffd%2F3%0Ax.sh
+export const INPUT_PATH = /^\/dev\/(?:stdin|fd\/0)$|^\/proc\/self\/fd\/0$/
+// Any other open descriptor, whose text no word shows: "/dev/fd/3", "/proc/self/fd/63"; rejects "/dev/fd" and "/dev/null".
+// https://regex101.com/?flavor=javascript&regex=%5E%2F%28%3F%3Adev%7Cproc%2Fself%29%2Ffd%2F%5Cd%2B%24&flags=gm&testString=%2Fdev%2Ffd%2F3%0A%2Fproc%2Fself%2Ffd%2F63%0A%2Fdev%2Ffd%0A%2Fdev%2Fnull
+const DESCRIPTOR_PATH = /^\/(?:dev|proc\/self)\/fd\/\d+$/
+// A word that opens a process substitution read as a file: "<(echo" and zsh's "=(echo"; rejects "<" and "a=(b)".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%3C%3D%5D%5C%28&flags=gm&testString=%3C%28echo%0A%3D%28echo%0A%3C%0Aa%3D%28b%29
+const SUBSTITUTED_FILE = /^[<=]\(/
+/**
+ * WORDS with each one that names a text made when the line runs, `<(…)` or an open descriptor, read as UNREAD: the
+ * script a shell or an interpreter takes from there is spelled nowhere. Asked before `withoutRedirects`, which would
+ * take `<(…` for a redirection.
+ */
+export function unseenFiles(words: readonly string[]): string[] {
+  return words.map(word => SUBSTITUTED_FILE.test(word) || (DESCRIPTOR_PATH.test(word) && !INPUT_PATH.test(word)) ? UNREAD : word)
+}
 /**
  * What a shell's words after its name run: the program its own script option gives (`code`, with the operands after
- * it, which the program may run as `$1`), a script file, or its input (`stdin`). `-o`, `-O` and `--rcfile` take a
- * value, so `bash -o pipefail` still reads its input; a c in a value is no -c. SHELL, the name `SHELLS` matched,
- * decides which option carries the script (`SHELL_CODE`); one it does not know reads it from nowhere this can see.
+ * it, which the program may run as `$1`), a script file (UNREAD for one `unseenFiles` marks), or its input (`stdin`).
+ * `-o`, `-O` and `--rcfile` take a value, so `bash -o pipefail` still reads its input; a c in a value is no -c. No
+ * option's name starts with a dash, so an `-o` before an option word has its value in its own (`zsh -opipefail -c x`).
+ * SHELL, the name `SHELLS` matched, decides which option carries the script (`SHELL_CODE`); one it does not know reads
+ * it from nowhere this can see.
  */
 export function shellLaunch(args: readonly string[], shell = 'sh'): { code?: string; operands: string[]; file?: string; stdin: boolean; fed?: string } {
-  const { words, fed } = withoutRedirects(args)
+  const { words, fed } = withoutRedirects(unseenFiles(args))
   const codeOptions = SHELL_CODE.get(shell)
   if (codeOptions === undefined) return { code: UNREAD, operands: [], stdin: false, ...(fed === undefined ? {} : { fed }) }
   let i = 0
@@ -1218,20 +1264,24 @@ export function shellLaunch(args: readonly string[], shell = 'sh'): { code?: str
       i++
       break
     }
-    if (!/^[-+]./.test(word)) break
+    if (!OPTION_WORD.test(word)) break
     if (word.startsWith('--')) {
       const equals = word.indexOf('=')
       const named = equals < 0 ? word : word.slice(0, equals)
       if (codeOptions.includes(named)) {
         isCode = true
         if (equals >= 0) attached = word.slice(equals + 1)
-      } else if (named === '--rcfile' || named === '--init-file') i++
+      } else if (equals < 0 && SHELL_LONG_VALUED.has(named)) i++
       continue
     }
-    for (const option of word.slice(1)) {
+    for (const [at, option] of [...word.slice(1)].entries()) {
+      const isLast = at === word.length - 2
+      const takesNext = !OPTION_WORD.test(words[i + 1] ?? '')
       if (codeOptions.includes(`-${option}`) && word.startsWith('-')) isCode = true
       else if (option === 's') isStdin = true
-      else if (option === 'o' || option === 'O') i++
+      else if (option === 'o' && !isLast && !(NEXT_WORD_OPTIONS.has(shell) && takesNext)) break
+      // zsh's `-O` takes no value, and one before an option word none either.
+      else if ((option === 'o' || (option === 'O' && NEXT_WORD_OPTIONS.has(shell))) && takesNext) i++
     }
   }
   const operands = words.slice(i)
@@ -1240,7 +1290,7 @@ export function shellLaunch(args: readonly string[], shell = 'sh'): { code?: str
   if (isCode) return attached === undefined
     ? { code: operands[0] ?? '', operands: operands.slice(1), stdin: false, ...extra }
     : { code: attached, operands, stdin: false, ...extra }
-  return isStdin || operands.length === 0 ? { operands, stdin: true, ...extra } : { operands, file: operands[0], stdin: false, ...extra }
+  return isStdin || !operands.length || INPUT_PATH.test(operands[0]!) ? { operands, stdin: true, ...extra } : { operands, file: operands[0], stdin: false, ...extra }
 }
 
 // Commands that only print their words: what follows `echo` is text, not a program, unless the script redefines it.
@@ -1268,7 +1318,7 @@ export function printersMayRun(script: string): boolean {
   return REDEFINES_PRINTER.test(script) || STARTUP_ENV.test(script) || SOURCES_FILE.test(script)
 }
 // How deep scriptsRun reads scripts inside scripts.
-const SCRIPT_DEPTH = 6
+const SCRIPT_DEPTH = 7
 // How much script text scriptsRun reads, every eval suffix counted, before it stops: 800 evals took seconds, and a
 // guard the host times out lets the call through.
 const SCRIPT_BUDGET = 1_000_000
@@ -1277,7 +1327,7 @@ const SCRIPT_BUDGET = 1_000_000
  * shell, `eval`, `watch` or `env -S`, at any depth. Each script is listed once: every `eval` word hands on the words
  * after it, so `eval eval … eval x` names the same suffixes again and again, and listing each per path grew as the
  * words to the power of the depth (thirty evals: seconds, then a stack overflow that let the guards' call through).
- * Past SCRIPT_BUDGET characters the list ends in UNREAD, a script that stands for whatever was left unread: every
+ * Past SCRIPT_BUDGET characters, or with a script deeper than SCRIPT_DEPTH, the list ends in UNREAD, a script that stands for whatever was left unread: every
  * guard refuses a command whose list holds it.
  */
 export function scriptsRun(command: string): string[] {
@@ -1291,14 +1341,21 @@ function listScripts(command: string): string[] {
   // Read off the whole line as well as each script: `BASH_ENV=defs bash -c 'echo …'` rebinds echo where the inner
   // script shows nothing.
   const isLineRebinding = printersMayRun(command)
+  // The scripts past the depth read: one that is met nowhere shallower is left unread, and the list says so.
+  const tooDeep = new Set<string>()
+  // A man whose pager the line sets apart from it (`export MANPAGER=x; man ls`): the command it runs is no word of its own.
+  let isPagerApart = false
   const walk = (script: string, depth: number): void => {
     budget -= script.length
     if (budget < 0) return
+    if (depth > SCRIPT_DEPTH) {
+      tooDeep.add(script)
+      return
+    }
     const seen = readAt.get(script)
     if (seen !== undefined && seen <= depth) return
     if (seen === undefined) found.push(script)
     readAt.set(script, depth)
-    if (depth > SCRIPT_DEPTH) return
     const printersAreOwn = !isLineRebinding && !printersMayRun(script)
     for (const statement of scanShell(script)) {
       // Spent: what is left is UNREAD, so no suffix is built only to be dropped.
@@ -1311,7 +1368,8 @@ function listScripts(command: string): string[] {
         if (budget < 0) return
         const name = word.replace(/^.*\//, '')
         const isShell = SHELLS.test(name)
-        if (!isShell && name !== 'eval' && name !== 'watch' && name !== 'flock' && name !== 'su') return
+        const isMan = name === MAN && isCommandAt(words, k)
+        if (!isShell && !isMan && name !== 'eval' && name !== 'watch' && name !== 'flock' && name !== 'su') return
         // The words after a launcher, copied only for a launcher and charged to the budget: copied for every word,
         // thirty thousand inert words made hundreds of millions of entries the budget never saw.
         budget -= words.length - k
@@ -1324,7 +1382,12 @@ function listScripts(command: string): string[] {
           else if (shell.stdin && shell.fed !== undefined) walk(shell.fed, depth + 1)
           // A heredoc it reads is its script, whatever its quoting: an unquoted one's expansions are refused apart.
           else if (shell.stdin) for (const doc of statement.docs ?? []) walk(doc, depth + 1)
-        } else if (name === 'su') {
+        } else if (isMan) {
+          const pagers = manPagers(shellWords(statement.text))
+          if (!pagers.length && PAGER_NAME.test(command)) isPagerApart = true
+          for (const pager of pagers) walk(pager, depth + 1)
+        }
+        else if (name === 'su') {
           const script = suCommand(after)
           if (script !== undefined) walk(script, depth + 1)
         } else if (name === 'eval') walk(after.join(' '), depth + 1)
@@ -1352,7 +1415,7 @@ function listScripts(command: string): string[] {
     }
   }
   walk(command, 0)
-  return budget < 0 ? [...found, UNREAD] : found
+  return budget < 0 || isPagerApart || [...tooDeep].some(script => !readAt.has(script)) ? [...found, UNREAD] : found
 }
 function watchCommand(args: readonly string[]): string {
   let i = 0
@@ -1414,6 +1477,8 @@ const PYTHON = /^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/
 // given the script (runpy, pdb, cProfile, trace) may run it.
 const READING_MODULES = new Set(['py_compile', 'compileall', 'tokenize', 'tabnanny', 'pyflakes', 'mypy', 'ruff', 'black', 'isort', 'flake8',
   'pylint', 'pycodestyle'])
+// Modules that run the module or the script they are given.
+const MODULE_RUNNERS: ReadonlySet<string> = new Set(['runpy', 'pdb', 'cProfile', 'profile', 'trace', 'coverage'])
 // Interpreters that take a program inline (`perl -e`, `node -e`, `ruby -e`, awk's program) or from their input.
 const SCRIPTERS = /^(?:perl|ruby|node|nodejs|bun|deno|php|lua|osascript|[gmn]?awk|Rscript|tclsh|expect)$/
 
@@ -1452,7 +1517,18 @@ const ESCAPED_DOT = String.raw`\.`
 // edit of `dashboard.py`, was refused as the engine itself (found 2026-12-10). For "board.py": matches "/p/board.py",
 // "open('board.py')" and "board.py.bak"; rejects "test_board.py", "dashboard.py" and "board.pyc".
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw.-%5D%29board%5C.py%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=%2Fp%2Fboard.py%0Aopen%28%27board.py%27%29%0Aboard.py.bak%0Atest_board.py%0Adashboard.py%0Aboard.pyc
-const namesPart = (text: string, file: string): boolean => new RegExp(String.raw`(?<![\w.-])${file.replace('.', ESCAPED_DOT)}(?![\w-])`).test(text)
+const namesPart = (text: string, file: string): boolean => namesPath(text, file) || importsModule(text, file)
+const namesPath = (text: string, file: string): boolean => new RegExp(String.raw`(?<![\w.-])${file.replace('.', ESCAPED_DOT)}(?![\w-])`).test(text)
+/**
+ * Whether TEXT, a Python program, imports FILE's module by its name instead of its path. For "board.py": matches
+ * "import board", "import os, board.commands as b", "from board import main", "from scripts import board",
+ * `__import__("board")` and "run_module('scripts.board')"; rejects "import chessboard", 'd["board"]' and "import board_x".
+ */
+function importsModule(text: string, file: string): boolean {
+  const module = file.replace(/\.py$/, '')
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5E%5Cw.%5D%29%28%3F%3Aimport%7Cfrom%29%5Cs%5B%5E%5Cn%3B%5D%2A%28%3F%3C%21%5Cw%29board%28%3F%21%5Cw%29%7C%28%3F%3A__import__%7Cimport_module%7Crun_module%29%5Cs%2A%5C%28%5Cs%2A%5B%27%22%5D%28%3F%3A%5Cw%2B%5C.%29%2Aboard%28%3F%21%5Cw%29&flags=gm&testString=import%20board%0Aimport%20os%2C%20board.commands%20as%20b%0Afrom%20scripts%20import%20board%0A__import__%28%22board%22%29%0Aimport%20chessboard%0Aimport%20board_x
+  return new RegExp(String.raw`(?:^|[^\w.])(?:import|from)\s[^\n;]*(?<!\w)${module}(?!\w)|(?:__import__|import_module|run_module)\s*\(\s*['"](?:\w+\.)*${module}(?!\w)`).test(text)
+}
 function namesFile(words: readonly string[], file: string): boolean {
   return words.some(word => namesPart(word, file))
 }
@@ -1483,7 +1559,10 @@ function programRuns(args: readonly string[], i: number, j: number, file: string
   // `-m board` or `-m scripts.board` runs the engine script as a module: the module's last dotted part names it.
   // Strips "scripts." from "scripts.board"; leaves "board" as is.
   // https://regex101.com/?flavor=javascript&regex=%5E.*%5C.&flags=gm&testString=scripts.board%0Aboard
-  if (value.replace(/^.*\./, '') === file.replace(/\.py$/, '')) return 'other'
+  const module = file.replace(/\.py$/, '')
+  if (value.replace(/^.*\./, '') === module) return 'other'
+  // `-m runpy board` and `-m cProfile -m board` run the module they are given.
+  if (MODULE_RUNNERS.has(value) && rest.some(word => word.replace(/^.*\./, '') === module)) return 'other'
   return namesFile(rest, file) ? 'other' : undefined
 }
 /**
@@ -1625,13 +1704,17 @@ function pythonLaunch(words: readonly string[], k: number, file: string, stdin: 
   if (how === 'other') return RUN_OTHER
   return undefined
 }
+// A process substitution anywhere in a line, read as a file: "bash <(echo x)", "zsh =(echo x)"; rejects "a=(b)" and "$(x)".
+// https://regex101.com/?flavor=javascript&regex=%3C%5C%28%7C%5Cs%3D%5C%28&flags=gm&testString=bash%20%3C%28echo%20x%29%0Azsh%20%3D%28echo%20x%29%0Aa%3D%28b%29%0A%24%28x%29
+const SUBSTITUTES_FILE = /<\(|\s=\(/
 /** How the python, shell or interpreter at WORDS[k], if it is one, runs `file`; undefined when the statement's later words decide. */
 function interpreterLaunch(words: readonly string[], k: number, file: string, stdin: string): Launch | undefined {
   const name = baseName(words[k]!)
   const after = words.slice(k + 1)
   if (PYTHON.test(name)) return pythonLaunch(words, k, file, stdin)
   if (!isCommandAt(words, k)) return undefined
-  if (SHELLS.test(name)) return shellLaunch(after, name).stdin && stdin.includes(file) ? RUN_OTHER : undefined
+  // `bash <(echo '…')` runs what the substitution prints, which only the line's own text can name.
+  if (SHELLS.test(name)) return (shellLaunch(after, name).stdin || SUBSTITUTES_FILE.test(stdin)) && stdin.includes(file) ? RUN_OTHER : undefined
   if (!SCRIPTERS.test(name)) return undefined
   if (namesFile(after, file)) return RUN_OTHER
   return !after.some(word => !word.startsWith('-')) && namesPart(stdin, file) ? RUN_OTHER : undefined
@@ -1656,24 +1739,31 @@ export function runsHeldInitStatement(stmt: Statement, held: readonly string[]):
   return isRun && words[at + 2] === 'init'
 }
 
-/** Whether a statement runs a variable that holds the board script, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */
-export function runsHeldInit(command: string): boolean {
-  const held = heldBoardNames(command)
+/** Whether a statement of COMMAND runs a variable that holds the board script, one of HELD, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */
+export function runsHeldInit(command: string, held: readonly string[] = heldBoardNames(command)): boolean {
   return held.length > 0 && scanShell(command).some(stmt => runsHeldInitStatement(stmt, held))
 }
 
 /**
- * Whether COMMAND names an init inside a substitution, where its folder is not printed: the board's script typed out
- * there, or a variable of the line that holds it.
+ * Whether COMMAND names an init inside a script it runs (a substitution, whose folder is not printed, `bash -c`, `eval`,
+ * a shell's heredoc): the board's script typed out there, or a variable of the line that holds it.
  */
 export function hiddenInit(command: string): boolean {
-  return substitutions(command).some(body => /\bboard\.py\b[^\n;|&]*\sinit\s/.test(body) ||
-    runsHeldInit(`${command.replace(/\$\([\s\S]*$/, '')}\n${body}`))
+  const held = heldBoardNames(command)
+  return scriptsRun(command).slice(1).some(body => /\bboard\.py\b[^\n;|&]*\sinit(?![\w-])/.test(body) ||
+    runsHeldInit(body, held) || runsTypedInit(body))
 }
 
-/** Whether COMMAND may make a run: an init typed out, held in a variable of the line, or named in a substitution. */
+/** Whether a statement of SCRIPT runs `init` on the board script typed out, behind any wrapper. */
+const runsTypedInit = (script: string): boolean => scanShell(script).some(stmt => {
+  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text).text).text)).words
+  const at = scriptIndex(words, 'board.py')
+  return at >= 0 && words[at + 2] === 'init'
+})
+
+/** Whether COMMAND may make a run: an init typed out, held in a variable of the line, or named in a script it runs. */
 export function submitsInit(command: string, calls: readonly ParsedBoardCall[] = boardCalls(command)): boolean {
-  return !calls.some(call => call.action === 'init') && (runsHeldInit(command) || hiddenInit(command))
+  return !calls.some(call => call.action === 'init') && (runsHeldInit(command) || runsTypedInit(command) || hiddenInit(command))
 }
 
 /** True when a shell segment contains any unquoted output redirection other than pure fd duplication (e.g. `2>&1`). */

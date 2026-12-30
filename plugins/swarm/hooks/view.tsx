@@ -631,7 +631,7 @@ export function GraphControls(
 }
 
 function milestoneRow(m: Milestone, tokensUsed?: number): string {
-  if (m.stage === 'accepted') return `✓ ${m.name} landed ${(m.landed ?? '').slice(0, SHORT_COMMIT)}`
+  if (m.stage === 'accepted') return `✓ ${m.name} landed ${String(m.landed ?? '').slice(0, SHORT_COMMIT)}`
   if (m.stage !== 'started') return `· ${m.name} planned`
   const used = Math.max(0, (tokensUsed ?? 0) - (m.spent_at_start ?? 0))
   const of = m.budget ? ` of ${m.budget.toLocaleString()}` : ''

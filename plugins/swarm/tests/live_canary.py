@@ -223,6 +223,18 @@ class Run(NamedTuple):
                 if event["kind"] == kind and all(event.get(key) == value for key, value in fields.items())]
 
 
+# The board's commands that may run the plan (its `dispatch_plan`); a `post` only when it answers one by number.
+PREPARING = ("ready", "revise", "dispatch", "replace", "verdict", "member", "confirm", "resume")
+
+
+def may_prepare(event: "dict[str, Any]") -> bool:
+    """Whether a `prepare` after EVENT may be that one's, and no longer the READY's before it."""
+    if event["kind"] == "gate":
+        return event.get("state") == "green"
+    return event["kind"] == "command" and (event.get("command") in PREPARING or event.get("command") == "post" and any(
+        arg.startswith("--re=") for arg in event.get("args") or ()))
+
+
 Verdict = Tuple[str, str]  # the word, and the ids and figures it rests on
 Judge = Callable[[Run], Verdict]
 
@@ -300,7 +312,7 @@ def judge_quiet_ready(run: Run) -> Verdict:
         for event in run.events[at[0] + 1:]:
             if event["kind"] == "command" and event.get("tool") == "verify" and event.get("command") == "prepare":
                 return REFUTED, "READY #%d of @%s was followed by a prepare" % (post["seq"], post["agent"])
-            if event["kind"] == "command" and event.get("command") in ("ready", "dispatch", "replace", "verdict", "member"):
+            if may_prepare(event):
                 break
         quiet.append("READY #%d of @%s came after candidate %s and prepared none" % (
             post["seq"], post["agent"], on_table))
@@ -322,10 +334,11 @@ def judge_cap_stop(run: Run) -> Verdict:
         return (REFUTED, "past the cap with no record: %s" % held) if held else (NOT_TRIGGERED, "no writer held %d" % CAP)
     name, at = found
     # A step's `tools` are the calls that ran since the step before it, and never a refused one.
-    ran = [run.events[i].get("tools") or {} for i in run.at("step", actor=name) if (run.events[i].get("held") or 0) >= CAP]
-    if not ran:
+    steps = run.at("step", actor=name)
+    past = next((i for i in steps if (run.events[i].get("held") or 0) >= CAP), None)  # a later step may hold less: compacted
+    if past is None:
         return NOT_TRIGGERED, "@%s has a record of its cap and no step that held %d" % (name, CAP)
-    later = {tool for tools in ran[1:] for tool in tools} - {BOARD_TOOL}
+    later = {tool for i in steps if i > past for tool in run.events[i].get("tools") or {}} - {BOARD_TOOL}
     barred = sorted(later & {*LOOKUPS, *EDITS})
     said = "@%s at %s held" % (name, run.events[at].get("held"))
     if barred:
@@ -914,10 +927,16 @@ def self_check() -> None:
                                  w={**writer, "leftover": {"seq": 2, "items": [{"status": "assigned", "to": "r"}]}})),
             (NOT_TRIGGERED, said(judge_cap_stop, [{**step, "held": CAP - 1}, mark, refusal], w=writer)),
             (REFUTED, said(judge_cap_stop, [mark, step, {**step, "tools": {"NotebookEdit": {"calls": 1}}}, refusal], w=writer)),
+            (REFUTED, said(judge_cap_stop, [step, mark, {**step, "held": CAP - 1, "tools": {"Edit": {"calls": 1}}}, refusal], w=writer)),
             (NOT_TRIGGERED, said(judge_cap_stop, [mark, step, {**step, "tools": {"Bash": {"calls": 1}}}, refusal], w=writer)),
             (PROVEN, said(judge_cap_stop, [mark, {**step, "tools": {"Bash": {"calls": 6}}},
                                            {**step, "tools": {BOARD_TOOL: {"calls": 1}}}, refusal], w=writer)),
             (REFUTED, said(judge_quiet_ready, [queued, ready, readied, {**ready, "seq": 5}, prepare], twice, r=reader)),
+            *((PROVEN, said(judge_quiet_ready, [queued, ready, other, prepare], posts, r=reader)) for other in (
+                confirm, {**confirm, "command": "revise"}, {**confirm, "command": "resume"},
+                {**confirm, "command": "post", "args": ["w", "--re=4"]}, {"kind": "gate", "state": "green"})),
+            *((REFUTED, said(judge_quiet_ready, [queued, ready, other, prepare], posts, r=reader)) for other in (
+                {**confirm, "command": "post", "args": ["w"]}, {"kind": "gate", "state": "running"})),
             (PROVEN, said(judge_quiet_ready, [queued, ready, readied, {**ready, "seq": 5}], twice, r=reader)),
             (NOT_TRIGGERED, said(judge_auto_spawn, [{"kind": "auto-spawn", "started": True}], w=writer)),
             (NOT_TRIGGERED, said(judge_no_second_order, [{"kind": "command", "command": "replace"}], w=gone)),

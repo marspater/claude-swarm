@@ -11,7 +11,7 @@ from collections import Counter
 from typing import Any, Callable, Container, Iterable, Tuple
 
 from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
-from .posts import latest_reports, verdict_word
+from .posts import latest_reports, rejected, verdict_word
 from .roster import assigned, briefed, is_writer, landed_commit, own_report, policy_of, successor
 from .text import plain
 from .wakes import can_receive_turn, unwoken_of
@@ -260,7 +260,7 @@ class Board:
         self.unlanded = {} if is_landed else {name: seq for one in (replaced if isinstance(replaced, list) else ())
                                               if isinstance(one, dict) and one.get("unlanded") for name, seq in ready_seqs(one).items()}
         passes = [post["seq"] for post in posts if post.get("candidate") == candidate.get("candidate") and verdict_word(post) == "VERIFIED"]
-        self.passed = passes[-1] if passes and candidate.get("verified_by") and holds else 0
+        self.passed = passes[-1] if passes and candidate.get("verified_by") and holds and not candidate.get("partial") else 0
         verdict = next((post for post in posts if post["seq"] == self.passed), {})
         listed = {words: verdict.get(field) for field, words in CAVEATS.items()}
         self.caveat = "; ".join("%s: %s" % (words, ", ".join(map(str, some))) for words, some in listed.items()
@@ -270,6 +270,8 @@ class Board:
         """NAME's READY that the board counts, and the newest report in its own words; None for one there is not."""
         member = self.members[name]
         report = self.ready.get(name) or (self.latest.get(name) if member.get("killed") else None)
+        if report and member.get("killed") and any(post["seq"] > report["seq"] and name in rejected(post) for post in self.posts):
+            report = None  # sent back before it left: the piece was never done
         return report if report and report.get("kind") == "ready" else None, own_report(name, assigned(member, self.posts))
 
     def uncovered(self, name: str) -> list[str]:

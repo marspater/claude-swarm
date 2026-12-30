@@ -2,6 +2,8 @@
 import json
 import time
 
+from common import atomic_write
+
 from .journal import COORDINATOR, LATE_NOTICE, LEAD, event, run_file, saved_keys
 from .lease import ROLLOVER
 from .posts import OWN_WORK_CAUSES, runnable, unread_of
@@ -15,7 +17,10 @@ SUPPRESSED_EVENTS = 50  # ledger lines one poll writes at most: a longer backlog
 # A route whose post the coordinator reads when it next acts, and is not woken for: the failure is the start commit's,
 # not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that), and one the engine
 # gave to the worker it belongs to (one-owner) was already woken there, so the coordinator has no ruling to make.
-NO_WAKE_ROUTES = ("failing-before", "one-owner")
+# Green checks whose verifier the hooks start (hooks-start) tell of a start that asks nothing: one that fails wakes it as
+# `unstarted`.
+HOOKS_START = "hooks-start"
+NO_WAKE_ROUTES = ("failing-before", "one-owner", HOOKS_START)
 
 
 def wakes_coordinator(occasion):
@@ -59,7 +64,7 @@ def post_wake(occasion, policy):
         # the verdict side reads (`fail_owned`), which is why a paused, held or exhausted owner wakes the coordinator.
         # Final checks that end green although one fails as the start commit does wait on this turn: only it lands them.
         is_landable = post["check"].get("state") == "green"
-        if (route == "failing-before" and not is_landable) or (route == "one-owner" and occasion.get("rejects_ready")):
+        if route == HOOKS_START or (route == "failing-before" and not is_landable) or (route == "one-owner" and occasion.get("rejects_ready")):
             return None
         return "route" if route else "check"
     if post.get("ask") is True:
@@ -257,14 +262,15 @@ def available_to_act(name, members, startable=()):
 SUPPRESSIONS = {"owned-fail": "a FAIL whose findings are its rejected workers' own",
                 "ready-successor": "a READY's uncovered scope a successor was told about",
                 "one-owner": "a check the board routed to its owner",
-                "failing-before": "a check the start commit fails the same way"}
+                "failing-before": "a check the start commit fails the same way",
+                HOOKS_START: "green checks whose verifier the hooks start"}
 
 
 def suppression_of(occasion, successor_now, rejects_now):
     """The reason OCCASION wakes nobody where the rules would have, or None: the same decision with every suppression
     out of the way is what says a wake was held back rather than never owed.
 
-    Two of the three routes are the wake rules' own decisions and nothing was routed to an owner; only a check the
+    All but one of the routes are the wake rules' own decisions and nothing was routed to an owner; only a check the
     board gave to the worker that owns it is `one-owner`. A baseline failure (`failing-before`) belongs to the start
     commit, so the ledger says so rather than crediting a worker with a failure it never owned."""
     post = occasion.get("post") or {}
@@ -311,8 +317,7 @@ def record_suppressed(d, suppressed, seen=0):
         seq, _, why = key.partition(":")
         event(d, "wake-suppressed", seq=int(seq), why=why, rule=SUPPRESSIONS.get(why, ""))
     try:
-        with open(run_file(d, SUPPRESSED_FILE), "w", encoding="utf-8") as f:
-            json.dump({"keys": sorted(keys)}, f)
+        atomic_write(run_file(d, SUPPRESSED_FILE), json.dumps({"keys": sorted(keys)}))  # puts a file in a link's place
     except OSError:
         pass
 

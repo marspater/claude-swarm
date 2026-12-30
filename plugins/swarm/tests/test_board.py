@@ -35,12 +35,12 @@ import engine  # noqa: E402
 sys.path.insert(0, os.path.dirname(BOARD))
 import board  # noqa: E402
 import verify  # noqa: E402
-from board import candidate, commands, history, journal, metrics, roster, triage, waiters  # noqa: E402
+from board import candidate, commands, goals, history, journal, metrics, roster, triage, waiters, wakes  # noqa: E402
 from board import slices  # noqa: E402
 from board.budget import EDIT_MARK  # noqa: E402
 from board.candidate import came_and_went  # noqa: E402
 from board.posts import FINDING_FIELDS, last_judged, verdict_fields  # noqa: E402
-from board.team import ROW_HEAD, SPENT_HEAD  # noqa: E402
+from board.team import ROW_HEAD, SPENT_HEAD, add_touch  # noqa: E402
 from board.slices import LEAN_TESTS, MAP_BYTES, MAP_FILES, NOTE_LIMIT, extract, file_map  # noqa: E402
 
 if typing.TYPE_CHECKING:
@@ -7432,6 +7432,16 @@ class PieceHandover(unittest.TestCase):
             run_plan=lambda author: calls.append(("plan", author)), tell_match=lambda new, above: calls.append(("match", new, above)))
         return state, calls
 
+    def test_a_ready_that_hands_the_piece_over_still_wakes_whoever_it_answers(self):
+        d = self.crew()
+        enroll(d, "x id=x1", "after id=l1 depends=w")
+        run(d, "post", "x", "--ask", "@w which grammar?")
+        run(d, "read", "w")
+        out = run(d, "ready", "w", "--no-ask", "--re=2", "--uncovered=" + json.dumps(["the tail"]), stdin="the second one")
+        assert "takes over what you left uncovered" in out, out
+        assert "@x" in woken(d), woken(d)
+        assert "@after" not in woken(d), woken(d)
+
     def test_replace_member_refuses_before_it_writes(self):
         d = run(os.path.join(engine.folder(self), ".swarm", "direct"), "init", "Direct").strip()
         enroll(d, "a id=a1", "b id=b1 depends=a")
@@ -7621,13 +7631,15 @@ class PieceHandover(unittest.TestCase):
         run(d, "ready", "w", stdin="parser done")
         run(d, "replace", "v", "v-2")
         run(d, "post", "coordinator", "--no-ask", "--brief=v-2", "@v-2 Test the candidate")
-        green = {"state": "green"}
+        reported = next(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        green, holds = {"state": "green"}, {"inputs": {"w": [reported, None]}}
         for name, handed, table, expect in (
                 ("handed on, nothing to test", "heavy", None, None),
-                ("handed on, checks running", "heavy", {"candidate": "c", "check": {"state": "running"}}, None),
-                ("handed on, already accepted", "heavy", {"candidate": "c", "accepted": True, "check": green}, None),
-                ("handed on, checks green", "heavy", {"candidate": "c", "check": green}, "hooks"),
-                ("replaced by the coordinator", "", {"candidate": "c", "check": green}, None)):
+                ("handed on, checks running", "heavy", {"candidate": "c", **holds, "check": {"state": "running"}}, None),
+                ("handed on, already accepted", "heavy", {"candidate": "c", **holds, "accepted": True, "check": green}, None),
+                ("handed on, a report newer than the candidate's", "heavy", {"candidate": "c", "inputs": {"w": [reported - 1, None]}, "check": green}, None),
+                ("handed on, checks green", "heavy", {"candidate": "c", **holds, "check": green}, "hooks"),
+                ("replaced by the coordinator", "", {"candidate": "c", **holds, "check": green}, "hooks")):
             self.hold(d, "v", handed_over=handed)
             table_path = os.path.join(d, "verification.json")
             if table is None:
@@ -9076,6 +9088,62 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--owed")  # the post step again: one post per token
         assert len(board_posts(d)) == count
 
+    def _green(self, *policy, w=("id=w1", "isolated=0"), v=(), brief=True, before=(), held=False):
+        """A run whose candidate's checks ended green, with @v registered and no agent: the run and its CANDIDATE post."""
+        d, project = self._fresh(*policy)
+        enroll(d, " ".join(("w", *w)), " ".join(("v role=verifier", *v)))
+        if brief:
+            run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v Test the candidate")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        run(d, "read", "coordinator")
+        for command in before:
+            run(d, *command)
+        if held:
+            state = saved(d)
+            state["milestones"] = [{"name": "a", "scope": "", "stage": "started"}, {"name": "b", "scope": "", "stage": "planned"}]
+            state["members"]["v"].update(milestone="b", milestone_held="1")
+            put_saved(d, state)
+        self._check(d, "green", [{"command": "true", "class": "unit", "exit": 0, "seconds": 0.1, "log": "/tmp/check01.log", "reason": None}])
+        run(d, "checks", "--owed")
+        return d, last_post(d, requests=table(d)["candidate"])
+
+    def test_green_checks_wake_no_coordinator_for_a_verifier_the_hooks_start(self):
+        d, post = self._green()
+        report = json.loads(run(d, "attention", "--json"))
+        item = next(one for one in report["items"] if one["kind"] == "unstarted")
+        assert (item["member"], item.get("start")) == ("v", "hooks"), item
+        assert board.wakes_coordinator({"on": "unstarted", "start": "hooks", "policy": report["policy"]}) is None
+        assert report["coordinator_wake"] is None, report["coordinator_wake"]
+        # The note: it is on the coordinator's next page, and the ledger holds the turn it saved.
+        assert "The hooks start @v (auto_spawn=on)." in run(d, "read", "coordinator"), post
+        assert [e["why"] for e in board_events(d) if e["kind"] == "wake-suppressed"] == ["hooks-start"], board_events(d)
+        # Their one try spent, the start is the coordinator's and wakes it.
+        run(d, "start-failed", "v", str(item["seq"]))
+        report = json.loads(run(d, "attention", "--json"))
+        item = next(one for one in report["items"] if one["kind"] == "unstarted")
+        assert item.get("start") == "failed", item
+        assert board.wakes_coordinator({"on": "unstarted", "start": "failed", "policy": report["policy"]}) == "spawn"
+        assert report["next_action"]["kind"] == "unstarted", report["next_action"]
+
+    def test_green_checks_wake_the_coordinator_for_a_verifier_the_hooks_do_not_start(self):
+        for name, how in (("auto_spawn=off", {"policy": ("auto_spawn=off",)}),
+                          ("an exact model", {"v": ("model=claude-opus-5-5",)}),
+                          ("another effort", {"v": ("effort=high",)}),
+                          ("no brief", {"brief": False}),
+                          ("an isolated run", {"w": ("id=w1", "isolated=1")}),
+                          ("a paused run", {"before": (("pause", "the user is away"),)}),
+                          ("a verifier on hold", {"before": (("pause", "v", "waits for a decision"),)}),
+                          ("a verifier of a later milestone", {"held": True}),
+                          ("a start that failed before", {"before": (("start-failed", "v", "1"),)})):
+            with self.subTest(name):
+                options: "dict[str, typing.Any]" = dict(how)
+                d, post = self._green(*options.pop("policy", ()), **options)
+                assert "route" not in post, post
+                assert post["to"] == ["v", "coordinator"], post
+                assert "The hooks start" not in post["text"], post
+                assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] == {"seq": post["seq"], "trigger": "check"}
+
     def test_a_waiter_outlasts_a_held_board_lock_and_a_typed_command_does_not(self):
         d, project = self._fresh()
         enroll(d, "w", "v role=verifier")
@@ -10428,6 +10496,58 @@ class DetachedChecks(unittest.TestCase):
         assert "Candidate %s's pass left a test unconfirmed" % cand in run(d, "limit", "require_guarded=on")
         run(d, "checks", "--stop")
         assert (table(d)["check"]["tier"], table(d)["verified_by"]) == ("final", "v"), "stopping them voided the pass"
+
+    def _blocked_in_final(self, *policy, then=()):
+        """A pass withdrawn by @v's blocked verdict while the final check runs, the board command THEN, and the check let
+        go: (run, the post that says it passed)."""
+        release = os.path.join(engine.folder(self), "release")
+        d, _ = self._final_run(*policy, final="until test -e %s; do sleep 0.05; done" % shlex.quote(release))
+        self.addCleanup(write, release, "")  # after the run's own cleanup, so before it: that one waits for the check
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand)
+        until(lambda: (table(d)["check"].get("tier"), table(d)["check"].get("state")) == ("final", "running"))
+        verdict(d, "v", "blocked", candidate=cand, note="the suite cannot run here")
+        if then:
+            run(d, *then)
+        write(release, "")
+        return d, until(lambda: [p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"])[-1]
+
+    def test_the_retry_after_a_blocked_verdict_names_the_verifier_that_can_take_it(self):
+        for policy, then in ((("fresh_verifier=on",), ()), ((), ("replace", "v", "v-2"))):
+            with self.subTest(policy=policy, then=then):
+                d, said = self._blocked_in_final(*policy, then=then)
+                assert "@v's blocked verdict" in said["text"], said["text"]
+                assert "a post to @v-2, which took its place, and start it if it has no agent yet" in said["text"], said["text"]
+                run(d, "post", "coordinator", "--no-ask", stdin="@v-2 the suite runs here now: your verdict on the candidate again")
+                assert board_posts(d)[-1]["to"] == ["v-2"], board_posts(d)[-1]
+                until(lambda: "@v-2" in woken(d))  # once the dispatch owed to a fresh one is served
+        # with an agent there is nothing to start, and with no successor there is nobody to post to
+        _, said = self._blocked_in_final(then=("replace", "v", "v-2", "id=a3"))
+        assert "a post to @v-2, which took its place.\n" in said["text"], said["text"]
+        _, said = self._blocked_in_final(then=("member", "v", "killed=1", "why=done"))
+        assert "replace one (replace v NEW), and ask that one for the verdict: @v is retired" in said["text"], said["text"]
+
+    def test_final_checks_green_after_a_blocked_verdict_ask_the_coordinator_and_not_that_verifier_again(self):
+        d, said = self._blocked_in_final("accept=user")
+        assert (said["to"], said.get("requests"), said["check"]["state"]) == (["coordinator"], None, "green"), said
+        assert "@v's blocked verdict" in said["text"], said["text"]
+        assert "post your verdict" not in said["text"], said["text"]
+        assert "ask for the verdict by a post to @v.\n" in said["text"], said["text"]
+        assert "through #%d" % said["seq"] not in "".join(line for line in run(d, "wake").splitlines() if line.startswith("@v ")), run(d, "wake")
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+        # once: a later command finds the check posted
+        run(d, "attention", "--json")
+        assert len([p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"]) == 1
+        # and the coordinator's own post still reaches the verifier
+        run(d, "post", "coordinator", "--no-ask", stdin="@v the suite runs here now: your verdict on the candidate again")
+        assert "v" in board_posts(d)[-1]["to"], board_posts(d)[-1]
+
+    def test_final_checks_green_after_a_fail_or_with_the_pass_standing_are_announced_as_before(self):
+        d, _ = self._final_run("accept=user", final="sleep 2")
+        cand = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=cand)
+        said = until(lambda: [p for p in board_posts(d) if (p.get("check") or {}).get("tier") == "final"])[-1]
+        assert "the pass of @v stands" in said["text"], said["text"]
 
     def test_final_checks_wait_for_every_verifier_that_owes_a_pass(self):
         final, times = self._counted("final")
@@ -12641,6 +12761,27 @@ class M2BoardTests(unittest.TestCase):
         assert att["commit_owed"] is None, att
         assert att["next_action"]["kind"] != "commit", att
 
+    def test_the_merge_of_a_moved_push_target_is_owed_by_verifys_record_alone(self):
+        d, _ = self._passed_shared("detached_checks=off accept=user")
+        assert json.loads(run(d, "attention", "--json"))["merge_owed"] is None
+        whole = {"candidate": "c0ffee", "commit": "1" * 40, "remote": "origin", "ref": "refs/heads/main", "head": "2" * 40}
+        for record, owed in (({"owed": whole}, "c0ffee"), ({"owed": {"candidate": "c0ffee"}}, None), ({"owed": whole, "last": []}, None),
+                             ({"owed": None}, None), ({"owed": {**whole, "candidate": 7}}, None), ([], None)):
+            with open(os.path.join(d, "push-target.json"), "w", encoding="utf-8") as f:
+                json.dump(record, f)
+            att = json.loads(run(d, "attention", "--json"))
+            assert att["merge_owed"] == owed, (record, att)
+            assert not (owed and att["resting"]), (record, att)
+            assert verify.target_record(verify.Path(d)).get("owed", {}).get("candidate") == owed, record  # one reading for both
+        assert board.triage.target_owed(None) is None  # the report made of a state alone, with no folder
+        with open(os.path.join(d, "push-target.json"), "w", encoding="utf-8") as f:
+            json.dump({"owed": whole}, f)
+        assert json.loads(run(d, "attention", "--json"))["merge_owed"] == "c0ffee"
+        run(d, "kill")
+        closed = json.loads(run(d, "attention", "--json"))
+        assert closed["merge_owed"] is None, closed  # a closed run owes nothing: the record stays as history
+        assert (closed.get("next_action") or {}).get("kind") != "merge", closed
+
     def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
@@ -12796,6 +12937,8 @@ class M3BoardTests(unittest.TestCase):
                                      "text": "commit the accepted candidate c0ffee by each command its acceptance printed "
                                              "(accept again prints what is left): the checkout holds it uncommitted until then"}
         assert next_action(dict(owed, commit_owed=None))["kind"] == "none"
+        # nor while the merge of a push target that moved is owed: the next wake names it
+        assert next_action(dict(owed, commit_owed=None, merge_owed="c0ffee"))["kind"] == "merge"
         paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
         assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
         assert next_action({"items": [{"kind": "unknown-kind", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "unknown-kind"
@@ -14047,7 +14190,7 @@ class M4BoardTests(unittest.TestCase):
         run(d, "close")  # the way the note names
         assert saved(d).get("closed")
 
-    def test_a_started_milestone_names_only_the_members_the_coordinator_starts(self):
+    def test_a_started_milestone_names_whom_the_hooks_start(self):
         d, _ = self._git_init("detached_checks=off auto_spawn=on")
         run(d, "milestone", "a", "scope=first")
         run(d, "milestone", "b", "scope=second")
@@ -14058,7 +14201,7 @@ class M4BoardTests(unittest.TestCase):
             verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
         run(d, "milestone", "--next")
         text = next(p["text"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started" and p["milestone"]["name"] == "b")
-        assert "Start its members: @vb. The hooks start @wb once briefed (auto_spawn=on)." in text, text
+        assert "Start its members: none. The hooks start @vb @wb once briefed (auto_spawn=on)." in text, text
 
     def test_a_landing_verify_did_not_settle_is_settled_once_by_the_next_command(self):
         d, git = self._git_init("detached_checks=off")
@@ -15375,8 +15518,8 @@ class TaskGoals(unittest.TestCase):
 class FreshVerifier(unittest.TestCase):
     """0.8.0: a verifier is fresh for each candidate (`fresh_verifier=on`). A fail or blocked verdict retires it in the
     engine, and the hooks stop its agent from the roster; the successor slot takes its place with the open finding ids
-    and nobody starts it until a candidate prepared after the rejected one is actionable. The board then asks the
-    coordinator to start it, once (Mode B: spawning stays the coordinator's)."""
+    and nobody starts it until a candidate prepared after the rejected one is actionable. The hooks then start it as any
+    verifier, or the board asks the coordinator to, once."""
 
     def _fresh(self):
         root = engine.folder(self)
@@ -15584,6 +15727,28 @@ class FreshVerifier(unittest.TestCase):
         until(lambda: any(p.get("requests") == cand and p["to"] == ["v-2"] for p in board_posts(d)))
         until(lambda: not board.lock_held(os.path.join(d, ".dispatch-waiter")))
         assert "owed_dispatch" not in saved(d), saved(d)
+
+    def test_the_hooks_start_the_successor_after_a_fail_and_leave_a_blocked_candidates_retry_to_the_coordinator(self):
+        for outcome in ("fail", "blocked"):
+            with self.subTest(outcome):
+                d, project = self._fresh()
+                run(d, "member", "w", "isolated=0")
+
+                def on_table(name):
+                    put_table(d, {"candidate": name, "path": project, "mode": "shared", "digest": "0" * 64, "detached": False,
+                                  "inputs": {"w": [last_post(d, kind="ready")["seq"], None]}})
+                on_table("c1")
+                if outcome == "fail":
+                    fail(d, "v", ["w"], "the retry sends two fetches", candidate="c1")
+                    assert self._unstarted(d) == [], self._unstarted(d)
+                    run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 dedupes")), stdin="fixed")
+                else:
+                    verdict(d, "v", "blocked", candidate="c1", note="no boot")
+                    assert [(i["member"], i.get("start")) for i in self._unstarted(d)] == [("v-2", None)], self._unstarted(d)
+                    run(d, "ready", "w", stdin="again")
+                on_table("c2")
+                run(d, "status")
+                assert [(i["member"], i.get("start")) for i in self._unstarted(d)] == [("v-2", "hooks")], self._unstarted(d)
 
     def test_a_held_successor_given_other_work_is_not_released_by_the_brief_for_it(self):
         d, project = self._fresh()
@@ -17112,6 +17277,14 @@ class OnCallTests(unittest.TestCase):
             assert "note: @wa is on call" in run(d, "post", "coordinator", asks, "@wa and the empty case")
         assert "note: @wb was on call" in run(d, "member", "wb", "killed=1", "why=done", "takeover=tested")
 
+    def test_a_path_under_a_claim_the_member_holds_is_no_new_one(self):
+        d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
+        run(d, "member", "core", "id=c-1", "paths=wa.py", "takeover=tested")
+        state = saved(d)
+        state["members"]["core"]["paths"] = "."
+        put_saved(d, state)
+        run(d, "member", "core", "paths=wa.py")  # narrowed to what it already had: no takeover of @wa's file
+
     def test_an_answer_reaches_the_member_that_asked_and_wakes_no_coordinator(self):
         d = self._landed("wa id=a-1 paths=wa.py", "wb id=b-1 paths=wb.py")
         run(d, "member", "core", "id=c-1", "paths=wa.py", "takeover=tested")
@@ -17157,6 +17330,496 @@ class OnCallTests(unittest.TestCase):
         run(d, "post", "coordinator", "--ask", "--brief=wa", "@wa phase b needs it too")
         entry = saved(d)["members"]["wa"]
         assert (entry["milestone"], entry.get("milestone_held"), entry.get("on_call")) == ("b", None, None), entry
+
+
+class BoardEdges(unittest.TestCase):
+    """What each command does at an edge an ordinary run seldom meets: an odd argument, a file put in its way, a roster
+    that changed while it waited."""
+    slow_git, git_project = BoardRegressions.slow_git, BoardRegressions.git_project
+    _overtaken = EngineRegressions._overtaken
+
+    def setUp(self):
+        self.root = engine.folder(self)
+        self.swarm = os.path.join(self.root, ".swarm")
+
+    def _run(self, *members, policy=(), name="edges"):
+        d = run(os.path.join(self.swarm, name), "init", "Edges", *policy).strip()
+        enroll(d, *members)
+        return d
+
+    def _refused(self, d, *args, stdin=None):
+        code, _, err = engine.board(d, *args, stdin=stdin)
+        assert code, (args, err)
+        return err
+
+    def _report(self, d):
+        return json.loads(run(d, "attention", "--json"))
+
+    # posts and verdicts
+
+    def test_an_answer_by_number_reaches_the_coordinator_and_comes_from_it(self):
+        d = self._run("w id=w1", "x id=x1")
+        run(d, "post", "w", "--ask", "@coordinator which colour?")
+        run(d, "read", "coordinator")
+        run(d, "post", "coordinator", "--no-ask", "--re=1", "blue, as the spec says")  # it names nobody
+        assert board_posts(d)[-1]["to"] == ["w"], board_posts(d)[-1]
+        assert woken(d) == ["@w"], woken(d)
+        # its ruling settles a question put to another member too, so whoever asked it hears
+        run(d, "post", "w", "--ask", "@x which format?")
+        run(d, "post", "coordinator", "--no-ask", "--re=3", "ISO")
+        assert board_posts(d)[-1]["to"] == ["w"], board_posts(d)[-1]
+        run(d, "post", "coordinator", "--ask", "@x is the cache cold?")
+        run(d, "read", "x")
+        run(d, "post", "x", "--no-ask", "--re=5", "it is")
+        assert board_posts(d)[-1]["to"] == ["coordinator"], board_posts(d)[-1]
+        assert [i["seq"] for i in self._report(d)["items"] if i["kind"] == "unread" and i["member"] == "coordinator"] == [6]
+
+    def test_a_report_that_answers_an_open_question_reaches_its_asker(self):
+        d = self._run("w id=w1", "x id=x1", "z id=z1", "v role=verifier id=v1", "late depends=w,z id=l1")
+        run(d, "post", "x", "--ask", "@w when does the tree build?")
+        run(d, "read", "w")
+        # named in the text alone, @z hears nothing: only the number decides
+        run(d, "ready", "w", "--no-ask", "--re=1", stdin="done. @z it builds now")
+        assert board_posts(d)[-1]["to"] == ["coordinator", "x"], board_posts(d)[-1]
+        assert "@x" in woken(d), woken(d)
+        # answered already: a second report that cites it again wakes nobody for it
+        run(d, "ready", "w", "--no-ask", "--re=1", stdin="done again")
+        assert board_posts(d)[-1]["to"] == ["coordinator"], board_posts(d)[-1]
+        # one put to somebody else is not this member's to answer
+        run(d, "post", "x", "--ask", "@z which format?")
+        run(d, "revise", "w", "--no-ask", "--re=4", "one more edit")
+        assert board_posts(d)[-1]["to"] == ["late"], board_posts(d)[-1]  # its dependent, as after any `revise`
+        # a dependent that still waits for @z, and a verifier whose team is not ready, asked: they hear all the same
+        run(d, "post", "late", "--ask", "@w which name?")
+        run(d, "post", "v", "--ask", "@w which test?")
+        run(d, "ready", "w", "--no-ask", "--re=6,7", stdin="parse, test_parse")
+        assert board_posts(d)[-1]["to"] == ["coordinator", "v", "late"], board_posts(d)[-1]
+        # an asker replaced since is answered through its successor, and a retired one not at all
+        run(d, "post", "x", "--ask", "@w and the size?")
+        run(d, "post", "z", "--ask", "@w and the colour?")
+        run(d, "replace", "x", "x-2")
+        run(d, "member", "z", "killed=1", "why=done")
+        run(d, "revise", "w", "--no-ask", "--re=9,10", "4 kB, blue")
+        assert board_posts(d)[-1]["to"] == ["late", "x-2"], board_posts(d)[-1]
+
+    def test_an_investigators_finding_answers_whoever_asked(self):
+        d = self._run("look profile=investigator id=i1 paths=any.txt", "x id=x1")
+        run(d, "post", "x", "--ask", "@look is it the cache?")
+        run(d, "ready", "look", "--no-ask", "--re=1", "--uncovered=[]", stdin="it is the cache")
+        assert (board_posts(d)[-1]["kind"], board_posts(d)[-1]["to"]) == ("finding", ["coordinator", "x"]), board_posts(d)[-1]
+
+    def test_files_taken_from_a_member_leave_its_ready_standing(self):
+        d = self._run("w id=w1 paths=src,docs/a.md", "next id=n1 paths=lib", "after id=a1 depends=w")
+        run(d, "ready", "w", stdin="done")
+        run(d, "ready", "next", stdin="done")
+        for name in ("w", "next", "after"):
+            run(d, "read", name)
+        run(d, "member", "w", "paths=src/core")
+        entry = saved(d)["members"]["w"]
+        assert len(board_posts(d)) == 2, board_posts(d)[2:]
+        assert "assigned_at" not in entry, entry
+        assert entry["handled"] == ["src", "docs/a.md"], entry
+        assert self._report(d)["members"]["w"]["ready"], self._report(d)["members"]["w"]
+        assert woken(d) == [], woken(d)
+        # the member that receives them is told: its own report covers none of them
+        run(d, "member", "next", "paths=lib,docs/a.md")
+        assert (board_posts(d)[-1]["subject"], board_posts(d)[-1]["to"]) == ("next", ["next"]), board_posts(d)[-1]
+        assert woken(d) == ["@next"], woken(d)
+
+    def test_any_other_change_of_a_reported_members_scope_is_a_new_assignment(self):
+        for change in (["paths=src,lib"], ["paths=lib"], ["paths="], ["paths=src/core", "owns=the parser"], ["paths=src/core", "depends=x"]):
+            with self.subTest(change=change):
+                d = self._run("x id=x1", "w id=w1 paths=src", name="edges-" + "".join(filter(str.isalpha, "".join(change))))
+                run(d, "ready", "x", stdin="done")
+                run(d, "ready", "w", stdin="done")
+                run(d, "member", "w", *change)
+                assert board_posts(d)[-1].get("subject") == "w", board_posts(d)[-1]
+                assert saved(d)["members"]["w"]["assigned_at"] == 2, saved(d)["members"]["w"]
+        # a READY the coordinator sent back does not stand
+        d = self._run("w id=w1 paths=src", name="edges-sent-back")
+        run(d, "ready", "w", stdin="done")
+        run(d, "post", "coordinator", "--ask", "@w rework the parser")
+        run(d, "member", "w", "paths=src/core")
+        assert board_posts(d)[-1].get("subject") == "w", board_posts(d)[-1]
+        # nor has one without a report anything to keep
+        d = self._run("w id=w1 paths=src", name="edges-unreported")
+        run(d, "post", "w", "--no-ask", "looking")
+        run(d, "member", "w", "paths=src/core")
+        assert saved(d)["members"]["w"]["assigned_at"] == 1, saved(d)["members"]["w"]
+
+    def test_the_log_says_why_a_command_was_refused(self):
+        d = self._run("w id=w1 paths=src")
+
+        def refusals():
+            return [{key: value for key, value in e.items() if key not in ("time", "kind")}
+                    for e in board_events(d) if e["kind"] == "command-refused"]
+        # an error board.py turns into the exit, and a refusal longer than the log keeps
+        for args in (("member", "x", "paths=src/a.py"), ("ready", "w", "--what")):
+            first = self._refused(d, *args, stdin="done").splitlines()[0]
+            first = first[len("board: "):] if first.startswith("board: ") else first
+            why = first if len(first) <= 160 else first[:160] + "…"
+            assert refusals()[-1] == {"command": args[0], "exit": 1, "why": why}, refusals()
+            assert [e["kind"] for e in board_events(d)][-2:] == ["command", "command-refused"], board_events(d)
+        assert "`command-refused` command=member, exit=1" in exported(d)
+        assert len(refusals()) == 2, refusals()
+
+    def test_the_log_keeps_no_argument_of_a_refused_binding_and_nothing_of_a_poll(self):
+        d = self._run("w id=w1")
+        self._refused(d, "started", "nobody", "agent-secret", "agent-old")
+        self._refused(d, "tail", "many")
+        run(d, "post", "w", "--no-ask", "fine")
+        found = [e for e in board_events(d) if e["kind"] == "command-refused"]
+        assert [(e["command"], e["exit"], "why" in e) for e in found] == [("started", 1, False)], found
+
+    def test_a_read_only_report_is_kept_in_a_folder_of_the_run_or_not_at_all(self):
+        d = self._run("look profile=explorer id=e1")
+        # a byte that is no UTF-8, which Python takes from stdin as a lone surrogate under the C locale
+        done = subprocess.run([sys.executable, BOARD, d, "ready", "look"], input=b"it says \xff here", capture_output=True,
+                              env={**os.environ, "LC_ALL": "C"})
+        assert done.returncode == 0, done.stderr
+        assert b"context: this report is kept at" in done.stdout, done.stdout
+        context = os.path.join(d, "context")
+        with open(os.path.join(context, "look.md"), encoding="utf-8") as f:
+            assert f.read() == "it says ? here\n"
+        # a link in the copy's place is replaced, and one in the folder's is refused: neither leads the copy elsewhere
+        outside, victim = os.path.join(self.root, "outside"), os.path.join(self.root, "victim")
+        os.mkdir(outside)
+        write(victim, "mine\n")
+        os.remove(os.path.join(context, "look.md"))
+        os.symlink(victim, os.path.join(context, "look.md"))
+        run(d, "ready", "look", stdin="again")
+        with open(victim, encoding="utf-8") as f:
+            assert f.read() == "mine\n"
+        shutil.rmtree(context)
+        os.symlink(outside, context)
+        out = run(d, "ready", "look", stdin="and again")
+        assert "note: the report is posted" in out, out
+        assert os.listdir(outside) == []
+
+    def test_a_paused_run_replaces_no_verifier(self):
+        d = self._run("w id=w1", "v role=verifier id=v1", policy=("fresh_verifier=on",))
+        run(d, "ready", "w", stdin="done")
+        run(d, "pause", "waiting for the user")
+        fail(d, "v", ["w"], "it sends two fetches")
+        members = saved(d)["members"]
+        assert "v-2" not in members, sorted(members)
+        assert not members["v"].get("killed"), members["v"]
+        assert "rotating" not in members["v"], members["v"]
+
+    def test_a_ready_is_refused_once_its_member_went_on_call_meanwhile(self):
+        s = self.slow_git()
+        slow = s.slowly("ready", "gone", s.commit("gone", "main", "gone", "gone\n"))
+        state = saved(s.d)
+        state["members"]["gone"]["on_call"] = "1"
+        put_saved(s.d, state)
+        out, err = s.finish(slow)
+        assert slow.returncode, (out, err)
+        assert "is on call" in err, err
+
+    def test_a_request_for_paths_is_refused_once_its_member_only_reads(self):
+        d = self._run("w id=w1 paths=a.py")
+        code, _, err = self._overtaken([d, "post", "w", "--ask", "--needs=b.py"], "@coordinator I need b.py\n",
+                                       lambda: run(d, "member", "w", "writes=0", "paths="))
+        assert code, err
+        assert "--needs is only for active writers" in err, err
+        assert board_posts(d) == []
+
+    def test_a_late_fail_wakes_whom_it_rejects_and_no_worker_it_only_mentions(self):
+        d = self._run("w id=w1", "x id=x1", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="done")
+        run(d, "ready", "x", stdin="done")
+        old, new = "a" * 16, "c" * 16
+        run(d, "ready", "w", stdin="done again")
+        put_table(d, {"candidate": new, "inputs": {"w": [3, None], "x": [2, None]},
+                      "superseded": [{"candidate": old, "inputs": {"w": [1, None], "x": [2, None]}}]})
+        fail(d, "v", ["w"], "a defect of the old work", candidate=old, note="@x passes")
+        post = board_posts(d)[-1]
+        assert post["rejects"] == [], post
+        assert post["to"] == ["w"], post
+
+    def test_ready_takes_head_in_either_case(self):
+        project, commit = self.git_project()
+        d = run(os.path.join(project, ".swarm", "head"), "init", "Head").strip()
+        enroll(d, "w")
+        full = commit("w", "main", "a", "one\n")
+        out = subprocess.run([sys.executable, BOARD, d, "ready", "w", "head", "--uncovered=[]"], input="done", capture_output=True, text=True,
+                             cwd=project)
+        assert out.returncode == 0, out.stderr
+        assert board_posts(d)[-1]["revision"] == full, board_posts(d)[-1]
+
+    # the roster and its limits
+
+    def test_a_step_charged_leaves_what_the_posts_decide_as_it_was(self):
+        d = self._run("w id=%s" % ("a" * 64), "v role=verifier id=v1")
+        put_table(d, {"candidate": "c1", "path": self.root, "mode": "shared", "digest": "0" * 64, "check": {"token": "t", "state": "running"}})
+        run(d, "attention")
+        assert saved(d)["members"]["v"].get("checks_held") == "1", saved(d)["members"]["v"]
+        run(d, "post", "coordinator", "--ask", "@v can you test it here?")
+        assert "checks_held" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
+        # in a process of its own, as the hooks charge a step: no post is loaded there
+        subprocess.run([sys.executable, BOARD, d, "account", "b" * 64, "coordinator", "100"], check=True, capture_output=True)
+        assert "checks_held" not in saved(d)["members"]["v"], "the question open to @v was read past"
+
+    def test_a_post_of_a_member_named_lead_counts_as_its_progress(self):
+        d = self._run("lead id=l1", "w id=w1")  # an ordinary name where the conversation coordinates
+        for name in ("lead", "w"):
+            run(d, "account", ("1" if name == "w" else "2") * 64, hashlib.sha256(("swarm-agent:" + name[0] + "1").encode()).hexdigest(), "100")
+            run(d, "post", name, "--no-ask", "@coordinator half done")
+        marks = saved(d)["usage"]["marks"]  # where the loop check counts each one's turns and tokens from
+        assert sorted(marks.values()) == [[1, 100], [1, 100]], marks
+
+    def test_a_replaced_member_says_after_which_post_it_was_retired(self):
+        d = self._run("w id=w1")
+        run(d, "post", "coordinator", "--no-ask", "@w hello")
+        run(d, "replace", "w", "w2")
+        assert saved(d)["members"]["w"]["retired_at"] == 1, saved(d)["members"]["w"]
+
+    def test_a_member_budget_lifted_ends_the_pause_it_set(self):
+        d = self._run("w id=w1")
+        run(d, "limit", "--raise", "budget=")
+        state = saved(d)
+        state["limits"] = {"member_budget": "1000"}
+        state["members"]["w"]["paused"] = "token budget of 1000 spent"
+        put_saved(d, state)
+        assert "lifted the token budget pause of @w" in run(d, "limit", "member_budget=0")
+        assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
+
+    def test_a_budget_lifted_under_a_member_at_work_wakes_it_once(self):
+        """`resume NAME` finds no pause any more, so the member that stopped mid-work was addressed by nothing."""
+        def spent(name, *members):
+            d = self._run("w id=w1", *members, name=name)
+            for one in ("w", *(entry.split()[0] for entry in members)):
+                run(d, "post", "coordinator", "--no-ask", "--brief=" + one, stdin="@%s BRIEF\nWrite the parser." % one)
+                run(d, "read", one)
+            run(d, "limit", "--raise", "budget=", "member_budget=1000")  # no run budget, so no share of one caps a member
+            return d
+
+        def charge(d, turn, agent):
+            key = hashlib.sha256(("swarm-agent:" + agent).encode()).hexdigest()
+            return json.loads(run(d, "account", "%064x" % turn, key, "3000"))
+
+        d = spent("lifted", "done id=d1", "free id=f1")
+        run(d, "ready", "done", stdin="done")
+        assert charge(d, 1, "w1")["member_paused"] == "w"
+        assert charge(d, 2, "d1")["member_paused"] == "done"
+        assert woken(d) == [], woken(d)
+        run(d, "limit", "member_budget=0")
+        assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
+        # neither the one that had reported nor the one no budget stopped
+        assert board_posts(d)[-1]["to"] == ["w"], board_posts(d)[-1]
+        assert woken(d) == ["@w"], woken(d)
+        # A paused run wakes nobody: its own resume tells whoever stopped, once.
+        d = spent("lifted-paused")
+        charge(d, 1, "w1")
+        run(d, "pause", "the user is away")
+        before = len(board_posts(d))
+        run(d, "limit", "member_budget=0")
+        assert len(board_posts(d)) == before, board_posts(d)[before:]
+        run(d, "resume")
+        assert [p["to"] for p in board_posts(d)[before:]] == [["w"]], board_posts(d)[before:]
+
+    def test_a_member_on_call_breaks_no_limit_of_the_run(self):
+        state = {"limits": {"max_effort": "medium"}, "members": {
+            "coordinator": {"role": "coordinator"}, "w": {"role": "worker", "effort": "high", "on_call": "1"}}}
+        assert roster.limit_errors(state) == []
+        # its limits are judged again as it is called back to work
+        opus = {"role": "worker", "model": "opus", "on_call": "1"}
+        refused = roster.back_to_work({"limits": {"opus": "none"}, "members": {**state["members"], "w": opus}}, "w")
+        assert refused, "a member over the run's limits was called back"
+        assert "would run on opus" in refused, refused
+
+    def test_a_milestone_budget_of_zeros_is_none(self):
+        project, _ = self.git_project()
+        d = run(os.path.join(project, ".swarm", "ms"), "init", "Milestones").strip()
+        run(d, "milestone", "a", "scope=phase a", "budget=00")
+        assert "budget" not in saved(d)["milestones"][0], saved(d)["milestones"]
+        run(d, "milestone", "a", "budget=100")
+        assert saved(d)["milestones"][0]["budget"] == 100
+
+    # the run's end
+
+    def test_export_says_what_is_wrong_with_the_file_it_is_given(self):
+        d = self._run()
+        for out in (os.path.join(self.root, "none", "x.md"), self.root):
+            why = self._refused(d, "export", "--out=" + out)
+            assert "a file in a folder that exists" in why, why
+
+    def test_a_closed_run_says_so_to_whoever_binds_it(self):
+        d = self._run(name="edges-20260101-000000")
+        run(d, "bind", "a" * 64)
+        run(d, "close")
+        for given in ((), ("--takeover",)):
+            why = self._refused(d, "bind", "b" * 64, *given)
+            assert commands.RUN_CLOSED in why, why
+        assert run(d, "bind", "a" * 64).strip() == os.path.abspath(d)
+
+    def test_a_kill_is_the_users_close(self):
+        d = self._run("w id=w1")
+        run(d, "kill")
+        assert self._report(d)["closed_by"] == "user"
+
+    def test_a_partial_close_typed_again_keeps_the_first_reason(self):
+        d = self._run("w id=w1")
+        state = saved(d)
+        state["members"]["w"].update(ceiling="1", killed="1")
+        put_saved(d, state)
+        run(d, "close", "--partial=out of time")
+        run(d, "close", "--partial=another")
+        assert saved(d)["partial"]["reason"] == "out of time", saved(d)["partial"]
+
+    # what a file of the run may hold
+
+    def test_the_logs_of_a_run_are_never_written_through_a_link(self):
+        d = self._run("w id=w1")
+        for name, write_one in (("events.jsonl", lambda: journal.event(d, "note")),
+                                ("board.jsonl", lambda: run(d, "post", "coordinator", "--no-ask", "@w hello", ok=False)),
+                                ("touched.jsonl", lambda: add_touch(d, {"member": "w", "path": "a.py", "how": "read", "time": "now"})),
+                                (wakes.SUPPRESSED_FILE, lambda: wakes.record_suppressed(d, [(1, "one-owner")], 0))):
+            victim, path = os.path.join(self.root, "victim-" + name), os.path.join(d, name)
+            write(victim, "")
+            if os.path.exists(path):
+                os.remove(path)
+            os.symlink(victim, path)
+            with mock.patch("os.path.islink", return_value=False), contextlib.suppress(OSError):  # put there between the look and the write
+                write_one()
+            assert os.path.getsize(victim) == 0, name
+
+    def test_a_pipe_put_where_a_log_goes_is_refused_and_holds_no_write(self):
+        d = self._run("w id=w1")
+        for name, write_one in (("events.jsonl", lambda: journal.event(d, "note")),
+                                ("board.jsonl", lambda: journal.append_post(d, {"seq": 99}))):
+            path = os.path.join(d, name)
+            if os.path.exists(path):
+                os.remove(path)
+            os.mkfifo(path)
+            ended = []
+
+            def write(act=write_one):
+                with contextlib.suppress(OSError):
+                    act()
+                ended.append(True)
+            writer = threading.Thread(target=write, daemon=True)
+            writer.start()
+            writer.join(5)
+            held = not ended  # read before the pipe gets a reader: that frees a writer it held, so the test ends either way
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                writer.join(5)
+                assert not held, name
+                assert not os.read(reader, 100), name
+            finally:
+                os.close(reader)
+                os.remove(path)
+
+    def test_a_roster_or_a_post_of_the_wrong_shape_is_refused_by_name(self):
+        d = self._run("w id=w1")
+        good = saved(d)
+        for broken in ({**good, "members": {**good["members"], "zz": "a hand edit"}}, {**good, "limits": None}):
+            put_saved(d, broken)
+            assert "invalid swarm roster: " in self._refused(d, "attention")
+        put_saved(d, good)
+        run(d, "post", "coordinator", "--no-ask", "@w hello")
+        post = board_posts(d)[0]
+        for field, value in (("re", None), ("re", 5), ("answers", None), ("brief", None), ("raised", [None])):
+            write(os.path.join(d, "board.jsonl"), json.dumps({**post, field: value}) + "\n")
+            assert "invalid board record after post #0" in self._refused(d, "attention"), field
+        assert roster.open_leftovers("w", {"w": {"leftover": {"seq": 1, "items": [
+            {"text": "x", "status": "assigned", "to": "y", "at": None}]}}, "y": {"killed": "1"}},
+            [{"seq": 2, "agent": "y", "kind": "ready"}]) == []
+
+    # what is read off the posts
+
+    def test_a_rejected_report_finishes_no_run(self):
+        d = self._run("w id=w1 profile=investigator", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="FINDING one")
+        run(d, "read", "coordinator")
+        fail(d, "v", ["w"], "it read the wrong file")
+        run(d, "member", "v", "killed=1", "why=done")
+        run(d, "read", "coordinator")
+        assert self._report(d)["ended"] is None, self._report(d)
+        run(d, "ready", "w", answers(F1=("fixed", "read the right one")), stdin="FINDING two")
+        run(d, "read", "coordinator")
+        assert self._report(d)["ended"] == board_posts(d)[-1]["seq"], self._report(d)
+
+    def test_the_first_brief_answers_no_gap_it_opened(self):
+        members = {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "ceiling": "1", "killed": "1"}}
+        posts = [{"seq": 1, "agent": "coordinator", "to": ["ab"], "brief": "ab", "text": "@ab read it"}]
+        assert board.unaddressed_gaps(members, posts) == [("ab", None)]
+        posts.append({"seq": 2, "agent": "coordinator", "to": ["ab"], "text": "@ab leave it"})
+        assert board.unaddressed_gaps(members, posts) == []
+
+    def test_a_dotfile_a_log_names_is_a_path(self):
+        from board.text import relative_word
+        named = {word: relative_word(word, ["/r"]) for word in (
+            ".gitignore", "/r/.env", "..foo/a", "...", "..", "../a", "word", "/etc/hosts", "a.py.")}
+        assert named == {".gitignore": ".gitignore", "/r/.env": ".env", "..foo/a": "..foo/a", "...": None, "..": None,
+                         "../a": None, "word": None, "/etc/hosts": None, "a.py.": "a.py"}, named
+
+    def test_a_fence_of_a_document_ends_only_where_markdown_ends_it(self):
+        lines = ["# A", "````", "```", "# not one", "```` not the end", "````", "# B", "``` `x` ``` inline", "# C", "    ```", "# D"]
+        assert slices.headings(lines) == {0: 1, 6: 1, 8: 1, 10: 1}, slices.headings(lines)
+
+    def test_a_goal_whose_rejected_owner_left_is_open_until_it_is_let_go(self):
+        d = self._run("wa id=a-1", "wb id=b-1", "v role=verifier id=v1")
+        run(d, "goals", "both=Both agree")
+        run(d, "member", "wa", "goals=both")
+        run(d, "member", "wb", "goals=both")
+        run(d, "ready", "wa", stdin="done")
+        run(d, "ready", "wb", stdin="done")
+        fail(d, "v", ["wb"], "it sends two fetches")
+        run(d, "member", "wb", "killed=1", "why=stuck")
+        goal = self._report(d)["goals"]["items"][0]
+        assert (goal["state"], goal["why"]) == ("open", "@wb was retired: stuck"), goal
+
+    def test_a_partial_candidates_pass_verifies_no_goal(self):
+        d = self._run("w id=w1", "v role=verifier id=v1")
+        run(d, "ready", "w", stdin="done")
+        state, posts = board.load(d)
+        posts.append({"seq": 2, "agent": "v", "to": [], "text": "VERIFIED c1", "outcome": "pass", "candidate": "c1"})
+        passed = {"candidate": "c1", "mode": "shared", "inputs": {"w": [1, None]}, "verified_by": "v"}
+        view = lambda candidate: goals.Board(state, posts, board.readiness(state["members"], posts), candidate, True, False).piece("w")[0]
+        assert (view(passed), view({**passed, "partial": True, "members": ["w"]})) == ("verified", "reported")
+
+    def test_the_next_step_of_a_goal_nobody_owns_says_what_to_do(self):
+        for kind in ("goal", "checks", "question"):
+            step = triage.next_action({"items": [{"kind": kind, "member": "coordinator", "seq": 0}]})["text"]
+            assert not step.startswith("settle @"), step
+
+    # figures
+
+    def test_an_end_charge_bills_tokens_and_is_no_step(self):
+        def step(charged, **more):
+            return {"kind": "step", "actor": "w", "charged": charged, "time": "", **more}
+        log = [step(10, tools={"Read": {"calls": 1, "bytes": 5}}), step(20, end=True), step(5)]
+        tools = metrics.tool_stats({"w": {"role": "worker"}}, log)["workers"]
+        assert (tools["steps_with_tools"], tools["steps_without_tools"]) == (1, 1), tools
+        assert metrics.reconstruction_cost(log, "w", False) == (35, 2, False)
+
+    def test_stats_reads_past_a_log_line_of_an_odd_shape_and_stops_at_the_close(self):
+        d = self._run("w id=w1", name="edges-20260101-000000")
+        run(d, "close")
+        for line in ({"kind": "step", "wake": ["x"], "charged": 5}, {"kind": "step", "wake": "user", "charged": 7, "end": True},
+                     {"kind": "check-result", "command": "true", "seconds": float("nan")},
+                     {"kind": "command", "command": "read"}):
+            with open(os.path.join(d, "events.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"time": "2099-01-01T00:00:00+0000", **line}) + "\n")
+        state = saved(d)
+        state["usage"] = {**state.get("usage", {}), "steps": {"coordinator": "x"}}
+        put_saved(d, state)
+        got = json.loads(run(self.swarm, "stats", "--json"))
+        assert got["runs"][0]["status"] == "closed", got["runs"][0]
+        assert got["runs"][0]["elapsed_seconds"] < 60, got["runs"][0]["elapsed_seconds"]
+        assert got["wake_causes"]["unknown"] == {"tokens": 5, "steps": 1, "wakes": 0}, got["wake_causes"]
+        assert got["wake_causes"]["user"] == {"tokens": 7, "steps": 0, "wakes": 0}, got["wake_causes"]
+        assert got["coordinator_steps"] == 0
+
+    def test_a_log_of_the_hooks_that_mark_their_charges_needs_no_guess(self):
+        log = [{"kind": "host"}, {"kind": "step", "actor": "coordinator", "charged": 50, "end": True}]
+        assert metrics.conversation_phases(log, "coordinator", False)["starting"] == 50
+        assert metrics.conversation_phases(log[1:], "coordinator", False)["before"] == 50
+
+    def test_a_sha256_commit_is_a_commit_to_the_ledger(self):
+        assert [history.full_commit(value) for value in ("a" * 40, "b" * 64, "c" * 50)] == ["a" * 40, "b" * 64, ""]
 
 
 if __name__ == "__main__":

@@ -306,6 +306,40 @@ test('auto_spawn on: nobody is started before the team is, while the user may st
 })
 
 const OPUS = 'claude-opus-5-6'
+test('auto_spawn on: green checks start a verifier with no turn of the coordinator\'s, and a start the host refuses is one', async ($, on) => {
+  let isRefused = false
+  let led!: Led
+  const asked: Record<string, unknown>[] = []
+  on('agent.spawn', (_, e) => {
+    asked.push({ ...e })
+    if (isRefused) return { deny: 'Concurrent subagent limit reached' }
+    led.agents.push({ id: 'u1', description: e.description, type: 'swarm:verifier', status: 'running', spawnedBy: 'swarm', model: OPUS })
+    return { model: e.model ?? '' }
+  })
+  const item = { ...ITEM, start: 'hooks' }
+  led = await owedRun($, on, { auto_spawn: 'on' }, item)
+  led.state.members.ui = { role: 'verifier', model: 'opus', last_read_seq: 0 }
+  // an entry that is no object is no member, and stops no start
+  Object.assign(led.state.members, { broken: null })
+  led.list.push({ agent: 'coordinator', to: ['ui', 'coordinator'], text: '@ui @coordinator CANDIDATE c1', ask: false, route: 'hooks-start', requests: 'c1', check: { candidate: 'c1', token: 't', state: 'green' } })
+  await poll(led)
+  expect(asked.map(one => [one.subagent_type ?? one.subagentType, one.model])).toEqual([['swarm:verifier', 'opus']])
+  expect(recorded(led)).toEqual(['started ui u1  isolated=0'])
+  expect(led.sends).toEqual([])
+  // Nor later, while it works: the post stays unread past the time a held one waits.
+  await poll(led, 330)
+  expect(asked).toHaveLength(1)
+  expect(led.sends).toEqual([])
+  // The next one is refused.
+  isRefused = true
+  led.agents.pop()
+  led.state.members.ui = { role: 'verifier', model: 'opus', last_read_seq: 0 }
+  item.seq = 3
+  await poll(led, 10)
+  expect(asked).toHaveLength(2)
+  expect(spawnWakes(led)).toBe(1)
+})
+
 for (const { role, predecessor } of [{ role: 'worker', predecessor: 'parser' }, { role: 'verifier', predecessor: 'check' }]) {
   test(`auto_spawn on: the ${role} registered by a handover is started on the roster's model once its predecessor rests`, async ($, on) => {
     let led!: Led
@@ -347,7 +381,7 @@ for (const { how, answers, why } of [
 
 for (const [name, fields] of [
   ['a specialist', { role: 'worker', profile: 'explorer' }],
-  ['a verifier nobody handed over to', { role: 'verifier' }],
+  ['a verifier on an exact model', { role: 'verifier', model: 'claude-opus-5-5' }],
   ['a worker on an exact model', { role: 'worker', paths: 'src/ui.ts', model: 'claude-sonnet-5-5' }],
   ['a writer with no paths', { role: 'worker' }],
 ] as const) {

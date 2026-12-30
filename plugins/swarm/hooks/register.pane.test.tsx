@@ -1400,7 +1400,7 @@ test('a read-only specialist can report to the board under its own assignment', 
   on('session.root', () => ({ value: '/project' }))
   let isTooLong = false
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('fs.read', () => ({ value: JSON.stringify({ members }) }))
+  on('fs.read', (_, e) => ({ value: e.path.endsWith('/lead-told.json') ? '' : JSON.stringify({ members }) }))
   on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ deny: 'unexpected call' }))
   on('process.run', (_, event) => {
@@ -2723,6 +2723,8 @@ test('each model step is charged once, a spent budget stops members mid-turn and
   // so is the board's ready action, the one call a pause leaves open: on the board a report needs no later wake to recover
   expect(refused.deny).toContain('which is taken while the run is paused')
   expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'found the cause in src/a.ts:3', agentId: 'a1' })).deny ?? '').not.toContain('paused')
+  // and its revise, a report as much as the READY it corrects
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'revise', text: 'the cause is in src/a.ts:4', agentId: 'a1' })).deny ?? '').not.toContain('paused')
   // a partial report goes up as a post, which marks nothing ready
   // marked by its handback field, which the board reads to count it as the member's report
   expect(refused.deny).toContain('with handback true (--handback in a board command)')
