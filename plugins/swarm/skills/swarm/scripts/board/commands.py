@@ -134,7 +134,8 @@ from .journal import (
 )
 from .lease import FILED, ROLLOVER, UNREACHABLE, ask_record, leads, led_by_agent, revoke, take
 from .metrics import (
-    advisor_lines, closeout, compaction_lines, conversation_of, model_lines, noop_turns, refusal_lines, stats, wake_label,
+    advisor_lines, closeout, compaction_lines, conversation_of, model_lines, noop_turns, refusal_lines, stats, timeline_value,
+    wake_label,
 )
 from .posts import (
     NOT_PASSED,
@@ -147,7 +148,7 @@ from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CAP_OFF, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, HANDED_ON, INIT_ONLY_POLICY,
     INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, FIGURE_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, auto_grant, briefed, cap, claimed_twice, claims, clean_protected,
-    context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault, handlers,
+    call_effort, context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors, file_claims, grant_fault, handlers,
     has_pending_milestones, held_refusal, hold_milestones, hooks_start, keeps_accepted_milestone, kind_of, match_writer,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of, narrows,
     next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
@@ -996,9 +997,13 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
             old, done["seq"], "the posts quoted here ask" if waiting else
             "the coordinator's next post to you asks (none waits for you yet)"))
         parts += [show(p).rstrip("\n") for p in waiting]
+    elif settled or len(own) < 2:  # after a report each brief of its own is more work
+        parts += [brief_body(p) for p in own]
     else:
-        # With nothing settled the newest brief of its own is the piece; after a report each one is more work.
-        parts += [brief_body(p) for p in (own if settled else own[-1:])]
+        # With nothing settled every brief of its own is the piece, in order: no field says whether the newest replaces
+        # the task or adds to it. Seen 2026-12-30: a successor was given an addendum alone, with no task, path or rule.
+        parts += ["Brief #%d: %s" % (p["seq"], brief_body(p)) for p in own]
+        parts.append("Where two of these briefs disagree, the later one holds.")
     if entry.get("lines"):
         parts.append(range_said(entry))
     if earlier:
@@ -1016,6 +1021,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
                      # The plan runs again below, and may put a newer one on the table.
                      + " An id in an older post is an older candidate's, and a post after this one that names another replaces it.")
     body = "\n".join(parts) or "(@%s had no brief on the board)" % old
+    lead = ""
     if policy_of(state)["handover"] == "on":
         meta = {}
         rec = write_handover(d, state, posts, old, "replace", successor=new, ready=ready_post,
@@ -1031,7 +1037,11 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         elif not scope_val:
             scope_line = "Remaining scope: none"
         else:
-            scope_line = "Remaining scope:\n" + "\n".join("- " + str(item) for item in scope_val)
+            # First, before the brief it is left of: below a whole task it was read as a footnote. Seen 2026-12-30: a
+            # successor with three checks left was handed the whole split again, and a post of the coordinator's put it right.
+            lead = ("Left of this piece by @%s's last report, and what you do:\n%s\nThe brief below is @%s's own, quoted for its rules: "
+                    "what it asks beyond these parts is done.\n" % (old, "\n".join("- " + str(item) for item in scope_val), old))
+            scope_line = "Remaining scope: the %d part(s) this brief opens with" % len(scope_val)
         findings_block = ""
         if rec["open_findings"]:
             f_lines = [
@@ -1061,9 +1071,9 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
                      for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
         tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
                 "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
-    post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. %sIts posts: %s. "
+    post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s%s\nPredecessor: %s was retired. %sIts posts: %s. "
                  "Read %s before you start, with the board tool's show action (%s), and do not redo what they report as done.%s%s%s"
-                 % (new, old, body, old, "".join(one + " " for one in work), history,
+                 % (new, old, lead, body, old, "".join(one + " " for one in work), history,
                     "#%d" % done["seq"] if done else "them", "seq: %d" % done["seq"] if done else "member: " + old, notes_line(d, old) + start_from,
                     " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                     tail),
@@ -2575,8 +2585,9 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
-            if (created or {"paths", "lines", "profile", "role", "writes", "consult"} & changes.keys()) and not member.get("killed"):
-                if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) else ()):
+            if (created or {"paths", "lines", "profile", "role", "writes", "consult", "whole"} & changes.keys()) and not member.get("killed"):
+                # What it held is measured again when `whole` changes how its files count.
+                if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) and "whole" not in changes else ()):
                     sys.exit(refusal + NOTHING_CHANGED)
             if previous.get("id") and "paths" in changes:
                 keep_handled(member, claims(previous))
@@ -2718,6 +2729,9 @@ def main(argv):
             save(d, state)
             if created and (short := outgrown(state)):
                 print("note: " + short)
+            if (created or {"effort", "size", "profile", "role"} & changes.keys()) and not member.get("id") and not member.get("killed") and (
+                    effort := call_effort(member)):
+                print('@%s is on %s effort, off its type\'s own: pass effort: "%s" on the Agent call that starts it' % (name, effort, effort))
             if {"paths", "lines", "writes", "profile"} & changes.keys() and claims(member) and only_reads(member) and not member.get("killed"):
                 try:
                     tokens = reading_size(project_of(d), member)
@@ -5183,11 +5197,11 @@ def main(argv):
                 for entry in log:
                     # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
                     # own count, one line a second, read in the file and never part of the run's story, as `heartbeat` is the
-                    # poll's. `turn-over` is beside the `rearm` that wrote it.
-                    if entry["kind"] not in {"step", "refused", "render", "heartbeat", "turn-over"}:
+                    # poll's, and `scroll` the person's own hand on the pane. `turn-over` is beside the `rearm` that wrote it.
+                    if entry["kind"] not in {"step", "refused", "render", "heartbeat", "turn-over", "scroll"}:
                         rest = {key: value for key, value in entry.items() if key not in {"time", "kind"} and value not in ("", None, [])}
                         lines.append("- %s `%s` %s" % (entry["time"][11:19], entry["kind"], cell(", ".join(
-                            "%s=%s" % (key, value if isinstance(value, (str, int, float)) else json.dumps(value)) for key, value in rest.items()))))
+                            "%s=%s" % (key, timeline_value(key, value)) for key, value in rest.items()))))
                 lines.append("")
             atomic_write(path, "\n".join(lines))
             print(path)

@@ -6285,7 +6285,9 @@ def find_target(project: Path) -> "dict[str, Any]":
         return {"why": "the checkout is on no branch"}
     remote = os.fsdecode(git(project, "for-each-ref", "--format=%(push:remotename)", branch, optional=True) or b"").strip()
     if not remote or not push_urls(project, remote):
-        return {"branch": branch, "why": "the branch has no remote to push to"}
+        # A remote the branch does not name is where a push by hand goes: `git push origin HEAD:other`, which no setting shows.
+        others = os.fsdecode(git(project, "remote", optional=True) or b"").split()
+        return {"branch": branch, "why": "the branch has no remote to push to", **({"beside": others[0]} if others else {})}
     ref, why = pushed_ref(project, branch, remote)
     if not ref:
         return {"branch": branch, "remote": remote, "why": why}
@@ -6327,6 +6329,7 @@ def save_target(run: Path, record: "dict[str, Any]") -> None:
 def record_target(run: Path, project: Path) -> None:
     """Record where the run's work is pushed, and the head there, as its plan is made. A later plan keeps the head the
     first one read: what moved since then moved during the run."""
+    kept: "dict[str, Any]" = {}
     try:
         kept = target_record(run)
         if "ref" in kept and kept.get("branch") == branch_of(project):
@@ -6339,6 +6342,14 @@ def record_target(run: Path, project: Path) -> None:
           why=record.get("why"))
     if "ref" not in record and "remote" in record:
         print("PUSH TARGET not checked: %s. The run goes on, and cannot say whether the target moves" % record["why"])
+    # Said once: a later plan that reads the same says nothing, whatever a comparison wrote to the record meanwhile.
+    elif isinstance(record.get("beside"), str) and any(record.get(key) != kept.get(key) for key in ("branch", "why", "beside")):
+        # Seen 2026-12-30: a run's work went out by `git push origin HEAD:<branch>`, and seven steps recorded
+        # "not checked" where nobody read it.
+        print("PUSH TARGET not checked: %s, though the repository has the remote %s. Work pushed there by hand is not watched. "
+              "Where the leader's charter names such a push, the branch needs an upstream first, which is the leader's to set: "
+              "`git branch --set-upstream-to=<remote>/<branch>`, and `git config push.default upstream` where the two names "
+              "differ. The run goes on, and cannot say whether the target moves" % (record["why"], record["beside"]))
 
 
 def moved_target(project: Path, record: "dict[str, Any]") -> "tuple[str, str, str]":

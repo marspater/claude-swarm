@@ -203,6 +203,7 @@ INTEGRATION = "integration-%s"
 APART_DAYS = 30
 APART_MOST = 20
 APART_SCAN = 200  # branch tips work_apart reads at most, the results aside
+SQUASH_SCAN = 200  # commits of the run's start `landed_squashed` reads for one merge base: more, and the branch counts as apart
 
 
 # A ref a member may name as a diff's base: "origin/main", "v1.2", "HEAD~3", "0123abcd". Never an option ("--output=x")
@@ -349,6 +350,44 @@ def commit_before(project: str, ref: str, tip: str, before: int) -> str:
     return held.decode().strip() if held else ""
 
 
+def merge_changes(project: str, start: str, tip: str) -> "set[str] | None":
+    """The files a merge of TIP into START would leave other than START holds them, a conflict among them, or None where
+    Git cannot say: before 2.38 it has no `merge-tree --write-tree`. Nothing is checked out and no ref moves."""
+    import verify  # late: verify.py imports this module
+    try:
+        merged = subprocess.run(["git", "-C", project, "merge-tree", "--write-tree", "--no-messages", start, tip],
+                                capture_output=True, env=clean_env())
+    except FileNotFoundError:
+        return None
+    tree = merged.stdout.split(b"\n", 1)[0].decode(errors="replace").strip()
+    # Exit 1 is a merge with conflicts, whose tree holds them marked: those files differ from START's, and stay named.
+    if merged.returncode not in (0, 1) or not COMMIT.fullmatch(tree):
+        return None
+    changed = verify.git(project, "diff", "--name-only", "-z", start, tree, optional=True)
+    return None if changed is None else set(changed.decode(errors="replace").split("\0"))
+
+
+def landed_squashed(project: str, start: str, tip: str, known: "dict[str, set[str] | None]") -> bool:
+    """Whether all that the branch at TIP changed since it left START's history is one commit of START: a branch merged
+    squashed, which Git still lists as unmerged. Read by patch id, which is the change itself and no commit message.
+    KNOWN keeps the ids of START's commits by merge base, for the branches that share one. False where Git cannot say,
+    and past SQUASH_SCAN commits, which are not read."""
+    import verify  # late: verify.py imports this module
+    base = verify.git(project, "merge-base", start, tip, optional=True)
+    base = base.decode().strip() if base else ""
+    if not base:
+        return False
+    if base not in known:
+        count = verify.git(project, "rev-list", "--count", "--no-merges", f"{base}..{start}", optional=True)
+        patches = verify.git(project, "log", "-p", "--no-merges", f"{base}..{start}", optional=True) if count and int(count.strip() or 0) <= SQUASH_SCAN else None
+        ids = verify.git(project, "patch-id", "--stable", data=patches, optional=True) if patches else None
+        known[base] = None if ids is None else {line.split()[0] for line in ids.decode(errors="replace").splitlines() if line.strip()}
+    landed = known[base]
+    change = verify.git(project, "diff", base, tip, optional=True) if landed else None
+    own = verify.git(project, "patch-id", "--stable", data=change, optional=True) if change else None
+    return bool(landed and own and own.split() and own.split()[0].decode() in landed)
+
+
 def held_apart(project: str, start: str, tip: str, prefix: str) -> "dict | None":
     """What the commit TIP holds that START does not: {"commits", "files"}, FILES named from the project folder PREFIX
     (None for one outside it). None when it holds nothing more, or Git cannot say."""
@@ -361,6 +400,12 @@ def held_apart(project: str, start: str, tip: str, prefix: str) -> "dict | None"
     if not count or not int(count.strip() or 0) or names is None or differs is None:
         return None  # merged already, or unreadable
     still = set(differs.decode(errors="replace").split("\0"))
+    # Nor is a file a merge of the branch would leave as START has it: every change the branch made to it is in START,
+    # by another commit. Seen 2026-12-30: 16 of the 25 files that refused four registrations were such, and the
+    # coordinator answered each refusal with the apart= it printed, within ten seconds.
+    merged = merge_changes(project, start, tip)
+    if merged is not None:
+        still &= merged
     files = [name[len(prefix):] if name.startswith(prefix) else None
              for name in names.decode(errors="replace").split("\0") if name and name in still]
     return {"commits": int(count.strip()), "files": files} if files else None
@@ -385,7 +430,7 @@ def work_apart(project: str, start: str, before: "int | None" = None) -> "list[d
         return []
     before = int(time.time()) if before is None else before
     prefix, oldest = prefix.decode().strip(), before - APART_DAYS * 86400
-    found, seen = [], set()
+    found, seen, squashes = [], set(), {}
     for line in listed.decode(errors="replace").splitlines():
         ref, _, rest = line.partition("\0")
         tip, _, when = rest.partition("\0")
@@ -396,21 +441,26 @@ def work_apart(project: str, start: str, before: "int | None" = None) -> "list[d
             continue
         seen.add(tip)
         apart = held_apart(project, start, tip, prefix)
-        if apart:
+        # Seen 2026-12-30: 13 of 24 branches beside a run had landed squashed, and START had since moved on their files.
+        if apart and not landed_squashed(project, start, tip, squashes):
             found.append({"ref": ref.split("/", 2)[2], "commits": apart["commits"], "newest": int(when), "files": apart["files"]})
     return found
 
 
 def repeats_work(d: str, state: dict, name: str, member: dict) -> "str | None":
     """The refusal of a writer's paths= that a branch outside the run's start has already changed, or None. `apart=`
-    names the branches the member's work knowingly stands apart from."""
+    names the branches the work knowingly stands apart from, and a branch any member's names is known to the run: the
+    coordinator rules on a branch once. Seen 2026-12-30: four registrations in a row were refused over the same
+    branches, each answered with the list the refusal printed."""
     if not writes(member) or member.get("killed") or not claims(member) or not state.get("start") or not state.get("started_at"):
         return None
-    known = {ref.strip() for ref in member.get("apart", "").split(",") if ref.strip()}
+    named = lambda entry: {ref.strip() for ref in entry.get("apart", "").split(",") if ref.strip()}
+    known = named(member)
+    ruled = known.union(*(named(entry) for entry in state["members"].values() if isinstance(entry, dict)))
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
     hits: "list[tuple[str, str, str, str]]" = []
     for branch in work_apart(project, state["start"], state.get("started_at")):
-        if branch["ref"] in known:
+        if branch["ref"] in ruled:
             continue
         hit = next((path for path in branch["files"] if path is not None and any(path_covers(c, path) for c in claims(member))), None)
         if hit:

@@ -64,7 +64,7 @@ export function questionArgs(e: BoardInput): string[] | { deny: string } {
 export function uncoveredFault(given: unknown, isOwed: boolean): string | undefined {
   if (given === undefined) {
     return isOwed
-      ? 'Your ready needs uncovered: what of your own brief you left undone, such as ["the settings sheet"], or [] when you covered everything. A part listed there holds the candidate until the coordinator settles it, so a note about someone else\'s piece goes in the text. Nothing was posted.'
+      ? 'Your ready needs uncovered: what of your own brief you left undone, such as ["the settings sheet"], or [] when you covered everything. A part listed there holds the candidate until the coordinator settles it, and a successor may be started for it: a note about someone else\'s piece, the commit or a check that needs the final run goes in the text. Nothing was posted.'
       : undefined
   }
   const isList = Array.isArray(given) && given.every(one => typeof one === 'string' && one.trim())
@@ -100,6 +100,24 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
     return { deny: 'Use a positive post number with show, without a member filter.' }
   }
   return who ? ['show', who] : e.seq ? ['show', `--post=${e.seq}`] : ['show']
+}
+
+const LIST_OPEN = '['
+/**
+ * The names a `brief` holds, as written: "a,b", or the same list as JSON text, '["a","b"]', which a model writes for a
+ * field its schema calls a string. Seen 2026-12-30: four briefs were refused for it, each sent again whole. Anything
+ * else that opens a list is left as it is, and refused as no name.
+ */
+export function briefNames(brief: string): readonly string[] {
+  if (brief.trim().startsWith(LIST_OPEN)) {
+    try {
+      const listed: unknown = JSON.parse(brief)
+      if (Array.isArray(listed) && listed.length && listed.every((item): item is string => typeof item === 'string')) return listed
+    } catch {
+      // no JSON: read as names below, where the bracket is refused
+    }
+  }
+  return brief.split(',')
 }
 
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.

@@ -22,13 +22,13 @@ The hooks wake you when the board needs you. Each time:
 
 1. Read: the board tool's `read` action gives your unread posts, then the attention items. A wake notice that carries your unread posts was that read. If more posts remain, read again.
 2. Act on every item. Attention's last line, `next:`, names what comes first.
-3. End your turn with one line, such as `briefed 3, waiting on @parser`.
+3. End your turn with one line, such as `briefed 3, waiting on @parser`, and no summary. Offered `SubagentHandback`, send the line as that call, alone, after your last result: text first costs a step.
 
 Never poll, sleep or watch a member, build or file. Your own command that may take over 30 seconds (a deploy, `gh pr checks <n> --watch`) gets `run_in_background: true`: end your turn; its end wakes you. A notice that a member waits on its background work needs no reply.
 
 ## The charter
 
-Your first message names the run folder, the project, the board script, called BOARD below, and VERIFY, `verify.py` beside it. The charter is the leader's brief to you on the board: the task, the user's rules, the split, the check plan and the policy. It is the user's word. Copy the rules that bear on a member into its brief, those on commit messages and attribution included, and never widen what the charter allows.
+Your first message names the run folder, the project, the board script, called BOARD below, and VERIFY, `verify.py` beside it. The charter is the leader's brief to you on the board: the task, the user's rules, the split, the check plan and the policy. It is the user's word. Copy the rules that bear on a member into its brief, attribution included, those on commits only in an isolated run (in a shared checkout no member commits), and never widen what the charter allows.
 
 The user's later instructions come as posts from `@lead`. Give each to the member that owns the area, or register one within the limits. Except a base change: the guard refuses `git rebase` and `merge` to all until the close. If `commit` prints a merge, run it; else tell `@lead`.
 
@@ -54,7 +54,7 @@ One append-only board holds everything the team says, and members never message 
 
 | Command | What it does |
 | --- | --- |
-| `BOARD member <name> [role=verifier] [group=<g>] [profile=<type>] [writes=0] [consult=1] [owns='<paths or question>'] [goals=<a,b>] [paths=<a,b>] [depends=<a,b>] [after=<a,b>] [milestone=<m>] [model=<m>] [effort=<e>] [size=<s\|m\|l>] [reviews=<a,b\|all>] [after_checks=<0\|1>] [id=<agent id>] [isolated=<0\|1>] [budget=<tokens>] [killed=1 [why='<reason>']]` | Adds a member or updates one, within the run's limits. `why=` says why it was retired, and the summary shows it. `depends=` is for workers, never across milestones. `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `model` is a family, an exact id, or `inherit`. Edge cases: `team-management.md` |
+| `BOARD member <name> [role=verifier] [group=<g>] [profile=<type>] [writes=0] [consult=1] [owns='<paths or question>'] [goals=<a,b>] [paths=<a,b>] [depends=<a,b>] [after=<a,b>] [milestone=<m>] [model=<m>] [effort=<e>] [size=<s\|m\|l>] [reviews=<a,b\|all>] [after_checks=<0\|1>] [whole=<0\|1>] [id=<agent id>] [isolated=<0\|1>] [budget=<tokens>] [killed=1 [why='<reason>']]` | Adds a member or updates one, within the run's limits. `why=` says why it was retired, and the summary shows it. `depends=` is for workers, never across milestones. `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `model` is a family, an exact id, or `inherit`. Edge cases: `team-management.md` |
 | `BOARD limit [--raise] [<policy key>=<value>] [max_workers=<n>] [max_members=<n>] [budget=<tokens>] [member_budget=<tokens>] [<model>=<types>]` | Sets the run's limits and its changeable policy keys. `budget=+<tokens>` adds to the budget; `member_budget=` caps each member without its own `budget=`; an empty value clears a limit. A `budget=` at or below what the run used is refused: read the total from `BOARD status` |
 | `BOARD milestone <name> scope='<text>' [budget=<tokens>] [accept=<who>]` | Plans a stage that lands its own commit: "Planning in milestones" in `orchestrating.md` before the first one |
 | `BOARD grant NAME paths=<p[,p]> [--re=N[,N]]` | Answers a writer's file request: appends non-overlapping paths to its `paths=` and posts the notice that closes `re` |
@@ -77,7 +77,7 @@ In the `references` folder beside BOARD's `scripts` folder. The wake that opens 
 
 ## Start the team
 
-1. **Register** every member of the charter's split before any brief: `member` with `owns=`, `size=` (`s` one file or question, `m` a few files, `l` across sub-systems), and `paths=` for a writer, for every investigator (the files it reads; its question stays in `owns=`), or to scope a read-only member's `diff`, relative to the project. No path has two writers. The board refuses an investigator over 150,000 tokens (`lines=<from>-<to>` splits one), a writer over twice that, save for a single file or what a successor inherits. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or parts (`parser.iso`), its work settles, each registered first with `goals`. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only as the charter says.
+1. **Register** every member of the charter's split before any brief: `member` with `owns=`, `size=` (`s` one file or question, `m` a few files, `l` across sub-systems), and `paths=` for a writer, for every investigator (the files it reads; its question stays in `owns=`), or to scope a read-only member's `diff`, relative to the project. No path has two writers. The board refuses an investigator over 150,000 tokens (`lines=<from>-<to>` splits one), a writer over twice that (`whole=1` on one that moves, splits or rewrites its files counts them in full), save for a single file or what a successor inherits. `depends=` names the members whose `READY` it waits for, never in a circle. `goals=<id>` names the charter's goals, or parts (`parser.iso`), its work settles, each registered first with `goals`. A worker needs no profile, a designer takes `profile=designer`, an explorer, investigator or architect `profile=<type> writes=0`, a verifier `role=verifier`. Set `model=` and `effort=` only as the charter says.
 2. **Record the checks** the charter lists: `VERIFY prepare shared --when-ready --check '<command>'` (`isolated` when writers have worktrees), one `--check` each, the whole suite as `--final-check`: it runs after the pass only. Alone, or with `detached_checks=off`, it is a `--check`. Leave out what repeats. No writer starts before a plan is recorded; the board then prepares each candidate.
 3. **Brief** each member with a post of its own and `brief: "<name>"`. When members share a contract, post it first, once: a first line that names them and the verifier and ends in BRIEF, a `Seams:` block, and every member it binds in `brief`. Put `@` only before the member a brief is for. For part of a long document add `slice: ["AUDIT.md:B7,L40-95"]`, never "read AUDIT.md".
 
@@ -91,10 +91,10 @@ In the `references` folder beside BOARD's `scripts` folder. The wake that opens 
    ```
 
    "Done when" is a check the member can run. Never ask a member to run the whole suite. Copy each command of the charter word for word into the brief of the member that runs it. Read-only means no writes, never no reads or read-only commands; an explorer, investigator or architect has no shell, so name the base of a diff it must see, for its board action `diff`. The verifier's brief names the workers, the checks, shared or isolated, and the absolute project and script paths, and tells it to wait for a candidate.
-4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. Once a worker has started in the shared checkout, the hooks start plain workers, verifiers and a handover's successors, as attention says: start those only when a wake asks. Yours: every member of an isolated run, designers, specialists, a worker off its type's model, any off its effort (`size` `s` or `l` is), a writer with no `paths`.
+4. **Start** every member that can act, all in one message, with the Agent tool. A member that waits for others, and the verifier, start when attention lists them as unstarted. Once a worker has started in the shared checkout, the hooks start plain workers, verifiers and a handover's successors, as attention says: start those only when a wake asks. The rest are yours, as attention says.
    - `subagent_type`: `swarm:worker`, `swarm:verifier`, `swarm:designer`, `swarm:explorer`, `swarm:investigator` or `swarm:architect`. Never `swarm:coordinator`: only the hooks and the leader start one.
-   - `description`: `@<name>: <its piece>`; `run_in_background: true`; no `name`.
-   - `model` and `effort`: leave out: the hooks take them from the roster.
+   - `description`: `@<name>: <its piece>`; no `name`.
+   - `model`: leave out. `effort`: only the one `member` or attention printed for it.
    - `isolation: "worktree"` on every writer or on none, as the charter says.
    - `prompt`, in full:
 
@@ -104,8 +104,6 @@ In the `references` folder beside BOARD's `scripts` folder. The wake that opens 
      ```
 
      For an explorer, investigator or architect the second line is `Your brief is on the board. Run folder: <run>. Start with mcp__swarm__board, action read. Report findings with action ready.` Add the absolute project path.
-
-For a member that `status` shows without an id, run `BOARD member <name> id=<agent id>` with the address Agent returned.
 
 ## While it runs
 

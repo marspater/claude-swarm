@@ -1544,9 +1544,25 @@ function pythonScript(args: readonly string[], at: number, file: string, input: 
     found.at = at
     return inspects ? 'other' : 'script'
   }
+  const line = `${word}\n${input}`
+  if (TMP_SCRIPT.test(word) && (line.match(TMPDIR_NAME)?.length ?? 0) === (line.match(TMPDIR_READ)?.length ?? 0)) return undefined
   // A script the shell names later (`"$(echo board.py)"`, `"${B}.py"`, a glob) may be it when the line names it.
-  return /[$`*?[]/.test(word) && `${word}\n${input}`.includes(file.replace(/\.py$/, '')) ? 'other' : undefined
+  return /[$`*?[]/.test(word) && line.includes(file.replace(/\.py$/, '')) ? 'other' : undefined
 }
+// A file of a literal name below the session's temporary folder, which is no engine script whatever the folder is:
+// "$TMPDIR/mv.py" and "${TMPDIR}/a/b.py"; rejects "$TMPDIR/$X.py", "$TMPDIR/b*.py", "$TMPDIRX/a.py" and "${TMPDIR:-x}/a.py".
+// Seen 2026-12-30: a verifier's `python3 "$TMPDIR/mv.py"` was refused three times as a hidden board command, its
+// line holding "KeyboardShortcutsView".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%29%28%3F%3A%5C%2F%5B%5Cw.%2B-%5D%2B%29%2B%24&flags=gm&testString=%24TMPDIR%2Fmv.py%0A%24%7BTMPDIR%7D%2Fa%2Fb.py%0A%24TMPDIR%2F%24X.py%0A%24TMPDIR%2Fb%2A.py%0A%24TMPDIRX%2Fa.py%0A%24%7BTMPDIR%3A-x%7D%2Fa.py
+const TMP_SCRIPT = /^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/[\w.+-]+)+$/
+// The name wherever the line holds it, and each place it is only read: where the two counts differ the line may give
+// TMPDIR a value of its own (`TMPDIR=`, `read TMPDIR`, `${TMPDIR:=x}`), and its words are not the folder's. Matches
+// "TMPDIR" in "$TMPDIR/a" and in "read TMPDIR"; rejects "TMP_DIR".
+// https://regex101.com/?flavor=javascript&regex=TMPDIR&flags=g&testString=%24TMPDIR%2Fa%0Aread%20TMPDIR%0ATMP_DIR
+const TMPDIR_NAME = /TMPDIR/g
+// "$TMPDIR" and "${TMPDIR}" whole: matches "$TMPDIR/a" and "${TMPDIR}"; rejects "$TMPDIRX", "${TMPDIR:=x}" and "TMPDIR=".
+// https://regex101.com/?flavor=javascript&regex=%5C%24TMPDIR%28%3F%21%5Cw%29%7C%5C%24%5C%7BTMPDIR%5C%7D&flags=g&testString=%24TMPDIR%2Fa%0A%24%7BTMPDIR%7D%0A%24TMPDIRX%0A%24%7BTMPDIR%3A%3Dx%7D%0ATMPDIR%3D
+const TMPDIR_READ = /\$TMPDIR(?!\w)|\$\{TMPDIR\}/g
 /** How -c or -m, the option at ARGS[i][j], runs `file`; its value is attached (`-Bc…`) or the next word. */
 function programRuns(args: readonly string[], i: number, j: number, file: string): PythonRun {
   const word = args[i]!

@@ -18,7 +18,7 @@ import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator,
 import { runStanding, shortcutBadge } from './view'
 import { decisionOf, isHeldMember, CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, isPlan, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type Roster, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
-import { FINDING_FIELDS, TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
+import { FINDING_FIELDS, TEXT_LIMIT, briefNames, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -1158,6 +1158,22 @@ test('a comment inside a substitution may hold a quote, and its commands are sti
   expect(scanShell('echo "$(git commit -m x"')[0]?.unread).toBe(true)
   expect(scanShell('echo `git status').map(s => s.unread)).toEqual([true])
   expect(scanShell('echo "$(git status)"')[0]?.unread).toBeUndefined()
+})
+
+// Seen 2026-12-30: a verifier's `python3 "$TMPDIR/mv.py"` was refused three times as a hidden board command, because
+// the script it had just written there named `KeyboardShortcutsView`.
+test('a script of a literal name in the temporary folder is no engine script, whatever else its line says', () => {
+  const worker = { role: 'worker', last_read_seq: 0 } as const
+  const seen = `cat > "$TMPDIR/mv.py" <<'EOF'\nG = ['Sources/Views/List/KeyboardShortcutsView.swift']\nprint(G)  # verify the moves\nEOF\npython3 "$TMPDIR/mv.py" > "$TMPDIR/mv.out"; wc "$TMPDIR/mv.out"`
+  for (const line of [seen, 'python3 "${TMPDIR}/a/mv.py" board', 'echo dashboard; python3 $TMPDIR/mv.py']) {
+    expect([line, actsAsAnother(line, 'parser', worker)]).toEqual([line, undefined])
+  }
+  // The name is built when the line runs, the folder may be another's by then, or the script is the engine's own.
+  for (const line of ['B=board; python3 "$TMPDIR/$B.py" R close', 'echo board; python3 $TMPDIR/b*.py R close', 'echo board; python3 "$TMPDIRX/a.py"',
+    'echo board; python3 "${TMPDIR:-x}/a.py"', 'TMPDIR="board.py /x"; python3 $TMPDIR/mv.py', 'echo board; read TMPDIR; python3 $TMPDIR/mv.py',
+    'echo board; python3 "$D/mv.py"', 'python3 "$TMPDIR/board.py" /p/.swarm/r approve accept']) {
+    expect([line, actsAsAnother(line, 'parser', worker) !== undefined]).toEqual([line, true])
+  }
 })
 
 test('a launcher\'s options are read with their values: python\'s -W, a shell\'s -o, and a program given inline or on its input', () => {
@@ -3324,6 +3340,22 @@ test('a verify.py command is read for its action as the guard reads it, and only
   expect(turnCalls(`X=$(python3 /p/board.py ${run} dispatch; python3 /p/board.py ${run} status) && echo "$X"`)).toEqual(['board dispatch', 'board status'])
 })
 
+// Seen 2026-12-30: `brief` sent as the text '["audit"]' was refused four times, and each brief was written again.
+test('a brief names its members as a comma list or as the same list in JSON text', () => {
+  const cases = [
+    { brief: 'audit', names: ['audit'] },
+    { brief: 'a,b', names: ['a', 'b'] },
+    { brief: '["audit"]', names: ['audit'] },
+    { brief: ' ["a", "@b"] ', names: ['a', '@b'] },
+    // no list of names: left as written, which the name check refuses
+    { brief: '[audit]', names: ['[audit]'] },
+    { brief: '[["a"]]', names: ['[["a"]]'] },
+    { brief: '[1]', names: ['[1]'] },
+    { brief: '[]', names: ['[]'] },
+  ]
+  cases.forEach(({ brief, names }) => expect(briefNames(brief)).toEqual(names))
+})
+
 test('a brief is the post the board recorded as one, never one that starts with the word', () => {
   const briefed = { ...post('@w fix the lexer', ['w']), agent: 'coordinator', ask: false, brief: 'w' }
   expect(briefOf(briefed)).toBe('w')
@@ -4985,6 +5017,23 @@ test('CodeRabbit round 2: flock post-lock -c/--command after -- and BSD sed -Ei 
 
 test('a turn whose only call queues the checks again is decided', () => {
   expect(turnOutcome(['board checks'])).toBe('decided')
+})
+
+// Seen 2026-12-30: at 181k and 193k of context two writers were refused a test run whose arguments a loop had gathered.
+test('bashWriteTargets: an append to a variable or an array runs no command, and what it gathers is no command name', () => {
+  const seen = 'args=(); for s in A B; do args+=("-only-testing:T/$s"); done; xcodebuild test "${args[@]}" > "$TMPDIR/t.log" 2>&1'
+  expect(bashWriteTargets(seen, '/project', '/tmp/x')).toEqual({ targets: ['/tmp/x/t.log'], unreadable: false })
+  for (const command of ['x+=("$s")', 'x+="$s"', 'a=1 x+=$s', 'x+=(a "$s")']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, undefined])
+  }
+  expect(programsOf(seen)).toEqual(['for', 'done', 'xcodebuild'])
+  // What was gathered, run as a command, is still named nowhere, and a command inside an append is still read.
+  for (const command of ['args+=(rm); "${args[@]}" a', 'x+=("$s"); $x a']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  expect(bashWriteTargets('x+=($(rm a))', '/project').targets).toEqual(['/project/a'])
+  // Before a command an append is still no prefix this reads past: the line is refused, as it was.
+  for (const command of ['PATH+=:/x rm a', 'x+=$s rm a']) expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
 })
 
 test('bashWriteTargets: a command named only when the line runs is unnamed, whatever it writes', () => {

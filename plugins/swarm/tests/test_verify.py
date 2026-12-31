@@ -9368,6 +9368,31 @@ class MovedPushTarget(Folders):
         self.assertIn("COMMITTED", said)
         self.assertIn("not checked (the remote could not be read)", self._merge(cand).stderr)
 
+    def test_a_branch_that_names_no_remote_beside_one_is_told_once_how_to_be_watched(self):
+        # Seen 2026-12-30: the work of a run went out by `git push origin HEAD:<another name>`, the branch had no
+        # upstream, and "not checked" was recorded seven times where nobody read it.
+        self._moving()
+        self.git("push", "-q", "origin", "main:other")
+        self.git("checkout", "-q", "-b", "local-name")
+        (self.board / "push-target.json").unlink()
+        said = run(*self.gate, *self.plan)
+        self.assertIn("PUSH TARGET not checked: the branch has no remote to push to, though the repository has the remote origin.", said)
+        self.assertIn("`git branch --set-upstream-to=<remote>/<branch>`, and `git config push.default upstream`", said)
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+        run(*self.post, "ready", "w", text="done")  # a comparison writes the record again, and is no reason to say it twice
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+        # What it names is read: the upstream, of another name, that Git is told to push to.
+        self.git("fetch", "-q", "origin")
+        self.git("branch", "-q", "--set-upstream-to=origin/other")
+        self.git("config", "push.default", "upstream")
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+        self.assertEqual((self._record()["ref"], self._record()["head"]), ("refs/heads/other", self.first))
+        # A repository with no remote at all has nowhere to push, and is told nothing.
+        self.git("checkout", "-q", "-b", "alone")
+        self.git("remote", "remove", "origin")
+        (self.board / "push-target.json").unlink()
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+
     def test_a_plan_made_with_no_readable_remote_goes_on_and_never_reads_as_unmoved(self):
         self._moving()
         (self.board / "push-target.json").unlink()

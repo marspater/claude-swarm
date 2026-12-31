@@ -13,7 +13,7 @@ from .budget import (
     budget_envelope, budget_usage, keys_by_name, read_whole, usage_keys,
 )
 from .candidate import LIVE_CHECK
-from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state, stamp_of
+from .journal import COORDINATOR, EVENTS_FILE, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state, stamp_of
 from .lease import led_by_agent
 from .posts import CAUSES, pass_coverage
 from .roster import assigned, detached, kind_of, open_leftovers, own_report, policy_of
@@ -144,7 +144,8 @@ def closeout(state, posts, log, landed):
         if (top != conversation_of(state) and parts and wakes and all(type(n) is int for n in wakes.values())
                 and sum(wakes.values()) == by_name[top]):
             wake = max(wakes, key=wakes.get)
-            line += ", most of it on `%s` wakes (%s)" % (wake, f"{wakes[wake]:,}")
+            # The largest share, which is not always most of it: seen 2026-12-30, "most" stood for 27 percent.
+            line += ", %d%% of that on `%s` wakes (%s)" % (round(100 * wakes[wake] / by_name[top]), wake_label(top, wake), f"{wakes[wake]:,}")
         lines.append(line + ".")
     lines += [line for line in (conversation_line(state, log, landed), advisor_share(state, log)) if line]
     return ["## Run closeout", "", *lines, ""] if lines else []
@@ -211,8 +212,10 @@ def compaction_lines(log, cell, actor=COORDINATOR):
 
 
 def refusal_lines(log, cell):
-    """The summary's `Refusals` section: what the guards turned away, by member, tool and the first line of why."""
-    counts = Counter((str(entry.get("member", "")), str(entry.get("tool", "")), str(entry.get("why", entry.get("reason", ""))))
+    """The summary's `Refusals` section: what the guards turned away, by member, tool (the board tool's with its
+    action) and the first line of why."""
+    counts = Counter((str(entry.get("member", "")), " ".join(str(entry[key]) for key in ("tool", "action") if entry.get(key)),
+                      str(entry.get("why", entry.get("reason", ""))))
                      for entry in log if entry["kind"] == "refused")
     if not counts:
         return []
@@ -446,6 +449,19 @@ def listed_sets(sets):
     """SETS, {calls: {turns, tokens}}, as the list `stats` reports: the set of most turns first."""
     return [{"calls": list(calls), **got}
             for calls, got in sorted(sets.items(), key=lambda item: (-item[1]["turns"], -item[1]["tokens"], item[0]))]
+
+
+TIMELINE_CHARS = 300
+
+
+def timeline_value(key: str, value: object) -> str:
+    """VALUE of an event's KEY as the summary's Timeline shows it. Whole, save the words kept of a report (`kept`), cut
+    at TIMELINE_CHARS with their length: seen 2026-12-30, fifteen reports a coordinator handed back were a third of a
+    timeline, 2,000 characters each. Nothing else is cut: a cut once hid a run's fourth check (`logged_args`)."""
+    text = str(value) if isinstance(value, (str, int, float)) else json.dumps(value)
+    if key != "kept" or len(text) <= TIMELINE_CHARS:
+        return text
+    return "%s… (%s characters, whole in %s)" % (text[:TIMELINE_CHARS], f"{len(text):,}", EVENTS_FILE)
 
 
 def wake_label(name: str, wake: str) -> str:

@@ -106,6 +106,11 @@ export const LOOP_OR_FUNCTION = /(?:^|[({!;&|\n]|\b(?:time|then|do|else)\s)\s*(?
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Afunction%7C%5B%5Cw.%3A-%5D%2A%5C%28%5C%29%5B%7B%28%5D%3F%7C%5B%7B%28%5D%29%24&flags=gm&testString=function%0Af%28%29%0Af%28%29%7B%0A%28%29%0Af%28%29%28%0A%7B%0A%28%0Apgrep%0A%28x%29
 export const FUNCTION_HEAD = /^(?:function|[\w.:-]*\(\)[{(]?|[{(])$/
 const assignment = /^([A-Za-z_]\w*)=([\s\S]*)$/
+// An append to a variable or an array, which alone is a statement that runs no command: "x+=1" and `args+=("-o:$s")`; rejects "x=1",
+// "+=1" and "a b+=1". Seen 2026-12-30: two writers near their context stop were refused a test run whose arguments a
+// loop gathered this way, the appended word read as a command named by an expansion.
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%5C%2B%3D&flags=gm&testString=x%2B%3D1%0Aargs%2B%3D%28%22-o%3A%24s%22%29%0Ax%3D1%0A%2B%3D1%0Aa%20b%2B%3D1
+const APPEND = /^[A-Za-z_]\w*\+=/
 const variableWord = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/
 
 export function possibleCommands(command: string) {
@@ -212,7 +217,9 @@ function scanPrefixes(words: readonly string[]): { at: number; changesDir: boole
   let changesDir = false
   while (at < words.length) {
     const word = words[at]!
-    if (assignment.test(word)) { at++; continue }
+    // An append alone ends its statement. Before a command it is left as that statement's word, which no reader takes
+    // for a command: Bash runs the word after it, and a line that does is refused.
+    if (assignment.test(word) || (APPEND.test(word) && at === words.length - 1)) { at++; continue }
     const name = word.replace(/^.*\//, '')
     const wrapper = PREFIXES.get(name)
     if (!wrapper || wrapper.joins) break

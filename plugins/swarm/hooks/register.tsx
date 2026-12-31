@@ -16,7 +16,7 @@ import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Stand
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, hooksStart, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, lateChecks, openAsks, reachOf, startedWorker, successorPrompt, workerPrompt } from './lease'
 import { clippedForMember, slicedRead, wholeOutputRead } from './diet'
 import { EDITS, UNDER_WORKTREE, forgetEdits, holdersToAsk, toldOf, touch } from './touched'
-import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
+import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, briefNames, questionArgs, showArgs, sliceArgs, uncoveredFault, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, nameInk, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, runStanding, runCard, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, listAgents, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
@@ -967,6 +967,10 @@ const TASK_OUTPUT = /<output-file>([^<\n]+)<\/output-file>/
 // "failed with exit code 1</summary>" → "1" and "completed (exit code 0)</summary>" → "0"; rejects "\"exit code 1\" was stopped</summary>".
 // https://regex101.com/?flavor=javascript&regex=exit%20code%20%28%5Cd%2B%29%5C%29%3F%3C%5C%2Fsummary%3E&flags=g&testString=%22x%22%20failed%20with%20exit%20code%201%3C%2Fsummary%3E%0A%22x%22%20completed%20%28exit%20code%200%29%3C%2Fsummary%3E%0A%22exit%20code%201%22%20was%20stopped%3C%2Fsummary%3E
 const TASK_EXIT = /exit code (\d+)\)?<\/summary>/
+const COMMAND_WAKE = 'command'
+// The coordinating agent the host is resuming for a command of its own that ended: the turn that follows is charged as
+// that wake. Seen 2026-12-30: three such turns stood in the summary as "(no trigger recorded)", their wake in the log.
+let commandWoken: string | undefined
 interface CommandWake { readonly dir: string | undefined; readonly agentId: string; readonly isCoordinators: boolean; readonly task: string | undefined; readonly among: readonly string[]; readonly isOwned: boolean; readonly command: string; readonly output: string | undefined; readonly outcome: string }
 /**
  * The host's own wake of an agent at rest whose background command ended, as E raises it: a resume that carries the
@@ -1099,7 +1103,7 @@ async function settleRoleCommand($: EngineInterface, wake: CommandWake, { deny }
   }
   if (!ownedRoster || ownedRoster.closed) return
   const source = wake.task ?? wake.among.join(',')
-  if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: COORDINATOR, trigger: 'command', source })
+  if (deny === undefined) return logEvent($, ownedRoster.dir, 'wake', { member: COORDINATOR, trigger: COMMAND_WAKE, source })
   logEvent($, ownedRoster.dir, 'command-end', { member: COORDINATOR, source, outcome: 'refused: whoever has the role is told', owned: true })
   if (wake.task !== undefined) return passOnEnd($, ownedRoster.dir, endOf(wake, wake.task, ''))
   // shortcut: one that names no task is told from memory alone, so a reload before it is told loses it; keep it once the host names it.
@@ -5212,26 +5216,6 @@ function wroteBoard(agentId: string | undefined, printed: string): void {
   if (author) forgetEdits(author)
   boardWrites.set(agentId, seq ? { seq, isWorkAfter: false } : { seq: 0, isWorkAfter: true })
 }
-/**
- * The effort the roster holds for the member an Agent call starts, where it differs from the type's own; undefined for
- * any other call. Read fresh: a member is often registered in the same turn. A roster that cannot be read fills
- * nothing in, and `memberSpawn` then checks the call as the model wrote it.
- */
-async function rosterEffort($: EngineInterface, call: { readonly subagent_type?: string; readonly description?: string }): Promise<string | undefined> {
-  if (!SWARM_AGENTS.has(call.subagent_type ?? '') || call.subagent_type === COORDINATOR_TYPE) return undefined
-  try {
-    const dir = await read($, run)
-    if (!dir) return undefined
-    const { members } = JSON.parse(await $.fs.read(`${dir}/members.json`)) as { members?: Roster }
-    const member = memberNamed(members ?? {}, parseDescribedName(call.description))
-    if (!member) return undefined
-    const kind = member.profile || member.role || 'worker'
-    const effort = member.effort || sizedEffort(kind, member.size)
-    return effort === DEFAULT_EFFORT[kind] ? undefined : effort
-  } catch {
-    return undefined
-  }
-}
 /** A member's tool call after its write: what it ends its turn with may be news the board lacks. */
 function workedAfter(agentId: string): void {
   const write = boardWrites.get(agentId)
@@ -6356,7 +6340,7 @@ interface Refusal { readonly deny: string; readonly rule?: string }
  * programs and the rule that matched, never an argument, a path or an assigned value. Never throws, so logging cannot
  * turn a refusal into a pass; with no run folder nothing is logged.
  */
-function logRefusal($: EngineInterface, agentId: string | undefined, tool: string, answer: unknown, command?: string): void {
+function logRefusal($: EngineInterface, agentId: string | undefined, tool: string, answer: unknown, command?: string, action?: string): void {
   try {
     const deny = typeof answer === 'object' && answer !== null && 'deny' in answer ? answer.deny : undefined
     if (typeof deny !== 'string') return
@@ -6364,7 +6348,7 @@ function logRefusal($: EngineInterface, agentId: string | undefined, tool: strin
     const dir = (agentId === undefined ? undefined : agentRuns.get(agentId)) ?? ownedRoster?.dir
     const member = agentId === undefined ? mainName() : memberOfAgent(agentId)?.[0] ?? agentId
     logEvent($, dir, REFUSED, { member, tool, why: clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS),
-      ...(rule ? { rule } : {}), ...(command === undefined ? {} : { programs: programsOf(command) }) })
+      ...(rule ? { rule } : {}), ...(action ? { action } : {}), ...(command === undefined ? {} : { programs: programsOf(command) }) })
   } catch {
     // The answer stands as it is.
   }
@@ -6437,9 +6421,11 @@ async function countRan(e: { readonly agentId?: string; readonly tool: string },
  * call that a grant or a resume let through since runs. The final report is not counted: REPORT_REFUSED asks for it again.
  */
 async function refusedAgain<R extends ToolCallResult>(
-  $: EngineInterface, e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown }, given: R & { readonly rule?: string },
+  $: EngineInterface, e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown; readonly action?: unknown }, given: R & { readonly rule?: string },
 ): Promise<R | { deny: string }> {
-  logRefusal($, e.agentId, e.tool, given, e.tool === 'Bash' && typeof e.command === 'string' ? e.command : undefined)
+  // The board tool's action is named: "mcp__swarm__board" alone says nothing of which of its fifteen was refused.
+  logRefusal($, e.agentId, e.tool, given, e.tool === 'Bash' && typeof e.command === 'string' ? e.command : undefined,
+    e.tool === BOARD_TOOL && typeof e.action === 'string' ? e.action : undefined)
   const answer: R | { deny: string } = given.deny === undefined || given.rule === undefined ? given : { deny: given.deny }
   try {
     const repeats = repeatsOf(e.agentId)
@@ -7781,7 +7767,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const name = one(e.name)
   const newName = one(e.newName)
   // A shared brief names several members, comma-separated; each is checked as a name, and board.py resolves a group.
-  const briefs = [...new Set((e.brief ?? '').split(',').map(one))]
+  const briefs = [...new Set(briefNames(e.brief ?? '').map(one))]
   const briefed = given.includes('brief') ? briefs.join(',') : ''
   const rawName = e.name?.trim() ?? ''
   const isMilestoneNext = action === 'milestone' && rawName === '--next'
@@ -8097,6 +8083,7 @@ export const register: Register = on => {
     turnWakes.clear()
     forgetSpend()
     wokenAgents.clear()
+    commandWoken = undefined
     wakeNext = wakeSource = ''
     coordinatorTurn = undefined
     retiredRuns.clear()
@@ -8305,11 +8292,10 @@ export const register: Register = on => {
       if (e.tool === 'Agent' && SWARM_AGENTS.has(String(e.subagent_type ?? '')) && e.isolation === 'remote') {
         return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
       }
-      // A start that names no effort gets the roster's, as `memberSpawn` gives it the roster's model (seen 2026-12-25:
-      // five starts of one run were refused for leaving it out, a coordinator step each).
-      const filled = agentCall && e.tool === 'Agent' && e.effort === undefined ? await rosterEffort($, e) : undefined
+      // The call's effort is never filled in here: auto mode refuses a call whose input a hook changed after its review
+      // (seen 2026-12-30: three starts at once). `memberSpawn` refuses one off the roster's with the value to pass.
       if (agentCall && e.tool === 'Agent') {
-        spawnEfforts.set(agentCall, e.effort ?? filled)
+        spawnEfforts.set(agentCall, e.effort)
         spawnIsolations.set(agentCall, e.isolation)
       }
       // The board command(s) this call runs, if any: each run folder and subcommand.
@@ -8525,8 +8511,7 @@ export const register: Register = on => {
       const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
-        // The host checks a rewritten call against the tool's own schema, as it does the model's.
-        return await next(filled === undefined ? e : { ...e, effort: filled } as typeof e)
+        return await next(e)
       }).finally(() => {
         if (agentCall) {
           spawnEfforts.delete(agentCall)
@@ -8805,9 +8790,12 @@ export const register: Register = on => {
   on('agent.spawn', async ($, e, next) => {
     let answer: AgentSpawnResult
     const wake = SWARM_AGENTS.has(e.subagentType) ? commandWake(e) : undefined
+    // Before the resume: the agent's turn may start while it is answered. A refused one starts no turn.
+    if (wake?.isCoordinators && wake.isOwned) commandWoken = wake.agentId
     if (e.subagentType === COORDINATOR_TYPE) answer = await coordinatorSpawn($, e, next)
     else if (SWARM_AGENTS.has(e.subagentType)) answer = await memberSpawn($, e, next)
     else answer = await next(e)
+    if (answer.deny !== undefined && commandWoken === wake?.agentId) commandWoken = undefined
     logRefusal($, e.parentAgentId, SPAWN_TOOL, answer)
     if (wake) await settleCommandWake($, wake, answer)
     return answer
@@ -8815,6 +8803,7 @@ export const register: Register = on => {
     // The roster, the limits, the budget and a pause are enforced here: a check that failed or ran out of time starts nobody.
     if (next.called || (e.subagentType !== COORDINATOR_TYPE && !SWARM_AGENTS.has(e.subagentType))) return next(e)
     const answer = { deny: 'Swarm could not check this start against the run\'s roster and limits, so the member was not started. Check the board, then start it again.' }
+    if (commandWoken === e.resume?.agentId) commandWoken = undefined
     logRefusal($, e.parentAgentId, SPAWN_TOOL, answer)
     const wake = commandWake(e)
     if (wake) await settleCommandWake($, wake, answer)
@@ -8892,7 +8881,9 @@ export const register: Register = on => {
       memberRepeats.delete(e.agentId)
       turnEnds.delete(e.agentId)
     }
-    const agentWake = e.agentId !== undefined && wokenAgents.has(e.agentId) ? 'wake' : 'start'
+    const isCommandWoken = e.agentId !== undefined && commandWoken === e.agentId
+    if (isCommandWoken) commandWoken = undefined
+    const agentWake = (isCommandWoken && COMMAND_WAKE) || (e.agentId !== undefined && wokenAgents.has(e.agentId) ? 'wake' : 'start')
     turnWakes.set(e.turnId, e.agentId === undefined ? wakeNext || 'user' : taken?.trigger ?? agentWake)
     if (turnWakes.size > TURNS_KEPT) turnWakes.delete(turnWakes.keys().next().value!)
     if (isActing) coordinatorTurn = { turn: e.turnId, agentId: e.agentId, wake: turnWakes.get(e.turnId) ?? '', source: taken?.source ?? (wakeNext && e.agentId === undefined ? wakeSource : ''), calls: new Map() }
@@ -9239,6 +9230,7 @@ export const register: Register = on => {
     turnWakes.clear()
     forgetSpend()
     wokenAgents.clear()
+    commandWoken = undefined
     wakeNext = wakeSource = ''
     coordinatorTurn = undefined
     retiredRuns.clear()

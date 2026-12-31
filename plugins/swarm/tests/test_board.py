@@ -1728,6 +1728,47 @@ class BoardRegressions(unittest.TestCase):
             run(d, *claim, "apart=b1,b2,b3")
             assert saved(d)["members"]["sweep"]["apart"] == "b1,b2,b3"
 
+    def test_a_branch_that_landed_or_was_ruled_on_refuses_no_claim(self):
+        # Seen 2026-12-30: four registrations in a row were refused over branches that had landed squashed before the
+        # start moved on their files, or whose change to the claimed file the start already held, and each was answered
+        # with the apart= list its refusal printed.
+        with tempfile.TemporaryDirectory() as t:
+            earlier = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60))
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+                   "GIT_COMMITTER_DATE": earlier, "GIT_AUTHOR_DATE": earlier}
+            git = lambda *args: subprocess.run(["git", "-C", t, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+            def commit(**files):
+                for path, text in files.items():
+                    write(os.path.join(t, path), text)
+                git("add", "-A")
+                git("commit", "-qm", ",".join(files))
+            lines = "".join("%d\n" % n for n in range(1, 10))
+            git("init", "-q", "-b", "main")
+            commit(**{"sq.py": "1\n", "same.py": lines, "own.py": "1\n", "other.py": "1\n"})
+            git("checkout", "-qb", "squashed")
+            commit(**{"sq.py": "1\n2\n"})
+            commit(**{"sq.py": "1\n2\n3\n"})
+            git("checkout", "-qb", "partly", "main")
+            commit(**{"same.py": lines.replace("1\n", "one\n", 1), "own.py": "2\n"})
+            git("checkout", "-qb", "second", "main")
+            commit(**{"other.py": "2\n"})
+            git("checkout", "-q", "main")
+            commit(**{"sq.py": "1\n2\n3\n"})  # the branch, squashed
+            commit(**{"sq.py": "1\n2\nthree\n"})  # and the start moved on its lines: a merge of the branch now conflicts
+            commit(**{"same.py": lines.replace("1\n", "one\n", 1), "new.py": "1\n"})  # the same change by another commit
+            commit(**{"same.py": lines.replace("1\n", "one\n", 1).replace("9\n", "nine\n")})
+            started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "landed"), "init", "Landed"], capture_output=True, text=True)
+            d = started.stdout.strip()
+            assert "squashed" not in started.stderr and "partly (+1" in started.stderr, started.stderr
+            run(d, "member", "a", "paths=sq.py")
+            run(d, "member", "b", "paths=same.py")  # a merge of the branch leaves this file as the start has it
+            code, _, err = engine.board(d, "member", "c", "paths=own.py,other.py")
+            assert code == 1 and "@c claims paths that 2 branches have changed" in err and "apart=partly,second" in err, err
+            run(d, "member", "c", "paths=own.py", "apart=partly,second")
+            run(d, "member", "e", "paths=other.py")  # ruled on once, for the run
+            assert "apart" not in saved(d)["members"]["e"]
+
     def test_work_apart_reads_no_branch_its_start_already_holds(self):
         with tempfile.TemporaryDirectory() as t:
             earlier = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60))
@@ -2037,6 +2078,19 @@ class BoardRegressions(unittest.TestCase):
         assert blocked() == ["@c waits for @b, which was never started"]
         run(d, "post", "coordinator", "@v please review @a's piece early")
         assert unstarted() == ["b", "v"]
+
+    def test_a_start_off_the_types_effort_is_told_the_effort_to_pass(self):
+        # Seen 2026-12-30: three Agent calls left the effort to the hooks, and auto mode refused all three, the hooks
+        # having changed a reviewed call. The board names the value where the coordinator learns of the start.
+        d = self.init_run()
+        assert 'pass effort: "low" on the Agent call' in run(d, "member", "small", "size=s")
+        assert run(d, "member", "plain") == ""
+        assert 'pass effort: "high"' in run(d, "member", "plain", "size=l")
+        assert run(d, "member", "plain", "owns=the same piece") == ""  # said once, not with every change
+        assert run(d, "member", "arch", "profile=architect") == "" and 'effort: "medium"' in run(d, "member", "arch", "size=s")
+        run(d, "post", "coordinator", "--brief=small", stdin="@small BRIEF\nOwns: small")
+        item = next(i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted")
+        assert 'Start it once with Agent, effort: "low";' in item["text"], item
 
     def test_read_coordinator_attention(self):
         d = self.init_run()
@@ -3220,7 +3274,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "started", "w", "agent-w3", "agent-w2")
         run(d, "account", "%064x" % 99, "coordinator", "20")
         summary = exported(d)
-        assert "- Where the budget went: @w, 100 of 120 tokens (83%), most of it on `start` wakes (100)." in summary, summary
+        assert "- Where the budget went: @w, 100 of 120 tokens (83%), 100% of that on `start` wakes (100)." in summary, summary
         assert "| @w | worker |" in summary and summary.split("| @w | worker |", 1)[1].split("\n", 1)[0].endswith("| 100 |"), summary
         # Its cap counts every address: the step at the new one that crosses it pauses it, and resume is refused.
         assert "member_paused" not in charge("agent-w3", 50)
@@ -3228,7 +3282,7 @@ class BoardRegressions(unittest.TestCase):
         assert "has used 210 of its 200 tokens" in engine.board(d, "resume", "w")[2]
         summary = exported(d)
         for part in ("| @w | worker | start | 3 | 210 | 0 | 0 | 0 | 210 |", "| @w | claude-sonnet-5 | 3 |",
-                     "- Where the budget went: @w, 210 of 230 tokens (91%), most of it on `start` wakes (210)."):
+                     "- Where the budget went: @w, 210 of 230 tokens (91%), 100% of that on `start` wakes (210)."):
             assert part in summary, (part, summary)
         # Only an address that spent is kept, and a late step from one counts against the cap as well.
         assert saved(d)["members"]["w"]["spent_as"] == [hashlib.sha256(b"swarm-agent:agent-w1").hexdigest()]
@@ -3369,7 +3423,7 @@ class BoardRegressions(unittest.TestCase):
                          "Before the run: @%s spent 322,897 tokens in the turn that made it, before its `init`. They are outside the budget and in no row above." % actor,
                          "Tokens: 500 in all of a 1,000 budget", "Outside the budget: 322,897 of @%s's." % actor):
                 assert part in report, (part, report)
-            assert "most of it on `user` wakes" not in report, report
+            assert "of that on `user` wakes" not in report, report
             assert "no step of the run reported" not in report, report
             row = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"] if one["tokens"] == 500)
             assert row["context_ledger"] == [] or row["context_ledger"][0]["charged"] == 500, row["context_ledger"]
@@ -3656,6 +3710,12 @@ class BoardRegressions(unittest.TestCase):
         for kind, fields in (
                 ("refused", {"member": "w", "tool": "Bash", "why": "no commits here"}),
                 ("refused", {"member": "w", "tool": "Bash", "why": "no commits here"}),
+                # Seen 2026-12-30: 28 refusals of the board tool named no action, a third of a timeline was the reports a
+                # coordinator handed back, and 27 lines of it were the person's scrolling.
+                ("refused", {"member": "w", "tool": "mcp__swarm__board", "action": "member", "why": "options are key=value"}),
+                ("scroll", {"site": "tab", "to": "start"}),
+                ("turn-end", {"member": "coordinator", "dropped": True, "kept": "report " * 100}),
+                ("plan", {"checks": ["check %d" % n + " x" * 80 for n in range(4)]}),  # every other value stays whole
                 ("refused", {"member": "w", "tool": "Agent", "why": "limit"}),
                 ("wake", {"member": "w", "trigger": "post", "source": "#3", "extra": 1}),
                 ("rate-limit", {"window": "5h", "used": 90, "resetsAt": "x"}), ("api-failure", {"member": "w", "class": "overloaded"}),
@@ -3683,6 +3743,10 @@ class BoardRegressions(unittest.TestCase):
         assert "`refused`" not in report and "`wake`" in report, report
         assert "`render`" not in report, report
         assert "`heartbeat`" not in report and "`held` reason=busy" in report, report
+        assert "| @w | mcp__swarm__board member | 1 | options are key=value |" in report, report
+        assert "`scroll`" not in report, report
+        assert "kept=%s… (700 characters, whole in events.jsonl)" % ("report " * 100)[:300] in report, report
+        assert "check 3" + " x" * 80 in report, report
         assert "renders=" not in report, report
         quiet = self.init_run("quiet")
         text = exported(quiet)
@@ -4525,6 +4589,26 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "ui", "--ask", "--needs=last/a.src", stdin="this one fits")
         run(d, "post", "epic", "--ask", "--needs=plus/a.src", stdin="so does this")
         assert [saved(d)["members"][name]["paths"] for name in ("ui", "epic")] == ["ui,new/a.md,last/a.src", "epic,plus/a.src"]
+
+    def test_a_writer_that_rewrites_its_files_whole_has_them_counted_whole(self):
+        # The two splitters of a run seen 2026-12-30, in tokens as the board counts a whole file: registered as any
+        # writer they were given 216k and 153k, held 185k and 203k, and the second stopped three checks short.
+        d = self.init_run()
+        self._files(split__a=108, split__b=108, views__a=77, views__b=76, part__a=70, part__b=70)
+        enroll(d, "plain paths=split")  # half of what a writer edits is what it reads, as before
+        run(d, "member", "plain", "killed=1")
+        for name, size in (("split", 216), ("views", 153)):
+            code, _, err = engine.board(d, "member", name, "whole=1", "paths=" + name)
+            assert code == 1 and "@%s would have about %dk tokens of files in its paths=%s. A writer is stopped at 200k held, and has room " \
+                                 "for 150k of files, each counted whole for one that rewrites them (whole=1): split it" % (name, size, name) in err, err
+        enroll(d, "first whole=1 paths=part")
+        assert saved(d)["members"]["first"]["whole"] == "1"
+        # Said of a member already registered, the flag measures what it holds again.
+        enroll(d, "late paths=views")
+        code, _, err = engine.board(d, "member", "late", "whole=1")
+        assert code == 1 and "@late would have about 153k tokens" in err, err
+        code, _, err = engine.board(d, "member", "late", "whole=yes")
+        assert code == 1 and "whole must be 0 or 1" in err, err
 
     def test_a_writer_is_refused_a_piece_over_its_line_and_its_successor_never(self):
         d = self.init_run()
@@ -7537,6 +7621,26 @@ class PieceHandover(unittest.TestCase):
             assert "only an active worker" in engine.board(d, "ready", "w", stdin="again")[2]
             moved = [event for event in board_events(d) if event.get("what") == "handover"]
             assert [(event["member"], event["successor"], event["trigger"]) for event in moved] == [("w", "w-2", "ready")]
+
+    def test_a_successor_is_told_first_what_is_left_and_given_every_brief_of_its_predecessors_own(self):
+        # Seen 2026-12-30: one successor was handed an addendum alone, with no task, path or rule, and another the
+        # whole task again with the three checks left below it as a footnote. Each took a post of the coordinator's.
+        d = self.crew()
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF addition: also rename the flag")
+        run(d, "read", "w")
+        run(d, "ready", "w", '--uncovered=["the lexer", "the build of the runner"]', stdin="parser done")
+        text = last_post(d, brief="w-2")["text"]
+        assert text.startswith("@w-2 BRIEF (replaces w)\nLeft of this piece by @w's last report, and what you do:\n- the lexer\n"
+                               "- the build of the runner\nThe brief below is @w's own, quoted for its rules: what it asks beyond "
+                               "these parts is done.\nBrief #1: Build the parser\nBrief #2: addition: also rename the flag\n"
+                               "Where two of these briefs disagree, the later one holds.\nPredecessor: w was retired."), text
+        assert "Remaining scope: the 2 part(s) this brief opens with" in text and text.count("- the lexer") == 1, text
+        # One brief of its own, and nothing left by any report: as before, the brief and no list.
+        d = self.crew(held=1)
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        assert text.startswith("@w-2 BRIEF (replaces w)\nBuild the parser\nPredecessor: w was retired."), text
+        assert "Remaining scope: not recorded" in text, text
 
     def test_auto_spawn_leaves_a_plain_shared_worker_to_the_hooks_and_every_other_start_to_the_coordinator(self):
         shared, on = {"isolated": "0"}, "auto_spawn=on"
@@ -17453,15 +17557,17 @@ class BoardEdges(unittest.TestCase):
         def refusals():
             return [{key: value for key, value in e.items() if key not in ("time", "kind")}
                     for e in board_events(d) if e["kind"] == "command-refused"]
-        # an error board.py turns into the exit, and a refusal longer than the log keeps
-        for args in (("member", "x", "paths=src/a.py"), ("ready", "w", "--what")):
-            first = self._refused(d, *args, stdin="done").splitlines()[0]
-            first = first[len("board: "):] if first.startswith("board: ") else first
-            why = first if len(first) <= 160 else first[:160] + "…"
-            assert refusals()[-1] == {"command": args[0], "exit": 1, "why": why}, refusals()
+        # an error board.py turns into the exit, and a refusal longer than the log keeps. All of it, on one line: seen
+        # 2026-12-30, "Send them all again with this put right:" was all the log had of a refusal of two lines.
+        for args in (("member", "x", "paths=src/a.py"), ("ready", "w", "--what"), ("goals", "a=One", "b")):
+            said = self._refused(d, *args, stdin="done")
+            whole = " ".join((said[len("board: "):] if said.startswith("board: ") else said).split())
+            why = whole if len(whole) <= 400 else whole[:400] + "…"
+            assert refusals()[-1] == {"command": args[0], "exit": 1, "why": why}, (refusals(), said)
             assert [e["kind"] for e in board_events(d)][-2:] == ["command", "command-refused"], board_events(d)
+        assert "\n" in said.strip() and "put right: " in why, said
         assert "`command-refused` command=member, exit=1" in exported(d)
-        assert len(refusals()) == 2, refusals()
+        assert len(refusals()) == 3, refusals()
 
     def test_the_log_keeps_no_argument_of_a_refused_binding_and_nothing_of_a_poll(self):
         d = self._run("w id=w1")

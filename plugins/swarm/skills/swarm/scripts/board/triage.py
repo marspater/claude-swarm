@@ -21,7 +21,7 @@ from .posts import (
     newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, limit_errors, model_of,
+    accept_policy, call_effort, dependencies, effort_of, family, family_allowed, gate_on, has_pending_milestones, hooks_start, kind_of, landed_commit, limit_errors, model_of,
     open_leftovers, policy_of, successor, team_of, writer_above,
 )
 from .wakes import (
@@ -31,7 +31,8 @@ from .wakes import (
 
 # How an uncovered item is settled: its report's author and number, twice.
 LEFTOVER_HOW = ("Settle each by its number: `confirm %s %d assign=<n>[,<n>]:<member>` gives it to a member (brief that member), "
-                "`confirm %s %d accept=<n>[,<n>]:<reason>` records it as accepted uncovered")
+                "`confirm %s %d accept=<n>[,<n>]:<reason>` records it as accepted uncovered: that, and no successor, for "
+                "what is no member's work now (the commit, a check of the final run or of CI, a limit the report declares)")
 LEFTOVER_CHARS = 160
 
 
@@ -220,9 +221,10 @@ def attention(state, posts, d=None):
                                   "only when a wake asks you to" % name if by_hooks and not failed else
                                   "@%s has a brief and no agent, and the roster is over the run's limits: %s. Retire a member or raise the limit first, "
                                   "then the start is made" % (name, "; ".join(over)) if over else
-                                  "@%s has a brief and no agent%s. Start it once with Agent; the hooks record its id "
+                                  "@%s has a brief and no agent%s. Start it once with Agent%s; the hooks record its id "
                                   "(run member %s id=<agent id> only if status still shows none)" % (
-                                      name, ", and the hooks could not start it" if failed else "", name),
+                                      name, ", and the hooks could not start it" if failed else "",
+                                      ', effort: "%s"' % call_effort(member) if call_effort(member) else "", name),
                           **({"start": "failed" if failed else "hooks"} if by_hooks else {})})
     awake = [name for name, member in team.items() if not member.get("paused")]  # a paused member is woken by nobody
     for name in awake:

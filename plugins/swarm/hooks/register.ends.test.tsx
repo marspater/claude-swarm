@@ -168,6 +168,14 @@ test('the coordinator\'s wake by its own command is in the run\'s log, as a memb
   await runs('c1', 'w1')
   expect(await wakes('c1', notice('w1'))).toBeUndefined()
   expect(led.seen.commands.filter(command => command.startsWith('event wake '))).toEqual(['event wake {"member":"coordinator","trigger":"command","source":"w1"}'])
+  // Seen 2026-12-30: the turn that wake started was charged with no trigger, three times in one run.
+  const turn = async (turnId: string): Promise<string | undefined> => {
+    await $.turn.start({ text: '', turnId, agentId: 'c1' } as never)
+    await $.turn.complete({ ...ends, turnId, agentId: 'c1' } as never)
+    return led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes(turnId))
+  }
+  expect(await turn('c1-command')).toContain('"wake":"command"')
+  expect(await turn('c1-after')).toContain('"wake":"wake"')
 })
 
 const TOLD = `${OWNED}/lead-told.json`
