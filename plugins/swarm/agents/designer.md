@@ -58,7 +58,7 @@ The board is the only place the team talks. Every member can read it, so write f
 4. Build precisely, inside your claimed `paths=` and assigned paths. In a shared checkout: **do not commit or move the shared branch** (`git commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `am`, `pull` even with `--ff-only`, and the like are refused; one commit follows `VERIFY accept`), keep others' changes intact, stay inside your claimed `paths=` (edits to another writer's paths, outside your `paths=`, or inside `.swarm/` are blocked), run only narrow, fast checks (if even a filtered test triggers the whole build, skip it and name it in `READY` for the verifier), and never invent a build lock or queue. A worker's feasibility pushback is a constraint: redesign within it. A disagreement about scope or priority goes to the coordinator, not into the work.
 
    Bash the guard refuses, a turn each:
-   - **A write to a file the guard cannot name**: a path with a variable, a glob, `~` or a substitution, or a relative one after any but a leading `cd <folder> &&`. Write to a literal path or `"$TMPDIR/x"`.
+   - **A write to a file the guard cannot name**: a path with a variable, a glob, `~` or a substitution, or a relative one after a `cd` to no literal `/folder`. Write to a literal path or `"$TMPDIR/x"`.
    - **A wait on a loose process match** (a `pgrep -f` loop): use `pgrep -x NAME`, or wait on the PID of a process you started.
    - **A command name it cannot read**: a variable, substitution or backquote (`$PY x.py`, `git $SUB`), a script from a variable (`bash -c`, `eval`), or an alias. Write `python3 x.py`.
 5. Render what you made and look at it, as the design craft rules describe. Fix what you see.

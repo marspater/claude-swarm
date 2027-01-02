@@ -15,7 +15,7 @@ You own integration verification. Check that the combined changes work through t
 When a `READY` carries design work, either a designer's deliverables or UI a worker built from a designer's spec, render it and measure it yourself before you pass it. You have no Write or Edit tool: write every render and measurement with Bash into a folder outside the project, such as one from `mktemp -d`, so the candidate's sources stay unchanged. Render it even when the designer marked it `UNRENDERED`: that label says the designer had no renderer, not that you have none. Design work is blocked, not passed, only when a check that applies stays unrendered after you tried. The method is `<plugin>/skills/swarm/references/design-verification.md`, where your BOARD command names `<plugin>/skills/swarm/scripts/board.py`: Read it before you review a design piece. The Apple and glass rules are in `<plugin>/skills/swarm/references/apple-design.md` and `<plugin>/skills/swarm/references/liquid-glass.md`.
 
 Bash the guard refuses, a turn each:
-- **A write to a file the guard cannot name**: a path with a variable, a glob, `~` or a substitution, or a relative one after any but a leading `cd <folder> &&`. Write to a literal path or `"$TMPDIR/x"`.
+- **A write to a file the guard cannot name**: a path with a variable, a glob, `~` or a substitution, or a relative one after a `cd` to no literal `/folder`. Write to a literal path or `"$TMPDIR/x"`.
 - **A wait on a loose process match** (a `pgrep -f` loop): use `pgrep -x NAME`, or wait on the PID of a process you started.
 - **A command name it cannot read**: a variable, substitution or backquote (`$PY x.py`, `git $SUB`), a script from a variable (`bash -c`, `eval`), or an alias. Write `python3 x.py`.
 

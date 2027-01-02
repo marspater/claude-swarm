@@ -2351,6 +2351,8 @@
   {"name": "a_relative_value_unquoted_in_a_loop", "line": "R=.swarm/r; for n in 2 3; do python3 /p/board.py $R show --post=$n; done; ls", "expect": "/p/.swarm/r"},
   {"name": "a_relative_value_after_a_change_of_folder", "line": "cd /q; R=.swarm/r; python3 /p/board.py \"$R\" show", "expect": ""},
   {"name": "a_relative_value_before_a_change_of_folder", "line": "R=.swarm/r; cd /q; python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "a_relative_value_after_zsh_chdir", "line": "chdir /q; R=.swarm/r; python3 /p/board.py \"$R\" show", "expect": ""},
+  {"name": "a_relative_folder_after_zsh_chdir", "line": "chdir /q && python3 /p/board.py .swarm/r show", "expect": ""},
   {"name": "a_relative_value_that_climbs", "line": "R=../p/.swarm/r; python3 /p/board.py \"$R\" show", "expect": ""},
   {"name": "a_relative_value_on_an_earlier_line", "line": "R=.swarm/r\npython3 /p/board.py \"$R\" show", "expect": ""},
   {"name": "a_file_the_shell_reads", "line": "R=/p/.swarm/r; . ./x.sh; python3 /p/board.py \"$R\" show", "expect": ""}

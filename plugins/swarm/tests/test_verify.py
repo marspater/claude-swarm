@@ -9393,6 +9393,38 @@ class MovedPushTarget(Folders):
         (self.board / "push-target.json").unlink()
         self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
 
+    def test_a_push_setting_that_names_no_remote_is_to_be_cleared_before_the_upstream_advice_works(self):
+        self._moving()
+        self.git("push", "-q", "origin", "main:other")
+        self.git("fetch", "-q", "origin")
+        address = "https://example.invalid/gone.git"  # Git takes a URL there too, which may hold a credential: only the key is said
+        for number, given in enumerate(({"branch.%s.pushRemote": "gone"}, {"remote.pushDefault": address},
+                                        {"branch.%s.pushRemote": "gone", "remote.pushDefault": "gone"})):
+            branch = "local-%d" % number
+            stale = {key.replace("%s", branch): value for key, value in given.items()}
+            with self.subTest(stale=stale):
+                self.git("checkout", "-q", "-b", branch, "--no-track", "origin/main")
+                for key, value in stale.items():
+                    self.git("config", key, value)
+                said = run(*self.gate, *self.plan)
+                self.assertIn("clear or correct %s (" % " and ".join(stale), said)
+                self.assertNotIn("example.invalid", said + (self.board / "push-target.json").read_text())
+                run(*self.post, "ready", "w", text="done")
+                self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+                # The advice on the upstream is not enough alone, and is once each setting named is gone.
+                self.git("branch", "-q", "--set-upstream-to=origin/other")
+                self.git("config", "push.default", "upstream")
+                self.assertNotIn("ref", verify.find_target(self.proj))
+                for key in stale:
+                    self.git("config", "--unset", key)
+                self.assertEqual(verify.find_target(self.proj)["ref"], "refs/heads/other")
+        # One set after the first notice is news, and one that names a remote is none of these.
+        self.git("checkout", "-q", "-b", "late", "--no-track", "origin/main")
+        self.assertNotIn("clear or correct", run(*self.gate, *self.plan))
+        self.git("config", "branch.late.pushRemote", "gone")
+        self.git("config", "remote.pushDefault", "origin")
+        self.assertIn("clear or correct branch.late.pushRemote (", run(*self.gate, *self.plan))
+
     def test_a_plan_made_with_no_readable_remote_goes_on_and_never_reads_as_unmoved(self):
         self._moving()
         (self.board / "push-target.json").unlink()

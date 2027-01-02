@@ -5,7 +5,7 @@ import { shellWords } from './command'
 import { leadItems, successorPrompt } from './lease'
 import { acceptPolicy, availableToAct, parse, type Roster } from './roster'
 import { boardAnswer, takenRun } from './runs'
-import { figuresIn, holdsQuestion, incrementsIn, milestoneCompact } from './text'
+import { figuresIn, holdsQuestion, incrementsIn, milestoneCompact, oneLine } from './text'
 
 test('Attention says a verified milestone waits for the user where the milestone narrows the run\'s accept', () => {
   const run = {
@@ -85,4 +85,11 @@ test('a run is read as made, not waited on for good, when the host never answers
   const $ = { fs: { read: async () => roster }, agent: { list: () => new Promise<never>(() => undefined) },
     clock: { after: (_: number, late: () => void) => { late(); return { cancel: () => undefined } } } } as unknown as EngineInterface
   expect((await takenRun($, '/r')).state).toBe('made')
+})
+
+// Seen live (2026-12-30): "Send them all again with this put right:" was all the log had of a refusal that listed five entries.
+test('a refusal that lists what to put right is logged whole, on one line', () => {
+  const refusal = 'board: None of the 2 entries was recorded. Send them all again with this put right:\n  - entry 1: no goal 7\n\n  - entry 2: a date is needed\n'
+  expect(oneLine(refusal)).toBe('board: None of the 2 entries was recorded. Send them all again with this put right: - entry 1: no goal 7 - entry 2: a date is needed')
+  expect(oneLine('one line')).toBe('one line')
 })

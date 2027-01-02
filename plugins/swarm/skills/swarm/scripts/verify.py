@@ -2121,7 +2121,8 @@ def checked_of(candidate: "dict[str, Any]") -> "dict[str, Any]":
 
 
 def supersede(run, project, mode, previous, candidate, entries):
-    """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown)."""
+    """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown).
+    The comparison is kept on the record too (`compared`): the post of its detached checks is written from the record."""
     earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
     if previous.get("accepted") and not awaits_commit(previous, project):  # what was replaced before its commit landed with this one
         earlier = [{key: value for key, value in one.items() if key != "unlanded"} if isinstance(one, dict) else one for one in earlier]
@@ -2136,8 +2137,9 @@ def supersede(run, project, mode, previous, candidate, entries):
             and previous.get("project") == str(project)):
         changed = sorted(name for name in old_entries.keys() | entries.keys()
                          if old_entries.get(name) != entries.get(name))
-        return {"previous_candidate": previous["candidate"], "changed_files": changed[:20],
-                "changed_file_count": len(changed)}
+        candidate["compared"] = {"previous_candidate": previous["candidate"], "changed_files": changed[:20],
+                                 "changed_file_count": len(changed)}
+        return candidate["compared"]
     return {}
 
 
@@ -6287,7 +6289,11 @@ def find_target(project: Path) -> "dict[str, Any]":
     if not remote or not push_urls(project, remote):
         # A remote the branch does not name is where a push by hand goes: `git push origin HEAD:other`, which no setting shows.
         others = os.fsdecode(git(project, "remote", optional=True) or b"").split()
-        return {"branch": branch, "why": "the branch has no remote to push to", **({"beside": others[0]} if others else {})}
+        # Git reads these before any upstream. Their keys alone: a value may be a URL that holds a credential.
+        stale = [key for key in ("branch.%s.pushRemote" % branch[len("refs/heads/"):], "remote.pushDefault")
+                 if not all(push_urls(project, name) for name in settings(project, key)[-1:])]
+        return {"branch": branch, "why": "the branch has no remote to push to",
+                **({"beside": others[0]} if others else {}), **({"stale": " and ".join(stale)} if stale else {})}
     ref, why = pushed_ref(project, branch, remote)
     if not ref:
         return {"branch": branch, "remote": remote, "why": why}
@@ -6343,13 +6349,15 @@ def record_target(run: Path, project: Path) -> None:
     if "ref" not in record and "remote" in record:
         print("PUSH TARGET not checked: %s. The run goes on, and cannot say whether the target moves" % record["why"])
     # Said once: a later plan that reads the same says nothing, whatever a comparison wrote to the record meanwhile.
-    elif isinstance(record.get("beside"), str) and any(record.get(key) != kept.get(key) for key in ("branch", "why", "beside")):
+    elif isinstance(record.get("beside"), str) and any(record.get(key) != kept.get(key) for key in ("branch", "why", "beside", "stale")):
         # Seen 2026-12-30: a run's work went out by `git push origin HEAD:<branch>`, and seven steps recorded
         # "not checked" where nobody read it.
+        clear = ("clear or correct %s (no remote here has that name, and it wins over an upstream), then " % record["stale"]
+                 if "stale" in record else "")
         print("PUSH TARGET not checked: %s, though the repository has the remote %s. Work pushed there by hand is not watched. "
               "Where the leader's charter names such a push, the branch needs an upstream first, which is the leader's to set: "
-              "`git branch --set-upstream-to=<remote>/<branch>`, and `git config push.default upstream` where the two names "
-              "differ. The run goes on, and cannot say whether the target moves" % (record["why"], record["beside"]))
+              "%s`git branch --set-upstream-to=<remote>/<branch>`, and `git config push.default upstream` where the two names "
+              "differ. The run goes on, and cannot say whether the target moves" % (record["why"], record["beside"], clear))
 
 
 def moved_target(project: Path, record: "dict[str, Any]") -> "tuple[str, str, str]":

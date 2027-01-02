@@ -351,17 +351,16 @@ def commit_before(project: str, ref: str, tip: str, before: int) -> str:
 
 
 def merge_changes(project: str, start: str, tip: str) -> "set[str] | None":
-    """The files a merge of TIP into START would leave other than START holds them, a conflict among them, or None where
-    Git cannot say: before 2.38 it has no `merge-tree --write-tree`. Nothing is checked out and no ref moves."""
+    """The files a merge of TIP into START would leave other than START holds them, or None where Git cannot say: for a
+    merge that conflicts, and before 2.38, which has no `merge-tree --write-tree`. Nothing is checked out and no ref moves."""
     import verify  # late: verify.py imports this module
-    try:
-        merged = subprocess.run(["git", "-C", project, "merge-tree", "--write-tree", "--no-messages", start, tip],
-                                capture_output=True, env=clean_env())
-    except FileNotFoundError:
+    if not (COMMIT.fullmatch(start) and COMMIT.fullmatch(tip)):  # Git would read a name that starts with "-" as an option
         return None
-    tree = merged.stdout.split(b"\n", 1)[0].decode(errors="replace").strip()
-    # Exit 1 is a merge with conflicts, whose tree holds them marked: those files differ from START's, and stay named.
-    if merged.returncode not in (0, 1) or not COMMIT.fullmatch(tree):
+    # A merge with conflicts exits 1. Its tree can hold START's own copy of a conflicted file, a binary one or one that TIP
+    # deletes, and so would show the file as settled.
+    merged = verify.git(project, "merge-tree", "--write-tree", "--no-messages", start, tip, optional=True)
+    tree = merged.decode(errors="replace").strip() if merged else ""
+    if not COMMIT.fullmatch(tree):
         return None
     changed = verify.git(project, "diff", "--name-only", "-z", start, tree, optional=True)
     return None if changed is None else set(changed.decode(errors="replace").split("\0"))
@@ -369,9 +368,10 @@ def merge_changes(project: str, start: str, tip: str) -> "set[str] | None":
 
 def landed_squashed(project: str, start: str, tip: str, known: "dict[str, set[str] | None]") -> bool:
     """Whether all that the branch at TIP changed since it left START's history is one commit of START: a branch merged
-    squashed, which Git still lists as unmerged. Read by patch id, which is the change itself and no commit message.
-    KNOWN keeps the ids of START's commits by merge base, for the branches that share one. False where Git cannot say,
-    and past SQUASH_SCAN commits, which are not read."""
+    squashed, which Git still lists as unmerged. Read by patch id, which is the change itself and no commit message, and
+    with `--verbatim` its whitespace too: two indentations of a line are two changes. KNOWN keeps the ids of START's
+    commits by merge base, for the branches that share one. False where Git cannot say, as before 2.39, which has no
+    `--verbatim`, and past SQUASH_SCAN commits, which are not read."""
     import verify  # late: verify.py imports this module
     base = verify.git(project, "merge-base", start, tip, optional=True)
     base = base.decode().strip() if base else ""
@@ -379,12 +379,12 @@ def landed_squashed(project: str, start: str, tip: str, known: "dict[str, set[st
         return False
     if base not in known:
         count = verify.git(project, "rev-list", "--count", "--no-merges", f"{base}..{start}", optional=True)
-        patches = verify.git(project, "log", "-p", "--no-merges", f"{base}..{start}", optional=True) if count and int(count.strip() or 0) <= SQUASH_SCAN else None
-        ids = verify.git(project, "patch-id", "--stable", data=patches, optional=True) if patches else None
+        patches = verify.git(project, "log", "-p", "--no-textconv", "--no-merges", f"{base}..{start}", optional=True) if count and int(count.strip() or 0) <= SQUASH_SCAN else None
+        ids = verify.git(project, "patch-id", "--verbatim", data=patches, optional=True) if patches else None
         known[base] = None if ids is None else {line.split()[0] for line in ids.decode(errors="replace").splitlines() if line.strip()}
     landed = known[base]
-    change = verify.git(project, "diff", base, tip, optional=True) if landed else None
-    own = verify.git(project, "patch-id", "--stable", data=change, optional=True) if change else None
+    change = verify.git(project, "diff", "--no-textconv", base, tip, optional=True) if landed else None
+    own = verify.git(project, "patch-id", "--verbatim", data=change, optional=True) if change else None
     return bool(landed and own and own.split() and own.split()[0].decode() in landed)
 
 

@@ -211,12 +211,17 @@ def compaction_lines(log, cell, actor=COORDINATOR):
     return [*lines, "", "%s; %d attempt(s) of Swarm's failed." % (seen, failed), ""]
 
 
+# What the host may do with the calls of a step a message lands in, which no hook sees: the wake that did it is the record.
+BUSY_WAKE = "a wake reached it in the middle of a turn: the host may not run the calls of the step it lands in"
+
+
 def refusal_lines(log, cell):
-    """The summary's `Refusals` section: what the guards turned away, by member, tool (the board tool's with its
-    action) and the first line of why."""
+    """The summary's `Refusals` section: what the guards and the host turned away, by member, tool (the board tool's
+    with its action) and why, and the wakes sent into a running turn, whose step's calls the host may drop."""
     counts = Counter((str(entry.get("member", "")), " ".join(str(entry[key]) for key in ("tool", "action") if entry.get(key)),
                       str(entry.get("why", entry.get("reason", ""))))
                      for entry in log if entry["kind"] == "refused")
+    counts.update((str(entry.get("member", "")), "wake", BUSY_WAKE) for entry in log if entry["kind"] == "wake" and entry.get("busy") is True)
     if not counts:
         return []
     return ["## Refusals", "", "| Member | Tool | Count | Reason |", "| --- | --- | --- | --- |", *(
@@ -948,6 +953,8 @@ def run_stats(path):
                    "coordinator": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == COORDINATOR)},
         "transitions": dict(Counter(e["what"] for e in log if e["kind"] == "transition" and e.get("what"))),
         "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
+        # A wake sent into a running turn: the host may drop the calls of the step it lands in.
+        "busy_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("busy") is True),
         "auto_spawn": {"started": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is True),
                        "failed": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is False)},
         "verifier_matches": sum(1 for e in log if e["kind"] == "verifier-tier"),

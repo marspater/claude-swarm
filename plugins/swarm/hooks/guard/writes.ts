@@ -2,8 +2,8 @@
 // it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, hasOutputRedirect, heldBoardNames, INPUT_PATH, isOverlong, makesCommit, MAN, manPagers, NAMES_COMMIT, type ParsedBoardCall, PRINTERS, printersMayRun, QUOTED_CHAR, RUNNERS, runsHeldInitStatement, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, suCommand, TRAILING_SLASHES, UNREAD, unseenFiles, unwrap, withoutRedirects } from '../command'
-import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, isLongOption, literalAssignment, literalWord, mayRebind, mayResplit, opensTmpDirUnquoted, normalizePath, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
+import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, hasOutputRedirect, heldBoardNames, INPUT_PATH, isOverlong, leadsWithQuotedAssignment, makesCommit, MAN, manPagers, NAMES_COMMIT, type ParsedBoardCall, PRINTERS, printersMayRun, QUOTED_CHAR, RUNNERS, runsHeldInitStatement, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, suCommand, TRAILING_SLASHES, UNREAD, unseenFiles, unwrap, withoutRedirects } from '../command'
+import { baseName, changesDir, decodeShellWord, DESCRIPTOR, END_OF_OPTIONS, executableIndex, EXPANDING, expandingSigns, expands, flockInlineScript, INERT, isBuiltName, isLongOption, literalAssignment, literalWord, mayRebind, mayResplit, opensTmpDirUnquoted, normalizePath, opensCompound, plainCd, PREFIXES, PRINTF_VARIABLE, quotesTmpDir, resolveRealPath, scanRedirectTargets, setsInHeredoc, TEMP_DIR, TMPDIR_NAME, UNRESOLVED_PATH, withHeldLiterals, withHeldTmpPaths, withoutRtk } from './shell'
 
 /**
  * True when a shared writer's command may make a commit in the shared checkout: `git commit` and the other commands
@@ -1084,8 +1084,10 @@ export type UnnamedCommand = 'expanded' | 'defined'
  * Decided before its write targets are read: such a command may be any command, writing anything.
  */
 function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
-  const at = executableIndex(words)
-  return namedWhenRun(words, at) || runsUnseenScript(stmt, words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
+  const at = executableIndex(words, stmt.text)
+  // First: the words have lost their quotes, so every reader below would skip `"x=$s"` as an assignment.
+  return leadsWithQuotedAssignment(unwrap(stmt.text, true).text) ||
+    namedWhenRun(words, at) || runsUnseenScript(stmt, words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
     expandsHeredocScript(stmt, words, at, fed)
 }
 // A function's head as its first word: "f()", "f(){", "f()(", "a.b-c()"; rejects "f", "()" and "x=f()".
@@ -1129,11 +1131,12 @@ function definesCommand(text: string, words: readonly string[]): boolean {
   if (words[at] === 'alias') return rest.some(word => word.includes('='))
   return words[at] === 'enable' && rest.some(word => LOADS_BUILTIN.test(word))
 }
+const TRAP = 'trap'
 // The trap actions that run no script: reset ("-") and ignore ("").
 const TRAP_NO_SCRIPT: ReadonlySet<string> = new Set(['-', ''])
 /** The script a `trap` statement's WORDS (unmarked, its command at AT) sets, or undefined for one that sets none. */
 function trapScript(words: readonly string[], at: number): string | undefined {
-  if (words[at] !== 'trap') return undefined
+  if (words[at] !== TRAP) return undefined
   const rest = words.slice(at + 1)
   const first = rest.findIndex(word => !word.startsWith('-') || word === '-' || word === END_OF_OPTIONS)
   const action = rest[first] === END_OF_OPTIONS ? rest[first + 1] : rest[first]
@@ -1147,7 +1150,7 @@ const GIT_WORKTREE_SETTING = /^core\.worktree=/i
 const CONFIG_ENV = '--config-env'
 /** Whether COMMAND may write under `$TMPDIR`, so its reader needs the value: by that name, or in a folder `mktemp` makes. */
 export const usesTmpDir = (command: string): boolean => command.includes(TMPDIR_NAME) || command.includes('mktemp')
-// The most folders a leading `cd` sequence is followed into; past it the folder is unknown (each `cd x;` doubles them).
+// The most folders a line's `cd`s are followed into; past it the folder is unknown (each `cd x;` doubles them).
 const MAX_FOLDERS = 8
 
 /** At most MAX_FOLDERS folders, else the one unknown folder. */
@@ -1896,27 +1899,34 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   const isHeldInit = (stmt: Statement): boolean => held.length > 0 && runsHeldInitStatement(stmt, held)
   // The statement the init runs in, and a statement that is nothing else than the substitution holding it (`R=$(… init …)`).
   const holdsInit = (stmt: Statement): boolean => held.length > 0 && (stmt.inner ?? []).some(body => scanShell(body).some(isHeldInit))
-  const led = leadingFolders(top, cwd, tmpDir)
+  // `cd sub` goes to a folder of CDPATH before one of the shell's own: on a line that names it only a `cd` to an
+  // absolute folder is followed, as anywhere past the leading ones.
+  const led = leadingFolders(command.toLowerCase().includes(CD_PATH) ? [] : top, cwd, tmpDir)
   const rest = top.slice(led.lead)
-  // Fail closed: one change of folder this does not follow, and no relative target is known.
-  const isLost = [...rest, ...nested].some(changesDir)
+  // Fail closed: from the first change of folder this does not follow, no relative target is known.
+  const lost = lostFrom(rest, nested, tmpDir)
   // Each statement with what it writes, so the one held init can be told from the neighbours it is no excuse for.
   const pieces: { written: Written; init: boolean; holds: boolean }[] = led.found.map(written => ({ written, init: false, holds: false }))
   const addPiece = (stmt: Statement, written: Written): void => {
     pieces.push({ written, init: isHeldInit(stmt), holds: holdsInit(stmt) })
   }
-  let dirs = led.dirs
+  let shell = led.shell
   const strays = new Set<string>()
-  for (const stmt of rest) {
-    const written = statementWrites(stmt, isLost ? NOWHERE : dirs, tmpDir)
+  for (const [at, stmt] of rest.entries()) {
+    const isLost = at >= lost
+    const to = isLost ? undefined : plainCd(stmt, tmpDir)
+    const from = isLost ? NOWHERE : shell.dirs
+    const written = to === undefined ? statementWrites(stmt, from, tmpDir) : cdWrites(stmt, from, tmpDir)
     addPiece(stmt, written)
-    if (!isLost && dirs.size > 1) {
-      const meant = new Set(statementWrites(stmt, led.meant, tmpDir).targets)
+    if (!isLost && to === undefined && shell.dirs.size > 1) {
+      const meant = new Set(statementWrites(stmt, new Set([shell.meant]), tmpDir).targets)
       written.targets.filter(target => !meant.has(target)).forEach(target => strays.add(target))
     }
-    if (stmt.next !== '&&' && stmt.next !== '|') dirs = capped(new Set([...dirs, ...led.failed]))
+    // In a `&&` chain or a pipeline the next statement runs where this one did.
+    if (to !== undefined || (stmt.next !== '&&' && stmt.next !== '|')) shell = stepped(shell, stmt, to, rest[at - 1]?.next === '||')
   }
-  nested.forEach(stmt => addPiece(stmt, statementWrites(stmt, isLost ? NOWHERE : led.everywhere, tmpDir)))
+  const everywhere = lost < rest.length ? NOWHERE : metFolders(shell)
+  nested.forEach(stmt => addPiece(stmt, statementWrites(stmt, everywhere, tmpDir)))
   const found = pieces.map(piece => piece.written)
   const targets = [...new Set(found.flatMap(f => f.targets))]
   const trees = [...new Set(found.flatMap(f => f.trees))]
@@ -2095,44 +2105,89 @@ function staysPut(stmt: Statement): boolean {
 }
 // What may stand after such a statement for the next one to run in this shell, once it ended.
 const CHAINS: ReadonlySet<Statement['next']> = new Set(['&&', '||', ';', ''])
+// The shell's search path for `cd`, as bash names it (`CDPATH`) and as zsh's array (`cdpath`), lowered.
+const CD_PATH = 'cdpath'
+// bash's and zsh's commands that turn a builtin off: after `enable -n cd`, `cd` is /usr/bin/cd, which moves nothing and exits 0.
+const BUILTIN_SWITCHES: ReadonlySet<string> = new Set(['enable', 'disable'])
+const ROOT = '/'
 
 /**
- * The `cd <literal>` statements that lead TOP, followed, with the `mkdir`s and literal assignments among them: LEAD of them, the folders the shell may be in after them
- * (DIRS), those it is still in where a `cd … &&` failed (FAILED: what runs after the chain ends runs there), every
- * folder met on the way (EVERYWHERE, with the unknown one past MAX_FOLDERS), the one it is in when every `cd` worked
- * (MEANT), and what these statements write.
+ * Where the shell may be as a line's statements are followed: the folders it may be in (DIRS), those it is still in
+ * where a `cd … &&` failed (FAILED: what runs after the chain ends runs there), the one it is in when every `cd` worked
+ * (MEANT), and every folder met on the way (EVERYWHERE).
  */
-function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
-  { lead: number; dirs: Folders; failed: Folders; everywhere: Folders; meant: Folders; found: Written[] } {
-  let dirs: Folders = new Set([cwd || undefined])
-  let meant = cwd || undefined
-  let failed: Folders = new Set()
-  const everywhere = new Set(dirs)
+interface Shell {
+  readonly dirs: Folders
+  readonly failed: Folders
+  readonly meant: string | undefined
+  readonly everywhere: Folders
+}
+/** SHELL after STMT: a `cd` to TO, or a statement that moves nowhere (TO undefined). IS_AFTER_OR: the statement before it ended in `||`. */
+function stepped(shell: Shell, stmt: Statement, to: string | undefined, isAfterOr: boolean): Shell {
+  // A `cd` after `||` is skipped when the one before it worked: the shell may still be where it was.
+  const stayed = isAfterOr ? shell.dirs : []
+  const moved = new Set(to === undefined ? shell.dirs : [...[...shell.dirs].map(d => cdFolder(d, to)), ...stayed])
+  const meant = to === undefined ? shell.meant : cdFolder(shell.meant, to)
+  const everywhere = new Set([...shell.everywhere, ...moved])
+  if (stmt.next === '&&') return { dirs: capped(moved), failed: capped(new Set([...shell.failed, ...shell.dirs])), meant, everywhere }
+  // The chain ends here: a `cd` it skipped after one that failed leaves the shell where that one did.
+  return { dirs: capped(new Set([...shell.dirs, ...moved, ...shell.failed])), failed: new Set(), meant, everywhere }
+}
+/** Every folder SHELL met, with the unknown one past MAX_FOLDERS. */
+const metFolders = (shell: Shell): Folders => capped(shell.everywhere) === shell.everywhere ? shell.everywhere : new Set([...shell.everywhere, undefined])
+/** What a plain `cd` statement writes itself: the targets of its redirections, from DIRS. */
+function cdWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
+  const redir = scanRedirectTargets(stmt.text)
+  const redirWords = wordsWrite(redir.targets, dirs, tmpDir)
+  return redir.unreadable ? { ...redirWords, unreadable: true } : redirWords
+}
+
+/**
+ * The `cd <literal>` statements that lead TOP, followed, with the `mkdir`s and literal assignments among them: LEAD of
+ * them, where the shell may be after them (SHELL), and what these statements write.
+ */
+function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string): { lead: number; shell: Shell; found: Written[] } {
+  const start: Folders = new Set([cwd || undefined])
+  let shell: Shell = { dirs: start, failed: new Set(), meant: cwd || undefined, everywhere: start }
   const found: Written[] = []
   let lead = 0
   for (; lead < top.length; lead++) {
     const stmt = top[lead]!
     const to = plainCd(stmt, tmpDir)
     if (to === undefined && !staysPut(stmt)) break
-    if (to === undefined) found.push(statementWrites(stmt, dirs, tmpDir))
-    else {
-      const redir = scanRedirectTargets(stmt.text)
-      const redirWords = wordsWrite(redir.targets, dirs, tmpDir)
-      found.push(redir.unreadable ? { ...redirWords, unreadable: true } : redirWords)
-    }
-    // A `cd` after `||` is skipped when the one before it worked: the shell may still be where it was.
-    const moved = new Set(to === undefined ? dirs : [...[...dirs].map(d => cdFolder(d, to)), ...(top[lead - 1]?.next === '||' ? dirs : [])])
-    if (to !== undefined) meant = cdFolder(meant, to)
-    if (stmt.next === '&&') {
-      failed = capped(new Set([...failed, ...dirs]))
-      dirs = capped(moved)
-    } else {
-      // The chain ends here: a `cd` it skipped after one that failed leaves the shell where that one did.
-      dirs = capped(new Set([...dirs, ...moved, ...failed]))
-      failed = new Set()
-    }
-    moved.forEach(d => everywhere.add(d))
+    found.push(to === undefined ? statementWrites(stmt, shell.dirs, tmpDir) : cdWrites(stmt, shell.dirs, tmpDir))
+    shell = stepped(shell, stmt, to, top[lead - 1]?.next === '||')
   }
-  if (capped(everywhere) !== everywhere) everywhere.add(undefined)
-  return { lead, dirs, failed, everywhere, meant: new Set([meant]), found }
+  return { lead, shell, found }
+}
+
+/**
+ * Whether STMT sets a trap whose script changes folder: it runs between any two commands (`trap 'cd /x' DEBUG`), so no
+ * statement's folder is known. Over-reads: any word of a statement that names `trap`.
+ */
+function trapMoves(stmt: Statement): boolean {
+  const words = shellWords(stmt.text)
+  return words.includes(TRAP) && words.some(word => scanShell(word).some(changesDir))
+}
+
+/**
+ * The index in REST, the statements after the leading ones, from which the shell's folder is unknown; their count when
+ * it never is. A `cd <literal>` past the leading ones is followed while the shell runs one statement after another: up
+ * to the first loop, function or group, in whose body a later `cd` is where an earlier statement runs again. Seen live
+ * (2026-12-30): `cd /scratch && sed -i … x.py && cd /project && python3 /scratch/x.py` was refused for its second `cd`.
+ * Only to an absolute folder: a relative one is looked for in CDPATH, or read as a variable's name (`cdable_vars`), and
+ * any command may have set those by now. Not one at the end of a pipeline or after a background command: bash runs the
+ * first in a subshell, and the second before what it waits for. Not on a line that turns a builtin off anywhere
+ * (`enable -n cd`). A nested script that changes folder leaves every statement unknown, as before, and so does a trap's.
+ */
+function lostFrom(rest: readonly Statement[], nested: readonly Statement[], tmpDir: string): number {
+  if (nested.some(changesDir) || [...rest, ...nested].some(trapMoves)) return 0
+  const compound = rest.findIndex(opensCompound)
+  const isCdOff = [...rest, ...nested].some(stmt => shellWords(stmt.text).some(word => BUILTIN_SWITCHES.has(word)))
+  const straight = compound < 0 ? rest.length : compound
+  const isFollowed = (stmt: Statement, at: number): boolean =>
+    !isCdOff && at < straight && Boolean(plainCd(stmt, tmpDir)?.startsWith(ROOT)) && CHAINS.has(rest[at - 1]?.next ?? '')
+  const turn = rest.findIndex((stmt, at) => changesDir(stmt) && !isFollowed(stmt, at))
+  // A change of folder inside a loop or a function is where the statements before it in that body run the next time.
+  return turn < 0 ? rest.length : Math.min(turn, straight)
 }

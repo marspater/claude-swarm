@@ -9,7 +9,7 @@ import { ADVISOR_SENT, ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAd
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, addSpent, isPlan, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, grownSince, heldAt, isPdf, isMilestoneHeld, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Spent, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, decisionOf, isHeldMember, IDLE, AGENT_AT_REST, isHeldByOwnWork, membersOf } from './roster'
-import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, holdsQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { EDIT_MARK, ANSWER_STATUSES, TOASTS, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, holdsQuestion, head, headingOf, briefOf, milestoneCompact, oneLine, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { HIVE_UNSEEN, MEMBER_BEE_PX, hiveArt, hiveScene, hiveSeen, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -732,7 +732,9 @@ function spendNotes(agentId: string): string[] {
   const mention = mentionHolds.get(`${ownedRoster.dir}/${memberOfAgent(agentId)?.[0]}`)
   if (mention && mention.told !== mention.seq) {
     mention.told = mention.seq
-    notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, it costs the coordinator a turn to pass on.`)
+    const isRelayed = SPECIALISTS.includes(memberOfAgent(agentId)?.[1].profile ?? '')
+    const cost = isRelayed ? 'it costs the coordinator a turn to pass on' : 'you are woken for it, and a wake stops the calls of the step it lands in'
+    notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, ${cost}.`)
   }
   const quiet = stallAsks.get(agentId)
   if (quiet !== undefined) {
@@ -954,6 +956,10 @@ async function startRole($: EngineInterface, dir: string, launch: () => Promise<
 }
 const spawnEfforts = new Map<string, string | undefined>()
 const spawnIsolations = new Map<string, string | undefined>()
+/** The Agent calls in flight whose start reached `agent.spawn`, by tool call id: one that errors without it was refused by the host. */
+const startsHeard = new Set<string>()
+const HOST_RULE = 'host'
+const HOST_REFUSED_START = 'The host refused this start before it reached Swarm, and gave no reason.'
 const sharedAgents = new Set<string>()
 const isolatedAgents = new Set<string>()
 // The command a task notification reports, wherever the host's own heading puts it in a resuming message: matches
@@ -2383,7 +2389,7 @@ type SpecialistWake = { name: string; id: string; seq: number; attempts: number;
 let specialistWakes: SpecialistWake[] = []
 // The posts a fresh member is expected to see when it reads the board at startup.
 const startupReads = new Map<string, { address: string; through: number }>()
-// A running specialist's owed mention is hinted on its next tool result; the coordinator relays it only once this has passed.
+// A running member's owed mention is hinted on its next tool result; it is woken, or the coordinator relays it, only once this has passed.
 const MENTION_HOLD_MS = 60_000
 // The two states in which an agent is still at work on what it was last given.
 const AgentStatus = { running: 'running', pending: 'pending' } as const
@@ -3649,7 +3655,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``
-        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script), a file the shell reads that the guard cannot see (\`source x\`, \`. x\`, \`BASH_ENV=x\`, \`--rcfile x\`), which may change the folder or what the command does, or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.`, rule: 'unnamed-file' }
+        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` to no literal folder, one past the first command to no absolute folder, or in a loop, a group or a pipe, \`pushd\`, a nested script), a file the shell reads that the guard cannot see (\`source x\`, \`. x\`, \`BASH_ENV=x\`, \`--rcfile x\`), which may change the folder or what the command does, or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a \`cd <absolute folder> &&\`${askOutside}.`, rule: 'unnamed-file' }
       }
       // A Git variable the shell inherits moves what a git command's words name: read only for a git write, so any other
       // command costs nothing.
@@ -3973,7 +3979,7 @@ async function deliver(
   const isStale = () => epoch !== generation || rev < appliedRev
   const script = `${$.plugin.root}/skills/swarm/scripts/board.py`
   const results = { pending: false, exhausted: [] as string[], relay: [] as SpecialistWake[], unaddressed: [] as typeof unaddressed }
-  const toWake: { name: string; id: string; seq: number }[] = []
+  const toWake: { name: string; id: string; seq: number; isBusy: boolean }[] = []
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
     const id = member.id
@@ -4024,36 +4030,39 @@ async function deliver(
     const startup = startupReads.get(`${dir}/${name}`)
     const startStatus = findAgent(agents, id)?.status
     if (startup?.address === id && seq <= startup.through && (startStatus === AgentStatus.pending || startStatus === AgentStatus.running)) continue
+    // A message that reaches a member in the middle of a turn makes the host drop the calls of the step it lands in.
+    // Seen live (2026-12-30): ten calls of five members were lost to the wakes sent here. A running member is told
+    // with its next tool result instead, and woken or relayed only for what is still unread a minute later.
+    const status = findAgent(agents, id)?.status
+    let hold = mentionHolds.get(`${dir}/${name}`)
+    // A read that covered the held mention ended its minute, even when a newer one arrived before the next poll.
+    if (hold && member.last_read_seq >= hold.seq) {
+      mentionHolds.delete(`${dir}/${name}`)
+      hold = undefined
+    }
+    if (!hold && status === AgentStatus.running) {
+      hold = { seq, at: now, told: 0 }
+      mentionHolds.set(`${dir}/${name}`, hold)
+    }
+    if (hold) {
+      hold.seq = seq
+      if (status === AgentStatus.running && now - hold.at < MENTION_HOLD_MS) continue
+      // The wake or the relay carries the mention from here on: no hint follows it.
+      hold.told = seq
+    }
     // Claude skips the sending plugin's tool hooks in a plugin-origin wake,
     // even when the plugin calls SendMessage. These roles need a model-origin send.
     if (SPECIALISTS.includes(member.profile ?? '')) {
-      const status = findAgent(agents, id)?.status
-      let hold = mentionHolds.get(`${dir}/${name}`)
-      // A read that covered the held mention ended its minute, even when a newer one arrived before the next poll.
-      if (hold && member.last_read_seq >= hold.seq) {
-        mentionHolds.delete(`${dir}/${name}`)
-        hold = undefined
-      }
-      if (!hold && status === AgentStatus.running) {
-        hold = { seq, at: now, told: 0 }
-        mentionHolds.set(`${dir}/${name}`, hold)
-      }
-      if (hold) {
-        hold.seq = seq
-        if (status === AgentStatus.running && now - hold.at < MENTION_HOLD_MS) continue
-        // The relay carries the mention from here on: no hint follows it.
-        hold.told = seq
-      }
       results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native: false })
       continue
     }
-    toWake.push({ name, id, seq })
+    toWake.push({ name, id, seq, isBusy: status === AgentStatus.running })
   }
   const CONCURRENCY = 4
   for (let i = 0; i < toWake.length; i += CONCURRENCY) {
     if (isStale()) break
     const batch = toWake.slice(i, i + CONCURRENCY)
-    await Promise.allSettled(batch.map(async ({ name, id, seq }) => {
+    await Promise.allSettled(batch.map(async ({ name, id, seq, isBusy }) => {
       const reserved = await boardCommand($, dir, ['claim', name, id, String(seq)]).catch(() => undefined)
       const token = reserved?.stdout.trim() ?? ''
       if (reserved?.exitCode !== 0 || !/^[a-f0-9]{32}$/.test(token)) return
@@ -4071,7 +4080,8 @@ async function deliver(
           const hit = posts.find(post => post.seq === seq)
           const routed = hit?.route ? 'route' : 'mention'
           const trigger = hit?.gate ? 'gate' : routed
-          logEvent($, dir, 'wake', { member: name, trigger, source: `#${seq}` })
+          // `busy`: sent into a turn, after the minute its member had to read it: `stats` counts these.
+          logEvent($, dir, 'wake', { member: name, trigger, source: `#${seq}`, ...(isBusy ? { busy: true } : {}) })
           await boardCommand($, dir, ['woke', name, String(seq), token])
         }
       } catch {
@@ -6347,7 +6357,9 @@ function logRefusal($: EngineInterface, agentId: string | undefined, tool: strin
     const rule = typeof answer === 'object' && answer !== null && 'rule' in answer ? answer.rule : undefined
     const dir = (agentId === undefined ? undefined : agentRuns.get(agentId)) ?? ownedRoster?.dir
     const member = agentId === undefined ? mainName() : memberOfAgent(agentId)?.[0] ?? agentId
-    logEvent($, dir, REFUSED, { member, tool, why: clipPlain(deny.split('\n')[0] ?? '', WHY_CHARS),
+    // The whole refusal on one line, as the engine logs its own: the first line of one that lists what to put right
+    // ends at the colon before the list.
+    logEvent($, dir, REFUSED, { member, tool, why: clipPlain(oneLine(deny), WHY_CHARS),
       ...(rule ? { rule } : {}), ...(action ? { action } : {}), ...(command === undefined ? {} : { programs: programsOf(command) }) })
   } catch {
     // The answer stands as it is.
@@ -8113,6 +8125,7 @@ export const register: Register = on => {
     commandArgs = ''
     spawnEfforts.clear()
     spawnIsolations.clear()
+    startsHeard.clear()
     sharedAgents.clear()
     isolatedAgents.clear()
     actorTools.clear()
@@ -8289,6 +8302,7 @@ export const register: Register = on => {
       moods.delete(actor)
       moods.set(actor, toolMood(e.tool, e.tool === 'Bash' ? String(e.command) : ''))
       const agentCall = e.tool === 'Agent' && typeof e.tool_use_id === 'string' ? e.tool_use_id : undefined
+      const isMemberStart = e.tool === 'Agent' && SWARM_AGENTS.has(String(e.subagent_type ?? ''))
       if (e.tool === 'Agent' && SWARM_AGENTS.has(String(e.subagent_type ?? '')) && e.isolation === 'remote') {
         return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
       }
@@ -8508,6 +8522,7 @@ export const register: Register = on => {
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
       if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS, rule: 'limit' }
       const shownTo = newestKnown()
+      let isStartHeard = false
       const raw = await pauseAware($, calls, e.agentId, async () => {
         if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
@@ -8516,8 +8531,14 @@ export const register: Register = on => {
         if (agentCall) {
           spawnEfforts.delete(agentCall)
           spawnIsolations.delete(agentCall)
+          isStartHeard = startsHeard.delete(agentCall)
         }
       })
+      // A start the host refused before `agent.spawn` was heard (its permission check, auto mode's verdict) is no
+      // refusal of the hooks', so the run's log had no line of it. Seen live (2026-12-30): three first starts failed so.
+      if (agentCall && isMemberStart && raw.isError && !isStartHeard) {
+        logRefusal($, e.agentId, SPAWN_TOOL, { deny: raw.text || HOST_REFUSED_START, rule: HOST_RULE })
+      }
       let result = raw
       if (memberId !== undefined && !calls.length) await countRan(e, raw)
       if (actsAsCoordinator(e) && raw.deny === undefined && !raw.isError) {
@@ -8789,6 +8810,7 @@ export const register: Register = on => {
   // A refused start is in the run's debug log, as a refused tool call is.
   on('agent.spawn', async ($, e, next) => {
     let answer: AgentSpawnResult
+    if (typeof e.tool_use_id === 'string' && spawnEfforts.has(e.tool_use_id)) startsHeard.add(e.tool_use_id)
     const wake = SWARM_AGENTS.has(e.subagentType) ? commandWake(e) : undefined
     // Before the resume: the agent's turn may start while it is answered. A refused one starts no turn.
     if (wake?.isCoordinators && wake.isOwned) commandWoken = wake.agentId
@@ -9263,6 +9285,7 @@ export const register: Register = on => {
     userLiftedBudget = false
     spawnEfforts.clear()
     spawnIsolations.clear()
+    startsHeard.clear()
     sharedAgents.clear()
     isolatedAgents.clear()
     actorTools.clear()

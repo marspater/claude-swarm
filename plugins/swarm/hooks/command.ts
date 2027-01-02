@@ -876,28 +876,78 @@ export function shellWords(text: string, mark = false): string[] {
   return guardedRead(text, () => wordsOf(text, mark), () => [UNREAD])
 }
 function wordsOf(text: string, mark: boolean): string[] {
+  return typedWords(text, mark).map(({ word, isBare }) => finishedWord(word, isBare))
+}
+/** A word as read, whether its first character was typed bare, and how many of its characters were before its first quote or escape. */
+interface TypedWord {
+  readonly word: string
+  readonly isBare: boolean
+  readonly bare: number
+}
+/** Whether the word that starts at AT starts bare: with no quote, escape or `$'`. */
+const startsBare = (folded: string, at: number): boolean =>
+  !WORD_QUOTES.includes(folded.charAt(at)) && !(folded.charAt(at) === DOLLAR && folded[at + 1] === SINGLE_QUOTE)
+/**
+ * How many characters WORD holds before the quote or escape typed at AT; undefined where none is typed there. The `$`
+ * of `$'…'` is typed before the quote and is no character of the word.
+ */
+function bareBefore(folded: string, at: number, word: string | undefined): number | undefined {
+  const ch = folded.charAt(at)
+  if (!WORD_QUOTES.includes(ch)) return undefined
+  const isAnsiC = ch === SINGLE_QUOTE && opensAnsiC(folded, at, word)
+  return (word ?? '').length - (isAnsiC ? 1 : 0)
+}
+function typedWords(text: string, mark: boolean): TypedWord[] {
   const folded = fold(text)
-  const words: string[] = []
+  const words: TypedWord[] = []
   let word: string | undefined
   let isBare = true
+  let bare: number | undefined
   // An index loop: a step may take many characters (a quote, an expansion), and says where it stopped.
   let at = 0
   while (at < folded.length) {
     const ch = folded.charAt(at)
     let last = at
     if (WORD_BREAK.test(ch)) {
-      if (word !== undefined) words.push(finishedWord(word, isBare))
+      if (word !== undefined) words.push({ word, isBare, bare: bare ?? word.length })
       word = undefined
+      bare = undefined
     } else {
-      if (word === undefined) isBare = !WORD_QUOTES.includes(ch) && !(ch === DOLLAR && folded[at + 1] === SINGLE_QUOTE)
+      if (word === undefined) isBare = startsBare(folded, at)
+      bare ??= bareBefore(folded, at, word)
       const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
       word = read.word
       last = read.last
     }
     at = last + 1
   }
-  if (word !== undefined) words.push(finishedWord(word, isBare))
+  if (word !== undefined) words.push({ word, isBare, bare: bare ?? word.length })
   return words
+}
+
+// The head of an assignment, plain or appending: "x=1" and "args+=(a)"; rejects "=1", "a-b=1" and "x".
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw*%5C%2B%3F%3D&flags=gm&testString=x%3D1%0Aargs%2B%3D(a)%0A%3D1%0Aa-b%3D1%0Ax
+const ASSIGNMENT_HEAD = /^[A-Za-z_]\w*\+?=/
+/**
+ * Whether a word that leads TEXT reads as an assignment once its quotes are off, though it was typed with a quote or an
+ * escape in its name or before its `=`: `"x=$s"`, `x\=1`, `a=1 'x+=1' b`. Bash takes such a word for the command's name
+ * and runs it, and a reader of the unquoted words skips it as an assignment. The words after the command are its
+ * arguments, quoted as they like (`env "X=1" make`). What cannot be read counts as one.
+ */
+export function leadsWithQuotedAssignment(text: string): boolean {
+  return guardedRead(text, () => quotedLead(typedWords(text, false)), () => true)
+}
+function quotedLead(words: readonly TypedWord[]): boolean {
+  // An index loop: a redirection's target may be the word after its operator, which is skipped with it.
+  for (let i = 0; i < words.length; i++) {
+    const { word, isBare, bare } = words[i]!
+    const head = ASSIGNMENT_HEAD.exec(word)?.[0]
+    const operator = head === undefined && isBare ? REDIRECT.exec(word)?.[0] : undefined
+    if (head !== undefined && bare < head.length) return true
+    if (head === undefined && operator === undefined) return false
+    if (operator?.length === word.length) i++
+  }
+  return false
 }
 
 /** Splits a shell command line into individual statements on unquoted `&&`, `||`, `|`, `;`, `&`, and `\n`, skipping heredoc bodies and comments. */

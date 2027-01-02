@@ -4066,7 +4066,8 @@ test('a piece the board hands over costs the coordinator one wake, and a refused
   })
   on('agent.list', () => ({ value: [
     { id: 'a1', description: '@w', type: 'swarm:worker', status: handing },
-    agent('a2', 'k'),
+    // at rest: a running member's mention is held a minute, and this test is about the claim
+    agent('a2', 'k', 'idle'),
   ] as never }))
   on('fs.write', () => ({ value: undefined }))
   const sends: string[] = []
@@ -4913,7 +4914,7 @@ const reportingRun = async ($: Engine, on: On) => {
   return { ...led, kept, post, handBack, step }
 }
 
-test('a worker that has just started is not woken for the brief its first call reads, and is for a later post or once it ended', async ($, on) => {
+test('a worker that has just started is not woken for the brief its first call reads, and is for a later post a minute unread or once it ended', async ($, on) => {
   on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'a3' }))
   const led = await ledRun($, on)
   led.state.members.late = { role: 'worker', isolated: '0', paths: 'src/late.ts', last_read_seq: 0 }
@@ -4926,6 +4927,9 @@ test('a worker that has just started is not woken for the brief its first call r
   expect([led.state.members.late.id, woken()]).toEqual(['a3', []])
   led.list.push({ agent: 'lexer', to: ['late'], text: '@late the format changed', ask: false })
   await led.clock.advance(6000)
+  // It is running: a wake now would stop the calls of the step it is in.
+  expect(woken()).toEqual([])
+  await led.clock.advance(60_000)
   expect(woken()[0]).toBe('#3')
   // Ended with its brief unread: nothing it does will read it now.
   led.list.pop()

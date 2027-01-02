@@ -88,21 +88,21 @@ class MadeUpLogs(unittest.TestCase):
             return live_canary.judge_background_wake(live_canary.Run(project, project, {"members": {}}, [], events))
 
     def test_a_turn_with_no_step_and_one_with_a_step_in_the_same_second_give_no_verdict(self) -> None:
-        for wake in ("wake", "unread"):  # the word an earlier canary gave the first turn: PROVEN, then REFUTED
+        for wake in (live_canary.COMMAND_WAKE, "unread"):  # the word an earlier canary gave the first turn: PROVEN, then REFUTED
             with self.subTest(wake=wake):
                 word, evidence = self.wake_verdict([41.1, 41.4], [(41.6, wake)])
                 self.assertEqual(word, live_canary.NOT_TRIGGERED, evidence)
                 self.assertIn("cannot tell", evidence)
 
     def test_a_later_turn_of_an_ambiguous_second_leaves_the_count_of_wakes_open(self) -> None:
-        word, evidence = self.wake_verdict([41.1, 50.1, 50.4], [(42, "wake"), (50.6, "wake")])
+        word, evidence = self.wake_verdict([41.1, 50.1, 50.4], [(42, live_canary.COMMAND_WAKE), (50.6, live_canary.COMMAND_WAKE)])
         self.assertEqual(word, live_canary.NOT_TRIGGERED, evidence)
         self.assertIn("cannot tell", evidence)
 
     def test_two_turns_of_one_second_that_each_took_a_step_are_told_apart(self) -> None:
-        self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "wake"), (41.8, "unread")])[0], live_canary.PROVEN)
-        self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "unread"), (41.8, "wake")])[0], live_canary.REFUTED)
-        self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "wake"), (41.8, "wake")])[0], live_canary.REFUTED)
+        self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, live_canary.COMMAND_WAKE), (41.8, "unread")])[0], live_canary.PROVEN)
+        self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, "unread"), (41.8, live_canary.COMMAND_WAKE)])[0], live_canary.REFUTED)
+        self.assertEqual(self.wake_verdict([41.1, 41.6], [(41.3, live_canary.COMMAND_WAKE), (41.8, live_canary.COMMAND_WAKE)])[0], live_canary.REFUTED)
 
     def test_a_report_lists_what_was_not_judged_and_only_a_refuted_one_of_those_counts(self) -> None:
         def said(**anywhere: "live_canary.Verdict") -> "tuple[int, str, str]":
@@ -134,7 +134,7 @@ class MadeUpLogs(unittest.TestCase):
         sentence = (("`A background command of ${", whose), ("} (task ${", "b1"), ("}) ended, and nobody has read its result${", ""),
                     ("`: ${", "failed, exit code 2"), ("}, as the host gave it`}. ${", ""), ("`Its output: ${", "/tmp/b1.output"), ("}`", ""))
         self.assertRegex(hooks, "[^\\n]*?".join(re.escape(words) for words, _ in sentence))
-        for words in (live_canary.ROLE_COMMAND_KEPT, "'%s'" % whose, "`, exit code ${"):
+        for words in (live_canary.ROLE_COMMAND_KEPT, "'%s'" % whose, "`, exit code ${", "const COMMAND_WAKE = '%s'" % live_canary.COMMAND_WAKE):
             with self.subTest(words=words):
                 self.assertIn(words, hooks)
         said = "".join(re.sub(r"[`{}$]", "", words) + value for words, value in sentence)

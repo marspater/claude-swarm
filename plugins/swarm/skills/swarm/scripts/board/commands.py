@@ -801,6 +801,25 @@ def still_accepted(d: str, state: dict, posts: list, plan: list, table: dict) ->
     return now if verify.stands(verify.Path(os.path.abspath(d)), {**table, "inputs": now, "members": list(now)}) else None
 
 
+def compared_line(compared: "dict[str, Any]", posts: "list[dict[str, Any]]") -> str:
+    """What a CANDIDATE post says of the candidate it replaces, from the comparison `prepare` made (COMPARED, {} when it
+    made none): the source paths that differ, and, where that candidate holds a pass and every path is named, who gave
+    it and where, so that the review is of those paths. The engine's checks run on every candidate whatever it says."""
+    count = compared.get("changed_file_count")
+    if count is None:
+        return ""
+    files, previous = compared["changed_files"], compared["previous_candidate"]
+    preview = ": " + ", ".join(map(shown, files)) if files else ""
+    if count > len(files):
+        preview += " (+%d more)" % (count - len(files))
+    line = "Compared with %s, %d changed source %s%s. " % (previous, count, "path" if count == 1 else "paths", preview)
+    verdict = next((post for post in reversed(posts) if post.get("candidate") == previous and post.get("outcome")), {})
+    if verdict.get("outcome") == "pass" and 0 < count == len(files):
+        line += ("@%s passed %s in #%d: review these paths and what reads them against that verdict. Every other file "
+                 "is as it was then. " % (verdict["agent"], previous, verdict["seq"]))
+    return line
+
+
 def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]", old: str, new: str, typed: "list[str]",
                    trigger: str = "", *, post_message: "Callable[..., Any]", run_plan: "Callable[..., Any]",
                    tell_match: "Callable[..., None]") -> None:
@@ -980,6 +999,11 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         first = first.lstrip(":").lstrip()  # `BRIEF: do this`
         return "\n".join(([first] if first else []) + lines[1:])
 
+    # What a last report that left work over does not cover: a brief posted after it, or one OLD never read, which `ready`
+    # only warns of.
+    left_over = next((p for p in reversed(posts) if p["agent"] == old and p.get("kind") in ("ready", "finding")), {})
+    covered = min(left_over["seq"], members[old]["last_read_seq"]) if left_over.get("uncovered") else None
+    still_asked = [] if covered is None else [p["seq"] for p, _ in briefs if p["seq"] > covered]
     history = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == old) or "none"
     # what the old member was sent and never read (or left unanswered) would otherwise be lost with it
     owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
@@ -998,7 +1022,7 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
             "the coordinator's next post to you asks (none waits for you yet)"))
         parts += [show(p).rstrip("\n") for p in waiting]
     elif settled or len(own) < 2:  # after a report each brief of its own is more work
-        parts += [brief_body(p) for p in own]
+        parts += [("Brief #%d: " % p["seq"] if p["seq"] in still_asked else "") + brief_body(p) for p in own]
     else:
         # With nothing settled every brief of its own is the piece, in order: no field says whether the newest replaces
         # the task or adds to it. Seen 2026-12-30: a successor was given an addendum alone, with no task, path or rule.
@@ -1039,8 +1063,12 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         else:
             # First, before the brief it is left of: below a whole task it was read as a footnote. Seen 2026-12-30: a
             # successor with three checks left was handed the whole split again, and a post of the coordinator's put it right.
-            lead = ("Left of this piece by @%s's last report, and what you do:\n%s\nThe brief below is @%s's own, quoted for its rules: "
-                    "what it asks beyond these parts is done.\n" % (old, "\n".join("- " + str(item) for item in scope_val), old))
+            quoted = "The brief below is"
+            if still_asked:
+                quoted = "That report does not cover %s: do all it asks too.\nAny other brief below is" % (
+                    ", ".join("brief #%d" % seq for seq in still_asked))
+            lead = ("Left of this piece by @%s's last report, and what you do:\n%s\n%s @%s's own, quoted for its rules: "
+                    "what it asks beyond these parts is done.\n" % (old, "\n".join("- " + str(item) for item in scope_val), quoted, old))
             scope_line = "Remaining scope: the %d part(s) this brief opens with" % len(scope_val)
         findings_block = ""
         if rec["open_findings"]:
@@ -1282,15 +1310,7 @@ def run_plan(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]", aut
         command = shlex.join(["python3", VERIFY_SCRIPT, run_dir, project, "test", made["candidate"]])
         if verifiers:
             last = (verifiers[0], "") if len(verifiers) == 1 else ("<you>", ", with your own name in place of <you>")
-            comparison = ""
-            count = made.get("changed_file_count")
-            if count is not None:
-                files = made["changed_files"]
-                preview = ": " + ", ".join(map(shown, files)) if files else ""
-                if count > len(files):
-                    preview += " (+%d more)" % (count - len(files))
-                paths = "path" if count == 1 else "paths"
-                comparison = f"Compared with {made['previous_candidate']}, {count} changed source {paths}{preview}. "
+            comparison = compared_line(made, posts)
             if detached_for(table, state) and table.get("no_checks"):
                 ask = "It was prepared with --no-checks: review, then post your verdict."
             else:
@@ -2145,10 +2165,13 @@ def main(argv):
             probed = verify.revert_note(table)
             lines += "\n" + probed if probed else ""
             starts = "\nThe hooks start %s (auto_spawn=on)." % " ".join("@" + n for n in unstarted) if by_hooks else ""
-            return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
+            # Seen 2026-12-30: a second candidate's post named no change, and its verifier found the four files by their
+            # modification times, at 172k tokens held a step.
+            compared = compared_line(table.get("compared") or {}, posts)
+            return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\n%sThe checks "
                                 "passed: run nothing. Review the diff and the READY reports, then post your verdict.%s%s" % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
-                                    table.get("digest"), lines, final_note(table), starts), to, told=told, requests=mark["candidate"],
+                                    table.get("digest"), lines, compared, final_note(table), starts), to, told=told, requests=mark["candidate"],
                                 check=mark, **({"route": HOOKS_START} if by_hooks else {}))
 
         def failure_note(entry):
@@ -2587,7 +2610,8 @@ def main(argv):
             validate_member(name, member, changes, members)
             if (created or {"paths", "lines", "profile", "role", "writes", "consult", "whole"} & changes.keys()) and not member.get("killed"):
                 # What it held is measured again when `whole` changes how its files count.
-                if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) and "whole" not in changes else ()):
+                is_weighed_alike = (previous.get("whole") == "1") == (member.get("whole") == "1")
+                if refusal := scope_refusal(project_of(d), state, name, member, claims(previous) if is_writer(previous) and is_weighed_alike else ()):
                     sys.exit(refusal + NOTHING_CHANGED)
             if previous.get("id") and "paths" in changes:
                 keep_handled(member, claims(previous))

@@ -1728,46 +1728,138 @@ class BoardRegressions(unittest.TestCase):
             run(d, *claim, "apart=b1,b2,b3")
             assert saved(d)["members"]["sweep"]["apart"] == "b1,b2,b3"
 
-    def test_a_branch_that_landed_or_was_ruled_on_refuses_no_claim(self):
-        # Seen 2026-12-30: four registrations in a row were refused over branches that had landed squashed before the
-        # start moved on their files, or whose change to the claimed file the start already held, and each was answered
-        # with the apart= list its refusal printed.
-        with tempfile.TemporaryDirectory() as t:
-            earlier = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60))
-            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-                   "GIT_COMMITTER_DATE": earlier, "GIT_AUTHOR_DATE": earlier}
-            git = lambda *args: subprocess.run(["git", "-C", t, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+    def beside(self) -> "tuple[str, Callable[..., str], Callable[..., None]]":
+        """(a project with nothing committed, `git` in it, `commit`, which takes {path: bytes, or None to delete it}), each
+        commit made a minute ago: before the run a test then starts."""
+        project = engine.folder(self)
+        earlier = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60))
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+               "GIT_COMMITTER_DATE": earlier, "GIT_AUTHOR_DATE": earlier}
 
-            def commit(**files):
-                for path, text in files.items():
-                    write(os.path.join(t, path), text)
-                git("add", "-A")
-                git("commit", "-qm", ",".join(files))
-            lines = "".join("%d\n" % n for n in range(1, 10))
-            git("init", "-q", "-b", "main")
-            commit(**{"sq.py": "1\n", "same.py": lines, "own.py": "1\n", "other.py": "1\n"})
-            git("checkout", "-qb", "squashed")
-            commit(**{"sq.py": "1\n2\n"})
-            commit(**{"sq.py": "1\n2\n3\n"})
-            git("checkout", "-qb", "partly", "main")
-            commit(**{"same.py": lines.replace("1\n", "one\n", 1), "own.py": "2\n"})
-            git("checkout", "-qb", "second", "main")
-            commit(**{"other.py": "2\n"})
-            git("checkout", "-q", "main")
-            commit(**{"sq.py": "1\n2\n3\n"})  # the branch, squashed
-            commit(**{"sq.py": "1\n2\nthree\n"})  # and the start moved on its lines: a merge of the branch now conflicts
-            commit(**{"same.py": lines.replace("1\n", "one\n", 1), "new.py": "1\n"})  # the same change by another commit
-            commit(**{"same.py": lines.replace("1\n", "one\n", 1).replace("9\n", "nine\n")})
-            started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "landed"), "init", "Landed"], capture_output=True, text=True)
-            d = started.stdout.strip()
-            assert "squashed" not in started.stderr and "partly (+1" in started.stderr, started.stderr
-            run(d, "member", "a", "paths=sq.py")
-            run(d, "member", "b", "paths=same.py")  # a merge of the branch leaves this file as the start has it
-            code, _, err = engine.board(d, "member", "c", "paths=own.py,other.py")
-            assert code == 1 and "@c claims paths that 2 branches have changed" in err and "apart=partly,second" in err, err
-            run(d, "member", "c", "paths=own.py", "apart=partly,second")
-            run(d, "member", "e", "paths=other.py")  # ruled on once, for the run
-            assert "apart" not in saved(d)["members"]["e"]
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", project, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+        def commit(files: "dict[str, bytes | None]") -> None:
+            for path, content in files.items():
+                if content is None:
+                    os.unlink(os.path.join(project, path))
+                    continue
+                with open(os.path.join(project, path), "wb") as f:
+                    f.write(content)
+            git("add", "-A")
+            git("commit", "-qm", ",".join(files))
+        git("init", "-q", "-b", "main")
+        return project, git, commit
+
+    # Seen 2026-12-30: four registrations in a row were refused over branches that had landed squashed before the start
+    # moved on their files, or whose change to the claimed file the start already held, and each was answered with the
+    # apart= list its refusal printed.
+    def test_a_branch_that_landed_squashed_refuses_no_claim(self):
+        if subprocess.run(["git", "patch-id", "--verbatim"], input=b"", capture_output=True).returncode:
+            self.skipTest("Git before 2.39 has no patch-id --verbatim: the branch counts as apart")
+        t, git, commit = self.beside()
+        commit({"sq.py": b"1\n"})
+        git("checkout", "-qb", "squashed")
+        commit({"sq.py": b"1\n2\n"})
+        commit({"sq.py": b"1\n2\n3\n"})
+        git("checkout", "-q", "main")
+        commit({"sq.py": b"1\n2\n3\n"})  # the branch, squashed
+        commit({"sq.py": b"1\n2\nthree\n"})  # and the start moved on its lines: a merge of the branch now conflicts
+        started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "landed"), "init", "Landed"], capture_output=True, text=True)
+        assert "squashed" not in started.stderr, started.stderr
+        run(started.stdout.strip(), "member", "a", "paths=sq.py")
+
+    def test_a_branch_whose_merge_leaves_the_claimed_file_alone_refuses_no_claim(self):
+        t, git, commit = self.beside()
+        lines = b"".join(b"%d\n" % n for n in range(1, 10))
+        commit({"same.py": lines, "own.py": b"1\n"})
+        if board.commits.merge_changes(t, git("rev-parse", "HEAD"), git("rev-parse", "HEAD")) is None:
+            self.skipTest("Git before 2.38 has no merge-tree --write-tree: every file the branch changed counts")
+        git("checkout", "-qb", "partly")
+        commit({"same.py": lines.replace(b"1\n", b"one\n"), "own.py": b"2\n"})
+        git("checkout", "-q", "main")
+        commit({"same.py": lines.replace(b"1\n", b"one\n"), "new.py": b"1\n"})  # the same change by another commit
+        commit({"same.py": lines.replace(b"1\n", b"one\n").replace(b"9\n", b"nine\n")})
+        started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "partly"), "init", "Partly"], capture_output=True, text=True)
+        assert "partly (+1" in started.stderr, started.stderr
+        d = started.stdout.strip()
+        run(d, "member", "b", "paths=same.py")
+        code, _, err = engine.board(d, "member", "c", "paths=own.py")
+        assert code == 1, err
+        assert "@c claims own.py, which partly has changed" in err, err
+
+    def test_a_branch_ruled_on_once_refuses_no_later_claim(self):
+        t, git, commit = self.beside()
+        commit({"own.py": b"1\n", "other.py": b"1\n"})
+        git("checkout", "-qb", "partly")
+        commit({"own.py": b"2\n"})
+        git("checkout", "-qb", "second", "main")
+        commit({"other.py": b"2\n"})
+        git("checkout", "-q", "main")
+        d = run(os.path.join(t, ".swarm", "ruled"), "init", "Ruled").strip()
+        code, _, err = engine.board(d, "member", "c", "paths=own.py,other.py")
+        assert code == 1, err
+        assert "@c claims paths that 2 branches have changed" in err, err
+        assert "apart=partly,second" in err, err
+        run(d, "member", "c", "paths=own.py", "apart=partly,second")
+        run(d, "member", "e", "paths=other.py")
+        assert "apart" not in saved(d)["members"]["e"]
+
+    def test_a_branch_whose_merge_conflicts_hides_no_file(self):
+        # Git keeps the start's own copy of such a file in the tree of a merge that conflicts.
+        t, git, commit = self.beside()
+        commit({"gone.py": b"1\n", "logo.bin": b"\0one", "other.py": b"1\n"})
+        git("checkout", "-qb", "deletes")
+        commit({"gone.py": None, "other.py": b"2\n"})
+        git("checkout", "-qb", "redraws", "main")
+        commit({"logo.bin": b"\0two"})
+        git("checkout", "-q", "main")
+        commit({"gone.py": b"2\n", "logo.bin": b"\0three"})
+        found = {branch["ref"]: branch["files"] for branch in board.work_apart(t, git("rev-parse", "HEAD"))}
+        self.assertEqual(found, {"deletes": ["gone.py", "other.py"], "redraws": ["logo.bin"]})
+        d = run(os.path.join(t, ".swarm", "conflicts"), "init", "Conflicts").strip()
+        code, _, err = engine.board(d, "member", "w", "paths=gone.py")
+        assert code == 1, err
+        assert "@w claims gone.py, which deletes has changed" in err, err
+
+    def test_only_a_commit_id_is_merged_on_trial(self):
+        for start, tip in (("--stdin", "a" * 40), ("a" * 40, "--stdin"), ("main", "a" * 40)):
+            with self.subTest(start=start, tip=tip), mock.patch.object(verify, "git", return_value=None) as asked:
+                self.assertIsNone(board.commits.merge_changes("nowhere", start, tip))
+                asked.assert_not_called()
+
+    def test_a_branch_the_start_holds_in_another_whitespace_is_no_landed_one(self):
+        t, git, commit = self.beside()
+        before, shown = b"if a:\n    b()\n", b"*.nb diff=nb\n"
+        commit({"indent.py": before, "cells.nb": b"1\n", ".gitattributes": shown})
+        with open(os.path.join(t, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write('[diff "nb"]\n\ttextconv = head -c 1\n')
+        git("checkout", "-qb", "outside")
+        commit({"indent.py": before + b"audit()\n"})
+        git("checkout", "-qb", "cells", "main")
+        commit({"cells.nb": b"2 mine\n"})
+        git("checkout", "-q", "main")
+        commit({"indent.py": before + b"    audit()\n"})
+        commit({"cells.nb": b"2 theirs\n"})  # the same as the branch's only as its textconv shows both
+        found = {branch["ref"]: branch["files"] for branch in board.work_apart(t, git("rev-parse", "HEAD"))}
+        self.assertEqual(found, {"outside": ["indent.py"], "cells": ["cells.nb"]})
+
+    def test_a_git_that_tells_no_whitespace_apart_lists_a_squashed_branch(self):
+        t, git, commit = self.beside()
+        commit({"sq.py": b"1\n"})
+        git("checkout", "-qb", "squashed")
+        commit({"sq.py": b"1\n2\n"})
+        commit({"sq.py": b"1\n2\n3\n"})
+        git("checkout", "-q", "main")
+        commit({"sq.py": b"1\n2\n3\n"})
+        commit({"sq.py": b"1\n2\nthree\n"})
+        shim = engine.folder(self)
+        with open(os.path.join(shim, "git"), "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\ncase " $* " in *" --verbatim "*|*" --write-tree "*) exit 129;; esac\nexec "%s" "$@"\n' % shutil.which("git"))
+        os.chmod(os.path.join(shim, "git"), 0o700)
+        with mock.patch.dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"]):
+            found = board.work_apart(t, git("rev-parse", "HEAD"))
+        self.assertEqual([(branch["ref"], branch["files"]) for branch in found], [("squashed", ["sq.py"])])
 
     def test_work_apart_reads_no_branch_its_start_already_holds(self):
         with tempfile.TemporaryDirectory() as t:
@@ -2087,7 +2179,8 @@ class BoardRegressions(unittest.TestCase):
         assert run(d, "member", "plain") == ""
         assert 'pass effort: "high"' in run(d, "member", "plain", "size=l")
         assert run(d, "member", "plain", "owns=the same piece") == ""  # said once, not with every change
-        assert run(d, "member", "arch", "profile=architect") == "" and 'effort: "medium"' in run(d, "member", "arch", "size=s")
+        assert run(d, "member", "arch", "profile=architect") == ""
+        assert 'effort: "medium"' in run(d, "member", "arch", "size=s")
         run(d, "post", "coordinator", "--brief=small", stdin="@small BRIEF\nOwns: small")
         item = next(i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted")
         assert 'Start it once with Agent, effort: "low";' in item["text"], item
@@ -3726,7 +3819,9 @@ class BoardRegressions(unittest.TestCase):
                 # The pane's own count, one line a second while it is open: kept in the file, never in the report.
                 ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}}),
                 # The poll's own: its heartbeat stays in the file too, why a wake is held is part of the story.
-                ("heartbeat", {"polls": 150, "busy": False}), ("held", {"reason": "busy", "waiting": ["unread"]})):
+                ("heartbeat", {"polls": 150, "busy": False}), ("held", {"reason": "busy", "waiting": ["unread"]}),
+                # A wake sent into a running turn is a row of the refusals: the host drops that step's calls.
+                ("wake", {"member": "k", "trigger": "post", "source": "#4", "busy": True})):
             run(d, "event", kind, json.dumps(fields))
         run(d, "account", "%064x" % 1, "coordinator", "900", "user:100,700,1000,0,180000", "claude-opus-5-6")
         report = exported(d)
@@ -3734,6 +3829,7 @@ class BoardRegressions(unittest.TestCase):
                      "## Compaction", "Peak coordinator context: 180,000 tokens.", "failed: stopped for this session (route: command)",
                      "No compaction of the user's conversation was seen; 1 attempt(s) of Swarm's failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
+                     "| @k | wake | 1 | a wake reached it in the middle of a turn: the host may not run the calls of the step it lands in |",
                      "charge not reported by the host", "| @w | 2 | 5 | 0 | 0 | m |",
                      "- 1 call(s) by @w carry no usage: the host reported none for them",
                      # and the one that says the advisor answered on the member's own model names that
@@ -4599,16 +4695,33 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "plain", "killed=1")
         for name, size in (("split", 216), ("views", 153)):
             code, _, err = engine.board(d, "member", name, "whole=1", "paths=" + name)
-            assert code == 1 and "@%s would have about %dk tokens of files in its paths=%s. A writer is stopped at 200k held, and has room " \
-                                 "for 150k of files, each counted whole for one that rewrites them (whole=1): split it" % (name, size, name) in err, err
+            assert code == 1, err
+            assert "@%s would have about %dk tokens of files in its paths=%s. A writer is stopped at 200k held, and has room " \
+                   "for 150k of files, each counted whole for one that rewrites them (whole=1): split it" % (name, size, name) in err, err
         enroll(d, "first whole=1 paths=part")
         assert saved(d)["members"]["first"]["whole"] == "1"
         # Said of a member already registered, the flag measures what it holds again.
         enroll(d, "late paths=views")
         code, _, err = engine.board(d, "member", "late", "whole=1")
-        assert code == 1 and "@late would have about 153k tokens" in err, err
+        assert code == 1, err
+        assert "@late would have about 153k tokens" in err, err
         code, _, err = engine.board(d, "member", "late", "whole=yes")
-        assert code == 1 and "whole must be 0 or 1" in err, err
+        assert code == 1, err
+        assert "whole must be 0 or 1" in err, err
+
+    def test_a_writer_whose_files_outgrew_the_line_keeps_them_when_whole_is_said_again(self):
+        d = self.init_run()
+        self._files(src__a=100, src__b=100, all__a=50, all__b=50)
+        enroll(d, "w paths=src whole=0", "plain paths=src2", "rewriter paths=all whole=1")
+        home = os.path.dirname(self.swarm)
+        for name in ("src", "all"):
+            write(os.path.join(home, name, "a.src"), "x" * 1_600_000)
+        run(d, "member", "w", "paths=src")
+        run(d, "member", "w", "paths=src", "whole=0")
+        run(d, "member", "rewriter", "paths=all", "whole=1")
+        code, _, err = engine.board(d, "member", "w", "whole=1")  # counted whole from now on: measured again
+        assert code == 1, err
+        assert "@w would have about" in err, err
 
     def test_a_writer_is_refused_a_piece_over_its_line_and_its_successor_never(self):
         d = self.init_run()
@@ -7634,7 +7747,33 @@ class PieceHandover(unittest.TestCase):
                                "- the build of the runner\nThe brief below is @w's own, quoted for its rules: what it asks beyond "
                                "these parts is done.\nBrief #1: Build the parser\nBrief #2: addition: also rename the flag\n"
                                "Where two of these briefs disagree, the later one holds.\nPredecessor: w was retired."), text
-        assert "Remaining scope: the 2 part(s) this brief opens with" in text and text.count("- the lexer") == 1, text
+        assert "Remaining scope: the 2 part(s) this brief opens with" in text, text
+        assert text.count("- the lexer") == 1, text
+        # A brief the report does not cover is work still: posted after it, or never read.
+        d = self.crew("auto_handover=off")
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF Add Unicode support to the parser")
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        assert "- the lexer\nThat report does not cover brief #3: do all it asks too.\nAny other brief below is @w's own, quoted for its " \
+               "rules: what it asks beyond these parts is done.\nBrief #1: Build the parser\nBrief #3: Add Unicode support" in text, text
+        d = self.crew()
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF Add Unicode support to the parser")
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+        text = last_post(d, brief="w-2")["text"]
+        assert "That report does not cover brief #2: do all it asks too." in text, text
+        # Each named brief has its number, also where the briefs before it were settled.
+        d = self.crew("auto_handover=off")
+        run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
+        self.hold(d, "w", last_landed_seq=2)
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF Write the lexer and the printer")
+        run(d, "read", "w")
+        run(d, "ready", "w", '--uncovered=["the printer"]', stdin="lexer done")
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF Add Unicode support to the parser")
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        assert "That report does not cover brief #5: do all it asks too." in text, text
+        assert "is done.\nWrite the lexer and the printer\nBrief #5: Add Unicode support to the parser" in text, text
         # One brief of its own, and nothing left by any report: as before, the brief and no list.
         d = self.crew(held=1)
         run(d, "replace", "w", "w-2")
@@ -9293,6 +9432,40 @@ class DetachedChecks(unittest.TestCase):
             run(d, "checks", "--owed")
             assert len(sent()) == count + 1, sent()
             assert line in sent()[-1] and ("Revert probe" in sent()[-1]) == bool(line), sent()[-1]
+
+    def test_the_green_post_of_a_candidate_that_replaces_one_names_what_changed_and_who_passed_the_other(self):
+        # Seen 2026-12-30: the post of a second candidate named no change, and its verifier found the four files by their
+        # modification times, each step of that at 172k tokens held.
+        d, project, _ = self._git_project()
+        enroll(d, "w", "v role=verifier")
+        write(os.path.join(project, "shared.py"), "two\n")
+        run(d, "ready", "w", stdin="done")
+        green = [{"command": "true", "class": "unit", "exit": 0, "seconds": 0.1, "log": "/tmp/check01.log", "reason": None}]
+
+        def told(cand):
+            self._check(d, "green", green)
+            run(d, "checks", "--owed")
+            return last_post(d, requests=cand)["text"]
+
+        first = self._prepare(d, project)
+        assert "compared" not in table(d)
+        assert "Compared with" not in told(first)
+        verdict(d, "v", "pass", candidate=first)
+        passed = last_post(d, outcome="pass")["seq"]
+        write(os.path.join(project, "shared.py"), "three\n")
+        write(os.path.join(project, "extra.py"), "one\n")
+        run(d, "ready", "w", stdin="fixed two remarks")
+        second = self._prepare(d, project)
+        assert table(d)["compared"] == {"previous_candidate": first, "changed_files": ["extra.py", "shared.py"], "changed_file_count": 2}, table(d)
+        line = ("\nCompared with %s, 2 changed source paths: extra.py, shared.py. @v passed %s in #%d: review these paths and what "
+                "reads them against that verdict. Every other file is as it was then. The checks passed: run nothing." % (first, first, passed))
+        assert line in told(second), told(second)
+        # The record and the board's fields alone decide: a list that is cut names no review of its paths, and neither does
+        # a candidate that was not passed.
+        put_table(d, {**table(d), "compared": {"previous_candidate": first, "changed_files": ["a.py"], "changed_file_count": 2}})
+        assert "Compared with %s, 2 changed source paths: a.py (+1 more). The checks passed" % first in told(second), told(second)
+        put_table(d, {**table(d), "compared": {"previous_candidate": "0" * 16, "changed_files": ["a.py"], "changed_file_count": 1}})
+        assert "Compared with %s, 1 changed source path: a.py. The checks passed" % ("0" * 16) in told(second), told(second)
 
     def test_a_check_that_ended_without_a_result_is_posted_to_the_coordinator_and_rerun_by_it(self):
         d, project = self._fresh()
@@ -12619,13 +12792,15 @@ class M2BoardTests(unittest.TestCase):
             assert said in err, (args, err)
         assert saved(d)["members"]["w1"]["paths"] == "src/a.py"
         assert not [p for p in board_posts(d) if p.get("needs")]
-        # A refused auto-grant and an idle wake are counted by `stats`.
+        # A refused auto-grant, an idle wake and a wake sent into a running turn are counted by `stats`.
         run(d, "limit", "auto_grant=on")
         run(d, "post", "w1", "--ask", "--needs=src/b.py", stdin="need b")
         run(d, "event", "wake", json.dumps({"trigger": "idle"}))
+        run(d, "event", "wake", json.dumps({"member": "w1", "trigger": "mention", "source": "#3", "busy": True}))
         st = json.loads(run(os.path.join(project, ".swarm"), "stats", "--json"))["runs"][0]
         assert st["transitions"].get("grant-refused") == 1, st
         assert st["idle_wakes"] == 1, st
+        assert st["busy_wakes"] == 1, st
 
     def test_an_ask_wakes_the_coordinator_under_every_policy(self):
         for extra, legacy_roster in (("", False), ("accept=preapproved", False), ("", True)):
@@ -17565,7 +17740,8 @@ class BoardEdges(unittest.TestCase):
             why = whole if len(whole) <= 400 else whole[:400] + "…"
             assert refusals()[-1] == {"command": args[0], "exit": 1, "why": why}, (refusals(), said)
             assert [e["kind"] for e in board_events(d)][-2:] == ["command", "command-refused"], board_events(d)
-        assert "\n" in said.strip() and "put right: " in why, said
+        assert "\n" in said.strip(), said
+        assert "put right: " in why, said
         assert "`command-refused` command=member, exit=1" in exported(d)
         assert len(refusals()) == 3, refusals()
 
