@@ -327,24 +327,41 @@ const heredocsEnd = (command: string, pos: number, pending: Heredoc[], inParen =
 // A `$` or backquote an unquoted heredoc expands: one no backslash escapes. Matches "rm $F", "a `b`"; rejects "rm \\$F" and "rm a".
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%5C%29%5B%24%60%5D&flags=gm&testString=rm%20%24F%0Aa%20%60b%60%0Arm%20%5C%24F%0Arm%20a
 const HEREDOC_EXPANDS = /(?<!\\)[$`]/
+/** END, or the end of BODY for a span that never closes (END below 0). */
+const endOr = (body: string, end: number): number => (end < 0 ? body.length : end)
+// How many `$(( … ))` deep a here-document's text is read into: each level reads its own span again, so a run of them
+// would cost the square of its length.
+const HEREDOC_ARITH_DEPTH = 8
+/** What an unquoted heredoc's text runs, and whether it was nested too deep to read whole. */
+interface HeredocRan { readonly found: string[]; readonly deep: boolean }
+const NOTHING_RAN: HeredocRan = { found: [], deep: false }
 /** The `$(…)` and backtick bodies in the text of an unquoted heredoc, where nothing but a backslash quotes. */
-const heredocSubstitutions = (body: string): string[] => {
+const heredocSubstitutions = (body: string, depth = 0): HeredocRan => {
+  if (depth > HEREDOC_ARITH_DEPTH) return { found: [], deep: true }
   const found: string[] = []
+  let deep = false
   for (let i = 0; i < body.length; i++) {
     if (body[i] === '\\') i++
     else if (body[i] === '$' && body[i + 1] === '(') {
-      const end = parenEnd(body, i + 2)
       // One that never closes is kept to the end: better read too much than lose a command.
-      found.push(body.slice(i + 2, end < 0 ? body.length : end))
-      i = end < 0 ? body.length : end
+      const stop = endOr(body, parenEnd(body, i + 2))
+      const inside = body.slice(i + 2, stop)
+      found.push(inside)
+      // In `$(( … ))` no quote takes anything off either: `$(( 1 + '$(x)' ))` runs `x`, which the subshell this is read as quotes.
+      if (inside.startsWith(OPEN_PAREN)) {
+        const nested = heredocSubstitutions(inside, depth + 1)
+        found.push(...nested.found)
+        deep ||= nested.deep
+      }
+      i = stop
     } else if (body[i] === '`') {
       // An escaped backtick inside is a nested substitution, not the close.
-      const end = tickEnd(body, i)
-      found.push(body.slice(i + 1, end < 0 ? body.length : end).replace(/\\([`$\\])/g, '$1'))
-      i = end < 0 ? body.length : end
+      const stop = endOr(body, tickEnd(body, i))
+      found.push(body.slice(i + 1, stop).replace(/\\([`$\\])/g, '$1'))
+      i = stop
     }
   }
-  return found
+  return { found, deep }
 }
 
 /** True when the character at `k` follows an odd run of backslashes: it is escaped. */
@@ -686,11 +703,15 @@ function statementsOf(command: string): Statement[] {
     holes.push([from, to])
     return to
   }
-  // An arithmetic expression runs the substitutions inside it; its `<<` is a shift, not a heredoc.
+  // An arithmetic expression runs the substitutions inside it; its `<<` is a shift, not a heredoc. A single quote takes
+  // nothing off there: zsh runs the `$(…)` of `(( '$(x)' ))` and bash that of `$(( '$(x)' ))`, which a scan that reads
+  // the quote skips. So a statement with one outside a substitution is left unread. Alone it is a math error in both
+  // shells; in a subscript or an expansion's default it works (`a['k']`, `${b:-'0'}`), and is refused all the same,
+  // since `a['$(x)']` runs `x`.
   const arithmetic = (from: number, bodyStart: number, bodyEnd: number, end: number) => {
     for (const s of scanShell(command.slice(bodyStart, bodyEnd).replace(/<</g, '  '))) {
       inner.push(...(s.inner ?? []))
-      if (s.unread) unread = true
+      if (s.unread || (s.plain ?? s.text).includes(SINGLE_QUOTE)) unread = true
     }
     return skip(from, end)
   }
@@ -920,12 +941,12 @@ function statementsOf(command: string): Statement[] {
         for (const { heredoc, text, closed } of bodies) {
           const owner = segments[heredoc.owner ?? segments.length - 1]!
           // A body that never meets its delimiter may hold commands a shell runs after it.
-          if (!closed) owner.unread = true
           // The shell runs what an unquoted heredoc's body substitutes: it belongs to the statement that reads it.
-          const ran = heredoc.quoted ? [] : heredocSubstitutions(text)
-          if (ran.length > 0) {
+          const ran = heredoc.quoted ? NOTHING_RAN : heredocSubstitutions(text)
+          if (!closed || ran.deep) owner.unread = true
+          if (ran.found.length > 0) {
             const inner = owner.inner ?? []
-            inner.push(...ran)
+            inner.push(...ran.found)
             owner.inner = inner
           }
           // A shell that reads its input runs the body as its script (`bash <<'EOF'`): kept for the readers.
@@ -951,25 +972,23 @@ function statementsOf(command: string): Statement[] {
 const PATTERN_WORD = `(?:"[^"]*"|'[^']*'|\\\\.|[^\\s()|;&"'\\\\\`])+`
 const CASE_ARMS = `\\(?\\s*${PATTERN_WORD}(?:\\s*\\|\\s*${PATTERN_WORD})*\\s*\\)`
 export const CASE_PATTERN = new RegExp(`^${CASE_ARMS}\\s*`)
-// Where a pattern is not followed by a redirect, which is how a subshell's last command is spelled before its own,
-// `(a; b) > out`. After a word and `)` it matches in "a) rm x"; rejects "b) > out" and "c) 2>out".
-// https://regex101.com/?flavor=javascript&regex=%5E%5Cw%2B%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29&flags=gm&testString=a%29%20rm%20x%0Ab%29%20%3E%20out%0Ac%29%202%3Eout
-const NO_REDIRECT = String.raw`(?!\s*\d*[<>])`
-// A pattern where the scan said one opens the statement (`Statement.arm`), read in place from the start. Matches all
-// of "a)", the "*) " of "*) rm x", "a|b) " and "(a) "; rejects "b) > out" and "rm x".
-// https://regex101.com/?flavor=javascript&regex=%5E%5C%28%3F%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%28%3F%3A%5Cs%2A%5C%7C%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%29%2A%5Cs%2A%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29%5Cs%2A&flags=gm&testString=a%29%0A%2A%29%20rm%20x%0Aa%7Cb%29%20rm%20x%0A%28a%29%20rm%20x%0Ab%29%20%3E%20out%0Arm%20x
-const ARM_AT = new RegExp(String.raw`${CASE_ARMS}${NO_REDIRECT}\s*`, 'y')
+// A pattern where the scan said one opens the statement (`Statement.arm`), read in place from the start, whatever
+// follows it: a redirect may open the arm's command (`x) 2>&1 rm a` runs `rm a`), and read as a subshell's last word
+// the `x` was taken for the command. Matches all of "a)", the "*) " of "*) rm x", "a|b) ", "(a) " and the "b) " of
+// "b) > out"; rejects "rm x".
+// https://regex101.com/?flavor=javascript&regex=%5E%5C(%3F%5Cs*(%3F%3A%22%5B%5E%22%5D*%22%7C'%5B%5E'%5D*'%7C%5C%5C.%7C%5B%5E%5Cs()%7C%3B%26%22'%5C%5C%60%5D)%2B(%3F%3A%5Cs*%5C%7C%5Cs*(%3F%3A%22%5B%5E%22%5D*%22%7C'%5B%5E'%5D*'%7C%5C%5C.%7C%5B%5E%5Cs()%7C%3B%26%22'%5C%5C%60%5D)%2B)*%5Cs*%5C)%5Cs*&flags=gm&testString=a)%0A*)%20rm%20x%0Aa%7Cb)%20rm%20x%0A(a)%20rm%20x%0Ab)%20%3E%20out%0Arm%20x
+const ARM_AT = new RegExp(String.raw`${CASE_ARMS}\s*`, 'y')
 // In a text nobody scanned, a word and `)` is a pattern only with its arm's command after it: at the end, or before
 // another `)`, a `}`, a redirect (one to a named descriptor included), a comment or a reserved word that ends or
 // continues a compound, it is a subshell's last command. Matches the "a) " of "a) rm x"; rejects "$X)",
 // "make) > log", "sh) &> log", "b))", "c) }", "d) then rm x", "e) {fd}>log" and "f) # note".
 // https://regex101.com/?flavor=javascript&regex=%5E%5Cw%2B%5C%29%28%3F%21%5Cs%2A%28%3F%3A%5Cd%2A%5B%3C%3E%5D%7C%5C%7B%5Cw%2B%5C%7D%5B%3C%3E%5D%7C%5B%29%7D%26%23%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cfi%7Cdone%7Cesac%29%28%3F%3D%5Cs%7C%24%29%7C%24%29%29&flags=gm&testString=a%29%20rm%20x%0AX%29%0Amake%29%20%3E%20log%0Ash%29%20%26%3E%20log%0Ab%29%29%0Ac%29%20%7D%0Ad%29%20then%20rm%20x%0Ae%29%20%7Bfd%7D%3Elog%0Af%29%20%23%20note
 const BEFORE_COMMAND = String.raw`(?!\s*(?:\d*[<>]|\{\w+\}[<>]|[)}&#]|(?:then|do|else|elif|fi|done|esac)(?=\s|$)|$))`
-// `case WORD in` with the pattern that follows it on the same statement: after `in` a word and `)` is always one.
-// Matches the "case $x in a)" of "case $x in a) rm x" and the "case $x in" of "case $x in a) > out"; rejects "casein a)"
-// and "echo case".
-// https://regex101.com/?flavor=javascript&regex=%5Ecase%5Cs%2B%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5CS%2B%29%5Cs%2Bin%28%3F%3D%5Cs%7C%24%29%28%3F%3A%5Cs%2A%5C%28%3F%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%28%3F%3A%5Cs%2A%5C%7C%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%29%2A%5Cs%2A%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29%29%3F&flags=gm&testString=case%20%24x%20in%20a%29%20rm%20x%0Acase%20%22%24x%22%20in%0Acase%20%24x%20in%20a%29%20%3E%20out%0Acasein%20a%29%0Aecho%20case
-const CASE_HEAD = String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)(?:\s*${CASE_ARMS}${NO_REDIRECT})?`
+// `case WORD in` with the pattern that follows it on the same statement: after `in` a word and `)` is always one, a
+// redirect after it included. Matches the "case $x in a)" of "case $x in a) rm x" and of "case $x in a) > out";
+// rejects "casein a)" and "echo case".
+// https://regex101.com/?flavor=javascript&regex=%5Ecase%5Cs%2B(%3F%3A%22%5B%5E%22%5D*%22%7C'%5B%5E'%5D*'%7C%5CS%2B)%5Cs%2Bin(%3F%3D%5Cs%7C%24)(%3F%3A%5Cs*%5C(%3F%5Cs*(%3F%3A%22%5B%5E%22%5D*%22%7C'%5B%5E'%5D*'%7C%5C%5C.%7C%5B%5E%5Cs()%7C%3B%26%22'%5C%5C%60%5D)%2B(%3F%3A%5Cs*%5C%7C%5Cs*(%3F%3A%22%5B%5E%22%5D*%22%7C'%5B%5E'%5D*'%7C%5C%5C.%7C%5B%5E%5Cs()%7C%3B%26%22'%5C%5C%60%5D)%2B)*%5Cs*%5C))%3F&flags=gm&testString=case%20%24x%20in%20a)%20rm%20x%0Acase%20%24x%20in%20a)%20%3E%20out%0Acasein%20a)%0Aecho%20case
+const CASE_HEAD = String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)(?:\s*${CASE_ARMS})?`
 
 // What may stand before the command a statement runs: `(`, `{`, `!`, a shell keyword, an env/time-style prefix with
 // its flags, `case WORD in` and its first pattern, or a case pattern with its command after it, such as `*) x` or

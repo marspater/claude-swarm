@@ -5178,10 +5178,26 @@ test('unwrap: a case pattern is told from a subshell\'s last word by the scan, a
   expect(bashWriteTargets('case $x in\n  a)\n    $X ;;\nesac', '/project').unnamed).toBe('expanded')
   // A pattern the arm's reader cannot spell stays refused, as it was.
   expect(bashWriteTargets('case $x in\n  `id`)\n    ;;\nesac', '/project').unnamed).toBe('expanded')
+  // A redirect may open an arm's command, after a pattern on the `case` line or on a later one: `x) 2>&1 rm a` runs `rm a`.
+  // Read as a subshell's last word before its redirect, the `x` was the command and the `rm` an argument nobody read.
+  const redirected: readonly (readonly [string, readonly string[]])[] = [['case x in a) :;; x) 2>&1 rm ../o;; esac', ['/project/../o']], ['case x in x) 2>&1 rm ../o;; esac', ['/project/../o']],
+    ['case x in\n  x) >/dev/null rm ../o;;\nesac', ['/project/../o']], ['case x in a|b) 2>/dev/null rm ../o;; esac', ['/project/../o']], ['case x in (x) 2>&1 rm ../o;; esac', ['/project/../o']],
+    ['case x in a) :;; x) > out;; esac', ['/project/out']]]
+  for (const [command, targets] of redirected) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable, got.unnamed]).toEqual([command, [...targets], false, undefined])
+  }
+  for (const command of ['case x in a) :;; x) >log $X;; esac', 'case x in x) >log $X;; esac']) expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  expect(runsCommit('case x in a) :;; x) 2>&1 git commit -m m;; esac')).toBe(true)
+  // Where the scan saw no arm, a word and `)` before a redirect is still a subshell's last command.
+  expect(bashWriteTargets('(true; $X) > log', '/project').unnamed).toBe('expanded')
+  expect(bashWriteTargets('(true; make) > log', '/project')).toMatchObject({ targets: ['/project/log'], unreadable: false })
   for (const keepRunners of [false, true]) {
     // A text nobody scanned is no arm: a pattern comes off before its command and after `case … in`, never alone.
-    const texts: readonly (readonly [string, string])[] = [['a) rm x', 'rm x'], ['a|b) rm x', 'rm x'], ['case $x in a)', ''], ['case $x in a) rm x', 'rm x'], ['a)', 'a)'], ['*)', '*)']]
+    const texts: readonly (readonly [string, string])[] = [['a) rm x', 'rm x'], ['a|b) rm x', 'rm x'], ['case $x in a)', ''], ['case $x in a) rm x', 'rm x'], ['a)', 'a)'], ['*)', '*)'],
+      ['case $x in a) > out', '> out'], ['b) > out', 'b) > out']]
     for (const [text, unwrapped] of texts) expect([text, unwrap(text, keepRunners).text]).toEqual([text, unwrapped])
+    expect(unwrap({ text: 'x) 2>&1 rm a', arm: true }, keepRunners).text).toBe('2>&1 rm a')
     expect(unwrap({ text: 'a)', arm: true }, keepRunners).text).toBe('')
     expect(unwrap({ text: '*) rm x', arm: true }, keepRunners).text).toBe('rm x')
     expect(unwrap({ text: '$X)' }, keepRunners).text).toBe('$X)')
@@ -5350,6 +5366,33 @@ test('bashWriteTargets: an arithmetic command evaluates what its expansions brin
     expect([body, got.unnamed, got.unreadable]).toEqual([body, 'expanded', true])
   }
   expect(bashWriteTargets('cat <<EOF > out\n$((n+1))\nEOF', '/project')).toEqual({ targets: ['/project/out'], unreadable: false })
+  // A single quote takes nothing off in an expression: zsh runs the substitution of `(( '$(x)' ))`, and bash with it that
+  // of `$(( '$(x)' ))`. Alone the quote is a math error in both. The last three rows work in a shell and are refused all
+  // the same, a known over-refusal: telling a subscript's quote from another would let `a['$(x)']` through.
+  for (const command of ["(( '$(rm ../o)' ))", "(( '`rm ../o`' ))", "echo $(( '$(rm ../o)' ))", "echo \"$(( '$(rm ../o)' ))\"", "echo $[ '$(rm ../o)' ]",
+    "for (( i='$(rm ../o)'; i<0; i++ )); do :; done", "echo $(( x == 'a' ))", "(( a['k']++ ))", "echo $(( a['0'] + 1 ))",
+    "echo $(( ${b:-'0'} + 1 ))"]) {
+    expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+  }
+  // One inside a substitution there quotes as anywhere, and so does one outside the expression.
+  for (const command of ["echo $(( $(wc -l < 'a b') + 1 ))", "(( n += 1 )); echo 'done'", "echo '$(( 1 ))' $(( 2 ))"]) {
+    expect([command, bashWriteTargets(command, '/project')]).toEqual([command, { targets: [], unreadable: false }])
+  }
+  // A here-document that expands quotes nothing either: the substitution is read, where the subshell `$(( … ))` is taken for hid it.
+  expect(bashWriteTargets("cat <<EOF\n$(( 1 + '$(rm ../o)' ))\nEOF", '/project').targets).toEqual(['/project/../o'])
+  // Each level of `$((` reads its span again: eight deep is read, deeper is left unread, and a run of them costs no
+  // more than a few passes (unbounded, 43,000 of them overflowed the stack, and closed they took seven seconds).
+  const nested = (depth: number, innermost: string): string => `cat <<EOF\n${'$(( 1 + '.repeat(depth)}${innermost}${' ))'.repeat(depth)}\nEOF`
+  expect(bashWriteTargets(nested(8, '$(rm ../o)'), '/project')).toMatchObject({ targets: ['/project/../o'], unreadable: false })
+  expect(bashWriteTargets(nested(9, '1'), '/project').unreadable).toBe(true)
+  // A quoted one under a second `$((` is read and refused: the inner expression is scanned as any arithmetic is.
+  expect(bashWriteTargets(nested(2, "'$(rm ../o)'"), '/project')).toMatchObject({ targets: ['/project/../o'], unreadable: true })
+  const run = Math.floor((COMMAND_CAP - 2048) / 5)
+  const at = performance.now()
+  for (const body of ['$(('.repeat(run), `${'$(('.repeat(run)}1${'))'.repeat(run)}`]) {
+    expect(bashWriteTargets(`cat <<EOF\n${body}\nEOF`, '/project').unreadable).toBe(true)
+  }
+  expect(withinLimit(performance.now() - at, 2000)).toBe(true)
 })
 
 test('bashWriteTargets: a word that reads as an assignment after a wrapper that takes none is the command Bash runs', () => {
