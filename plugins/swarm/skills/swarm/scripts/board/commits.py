@@ -371,7 +371,10 @@ def landed_squashed(project: str, start: str, tip: str, known: "dict[str, set[st
     squashed, which Git still lists as unmerged. Read by patch id, which is the change itself and no commit message, and
     with `--verbatim` its whitespace too: two indentations of a line are two changes. KNOWN keeps the ids of START's
     commits by merge base, for the branches that share one. False where Git cannot say, as before 2.39, which has no
-    `--verbatim`, and past SQUASH_SCAN commits, which are not read."""
+    `--verbatim`, and past SQUASH_SCAN commits, which are not read. It says what START's history holds, not its files:
+    `work_apart` asks it only of a branch whose merge Git could not read, since a squash START took back merges clean."""
+    # shortcut: a squash START took back and then changed on the same lines conflicts too, and still reads as landed;
+    # count the reverse patch's id against it once a run is seen paying for that.
     import verify  # late: verify.py imports this module
     base = verify.git(project, "merge-base", start, tip, optional=True)
     base = base.decode().strip() if base else ""
@@ -389,8 +392,9 @@ def landed_squashed(project: str, start: str, tip: str, known: "dict[str, set[st
 
 
 def held_apart(project: str, start: str, tip: str, prefix: str) -> "dict | None":
-    """What the commit TIP holds that START does not: {"commits", "files"}, FILES named from the project folder PREFIX
-    (None for one outside it). None when it holds nothing more, or Git cannot say."""
+    """What the commit TIP holds that START does not: {"commits", "files", "unmerged"}, FILES named from the project folder
+    PREFIX (None for one outside it), UNMERGED where Git could not say what a merge of TIP would leave (`merge_changes`).
+    None when it holds nothing more, or Git cannot say."""
     import verify  # late: verify.py imports this module
     count = verify.git(project, "rev-list", "--count", f"{start}..{tip}", optional=True)
     names = verify.git(project, "diff", "--name-only", "-z", f"{start}...{tip}", optional=True)
@@ -408,7 +412,7 @@ def held_apart(project: str, start: str, tip: str, prefix: str) -> "dict | None"
         still &= merged
     files = [name[len(prefix):] if name.startswith(prefix) else None
              for name in names.decode(errors="replace").split("\0") if name and name in still]
-    return {"commits": int(count.strip()), "files": files} if files else None
+    return {"commits": int(count.strip()), "files": files, "unmerged": merged is None} if files else None
 
 
 def work_apart(project: str, start: str, before: "int | None" = None) -> "list[dict]":
@@ -442,7 +446,9 @@ def work_apart(project: str, start: str, before: "int | None" = None) -> "list[d
         seen.add(tip)
         apart = held_apart(project, start, tip, prefix)
         # Seen 2026-12-30: 13 of 24 branches beside a run had landed squashed, and START had since moved on their files.
-        if apart and not landed_squashed(project, start, tip, squashes):
+        # Such a merge conflicts. One Git could read has already left out every file START holds as the branch does, so
+        # what is still listed START lacks, whatever its history says: a squash it took back is such a branch.
+        if apart and not (apart["unmerged"] and landed_squashed(project, start, tip, squashes)):
             found.append({"ref": ref.split("/", 2)[2], "commits": apart["commits"], "newest": int(when), "files": apart["files"]})
     return found
 
