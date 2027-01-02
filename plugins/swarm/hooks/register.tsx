@@ -3,7 +3,7 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
 import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
+import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, looseWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, verifyChecksDenial, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, plainVerifyMerge, runsVerifyChecks, runsVerifyMerge, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SENT, ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, keptAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin, type AdvisorDrop, type AdvisorKept } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -2996,11 +2996,11 @@ function isSafeMemberBoardBash(command: string, memberName: string | undefined, 
     if (substitutions(command).length > 0) return false
     const segments = scanShell(command)
     if (segments.length === 0) return false
-    for (const { text, unread } of segments) {
+    for (const { text, unread, arm } of segments) {
       if (unread || hasOutputRedirect(text)) return false
       const parsed = boardCalls(text)
       if (parsed.length !== 1 || !SAFE_MEMBER_BOARD_ACTIONS.has(parsed[0]!.action)) return false
-      const script = shellWords(unwrap(text).text).find(word => /(?:^|\/)board\.py$/.test(word))
+      const script = looseWords(unwrap({ text, arm }).text).find(word => /(?:^|\/)board\.py$/.test(word))
       if (!script || normalizePath(script) !== expectedScript) return false
     }
     return actsAsAnother(command, memberName, member, dir, capCwd(member, agentId)) === undefined
@@ -3652,7 +3652,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         return { deny: `@${memberName} ran a Bash command that defines an alias or a command name the guard cannot follow (\`alias r=…\`, \`BASH_ALIASES[…]=\`, \`BASH_FUNC_…=\`, \`enable -f\`, \`git -c alias.x=… x\`): it cannot tell what a later call to it writes. Nothing in it ran. Type the commands themselves, each with its name spelled out, or save them to a script file and run that file.`, rule: 'hidden-command' }
       }
       if (writes.unnamed) {
-        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), or a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`. Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.`, rule: 'unnamed-command' }
+        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`, or an arithmetic command that expands one (\`(( n += $s ))\`: the shell evaluates whatever text the value holds, so name bare only a variable that holds a number, \`(( n += s ))\`). Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.`, rule: 'unnamed-command' }
       }
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {
@@ -5710,7 +5710,7 @@ const INIT_ENVELOPE = /budget_envelope=(\S*)/g
 const breaksInitEnvelope = (title: string): boolean =>
   Array.from(title.matchAll(INIT_ENVELOPE), found => envelopeFigure(found[1] ?? '')).some(figure => !mayEnvelope(figure, 0))
 const INIT_NEEDS_PLAIN_ARGS = 'Nothing ran: start the run with the board tool\'s init, or a direct board command whose title and options are literal, so the token envelope it names can be read.'
-const limitOptions = (call: ParsedBoardCall) => withoutRedirects(shellWords(call.rest)).words.slice(1)
+const limitOptions = (call: ParsedBoardCall) => withoutRedirects(looseWords(call.rest)).words.slice(1)
 
 const MILESTONE_NEXT_NEEDS_ABSOLUTE = 'Nothing ran: milestone --next names the run by the absolute path init printed.'
 /** Why a board `milestone` call may not run as written; undefined when it may. */
@@ -5720,7 +5720,7 @@ async function milestoneCallDenial($: EngineInterface, call: ParsedBoardCall): P
   if (SHELL_LIMIT_EXPANSION.test(call.dir) || /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(call.dir)) {
     return BUDGET_NEEDS_PLAIN_ARGS
   }
-  const words = shellWords(call.rest).slice(1)
+  const words = looseWords(call.rest).slice(1)
   if (words.some(word => SHELL_LIMIT_EXPANSION.test(word))) return BUDGET_NEEDS_PLAIN_ARGS
   const target = await milestoneTarget($, call.dir)
   if (words.includes('--next')) {

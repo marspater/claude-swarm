@@ -2,7 +2,7 @@
 // `cd` leads to and the names the line itself sets. The other two modules import from here, and this one from neither.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, closesAfter, guardedQuoteEnd, QUOTED_CHAR, QUOTED_LITERALS, RTK_FILTERS, RTK_OWN, RUNNERS, scanShell, scriptsRun, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
+import { ansiQuoteEnd, closesAfter, guardedQuoteEnd, looseWords, QUOTED_CHAR, QUOTED_LITERALS, RTK_FILTERS, RTK_OWN, RUNNERS, scanShell, scriptsRun, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
 import { pathCovers, type Roster } from '../roster'
 
 export function normalizePath(p: string): string {
@@ -53,21 +53,23 @@ export async function resolveRealPath($: EngineInterface, absPath: string, isStr
 // `chdir`: the options whose value is the folder the command runs in; `away`: the ones that take it to a folder this
 // cannot tell (a login shell's home). `split`: the option whose value is a command line of its own (env -S).
 // `fromStdin`: what it runs takes further words from its input (xargs). `joins`: what it runs is its words joined
-// into a script for `sh -c`, unless the option in `exec` is given (watch).
+// into a script for `sh -c`, unless the option in `exec` is given (watch). `assigns`: a `NAME=value` after it is still
+// an assignment (`env x=1 make`, `sudo x=1 make`, the keyword `time`); after any other it is the command's own name,
+// which both shells look up and run (`command x=1`, `nohup x=1`, `exec x=1`).
 type Wrapper = {
   valued: string; flags?: string; long?: Record<string, boolean>; operands?: number; inShell?: true
-  chdir?: string; away?: string; split?: string; fromStdin?: true; joins?: true; exec?: string
+  chdir?: string; away?: string; split?: string; fromStdin?: true; joins?: true; exec?: string; assigns?: true
 }
 export const PREFIXES = new Map<string, Wrapper>([
-  ['time', { valued: 'of', inShell: true }], ['command', { valued: '', inShell: true }], ['builtin', { valued: '', inShell: true }], ['exec', { valued: 'a' }],
+  ['time', { valued: 'of', inShell: true, assigns: true }], ['command', { valued: '', inShell: true }], ['builtin', { valued: '', inShell: true }], ['exec', { valued: 'a' }],
   ['nohup', { valued: '' }],
-  ['env', { valued: 'uCSP', long: { chdir: true, 'split-string': true, unset: true, ignore_environment: false, 'ignore-environment': false, null: false, debug: false }, chdir: 'C', split: 'S' }],
+  ['env', { valued: 'uCSP', assigns: true, long: { chdir: true, 'split-string': true, unset: true, ignore_environment: false, 'ignore-environment': false, null: false, debug: false }, chdir: 'C', split: 'S' }],
   ['nice', { valued: 'n', flags: '0123456789', long: { adjustment: true } }],
   ['timeout', { valued: 'sk', flags: 'v', long: { signal: true, 'kill-after': true, foreground: false, 'preserve-status': false, verbose: false }, operands: 1 }],
   ['xcrun', { valued: '', flags: 'rlnkv', long: { sdk: true, toolchain: true, run: false, log: false, 'no-cache': false, 'kill-cache': false, verbose: false } }],
   ['stdbuf', { valued: 'ioe', flags: '', long: { input: true, output: true, error: true } }],
   ['caffeinate', { valued: 'tw', flags: 'dimsu' }],
-  ['sudo', { valued: 'ugCDhprRtTU', flags: 'AbBEeHiKklnPSsVv', chdir: 'D', away: 'i', long: {
+  ['sudo', { valued: 'ugCDhprRtTU', flags: 'AbBEeHiKklnPSsVv', chdir: 'D', away: 'i', assigns: true, long: {
     user: true, group: true, 'close-from': true, chdir: true, chroot: true, host: true, prompt: true, role: true, type: true, 'command-timeout': true,
     'other-user': true, askpass: false, background: false, bell: false, edit: false, 'preserve-env': false, 'set-home': false, login: false,
     'remove-timestamp': false, 'reset-timestamp': false, list: false, 'non-interactive': false, 'preserve-groups': false, stdin: false,
@@ -118,7 +120,8 @@ export function possibleCommands(command: string) {
   const isCut = scripts.includes(UNREAD)
   // A cut list is refused whole, so none of it is read.
   const statements = (isCut ? [] : scripts).flatMap(script => scanShell(script).map(statement => ({
-    ...statement, script, words: withoutRedirects(shellWords(unwrap(statement.text).text)).words,
+    // Loose words: the readers of these ask whether any word names the engine, a substitution's and an array's too.
+    ...statement, script, words: withoutRedirects(looseWords(unwrap(statement).text)).words,
   })))
   // Every value the command gives each variable, wherever it gives it: a later one does not undo an earlier use.
   const variables = new Map<string, string[]>()
@@ -215,14 +218,17 @@ function skipWrapperFlags(
 function scanPrefixes(words: readonly string[]): { at: number; changesDir: boolean } {
   let at = 0
   let changesDir = false
+  // Whether a `NAME=value` here is an assignment: before the first wrapper, and after one that takes them (`assigns`).
+  let assigns = true
   while (at < words.length) {
     const word = words[at]!
-    if (assignment.test(word)) { at++; continue }
+    if (assigns && assignment.test(word)) { at++; continue }
     const name = word.replace(/^.*\//, '')
     const wrapper = PREFIXES.get(name)
     if (!wrapper || wrapper.joins) break
     const next = skipWrapperFlags(words, at, name, wrapper)
     at = next.at
+    assigns = Boolean(wrapper.assigns)
     if (next.changesDir) changesDir = true
   }
   return { at, changesDir }
@@ -318,7 +324,7 @@ function mayTakeValue(before: string | undefined): boolean {
  */
 export function programsOf(command: string): string[] {
   const names = scanShell(command).filter(stmt => !stmt.unread).flatMap(stmt => {
-    const read = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
+    const read = withoutRtk(withoutRedirects(shellWords(closesAfter(unwrap(stmt).text).text)).words)
     if (read.unknown) return ['rtk']
     const at = executableIndex(read.words, stmt.text)
     const word = read.words[at]
@@ -629,7 +635,7 @@ export function plainCd(stmt: Statement, tmpDir: string): string | undefined {
 /** Whether a statement may change the folder its shell is in: `cd`, `pushd`, `popd` anywhere in it, `env -C`, `sudo -D`/`-i`/`--login`. */
 export function changesDir(stmt: Statement): boolean {
   if (DIR_CHANGE.test(stmt.text)) return true
-  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words
+  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt, true).text).text)).words
   const { at, changesDir: wrapperChdir } = scanPrefixes(words)
   return wrapperChdir || DIR_COMMANDS.has(baseName(words[at]))
 }
@@ -691,7 +697,7 @@ const LET = 'let'
 /** Whether STMT may give the variable NAME another value. Over-reads: the command is then refused, never let through. */
 export function mayRebind(stmt: Statement, name: string): boolean {
   if (stmt.unread || ASSIGNING_EXPANSION.test(stmt.text)) return true
-  const words = shellWords(stmt.text)
+  const words = looseWords(stmt.text)
   // NAME as an assignment or a descriptor's variable. A subscript counts by its opening bracket: it may hold others.
   // For f: matches "f=x", "f+=x", "f[0]=x", "f[g[0]]=x", "{f}>x"; rejects "$f", "--f=x", "gf=x".
   // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24-%5D%29f%28%3F%3A%5C%5B%7C%5C%2B%3F%3D%29%7C%28%3F%3C%21%5C%24%29%5C%7Bf%5C%7D%5B%3C%3E%5D&flags=gm&testString=f%3Dx%0Af%2B%3Dx%0Af%5B0%5D%3Dx%0Af%5Bg%5B0%5D%5D%3Dx%0A%7Bf%7D%3Ex%0A%24f%0A--f%3Dx%0Agf%3Dx
@@ -753,7 +759,7 @@ export function withHeldTmpPaths(top: readonly Statement[], nested: readonly Sta
   const rest = top.slice(lead)
   if (!held.size || isUnread) return top
   const others = [...rest, ...nested]
-  if (isMade && [...top, ...nested].some(stmt => shellWords(stmt.text).join(' ').includes(PARENT))) return top
+  if (isMade && [...top, ...nested].some(stmt => looseWords(stmt.text).join(' ').includes(PARENT))) return top
   for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
   const last = rest.findIndex(stmt => stmt.endsLine || (isMade && !ONLY_AFTER.has(stmt.next)))
   const isResplit = mayResplit([...top, ...nested])
@@ -772,8 +778,8 @@ const COMPOUND_WORDS: ReadonlySet<string> = new Set(['{', 'repeat', 'foreach', '
 const SUBSHELL = '('
 /** Whether STMT opens a compound command (`(`, `{`, `if`, `for`, a function): what follows it may not run, or not in this shell. */
 export const opensCompound = (stmt: Statement): boolean =>
-  Boolean(stmt.unread) || unwrap(stmt.text, true).text !== stmt.text.trim() || LOOP_OR_FUNCTION.test(stmt.text) ||
-  shellWords(stmt.text).some(word => COMPOUND_WORDS.has(word) || word.startsWith(SUBSHELL))
+  Boolean(stmt.unread) || unwrap(stmt, true).text !== stmt.text.trim() || LOOP_OR_FUNCTION.test(stmt.text) ||
+  looseWords(stmt.text).some(word => COMPOUND_WORDS.has(word) || word.startsWith(SUBSHELL))
 
 /**
  * TOP with each `$O` and `${O}` replaced by the literal absolute path its own line gave it (`O=/tmp/rv; x > $O/a`), so
@@ -822,7 +828,7 @@ export function heldStatements(command: string): readonly Statement[] {
 // What runs, in this shell, text no reader of the statement sees: it may give any name another value.
 const RUN_UNSEEN: ReadonlySet<string> = new Set(['source', '.', 'eval'])
 const runsUnseen = (stmt: Statement): boolean => {
-  const words = shellWords(unwrap(stmt.text).text)
+  const words = shellWords(unwrap(stmt).text)
   return RUN_UNSEEN.has(words[executableIndex(words)] ?? '')
 }
 // The most names one command may hold: each is looked for in every statement, and 5,000 took the guard 12 s.

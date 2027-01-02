@@ -1,6 +1,6 @@
 // The board and verify command guards: whether a Bash command acts as another member, hides an action of the board, or
 // runs one that is the user's or the hooks' alone.
-import { boardCalls, COMMAND_CAP, hasOutputRedirect, isOverlong, launches, type ParsedBoardCall, scanShell, scriptIndex, shellWords, type Statement, substitutions, UNREAD, unwrap, withoutRedirects } from '../command'
+import { boardCalls, COMMAND_CAP, hasOutputRedirect, isOverlong, launches, looseWords, type ParsedBoardCall, scanShell, scriptIndex, shellWords, type Statement, substitutions, UNREAD, unwrap, withoutRedirects } from '../command'
 import type { Roster } from '../roster'
 import { DIR_COMMANDS, executableIndex, expandingSigns, FUNCTION_HEAD, hasXargs, heldStatements, isLongOption, LOOP_OR_FUNCTION, mayRebind, normalizePath, PGREP_VALUED, plainCd, possibleCommands, prefixAssignment, runsParallel, setsInHeredoc, TEMP_DIR, withoutRtk } from './shell'
 
@@ -334,7 +334,7 @@ function runsVerifyAction(command: string, actions: VerifyActions): boolean {
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   const held = heldStatements(command)
-  return statements.some(({ text, words: given, script }, index) => {
+  return statements.some(({ text, arm, words: given, script }, index) => {
     // An rtk form no reader here can place may run the verifier among its words: refused as one.
     const rtk = withoutRtk(given)
     if (rtk.unknown) return true
@@ -355,7 +355,7 @@ function runsVerifyAction(command: string, actions: VerifyActions): boolean {
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
     // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word
     // is one argument, so only the action's own is read (a project folder named `gate` is none).
-    const spelled = withoutRtk(withoutRedirects(shellWords(unwrap(held[index]?.text ?? text).text)).words)
+    const spelled = withoutRtk(withoutRedirects(looseWords(unwrap(held[index] ?? { text, arm }).text)).words)
     const folders = spelled.unknown ? [] : spelled.words.slice(scriptAt + 1).filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS - 1)
     const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(folders[i] ?? word) ||
       (i === VERIFY_ACTION_POSITIONALS - 1 && actions.words.includes(word)))
@@ -643,7 +643,7 @@ export function actsAsAnother(
     if (named.some(name => /[$`]/.test(name) || DIR_COMMANDS.has(name.replace(/^.*\//, '')))) return true
     // `words` has the wrappers taken off (unwrap): a wrapper's folder option is read off the statement as typed, before
     // the script. Over-read (`env -i` counts): a relative run folder is then refused, and an absolute one never is.
-    const typed = shellWords(text)
+    const typed = looseWords(text)
     const script = typed.findIndex(word => /(?:^|\/)(?:board|verify)\.py$/.test(word))
     const before = typed.slice(0, script < 0 ? typed.length : script)
     return before.some(word => /^(?:.*\/)?(?:env|sudo|doas)$/.test(word)) &&
@@ -683,10 +683,10 @@ export function actsAsAnother(
     if (part) return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}${hint}`
     return `${what} targets "${dir ?? '?'}", and ${allowed}`
   }
-  for (const [index, { text, script, unread: isUnread }] of statements.entries()) {
+  for (const [index, { text, arm, script, unread: isUnread }] of statements.entries()) {
     // A substitution that never closes runs what this cannot list.
     if (isUnread && /\b(?:board|verify)\.py\b/.test(script)) return unread(/\bboard\.py\b/.test(script) ? 'board' : 'verify')
-    const words = shellWords(unwrap(text).text)
+    const words = looseWords(unwrap({ text, arm }).text)
     // A word this cannot read for sure may name either script, or a member.
     if (words.some(word => word.includes(UNREAD))) return unread('board')
     const call = boardCalls(text)[0]
@@ -700,7 +700,7 @@ export function actsAsAnother(
       let readings: string[][] = [[]]
       for (const [index, word] of words.entries()) {
         const values = expand(word).flatMap(value => index === atCommand && value !== word && /\s/.test(value)
-          ? [shellWords(value)] : [[value]]).map(value => value.map(part => globNames(part, file) ? file : part))
+          ? [looseWords(value)] : [[value]]).map(value => value.map(part => globNames(part, file) ? file : part))
         // One value extends each reading in place: copied per word, a long line cost the square of its words.
         if (values.length === 1) for (const reading of readings) reading.push(...values[0]!)
         else readings = readings.flatMap(reading => values.map(value => [...reading, ...value]))
@@ -708,7 +708,7 @@ export function actsAsAnother(
         // of it may take, names the script
         if (readings.length > 64) {
           if (command.includes(target) || words.some(one => expand(one).some(value =>
-            shellWords(value).some(part => part.includes(target) || globNames(part, file))))) return unread(target)
+            looseWords(value).some(part => part.includes(target) || globNames(part, file))))) return unread(target)
           continue targets
         }
       }
@@ -734,7 +734,7 @@ export function actsAsAnother(
     const at = cleanWords.findIndex(word => VERIFY_PY.test(word))
     // Run some other way (python -c, a module, a program from its input), its words are not the ones it gets.
     if (verify === 'other' || at < 0) return unread('verify')
-    const verifyDir = withoutRedirects(shellWords(unwrap(spelled).text)).words[at + 1]
+    const verifyDir = withoutRedirects(looseWords(unwrap({ text: spelled, arm }).text)).words[at + 1]
     // The word is decoded here, where a quoted or escaped `$PWD` reads as an expanding one: refused wherever the
     // statement keeps a `$PWD` literal, which is the only way a quoted one reaches this point.
     const named = verifyDir !== undefined && (verifyDir.includes('$PWD') || verifyDir.includes('${PWD}'))

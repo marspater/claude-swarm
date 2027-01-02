@@ -1910,7 +1910,9 @@ test('member Bash write guard: a command named only when the line runs is refuse
   const bash = async (agentId: string, command: string) => (await toolCall($, { tool: 'Bash', agentId, command })).deny
   // Each writes outside @s's claim once the line runs, and named no target the guard could check (finding 2, PR 28).
   for (const command of ['X=rm; $X ../other/file', '$(echo rm) -r ../other', `CMD='rm ../other/a'; bash -c "$CMD"`,
-    'X=GIT_DIR env "$X=/other/.git" git rm src/a.ts']) {
+    'X=GIT_DIR env "$X=/other/.git" git rm src/a.ts',
+    // The last word of a subshell, an expansion an arithmetic command evaluates, and a word only spelled like an assignment.
+    '(cd src && $X)', '(( n += $s ))', 'command x=$s']) {
     expect([command, await bash('s1', command)]).toEqual([command, expect.stringContaining('Spell the command name')])
   }
   expect(await bash('v1', '"$PYTHON" x.py')).toContain('Spell the command name')
