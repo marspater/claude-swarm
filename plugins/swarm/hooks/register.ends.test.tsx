@@ -4,15 +4,19 @@ import { ends, gate, ledRun, OWNED, PANE, toolCall, type On, type ToolInput } fr
 // The end of an agent's background command, and the notes kept for whoever coordinates, where the hooks were loaded
 // anew, another run is driven, or nobody has the role. And what the leader was told of a run, kept the same way.
 type Led = Awaited<ReturnType<typeof ledRun>>
-interface Watched { readonly led: Led; readonly disk: Map<string, string>; readonly slow: { write?: Promise<void> }; readonly runs: (agentId: string, task: string) => Promise<void>; readonly wakes: (agentId: string, prompt?: string) => Promise<string | undefined> }
+interface Watched { readonly led: Led; readonly disk: Map<string, string>; readonly slow: { write?: Promise<void> }; readonly gone: Set<string>; readonly runs: (agentId: string, task: string) => Promise<void>; readonly wakes: (agentId: string, prompt?: string) => Promise<string | undefined> }
 const NEXT = '/project/.swarm/next-20261228-100000'
 const notice = (task: string, fields = '<status>completed</status>'): string => `<task-notification>\n<task-id>${task}</task-id>\n${fields}\n</task-notification>`
 
-/** A run agent c1 coordinates, at rest, its record of ends on DISK; `runs` gives an agent a background command, `wakes` is the host's own resume of it. */
+/** A run agent c1 coordinates, at rest, its record of ends on DISK; `runs` gives an agent a background command, `wakes` is the host's own resume of it, which throws for an agent in GONE. */
 async function watched($: Engine, on: On): Promise<Watched> {
   const disk = new Map<string, string>()
   const printed = { value: { stdout: '' } as Record<string, unknown> }
-  on('agent.spawn', (_, e) => ({ model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }))
+  const gone: Watched['gone'] = new Set()
+  on('agent.spawn', (_, e) => {
+    if (gone.has(e.resume?.agentId ?? '')) throw new Error('the agent is gone')
+    return { model: 'sonnet', agentId: e.resume?.agentId ?? 'started' }
+  })
   // `slow.write`: no write of the leader's record lands before it settles.
   const slow: Watched['slow'] = {}
   on('fs.write', async (_, e) => {
@@ -36,7 +40,7 @@ async function watched($: Engine, on: On): Promise<Watched> {
     tool_use_id: '', prompt, description: agentId === 'c1' ? '@coordinator: runs the board' : '@parser: parser', subagentType: agentId === 'c1' ? 'swarm:coordinator' : 'swarm:worker',
     provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false, resume: { agentId },
   } as never)).deny
-  return { led, disk, slow, runs, wakes }
+  return { led, disk, slow, gone, runs, wakes }
 }
 // More turns of the host than a reload takes to reach its read of the leader's record.
 const RELOAD_STEPS = 100
@@ -168,6 +172,32 @@ test('the coordinator\'s wake by its own command is in the run\'s log, as a memb
   await runs('c1', 'w1')
   expect(await wakes('c1', notice('w1'))).toBeUndefined()
   expect(led.seen.commands.filter(command => command.startsWith('event wake '))).toEqual(['event wake {"member":"coordinator","trigger":"command","source":"w1"}'])
+  // Seen 2026-12-30: the turn that wake started was charged with no trigger, three times in one run.
+  const turn = async (turnId: string): Promise<string | undefined> => {
+    await $.turn.start({ text: '', turnId, agentId: 'c1' } as never)
+    await $.turn.complete({ ...ends, turnId, agentId: 'c1' } as never)
+    return led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes(turnId))
+  }
+  expect(await turn('c1-command')).toContain('"wake":"command"')
+  expect(await turn('c1-after')).toContain('"wake":"wake"')
+})
+
+test('a command wake whose resume throws is no cause of the agent\'s next turn', async ($, on) => {
+  const { led, gone, runs, wakes } = await watched($, on)
+  await runs('c1', 'w1')
+  gone.add('c1')
+  let thrown: unknown
+  try {
+    await wakes('c1', notice('w1'))
+  } catch (error) {
+    thrown = error
+  }
+  expect(String(thrown)).toContain('agent.spawn')
+  gone.delete('c1')
+  // The resume started no turn, so whatever starts the next one, the command did not: it was charged to `command`.
+  await $.turn.start({ text: '', turnId: 'c1-later', agentId: 'c1' } as never)
+  await $.turn.complete({ ...ends, turnId: 'c1-later', agentId: 'c1' } as never)
+  expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-later'))).toContain('"wake":"wake"')
 })
 
 const TOLD = `${OWNED}/lead-told.json`

@@ -2,7 +2,7 @@
 // runs one that is the user's or the hooks' alone.
 import { boardCalls, COMMAND_CAP, hasOutputRedirect, isOverlong, launches, type ParsedBoardCall, scanShell, scriptIndex, shellWords, type Statement, substitutions, UNREAD, unwrap, withoutRedirects } from '../command'
 import type { Roster } from '../roster'
-import { executableIndex, expandingSigns, FUNCTION_HEAD, hasXargs, heldStatements, isLongOption, LOOP_OR_FUNCTION, mayRebind, normalizePath, PGREP_VALUED, plainCd, possibleCommands, prefixAssignment, runsParallel, setsInHeredoc, TEMP_DIR, withoutRtk } from './shell'
+import { DIR_COMMANDS, executableIndex, expandingSigns, FUNCTION_HEAD, hasXargs, heldStatements, isLongOption, LOOP_OR_FUNCTION, mayRebind, normalizePath, PGREP_VALUED, plainCd, possibleCommands, prefixAssignment, runsParallel, setsInHeredoc, TEMP_DIR, withoutRtk } from './shell'
 
 function boardActionHidden(words: readonly string[], scriptAt: number, action: string, expand: (word: string) => string[]): boolean {
   const dir = words[scriptAt + 1] ?? ''
@@ -640,7 +640,7 @@ export function actsAsAnother(
     const { text } = stmt
     // Every command the word may stand for, and a word whose variable or substitution cannot be filled in may be `cd`.
     const named = expand(words[executableIndex(words)] ?? '')
-    if (named.some(name => /[$`]/.test(name) || ['cd', 'pushd', 'popd'].includes(name.replace(/^.*\//, '')))) return true
+    if (named.some(name => /[$`]/.test(name) || DIR_COMMANDS.has(name.replace(/^.*\//, '')))) return true
     // `words` has the wrappers taken off (unwrap): a wrapper's folder option is read off the statement as typed, before
     // the script. Over-read (`env -i` counts): a relative run folder is then refused, and an absolute one never is.
     const typed = shellWords(text)

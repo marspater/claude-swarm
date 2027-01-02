@@ -9245,6 +9245,16 @@ class MovedPushTarget(Folders):
         # Under Git's default a branch named otherwise than its upstream is pushed nowhere: no guess is made of it.
         self.assertIn("Git names no one branch", verify.find_target(self.proj)["why"])
         self.assertNotIn("ref", verify.find_target(self.proj))
+        # Seen 2027-01-02: the one setting that makes that upstream the target is named, with whose it is to run, since
+        # the guard refuses it to the leader that the plan speaks to.
+        self.assertEqual(verify.find_target(self.proj)["renamed"], "release")
+        (self.board / "push-target.json").unlink()
+        said = run(*self.gate, *self.plan)
+        self.assertIn("Its upstream origin/release has another name", said)
+        self.assertIn("To make it the target: `git config push.default upstream`, which is the user's to run while the run is open "
+                      "(the guard refuses it to everyone in the run). The run goes on", said)
+        self.git("config", "push.default", "upstream")
+        self.assertEqual(verify.find_target(self.proj)["ref"], "refs/heads/release")
         self.git("config", "push.default", "current")  # under its own name, whatever its upstream is
         own = dict(branch="refs/heads/topic", remote="origin", ref="refs/heads/topic", head="")
         self.assertEqual(verify.find_target(self.proj), own)
@@ -9367,6 +9377,64 @@ class MovedPushTarget(Folders):
         cand, said = self._landed()
         self.assertIn("COMMITTED", said)
         self.assertIn("not checked (the remote could not be read)", self._merge(cand).stderr)
+
+    def test_a_branch_that_names_no_remote_beside_one_is_told_once_how_to_be_watched(self):
+        # Seen 2026-12-30: the work of a run went out by `git push origin HEAD:<another name>`, the branch had no
+        # upstream, and "not checked" was recorded seven times where nobody read it.
+        self._moving()
+        self.git("push", "-q", "origin", "main:other")
+        self.git("checkout", "-q", "-b", "local-name")
+        (self.board / "push-target.json").unlink()
+        said = run(*self.gate, *self.plan)
+        self.assertIn("PUSH TARGET not checked: the branch has no remote to push to, though the repository has the remote origin.", said)
+        self.assertIn("`git branch --set-upstream-to=<remote>/<branch>`, which is the leader's to run, and where the two names "
+                      "differ `git config push.default upstream`, which is the user's to run while the run is open", said)
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+        run(*self.post, "ready", "w", text="done")  # a comparison writes the record again, and is no reason to say it twice
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+        # What it names is read: the upstream, of another name, that Git is told to push to.
+        self.git("fetch", "-q", "origin")
+        self.git("branch", "-q", "--set-upstream-to=origin/other")
+        self.git("config", "push.default", "upstream")
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+        self.assertEqual((self._record()["ref"], self._record()["head"]), ("refs/heads/other", self.first))
+        # A repository with no remote at all has nowhere to push, and is told nothing.
+        self.git("checkout", "-q", "-b", "alone")
+        self.git("remote", "remove", "origin")
+        (self.board / "push-target.json").unlink()
+        self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+
+    def test_a_push_setting_that_names_no_remote_is_to_be_cleared_before_the_upstream_advice_works(self):
+        self._moving()
+        self.git("push", "-q", "origin", "main:other")
+        self.git("fetch", "-q", "origin")
+        address = "https://example.invalid/gone.git"  # Git takes a URL there too, which may hold a credential: only the key is said
+        for number, given in enumerate(({"branch.%s.pushRemote": "gone"}, {"remote.pushDefault": address},
+                                        {"branch.%s.pushRemote": "gone", "remote.pushDefault": "gone"})):
+            branch = "local-%d" % number
+            stale = {key.replace("%s", branch): value for key, value in given.items()}
+            with self.subTest(stale=stale):
+                self.git("checkout", "-q", "-b", branch, "--no-track", "origin/main")
+                for key, value in stale.items():
+                    self.git("config", key, value)
+                said = run(*self.gate, *self.plan)
+                self.assertIn("clear or correct %s (" % " and ".join(stale), said)
+                self.assertNotIn("example.invalid", said + (self.board / "push-target.json").read_text())
+                run(*self.post, "ready", "w", text="done")
+                self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
+                # The advice on the upstream is not enough alone, and is once each setting named is gone.
+                self.git("branch", "-q", "--set-upstream-to=origin/other")
+                self.git("config", "push.default", "upstream")
+                self.assertNotIn("ref", verify.find_target(self.proj))
+                for key in stale:
+                    self.git("config", "--unset", key)
+                self.assertEqual(verify.find_target(self.proj)["ref"], "refs/heads/other")
+        # One set after the first notice is news, and one that names a remote is none of these.
+        self.git("checkout", "-q", "-b", "late", "--no-track", "origin/main")
+        self.assertNotIn("clear or correct", run(*self.gate, *self.plan))
+        self.git("config", "branch.late.pushRemote", "gone")
+        self.git("config", "remote.pushDefault", "origin")
+        self.assertIn("clear or correct branch.late.pushRemote (", run(*self.gate, *self.plan))
 
     def test_a_plan_made_with_no_readable_remote_goes_on_and_never_reads_as_unmoved(self):
         self._moving()

@@ -72,17 +72,30 @@ def logged_args(cmd, args):
                                             if not arg.startswith("--binding=")]  # a conversation's key, as bind's
 
 
+REFUSAL_CHARS = 400
+
+
+def refusal_fields(cmd, code):
+    """The `exit` and the `why` that the log keeps of CMD, ended on CODE: an exit code, or the text of a refusal."""
+    if isinstance(code, int):
+        return {"exit": code}
+    why = "" if cmd in UNLOGGED_ARGS else " ".join(code.split())
+    if len(why) > REFUSAL_CHARS:
+        why = why[:REFUSAL_CHARS] + "…"
+    return {"exit": 1, **({"why": why} if why else {})}
+
+
 @contextlib.contextmanager
 def refusal_logged(d, cmd):
-    """The `command-refused` line of a logged command that fails: its exit code, and the refusal's first line, cut as an
-    argument is and left out where the arguments are (UNLOGGED_ARGS), since a refusal may quote them."""
+    """The `command-refused` line of a logged command that fails: its exit code, and the refusal on one line, cut at
+    REFUSAL_CHARS and left out where the arguments are (UNLOGGED_ARGS), since a refusal may quote them. Not its first
+    line alone: seen 2026-12-30, "Send them all again with this put right:" was all the log had of one."""
     try:
         yield
     except (SystemExit, OSError, ValueError, KeyError, TypeError) as error:  # what board.py ends a command on
         code = error.code if isinstance(error, SystemExit) else str(error)
         if code:
-            why = [] if isinstance(code, int) else logged_args(cmd, code.strip().splitlines()[:1])
-            event(d, "command-refused", command=cmd, exit=code if isinstance(code, int) else 1, **({"why": why[0]} if why else {}))
+            event(d, "command-refused", command=cmd, **refusal_fields(cmd, code))
         raise
 
 

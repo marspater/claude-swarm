@@ -350,6 +350,11 @@ export function clip(text: string, length = CLIP): string {
   return `${cleaned || trimmed} …`
 }
 
+/** TEXT on one line: each line trimmed, the empty ones left out, the rest joined by a space. */
+export function oneLine(text: string): string {
+  return text.split('\n').map(line => line.trim()).filter(Boolean).join(' ')
+}
+
 // Cuts a long plain-text block (such as a raw git diff) at a word and grapheme/surrogate boundary without Markdown fence tracking.
 export function clipPlain(text: string, length = CLIP): string {
   if (text.length <= length) return text

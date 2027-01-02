@@ -13,9 +13,9 @@ from .budget import (
     budget_envelope, budget_usage, keys_by_name, read_whole, usage_keys,
 )
 from .candidate import LIVE_CHECK
-from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state, stamp_of
+from .journal import COORDINATOR, EVENTS_FILE, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state, stamp_of
 from .lease import led_by_agent
-from .posts import CAUSES, pass_coverage
+from .posts import CAUSES, keeps_pass, pass_coverage
 from .roster import assigned, detached, kind_of, open_leftovers, own_report, policy_of
 
 
@@ -124,6 +124,11 @@ def closeout(state, posts, log, landed):
             lines.append("- Candidate %s passed with partial coverage: @%s did not read %s." % (candidate, by, "; ".join(map(one_line, said["unread"]))))
         if said["unguarded"]:
             lines.append("- Candidate %s passed with fixes @%s did not confirm a test guards: %s." % (candidate, by, "; ".join(map(one_line, said["unguarded"]))))
+    for post in filter(keeps_pass, posts):
+        kept = post["carried"]
+        lines.append("- Candidate %s kept @%s's pass of candidate %s (#%s): only documents changed after it, and nobody reviewed them: %s." % (
+            post.get("candidate"), str(kept.get("by")).lstrip("@"), kept.get("candidate"), kept.get("post"),
+            ", ".join(map(one_line, kept.get("paths") or [])) or "none named"))
     tokens = state.get("usage", {}).get("tokens", {})
     keys = {name: ks for name, ks in keys_by_name(members).items() if name in (COORDINATOR, LEAD) or members[name].get("id")}
     by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()
@@ -144,7 +149,8 @@ def closeout(state, posts, log, landed):
         if (top != conversation_of(state) and parts and wakes and all(type(n) is int for n in wakes.values())
                 and sum(wakes.values()) == by_name[top]):
             wake = max(wakes, key=wakes.get)
-            line += ", most of it on `%s` wakes (%s)" % (wake, f"{wakes[wake]:,}")
+            # The largest share, which is not always most of it: seen 2026-12-30, "most" stood for 27 percent.
+            line += ", %d%% of that on `%s` wakes (%s)" % (round(100 * wakes[wake] / by_name[top]), wake_label(top, wake), f"{wakes[wake]:,}")
         lines.append(line + ".")
     lines += [line for line in (conversation_line(state, log, landed), advisor_share(state, log)) if line]
     return ["## Run closeout", "", *lines, ""] if lines else []
@@ -210,10 +216,17 @@ def compaction_lines(log, cell, actor=COORDINATOR):
     return [*lines, "", "%s; %d attempt(s) of Swarm's failed." % (seen, failed), ""]
 
 
+# What the host may do with the calls of a step a message lands in, which no hook sees: the wake that did it is the record.
+BUSY_WAKE = "a wake reached it in the middle of a turn: the host may not run the calls of the step it lands in"
+
+
 def refusal_lines(log, cell):
-    """The summary's `Refusals` section: what the guards turned away, by member, tool and the first line of why."""
-    counts = Counter((str(entry.get("member", "")), str(entry.get("tool", "")), str(entry.get("why", entry.get("reason", ""))))
+    """The summary's `Refusals` section: what the guards and the host turned away, by member, tool (the board tool's
+    with its action) and why, and the wakes sent into a running turn, whose step's calls the host may drop."""
+    counts = Counter((str(entry.get("member", "")), " ".join(str(entry[key]) for key in ("tool", "action") if entry.get(key)),
+                      str(entry.get("why", entry.get("reason", ""))))
                      for entry in log if entry["kind"] == "refused")
+    counts.update((str(entry.get("member", "")), "wake", BUSY_WAKE) for entry in log if entry["kind"] == "wake" and entry.get("busy") is True)
     if not counts:
         return []
     return ["## Refusals", "", "| Member | Tool | Count | Reason |", "| --- | --- | --- | --- |", *(
@@ -446,6 +459,19 @@ def listed_sets(sets):
     """SETS, {calls: {turns, tokens}}, as the list `stats` reports: the set of most turns first."""
     return [{"calls": list(calls), **got}
             for calls, got in sorted(sets.items(), key=lambda item: (-item[1]["turns"], -item[1]["tokens"], item[0]))]
+
+
+TIMELINE_CHARS = 300
+
+
+def timeline_value(key: str, value: object) -> str:
+    """VALUE of an event's KEY as the summary's Timeline shows it. Whole, save the words kept of a report (`kept`), cut
+    at TIMELINE_CHARS with their length: seen 2026-12-30, fifteen reports a coordinator handed back were a third of a
+    timeline, 2,000 characters each. Nothing else is cut: a cut once hid a run's fourth check (`logged_args`)."""
+    text = str(value) if isinstance(value, (str, int, float)) else json.dumps(value)
+    if key != "kept" or len(text) <= TIMELINE_CHARS:
+        return text
+    return "%s… (%s characters, whole in %s)" % (text[:TIMELINE_CHARS], f"{len(text):,}", EVENTS_FILE)
 
 
 def wake_label(name: str, wake: str) -> str:
@@ -932,6 +958,8 @@ def run_stats(path):
                    "coordinator": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == COORDINATOR)},
         "transitions": dict(Counter(e["what"] for e in log if e["kind"] == "transition" and e.get("what"))),
         "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
+        # A wake sent into a running turn: the host may drop the calls of the step it lands in.
+        "busy_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("busy") is True),
         "auto_spawn": {"started": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is True),
                        "failed": sum(1 for e in log if e["kind"] == "auto-spawn" and e.get("started") is False)},
         "verifier_matches": sum(1 for e in log if e["kind"] == "verifier-tier"),

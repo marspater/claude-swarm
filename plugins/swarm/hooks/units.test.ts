@@ -18,7 +18,7 @@ import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator,
 import { runStanding, shortcutBadge } from './view'
 import { decisionOf, isHeldMember, CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, coldWake, isPlan, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type Roster, type WakeOccasion } from './roster'
 import { headLines, bandLine, runLine, userWaits } from './status'
-import { FINDING_FIELDS, TEXT_LIMIT, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
+import { FINDING_FIELDS, TEXT_LIMIT, briefNames, questionArgs, sliceArgs, uncoveredFault } from './board-tool'
 import { countRender, forgetRenders, invalidateRender, notePressToDraw } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -1158,6 +1158,22 @@ test('a comment inside a substitution may hold a quote, and its commands are sti
   expect(scanShell('echo "$(git commit -m x"')[0]?.unread).toBe(true)
   expect(scanShell('echo `git status').map(s => s.unread)).toEqual([true])
   expect(scanShell('echo "$(git status)"')[0]?.unread).toBeUndefined()
+})
+
+// Seen 2026-12-30: a verifier's `python3 "$TMPDIR/mv.py"` was refused three times as a hidden board command, because
+// the script it had just written there named `KeyboardShortcutsView`.
+test('a script of a literal name in the temporary folder is no engine script, whatever else its line says', () => {
+  const worker = { role: 'worker', last_read_seq: 0 } as const
+  const seen = `cat > "$TMPDIR/mv.py" <<'EOF'\nG = ['Sources/Views/List/KeyboardShortcutsView.swift']\nprint(G)  # verify the moves\nEOF\npython3 "$TMPDIR/mv.py" > "$TMPDIR/mv.out"; wc "$TMPDIR/mv.out"`
+  for (const line of [seen, 'python3 "${TMPDIR}/a/mv.py" board', 'echo dashboard; python3 $TMPDIR/mv.py']) {
+    expect([line, actsAsAnother(line, 'parser', worker)]).toEqual([line, undefined])
+  }
+  // The name is built when the line runs, the folder may be another's by then, or the script is the engine's own.
+  for (const line of ['B=board; python3 "$TMPDIR/$B.py" R close', 'echo board; python3 $TMPDIR/b*.py R close', 'echo board; python3 "$TMPDIRX/a.py"',
+    'echo board; python3 "${TMPDIR:-x}/a.py"', 'TMPDIR="board.py /x"; python3 $TMPDIR/mv.py', 'echo board; read TMPDIR; python3 $TMPDIR/mv.py',
+    'echo board; python3 "$D/mv.py"', 'python3 "$TMPDIR/board.py" /p/.swarm/r approve accept']) {
+    expect([line, actsAsAnother(line, 'parser', worker) !== undefined]).toEqual([line, true])
+  }
 })
 
 test('a launcher\'s options are read with their values: python\'s -W, a shell\'s -o, and a program given inline or on its input', () => {
@@ -3324,6 +3340,22 @@ test('a verify.py command is read for its action as the guard reads it, and only
   expect(turnCalls(`X=$(python3 /p/board.py ${run} dispatch; python3 /p/board.py ${run} status) && echo "$X"`)).toEqual(['board dispatch', 'board status'])
 })
 
+// Seen 2026-12-30: `brief` sent as the text '["audit"]' was refused four times, and each brief was written again.
+test('a brief names its members as a comma list or as the same list in JSON text', () => {
+  const cases = [
+    { brief: 'audit', names: ['audit'] },
+    { brief: 'a,b', names: ['a', 'b'] },
+    { brief: '["audit"]', names: ['audit'] },
+    { brief: ' ["a", "@b"] ', names: ['a', '@b'] },
+    // no list of names: left as written, which the name check refuses
+    { brief: '[audit]', names: ['[audit]'] },
+    { brief: '[["a"]]', names: ['[["a"]]'] },
+    { brief: '[1]', names: ['[1]'] },
+    { brief: '[]', names: ['[]'] },
+  ]
+  cases.forEach(({ brief, names }) => expect(briefNames(brief)).toEqual(names))
+})
+
 test('a brief is the post the board recorded as one, never one that starts with the word', () => {
   const briefed = { ...post('@w fix the lexer', ['w']), agent: 'coordinator', ask: false, brief: 'w' }
   expect(briefOf(briefed)).toBe('w')
@@ -4279,15 +4311,20 @@ test('bashWriteTargets: a relative write that also runs where the cd failed is r
   expect(bashWriteTargets('mkdir -p /tmp/T/a && cd /tmp/T/a && touch b', '/project', '/tmp/T').strays).toBeUndefined()
 })
 
-test('bashWriteTargets: a cd is followed past nothing but a mkdir or a literal name', () => {
+test('bashWriteTargets: a cd after a pipe, a background command or in a group is not followed', () => {
   const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  // One of the eight: the cd comes after another command, and `mkdir -p wl` also runs where it failed.
+  const late = `mkdir -p ${SCRATCH}/m && cat > ${SCRATCH}/m/t.c <<'EOF'\nint main;\nEOF\ncd ${SCRATCH}/m && D="/project/a b/deps" && clang -I"$D/include" t.c -o t | head -5; mkdir -p wl && ./t ${SCRATCH}/m/wl | head`
+  expect(bashWriteTargets(late, '/project', '/tmp/T')).toEqual({
+    targets: [`${SCRATCH}/m`, `${SCRATCH}/m/t.c`, `${SCRATCH}/m/wl`, '/project/wl'], unreadable: false, strays: ['/project/wl'],
+  })
   for (const command of [
-    // One of the eight: the cd comes after another command, and `mkdir -p wl` runs where it failed.
-    `mkdir -p ${SCRATCH}/m && cat > ${SCRATCH}/m/t.c <<'EOF'\nint main;\nEOF\ncd ${SCRATCH}/m && D="/project/a b/deps" && clang -I"$D/include" t.c -o t | head -5; mkdir -p wl && ./t ${SCRATCH}/m/wl | head`,
     // In a pipeline or the background the cd, or the mkdir before it, is not this shell's.
     'mkdir -p /tmp/T/a | cd /tmp/T/a && touch b', 'mkdir -p /tmp/T/a & cd /tmp/T/a && touch b',
-    '(mkdir -p /tmp/T/a && cd /tmp/T/a) && touch b', 'mkdir -p $(cd /tmp && pwd) && cd /tmp/T && touch b', 'CDPATH=/project mkdir -p /tmp/T/a && cd /tmp/T/a && touch b',
+    '(mkdir -p /tmp/T/a && cd /tmp/T/a) && touch b', 'mkdir -p $(cd /tmp && pwd) && cd /tmp/T && touch b',
   ]) expect([command, read(command).unreadable]).toEqual([command, true])
+  // A search path given to the `mkdir` alone is no path of the `cd` after it, and is for relative folders anyway.
+  expect(read('CDPATH=/project mkdir -p /tmp/T/a && cd /tmp/T/a && touch b')).toEqual({ targets: ['/tmp/T/a', '/tmp/T/a/b'], unreadable: false })
 })
 
 test('bashWriteTargets: a name its own line gave a literal path is that path', () => {
@@ -4557,6 +4594,55 @@ test('bashWriteTargets: past a few folders a leading cd sequence leaves the fold
   expect(read(`${'cd a && '.repeat(12)}touch x`)).toEqual({ targets: [`/project${'/a'.repeat(12)}/x`], unreadable: false })
 })
 
+// Seen live (2026-12-30): three commands of two members were refused for a second literal `cd`, each with nothing to hide.
+test('bashWriteTargets: a literal cd past the first command is followed while the shell runs one statement after another', () => {
+  const followed: readonly (readonly [string, readonly string[], readonly string[]])[] = [
+    ["cd /s && sed -i '' 's/a/b/' x.py && cd /project && python3 /s/x.py", ['/s/x.py'], []],
+    ['ls; cd /s && echo a > f', ['/s/f'], []],
+    ['ls; cd /s && echo a > f | tee g', ['/s/f', '/s/g'], []],
+    // where the `cd` failed or was skipped, what follows its chain runs in the folder before it
+    ['ls && cd /s && echo a > f; echo b > g', ['/s/f', '/s/g', '/project/g'], ['/project/g']],
+    ['echo a > one; cd /s; echo b > two', ['/project/one', '/project/two', '/s/two'], ['/project/two']],
+    ['ls || cd /s; echo b > two', ['/project/two', '/s/two'], ['/project/two']],
+    // in the background it may move nothing
+    ['ls; cd /s &\necho a > f', ['/project/f', '/s/f'], ['/project/f']],
+    ['echo a > f; cd /s', ['/project/f'], []],
+    ['true; cd /tmp && echo x > src/o.ts', ['/tmp/src/o.ts'], []],
+  ]
+  for (const [command, targets, strays] of followed) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.unreadable, got.targets, got.strays ?? []]).toEqual([command, false, [...targets], [...strays]])
+  }
+  // A folder this cannot read, a loop or a function whose body runs again after the `cd`, a group, a nested script, the
+  // end of a pipeline (a subshell in bash, this shell in zsh).
+  const lost = ['ls; cd "$D" && echo a > f', 'ls; pushd /s; echo a > f', 'ls; chdir /s; echo a > f', 'for n in 1 2; do echo a > f; cd sub; done',
+    'f() { echo a > f; }; cd /s; f', 'ls; (cd /s && echo a > f)', "ls; cd /s && bash -c 'cd /x && echo a > f'", 'ls | cd /s && echo a > f',
+    'ls | cd /s; echo a > f',
+    // A relative folder: the shell looks for it in CDPATH, however that was set or spelled, or reads it as a variable's name.
+    'ls; cd sub && echo a > f', 'CDPATH=/x; cd sub && echo a > f', 'export CDPATH=/x; ls; cd sub && echo a > f', 'cdpath=(/x); ls; cd sub && echo a > f',
+    `export CD''PATH=/x; ls; cd sub && echo a > f`, 'read CDPATH <<< /x; cd sub && echo a > f', 'shopt -s cdable_vars; s=/project/src; cd s && echo a > f',
+    // `cd` turned off is /usr/bin/cd, which moves nothing and exits 0; one given another body is a command this reads nowhere.
+    // Spelled so that the statement names no `cd` of its own, which would be a change of folder this does not follow.
+    `enable -n c''d; cd /s && echo a > f`, `disable -m 'c*'; cd /s && echo a > f`, `builtin en''able -n "cd"; ls; cd /s && echo a > f`,
+    'enable -n cd; cd /s && echo a > f', `eval 'enable -n "cd"'; cd /s && echo a > f`,
+    // A trap's script runs between any two commands: one that changes folder leaves no statement's folder known, with no `cd` on the line too.
+    `trap 'cd /x' DEBUG; echo a > f`, `trap 'cd /x' DEBUG; cd /s && echo a > f`, 'cd /s; trap "pushd /x" ERR; false; echo a > f',
+    // And one whose script hands the change on to a script of its own, as `eval` does.
+    `true; trap 'eval "cd /project"' DEBUG; cd /tmp && printf changed > peer`, `trap 'sh -c "cd /x"; eval cd /x' DEBUG; cd /s && echo a > f`]
+  for (const command of lost) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.unreadable, got.targets]).toEqual([command, true, []])
+  }
+  for (const command of ['alias cd=:; cd /s && echo a > f', 'cd() { :; }; cd /s && echo a > f']) {
+    expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+  }
+  // On a line that names CDPATH a `cd` to an absolute folder is still followed: the search path is for relative ones.
+  expect(bashWriteTargets('CDPATH=/x; cd /s && echo a > f', '/project')).toEqual({ targets: ['/s/f'], unreadable: false })
+  // What ran before a loop that moves the shell is still read where it ran; a line that names CDPATH and changes no folder is read as any other.
+  expect(bashWriteTargets('ls; cd /s && echo a > f; for n in 1 2; do cd /t; echo b > g; done', '/project')).toEqual({ targets: ['/s/f'], unreadable: true, hiddenWrite: true })
+  expect(bashWriteTargets('echo "$CDPATH" > f', '/project')).toEqual({ targets: ['/project/f'], unreadable: false })
+})
+
 test('bashWriteTargets: a chain skipped after a failed cd leaves the shell where that cd failed', () => {
   const read = (command: string) => writesOf(command, '/project')
   expect(read('cd /tmp/missing && cd /tmp; touch src/other.ts').targets).toContain('/project/src/other.ts')
@@ -4565,7 +4651,7 @@ test('bashWriteTargets: a chain skipped after a failed cd leaves the shell where
   expect(read('cd src && touch a.ts')).toEqual({ targets: ['/project/src/a.ts'], unreadable: false })
 })
 
-test('bashWriteTargets follows only leading literal cd statements and reads any other change of folder as unreadable', () => {
+test('bashWriteTargets follows only literal cd statements and reads any other change of folder as unreadable', () => {
   const read = (command: string) => writesOf(command, '/project')
   // A `cd` that may have failed leaves the shell where it was: both folders are checked.
   expect(read('cd /tmp/nope; echo x > src/o.ts')).toEqual({ targets: ['/project/src/o.ts', '/tmp/nope/src/o.ts'], unreadable: false })
@@ -4573,7 +4659,7 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
   expect(read('cd src && cd gen > /dev/null && rm a.ts')).toEqual({ targets: ['/project/src/gen/a.ts'], unreadable: false })
   expect(read('cd src && bash -c "rm a.ts"')).toEqual({ targets: ['/project/a.ts', '/project/src/a.ts'], unreadable: false })
   for (const command of ['cd src/alice && cd -P .. && echo x > b.ts', '{ cd src/alice; echo x > ../bob/x.ts; }', '(cd /tmp); echo x > src/o.ts',
-    '( true; cd /tmp && true ); echo x > src/o.ts', 'true; cd /tmp && echo x > src/o.ts', 'pushd /tmp && echo x > src/o.ts',
+    '( true; cd /tmp && true ); echo x > src/o.ts', 'true | cd /tmp && echo x > src/o.ts', 'pushd /tmp && echo x > src/o.ts',
     'command cd /tmp && rm src/o.ts', 'cd - && rm o.ts', 'cd "$D" && rm o.ts', 'cd && rm o.ts', 'f(){ cd /tmp; }; f; rm src/o.ts',
     `eval "cd /tmp"; rm src/o.ts`, `bash -c 'cd /tmp && rm o.ts'`, 'env -C /tmp rm o.ts', 'cd /tmp | cat; rm src/o.ts']) {
     expect([command, read(command)]).toEqual([command, { targets: [], unreadable: true, hiddenWrite: true }])
@@ -4985,6 +5071,52 @@ test('CodeRabbit round 2: flock post-lock -c/--command after -- and BSD sed -Ei 
 
 test('a turn whose only call queues the checks again is decided', () => {
   expect(turnOutcome(['board checks'])).toBe('decided')
+})
+
+// Seen 2026-12-30: at 181k and 193k of context two writers were refused a test run whose arguments a loop had gathered.
+test('bashWriteTargets: an append to a variable or an array runs no command, and what it gathers is no command name', () => {
+  const seen = 'args=(); for s in A B; do args+=("-only-testing:T/$s"); done; xcodebuild test "${args[@]}" > "$TMPDIR/t.log" 2>&1'
+  expect(bashWriteTargets(seen, '/project', '/tmp/x')).toEqual({ targets: ['/tmp/x/t.log'], unreadable: false })
+  for (const command of ['x+=("$s")', 'x+="$s"', 'x+=$s > a', 'if [ a ]; then x+=$s; fi', '{ x+=$s; }', '! x+=$s', 'f() { x+=$s; }', 'x+=(a "$s")']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, undefined])
+  }
+  expect(programsOf(seen)).toEqual(['for', 'done', 'xcodebuild'])
+  // What was gathered, run as a command, is still named nowhere, and a command inside an append is still read.
+  for (const command of ['args+=(rm); "${args[@]}" a', 'x+=("$s"); $x a']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  expect(bashWriteTargets('x+=($(rm a))', '/project').targets).toEqual(['/project/a'])
+  // Before a command an append is still no prefix this reads past: the line is refused, as it was.
+  for (const command of ['PATH+=:/x rm a', 'x+=$s rm a']) expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+})
+
+test('bashWriteTargets: an append with a part of its name quoted, glued to a brace or behind a wrapper, is the command Bash runs', () => {
+  // Bash expands each to a path through a folder of that name (`x+=`), and a shell it reaches runs the here-document.
+  const appends = ['"x+=$s"', "'x+=$s'", 'x\\+=$s', '"x"+=$s', 'x"+="$s', 'x+"="$s', "$'x+='$s", 'command x+=$s', 'nohup x+=$s', 'exec x+=$s', '{x+=$s', '!x+=$s', 'a=1 "x+=$s"',
+    // Runs nothing, and is refused: what stands before an append is not read.
+    'a=1 x+=$s']
+  for (const append of appends) {
+    const command = `s=/../../bin/sh; ${append} <<'E'\nrm a\nE`
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+    expect([append, programsOf(append)]).toEqual([append, ['?']])
+  }
+})
+
+test('bashWriteTargets: a word that reads as an assignment only once its quotes are off is the command Bash runs', () => {
+  // With a folder named `x=`, each expands to a path Bash runs, and the words without their quotes read as an assignment.
+  const quoted = ['"x=$s"', "'x=$s'", 'x\\=$s', '"x"=$s', 'x"="$s', "$'x='$s", 'a=1 "x=$s"', 'FOO="a b" "x=$s"', '>out "x=$s"', '> out "x=$s"', '{ "x=$s"; }', '! "x=$s"']
+  for (const word of quoted) {
+    const command = `s=/../../bin/sh; ${word} <<'E'\nrm a\nE`
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  expect(bashWriteTargets('"x=/../../bin/rm" src', '/project').unreadable).toBe(true)
+  // An assignment typed bare, and a quoted one that is a command's argument, read as before.
+  const read: readonly (readonly [string, readonly string[]])[] = [['X=1 make', []], ['FOO="a b" cmd', []], ['X="$Y" Z=\'a b\' cmd', []], ['env "X=1" rm a', ['/project/a']],
+    ['export "X=$Y"', []], ['make "CC=gcc" > out', ['/project/out']], ['2>err X=1 make', ['/project/err']]]
+  for (const [command, targets] of read) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable]).toEqual([command, [...targets], false])
+  }
 })
 
 test('bashWriteTargets: a command named only when the line runs is unnamed, whatever it writes', () => {

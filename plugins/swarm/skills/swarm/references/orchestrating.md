@@ -109,6 +109,7 @@ Use milestones when a task is longer than one verification candidate and divides
 - **Acceptance policy.** A milestone's `accept=` may only narrow the run's `accept` policy (`user` < `coordinator` < `preapproved`), never widen it; omitting `accept=` inherits the run policy.
 - **Boundary behavior.** When a milestone's candidate lands and another `planned` milestone follows, the engine puts the accepted milestone's workers on call (it retires those past their context stop or without an agent), writes a coordinator handover record (`<run>/handovers/coordinator-<n>.json`), and pauses the run with `paused_by=milestone-boundary`.
   - With `milestone_compact=on`, the hooks compact the coordinator's conversation to that handover record once the turn ends (do not run `milestone --next` while Swarm is compacting—the hooks refuse it), run `milestone --next`, and deliver a `milestone` wake to start the next stage.
+  - An agent that coordinates is never compacted: whatever `milestone_compact` says, it gets the `milestone` wake at once and runs `BOARD milestone --next` itself.
   - With `milestone_compact=off` (the default) or if compaction fails finally, the run stays paused at the boundary and sends a `milestone` wake naming the handover record: tell the user, and either run `BOARD milestone --next` to continue in this conversation or have them start a new session and run `/swarm:swarm resume`.
 
 ## A good brief

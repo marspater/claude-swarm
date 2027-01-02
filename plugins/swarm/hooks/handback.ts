@@ -44,7 +44,9 @@ export const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]
 const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*?The report follows:[ \t]*\n?/
 
 // The host frames every hand-back with a note of its own: what the member said is measured and posted without it.
-export const unframed = (body: string) => body.replace(HANDBACK_FRAME, '').trim()
+// The frame is read from the first word: the host puts a line break before it in a message it delivers, and none in a
+// result. Seen 2026-12-30: 15 reports of a coordinator were kept with the frame for a third of their 2,000 characters.
+export const unframed = (body: string): string => body.trimStart().replace(HANDBACK_FRAME, '').trim()
 
 export const HANDBACK_POST = '@coordinator HAND-BACK'
 

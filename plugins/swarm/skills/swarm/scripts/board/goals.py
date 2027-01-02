@@ -11,7 +11,7 @@ from collections import Counter
 from typing import Any, Callable, Container, Iterable, Tuple
 
 from .journal import ASKS_NOTHING, COORDINATOR, LEAD, stamp_of
-from .posts import latest_reports, rejected, verdict_word
+from .posts import keeps_pass, latest_reports, rejected, verdict_word
 from .roster import assigned, briefed, is_writer, landed_commit, own_report, policy_of, successor
 from .text import plain
 from .wakes import can_receive_turn, unwoken_of
@@ -259,7 +259,10 @@ class Board:
         replaced = candidate.get("superseded")
         self.unlanded = {} if is_landed else {name: seq for one in (replaced if isinstance(replaced, list) else ())
                                               if isinstance(one, dict) and one.get("unlanded") for name, seq in ready_seqs(one).items()}
-        passes = [post["seq"] for post in posts if post.get("candidate") == candidate.get("candidate") and verdict_word(post) == "VERIFIED"]
+        # The board's post of a pass kept from the candidate this one replaced counts as the verdict it keeps: it carries
+        # what that one left unread and unguarded.
+        passes = [post["seq"] for post in posts if post.get("candidate") == candidate.get("candidate")
+                  and (verdict_word(post) == "VERIFIED" or keeps_pass(post))]
         self.passed = passes[-1] if passes and candidate.get("verified_by") and holds and not candidate.get("partial") else 0
         verdict = next((post for post in posts if post["seq"] == self.passed), {})
         listed = {words: verdict.get(field) for field, words in CAVEATS.items()}

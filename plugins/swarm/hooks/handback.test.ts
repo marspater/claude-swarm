@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { noteHookPost, reportedPointer, type TurnEnd } from './handback'
+import { HANDBACK, noteHookPost, reportedPointer, type TurnEnd, unframed } from './handback'
 import type { Post } from '../types'
 
 // The pointer a member's closing words get when it posted to the board first. The short form (no file named) sent a
@@ -33,4 +33,14 @@ test('a seq the hooks never posted keeps the pointer, and one run’s record say
   // The hooks' own record is the proof, so a tail page that does not hold the post it wrote still names no file.
   expect(reportedPointer(end('/run-a', []), 2, kept('/run-a')))
     .toBe("@parser reported on the board in post #2. Read it there with the board's show action.")
+})
+
+// Seen 2026-12-30: 15 reports of a coordinator were kept in the run's log with the host's note for a third of their
+// 2,000 characters, since a message the host delivers puts a line break before that note and a result does not.
+test('the host\'s note is taken off a report whatever blank space stands before it', () => {
+  const note = 'The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user. The report follows:'
+  const delivered = `<agent-message from="c1">\n[Subagent hand-back]\n${note}\n  @coordinator report: 2 of 3 landed\n</agent-message>`
+  expect(unframed(HANDBACK.exec(delivered)?.[2] ?? '')).toBe('@coordinator report: 2 of 3 landed')
+  expect(unframed(`${note}\n  done`)).toBe('done')
+  expect(unframed('  no note: The report follows: kept')).toBe('no note: The report follows: kept')
 })

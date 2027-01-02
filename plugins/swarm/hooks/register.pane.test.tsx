@@ -1444,10 +1444,11 @@ test('a read-only specialist can report to the board under its own assignment', 
   expect(processed).toEqual([
     { args: [directory, 'read', 'scout', '--max-bytes=48000'] },
     { args: [directory, 'ready', 'scout', '--no-ask'], stdin: 'Parser is in src/parser.ts.' },
-    // Each refusal is in the run's debug log: who, which tool, and why. An agent the roster holds no id for is named by it.
-    { args: [directory, 'event', 'refused', JSON.stringify({ member: 'scout-address', tool: 'mcp__swarm__board', why: 'A member filter is only valid for show.' })] },
+    // Each refusal is in the run's debug log: who, which tool, which of the board tool's actions, and why. An agent the
+    // roster holds no id for is named by it.
+    { args: [directory, 'event', 'refused', JSON.stringify({ member: 'scout-address', tool: 'mcp__swarm__board', why: 'A member filter is only valid for show.', action: 'post' })] },
     { args: [directory, 'event', 'refused', JSON.stringify({ member: 'other', tool: 'mcp__swarm__board',
-      why: 'This Swarm member has been retired, so this tool call was not run. Make no more tool calls: end your turn now with one line saying where you stopped.' })] },
+      why: 'This Swarm member has been retired, so this tool call was not run. Make no more tool calls: end your turn now with one line saying where you stopped.', action: 'post' })] },
   ])
 })
 
@@ -2471,19 +2472,26 @@ test('one relay notice names every specialist with its address, an exhausted one
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })).context).toBeUndefined()
 })
 
-// A run whose one specialist, @probe (p1), has read its brief. MENTION posts a peer's mention of it, HINTS makes one of
-// its tool calls and gives the posts the result names, and PROBE.status undefined lists no agent for it.
-function mentionRun(on: On) {
+// A run whose one specialist, @probe (p1), has read its brief; as a `worker` it is an ordinary member, woken by the hooks
+// themselves (SENDS). MENTION posts a peer's mention of it, HINTS makes one of its tool calls and gives the posts the
+// result names, and PROBE.status undefined lists no agent for it.
+function mentionRun(on: On, kind: 'investigator' | 'worker' = 'investigator') {
   const probe: { status?: string; read: number } = { status: 'running', read: 1 }
   const list = [{ agent: 'coordinator', to: ['probe'], text: '@probe BRIEF' }]
+  const role = kind === 'worker' ? {} : { profile: kind, writes: '0' }
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify({ title: 'Demo', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     peer: { role: 'worker', last_read_seq: 1 },
-    probe: { role: 'worker', profile: 'investigator', writes: '0', id: 'p1', last_read_seq: probe.read },
+    probe: { role: 'worker', ...role, id: 'p1', last_read_seq: probe.read },
   } }) })
-  on('process.run', (_, e) => answer(board(e)))
+  on('process.run', (_, e) => {
+    const printed = board(e)
+    return answer(e.argv[3] === 'claim' ? 'a'.repeat(32) : printed)
+  })
+  const sends: string[] = []
+  on('session.send', (_, e) => { sends.push(e.text); return { isDelivered: true } })
   on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: (probe.status ? [{ id: 'p1', description: '@probe', type: 'swarm:investigator', status: probe.status }] : []) as never }))
+  on('agent.list', () => ({ value: (probe.status ? [{ id: 'p1', description: '@probe', type: `swarm:${kind}`, status: probe.status }] : []) as never }))
   const mention = () => list.push({ agent: 'peer', to: ['probe'], text: '@probe see src/a.ts' })
   const hints = async ($: Parameters<typeof toolCall>[0]) => {
     const { context = [] } = await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'p1' })
@@ -2491,8 +2499,47 @@ function mentionRun(on: On) {
     // https://regex101.com/?flavor=javascript&regex=post%20%23%28%5Cd%2B%29%20on%20the%20board%20mentions%20you&flags=gm&testString=Swarm%3A%20post%20%2312%20on%20the%20board%20mentions%20you.%0ASwarm%3A%20post%20%23%20on%20the%20board%20mentions%20you.
     return [context].flat().flatMap(text => /post #(\d+) on the board mentions you/.exec(text)?.[1] ?? [])
   }
-  return { seen, probe, mention, hints, clock: mock.clock(on) }
+  // The `wake` lines of the run's log, as the hooks wrote them.
+  const wakes = (): unknown[] => seen.commands.filter(one => one.startsWith('event wake ')).map(one => JSON.parse(one.slice('event wake '.length)) as unknown)
+  return { seen, probe, mention, hints, sends, wakes, clock: mock.clock(on) }
 }
+
+// Seen live (2026-12-30): a wake sent into a member's turn made the host drop the calls of that step, ten in one run.
+test('a running worker is hinted of its mention, and woken only for what is unread a minute later', async ($, on) => {
+  const { sends, wakes, mention, hints, clock } = mentionRun(on, 'worker')
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(56_000)
+  expect(sends).toEqual([])
+  await clock.advance(4000)
+  expect(sends).toHaveLength(1)
+  expect(sends[0]).toContain('New board mentions through #2.')
+  // sent into a turn all the same: the log says so
+  expect(wakes()).toEqual([{ member: 'probe', trigger: 'mention', source: '#2', busy: true }])
+  expect(await hints($)).toEqual([])
+})
+
+test('a running worker that reads its mention inside the minute is sent no wake', async ($, on) => {
+  const { sends, probe, mention, clock } = mentionRun(on, 'worker')
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  probe.read = 2
+  await clock.advance(70_000)
+  expect(sends).toEqual([])
+})
+
+test('a worker at rest is woken for its mention at once, and the log does not call it busy', async ($, on) => {
+  const { sends, wakes, probe, mention, clock } = mentionRun(on, 'worker')
+  probe.status = 'idle'
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  expect(sends).toHaveLength(1)
+  expect(wakes()).toEqual([{ member: 'probe', trigger: 'mention', source: '#2' }])
+})
 
 test('a running specialist is hinted once per mention, and the coordinator relays only what is unread a minute after the first', async ($, on) => {
   const { seen, mention, hints, clock } = mentionRun(on)
@@ -3703,11 +3750,11 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   expect((await $.agent.spawn({ ...base, description: '@w1: after prune' })).agentId).toBeDefined()
 })
 
-// Seen 2026-12-25: five starts of one run were refused for an effort the roster already held, a coordinator step each.
-test('an Agent call that leaves the effort out gets the roster\'s, and one that names another is still refused', async ($, on) => {
+// Seen 2026-12-30: the hooks filled the roster's effort into three starts, and auto mode refused all three, a call's
+// input having changed after its review. The call runs as the model wrote it, and the refusal names the value to pass.
+test('an Agent call that leaves an effort off its type\'s out is refused with the value to pass, and its input is never rewritten', async ($, on) => {
   const state = { title: 'Efforts', members: { coordinator: { role: 'coordinator' }, sized: { role: 'worker', size: 's' }, set: { role: 'worker', effort: 'max' }, plain: { role: 'worker' } } as Record<string, unknown> }
-  let isLost = false
-  const { answer } = owning(on, { board: () => '', roster: () => { if (isLost) throw new Error('gone'); return JSON.stringify(state) } })
+  const { answer } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(e.argv[3] === 'restore' ? OWNED : ''))
   on('agent.list', () => ({ value: [] }))
   on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'new-1' }))
@@ -3727,28 +3774,60 @@ test('an Agent call that leaves the effort out gets the roster\'s, and one that 
     await toolCall($, { tool: 'Agent', tool_use_id: id, description: `@${name}: its piece`, prompt: 'Use the board.', subagent_type: 'swarm:worker', ...(effort && { effort }) } as never)
   }
   await start('sized', 'e1')
-  expect(ran.at(-1)).toBe('low')
-  expect(refusal).toBeUndefined()
+  expect(ran.at(-1)).toBeUndefined()
+  expect(refusal).toContain('Pass effort: "low"')
   await start('set', 'e2')
-  expect(ran.at(-1)).toBe('max')
+  expect(ran.at(-1)).toBeUndefined()
+  expect(refusal).toContain('Pass effort: "max"')
+  await start('sized', 'e3', 'low')
+  expect(ran.at(-1)).toBe('low')
   expect(refusal).toBeUndefined()
   // The type's own effort needs no word on the call.
-  await start('plain', 'e3')
+  await start('plain', 'e4')
   expect(ran.at(-1)).toBeUndefined()
   expect(refusal).toBeUndefined()
-  // Registered in the same turn: the roster is read again, not remembered.
-  state.members.late = { role: 'worker', effort: 'low' }
-  await start('late', 'e4')
-  expect(ran.at(-1)).toBe('low')
-  expect(refusal).toBeUndefined()
-  await start('late', 'e5', 'high')
-  expect(ran.at(-1)).toBe('high')
-  expect(refusal).toContain('on low effort')
-  // A roster that cannot be read fills nothing in, and the start is refused as before.
-  isLost = true
-  await start('set', 'e6')
-  expect(ran.at(-1)).toBeUndefined()
-  expect(refusal).toBeDefined()
+  await start('set', 'e5', 'high')
+  expect(refusal).toContain('on max effort')
+})
+
+// Seen live (2026-12-30): auto mode refused three starts before any reached the hooks, and the run's log had no line of them.
+test('a start the host refuses before it reaches the hooks is in the run\'s log, and one the hooks heard is not', async ($, on) => {
+  const state = { title: 'Starts', members: { coordinator: { role: 'coordinator' }, plain: { role: 'worker' } } }
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => {
+    const printed = board(e)
+    return answer(e.argv[3] === 'restore' ? OWNED : printed)
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'new-1' }))
+  let reaches = false
+  on('tool.call', async (_, e) => {
+    if (e.tool !== 'Agent') return { result: {} }
+    if (reaches) {
+      await $.agent.spawn({ tool_use_id: e.tool_use_id ?? '', prompt: 'Use the board.', description: String(e.description), subagentType: String(e.subagent_type),
+        provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: false, fork: false })
+    }
+    return { isError: true as const, result: undefined, text: 'Auto mode gave no verdict on this call:\n  a hook changed its input.' }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const HOST = 'host'
+  const hostRefusals = (): { rule?: string }[] => seen.commands.filter(one => one.startsWith('event refused '))
+    .map(one => JSON.parse(one.slice('event refused '.length)) as { rule?: string }).filter(one => one.rule === HOST)
+  const start = async (id: string, type: string): Promise<void> => {
+    await toolCall($, { tool: 'Agent', tool_use_id: id, description: '@plain: its piece', prompt: 'Use the board.', subagent_type: type } as never)
+    await clock.advance(0)
+  }
+  await start('h1', 'swarm:worker')
+  expect(hostRefusals()).toEqual([{ member: 'coordinator', tool: 'Agent', why: 'Auto mode gave no verdict on this call: a hook changed its input.', rule: HOST }])
+  // a start the hooks heard failed later, or was refused by them with a line of its own
+  reaches = true
+  await start('h2', 'swarm:worker')
+  expect(hostRefusals()).toHaveLength(1)
+  // an agent that is none of the run's
+  reaches = false
+  await start('h3', 'general-purpose')
+  expect(hostRefusals()).toHaveLength(1)
 })
 
 test('turn.step passes charge() delta, account() vs refresh() budget pause notifies once, and openPost/filter/ui.close behave cleanly', async ($, on) => {

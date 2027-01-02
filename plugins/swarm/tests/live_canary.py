@@ -56,6 +56,9 @@ EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 BOARD_TOOL = "mcp__swarm__board"
 END_S = 20  # what a session and its commands get to end by themselves before they are killed
 WAKE_S = 60  # the most between the end of a background command and the step of the turn it wakes
+# The hooks' word for a turn the end of the coordinator's own command began (their COMMAND_WAKE). Seen 2027-01-02: it was
+# `wake` until 0.13.3, and the judge that still read that word refuted a run that was right.
+COMMAND_WAKE = "command"
 SETTLE_S = 10  # from the last claim proven, or the run's end, to the verdict: what a late command logs still counts
 # A session answers no permission question, so what members run is allowed here, and anything else is refused to them.
 SHELL = ("python3", "git", "ls", "cat", "cd", "grep", "rg", "sed", "find", "echo", "head", "wc")
@@ -472,8 +475,9 @@ def begun_by(turns: "list[float]", begins: "list[dict[str, Any]]") -> "list[set[
 
 def judge_background_wake(run: Run) -> Verdict:
     """The coordinator's turn ends while its own long command runs, and that command's end, nothing else, wakes it once.
-    `wake` is how the log names a turn the host itself began: the hooks' own wakes say what for. Where a step may be of
-    either of two turns the verdict is "cannot tell", never the likelier one."""
+    `command` is how the log names a turn the end of its own command began, and `wake` one the host began for anything
+    else: the hooks' own wakes say what for. Where a step may be of either of two turns the verdict is "cannot tell", never
+    the likelier one."""
     record = run.project.parent / (run.project.name + ".review.txt")
     said = [line.split() for line in record.read_text(encoding="utf-8").splitlines()] if record.is_file() else []
     began, ended = (next((float(at) for word, at in said if word == name), None) for name in ("began", "ended"))
@@ -508,8 +512,8 @@ def judge_background_wake(run: Run) -> Verdict:
     others = [logged(run.events[i]) for i in run.at("step") if run.events[i]["actor"] not in ("coordinator", "lead")]
     until = min((at for at in others if at >= ended), default=float("inf"))
     early = [may for at, may in zip(starts, causes) if at <= until]
-    woken = early.count({"wake"})
-    if cause != "wake" or late > WAKE_S or woken > 1:
+    woken = early.count({COMMAND_WAKE})
+    if cause != COMMAND_WAKE or late > WAKE_S or woken > 1:
         return REFUTED, "%d s after the command a turn began by %s, and it woke the coordinator %d time(s)" % (late, cause, woken)
     if any(len(may) != 1 for may in early):
         return NOT_TRIGGERED, "cannot tell whether the command woke the coordinator again: a step may be of either of two turns"
@@ -999,8 +1003,8 @@ def file_check() -> None:
     stopped = at(110, "check", candidate="c", state="infrastructure", reason="stopped", token="1")  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     queued, again = {**ran, "state": "queued", "token": "2"}, {**green, "token": "2"}  # nosec B105 B106: the id of a made-up check in a made-up log, no secret
     suite, killed = "../project.suite.txt", "began 7 1 1100.5\nbegan 8 2 1110.5\nended 8 2 1200.5\n"
-    first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake="wake")
-    turn = at(50, "coordinator-turn", wake="wake")
+    first, off, woke = at(0, "step", wake="start"), at(2, "turn-over"), at(43, "step", wake=COMMAND_WAKE)
+    turn = at(50, "coordinator-turn", wake=COMMAND_WAKE)
     red, table = {**result, "command": LEGACY_CHECK, "exit": 1, "tier": "final"}, "verification.json"
 
     def started(entry: Any) -> str:
@@ -1040,23 +1044,24 @@ def file_check() -> None:
         (NOT_TRIGGERED, judge_ready_handover, [mark, {**handed, "trigger": "cold"}, step], {record: "{}"}),
         (PROVEN, judge_background_wake, [first, off, woke], long(41)),
         (PROVEN, judge_background_wake, [first, off, woke, turn, at(70, "step", wake="unread")], long(41, 68)),
-        (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake="wake")], long(41)),
-        (PROVEN, judge_background_wake, [first, off, woke, at(46, "step", wake="wake"), turn], long(41)),
-        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), at(65, "step", actor="w"),
-                                          at(90, "coordinator-turn", wake="wake")], long(41, 58)),
+        (PROVEN, judge_background_wake, [first, off, woke, turn, at(65, "step", actor="w"), at(90, "coordinator-turn", wake=COMMAND_WAKE)], long(41)),
+        (PROVEN, judge_background_wake, [first, off, woke, at(46, "step", wake=COMMAND_WAKE), turn], long(41)),
+        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake=COMMAND_WAKE), at(65, "step", actor="w"),
+                                          at(90, "coordinator-turn", wake=COMMAND_WAKE)], long(41, 58)),
         (REFUTED, judge_background_wake, [first, at(41, "step", wake="start"), at(45, "turn-over")], long()),
         (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="idle")], long(41)),
-        (REFUTED, judge_background_wake, [first, off, at(140, "step", wake="wake")], long(138)),
+        (REFUTED, judge_background_wake, [first, off, at(43, "step", wake="wake")], long(41)),
+        (REFUTED, judge_background_wake, [first, off, at(140, "step", wake=COMMAND_WAKE)], long(138)),
         (REFUTED, judge_background_wake, [first, off, at(140, "heartbeat")], long()),
-        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake="wake"), turn], long(41, 58)),
+        (REFUTED, judge_background_wake, [first, off, woke, turn, at(60, "step", wake=COMMAND_WAKE), turn], long(41, 58)),
         (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long()),
         (NOT_TRIGGERED, judge_background_wake, [at(60, "step", wake="start"), at(70, "turn-over")], long()),
-        (NOT_TRIGGERED, judge_background_wake, [first, off, at(39, "step", wake="wake"), woke], long(37)),
-        (NOT_TRIGGERED, judge_background_wake, [first, off, at(41, "step", wake="wake"), woke], long(38)),
-        (PROVEN, judge_background_wake, [first, off, at(41, "step", wake="wake"), woke], long(40)),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(39, "step", wake=COMMAND_WAKE), woke], long(37)),
+        (NOT_TRIGGERED, judge_background_wake, [first, off, at(41, "step", wake=COMMAND_WAKE), woke], long(38)),
+        (PROVEN, judge_background_wake, [first, off, at(41, "step", wake=COMMAND_WAKE), woke], long(40)),
         (NOT_TRIGGERED, judge_background_wake, [first, off, at(45, "heartbeat")], long(44)),
-        (PROVEN, judge_background_wake, [first, off, at(43.1, "step", wake="wake"), at(43.6, "turn-over"), at(45, "step", wake="unread")], long(41.5, 43.8)),
-        (PROVEN, judge_background_wake, [first, off, at(40.2, "step", wake="idle"), at(40.5, "turn-over"), at(43, "step", wake="wake")], long(38, 40.9)),
+        (PROVEN, judge_background_wake, [first, off, at(43.1, "step", wake=COMMAND_WAKE), at(43.6, "turn-over"), at(45, "step", wake="unread")], long(41.5, 43.8)),
+        (PROVEN, judge_background_wake, [first, off, at(40.2, "step", wake="idle"), at(40.5, "turn-over"), at(43, "step", wake=COMMAND_WAKE)], long(38, 40.9)),
         (NOT_TRIGGERED, judge_background_wake, [first, off], {}),
         (NOT_TRIGGERED, judge_background_wake, [first, off, woke], {review: "began 1000.0\n"}),
         (PROVEN, judge_checks_stop, [ran, stopped, queued, result, again], {suite: killed}),

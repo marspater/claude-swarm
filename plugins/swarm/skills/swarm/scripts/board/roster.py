@@ -533,7 +533,7 @@ FAMILIES = ("haiku", "sonnet", "opus", "fable")
 LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budget_envelope", "member_budget", "advisor_calls",
           *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "lines", "model", "effort", "consult", "size", "reviews",
-             "after_checks", "milestone", "goals")
+             "after_checks", "milestone", "goals", "whole")
 # What a successor takes of its predecessor's entry: `files` and `sliced` are the engine's own records, no field `member` sets.
 HANDED_ON = (*INHERITED, "files", "sliced")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
@@ -606,6 +606,10 @@ SCOPE_FILES = 20_000  # the most files `reading_sizes` measures: a scope with mo
 SCOPE_BYTES_PER_TOKEN = 2.0  # hooks/roster.ts BYTES_PER_TOKEN
 SCOPE_BYTES = 8_000_000  # the most of one file `line_lengths` reads: 1.5 s when every line is empty, under the board's lock
 WRITER_READS = 0.5  # of its files a writer reads: of 32 writers in six runs to 2026-12-28 one hit its stop, and counted whole 15 were over
+# A writer registered `whole=1` moves, splits or rewrites its files: it reads each whole and writes it out again, and both
+# stay in its context. Seen 2026-12-30: two splitters given 216k and 153k of files, counted whole, held 185k and 203k,
+# 43 steps of theirs at 150k or more, and the second stopped three checks short. Only the coordinator knows a piece is
+# one, from the charter: no field says how much of a file an edit reads.
 SCOPE_TOKENS = 60_000  # what one member reads in full and still has room to trace and report
 
 
@@ -711,10 +715,10 @@ def range_said(member: dict) -> str:
 
 def reading_size(home: str, member: dict) -> int:
     """The tokens MEMBER has to read: its lines=, else the files of its paths=, below the project HOME, and of a writer's the
-    WRITER_READS it opens."""
+    WRITER_READS it opens, or all of them when it is registered `whole=1`."""
     part = line_range(member)
     total = range_size(home, member["paths"], part)[1] if part else sum(reading_sizes(home, claims(member)).values())
-    return int(total * (WRITER_READS if is_writer(member) else 1) / SCOPE_BYTES_PER_TOKEN)
+    return int(total * (WRITER_READS if is_writer(member) and member.get("whole") != "1" else 1) / SCOPE_BYTES_PER_TOKEN)
 
 
 def reading_room(state: dict, member: dict) -> "tuple[int, int]":
@@ -741,7 +745,8 @@ def writer_refusal(home: str, state: dict, name: str, member: dict, held: "Colle
     # No split makes a single file smaller, and files still to be made weigh nothing.
     if tokens <= had or files == 1:
         return ""
-    line = "A writer is stopped at %dk held, and has room for %dk of files" % (stop // 1000, room // 1000)
+    line = "A writer is stopped at %dk held, and has room for %dk of files%s" % (
+        stop // 1000, room // 1000, ", each counted whole for one that rewrites them (whole=1)" if member.get("whole") == "1" else "")
     if held:
         return ("@%s has about %dk tokens of files in its paths= and would have about %dk with these. %s: give them to another member, "
                 "or register one for them" % (name, round(had / 1000), round(tokens / 1000), line))
@@ -975,7 +980,7 @@ def validate_member(name, member, changes, members):
         raise ValueError("use killed=1 to retire a member, or replace to register a successor")
     if member.get("after_checks") and member.get("role") != "verifier" and {"role", "after_checks"} & changes.keys():
         raise ValueError("after_checks= is a verifier's: 1 starts it only once the detached checks pass, 0 at the last READY")
-    for flag in ("writes", "consult", "isolated", "after_checks"):
+    for flag in ("writes", "consult", "isolated", "after_checks", "whole"):
         if flag in changes and changes[flag] not in {"", "0", "1"}:
             raise ValueError(f"{flag} must be 0 or 1")
     if "size" in changes and changes["size"] not in {"", *SIZES}:
@@ -1041,6 +1046,13 @@ def effort_of(member):
     return sized_effort(kind_of(member), member.get("size")) if effort in (None, "") else effort
 
 
+def call_effort(member):
+    """The `effort` an Agent call that starts MEMBER must name, or '': the roster's, where it is off its type's own. No
+    hook fills it in: auto mode refuses a call whose input a hook changed after its review (seen 2026-12-30)."""
+    effort = effort_of(member)
+    return "" if effort == DEFAULTS.get(kind_of(member), ("", ""))[1] else effort
+
+
 def hooks_start(state, name, testable=True):
     """Whether the hooks start @NAME's agent themselves, under `auto_spawn`: a worker on its type's own model, or a
     verifier, or the worker the engine registered by a handover (`handed_over`), on the model the roster gives it.
@@ -1057,7 +1069,7 @@ def hooks_start(state, name, testable=True):
     if (is_writer(member) and not claims(member)) or limit_errors(state):
         return False
     # Against the defaults, not for a field's absence: a successor inherits what its predecessor was started on.
-    if effort_of(member) != DEFAULTS[kind][1]:
+    if call_effort(member):
         return False
     # A start of theirs names a family, which the host runs on its newest model: an exact id or `inherit` it cannot give.
     if kind == "verifier" or any(one.get("handed_over") and one.get("replaced_by") == name for one in members.values()):

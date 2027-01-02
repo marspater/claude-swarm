@@ -107,7 +107,7 @@ flowchart TB
 
 A verifier is handed over on a cold wake, or, warm too, before another candidate once it holds 200,000 (`CONTEXT_STOP`).
 
-**The successor gets** open findings, dead ends, unread posts and the briefs its predecessor had not yet reported on, quoted. Briefs already settled by a report are named by number, for the rules they set, and not quoted. A verifier's successor is told which candidate is on the table. An automatic handover passes on what was left of a member's own budget; a typed `replace` keeps the full figure and counts from zero.
+**The successor gets** what its predecessor's record says is left, first, then open findings, dead ends, unread posts and every brief its predecessor had not yet reported on, quoted. Briefs already settled by a report are named by number, for the rules they set, and not quoted. A verifier's successor is told which candidate is on the table. An automatic handover passes on what was left of a member's own budget; a typed `replace` keeps the full figure and counts from zero.
 
 **It starts from** (`predecessor_work`): the head of its predecessor's worktree. A READY commit that still counts wins when that worktree was left on an older or a side branch. It may fix forward from its predecessor's rejected commit. It is not given a commit that holds another retired member's rejected work, nor one made under `paths=` it no longer covers.
 

@@ -106,6 +106,11 @@ export const LOOP_OR_FUNCTION = /(?:^|[({!;&|\n]|\b(?:time|then|do|else)\s)\s*(?
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Afunction%7C%5B%5Cw.%3A-%5D%2A%5C%28%5C%29%5B%7B%28%5D%3F%7C%5B%7B%28%5D%29%24&flags=gm&testString=function%0Af%28%29%0Af%28%29%7B%0A%28%29%0Af%28%29%28%0A%7B%0A%28%0Apgrep%0A%28x%29
 export const FUNCTION_HEAD = /^(?:function|[\w.:-]*\(\)[{(]?|[{(])$/
 const assignment = /^([A-Za-z_]\w*)=([\s\S]*)$/
+// An append to a variable or an array, as typed: "x+=1" and `args+=("-o:$s")`; rejects "x=1", "+=1", "a b+=1" and, which Bash runs as
+// commands, `"x+=$s"` and `x\+=$s`. Seen 2026-12-30: two writers near their context stop were refused a test run whose arguments a
+// loop gathered this way, the appended word read as a command named by an expansion.
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%5C%2B%3D&flags=gm&testString=x%2B%3D1%0Aargs%2B%3D%28%22-o%3A%24s%22%29%0Ax%3D1%0A%2B%3D1%0Aa%20b%2B%3D1%0A%22x%2B%3D%24s%22%0Ax%5C%2B%3D%24s
+const APPEND = /^[A-Za-z_]\w*\+=/
 const variableWord = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/
 
 export function possibleCommands(command: string) {
@@ -223,8 +228,25 @@ function scanPrefixes(words: readonly string[]): { at: number; changesDir: boole
   return { at, changesDir }
 }
 
-export function executableIndex(words: readonly string[]): number {
-  return scanPrefixes(words).at
+// Words of the shell only when a blank follows: glued to the next one (`{x+=1`, `!x+=1`) they are part of a command's name.
+const NEEDS_BLANK = '{!'
+/**
+ * Whether WORDS are an append and nothing else, which runs no command. The words have lost their quotes, so TYPED, the
+ * statement as it stands in the line, decides: Bash runs `"x+=$s"`, `x\+=$s`, `{x+=$s` and `command x+=$s` as commands.
+ */
+function isLoneAppend(words: readonly string[], typed: string): boolean {
+  const [word = '', ...others] = words
+  if (others.length || !APPEND.test(word)) return false
+  const text = unwrap(typed, true).text
+  return APPEND.test(text) && typed.endsWith(text) && !NEEDS_BLANK.includes(typed.at(-text.length - 1) ?? ' ')
+}
+
+/**
+ * Where the command of WORDS stands, past its assignments and wrappers; their length when they run none. An append reads
+ * as the command unless TYPED is given and shows it alone (`isLoneAppend`), so a guard that asks what runs refuses it.
+ */
+export function executableIndex(words: readonly string[], typed = ''): number {
+  return isLoneAppend(words, typed) ? words.length : scanPrefixes(words).at
 }
 
 /** A statement's words once a leading rtk is read: `words` are what runs, or `unknown` when rtk hands them to a tool of its own. */
@@ -298,7 +320,7 @@ export function programsOf(command: string): string[] {
   const names = scanShell(command).filter(stmt => !stmt.unread).flatMap(stmt => {
     const read = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
     if (read.unknown) return ['rtk']
-    const at = executableIndex(read.words)
+    const at = executableIndex(read.words, stmt.text)
     const word = read.words[at]
     if (word === undefined || assignment.test(word)) return []
     const name = baseName(word)
@@ -365,7 +387,8 @@ export function pathsOverlap(a: string[], b: string[]): boolean {
 // Matches "~/notes.md", "src/*.ts", "$HOME/a"; rejects "/project/src/a.ts".
 // https://regex101.com/?flavor=javascript&regex=%5B%24%60~%2A%3F%5B%7B%5D&flags=gm&testString=~%2Fnotes.md%0Asrc%2F%2A.ts%0A%24HOME%2Fa%0A%2Fproject%2Fsrc%2Fa.ts
 export const UNRESOLVED_PATH = /[$`~*?[{]/
-const DIR_COMMANDS = new Set(['cd', 'pushd', 'popd'])
+// The shell's own commands that change its folder. zsh's `chdir` is its `cd`.
+export const DIR_COMMANDS: ReadonlySet<string> = new Set(['cd', 'chdir', 'pushd', 'popd'])
 // Ends a command's options: every word after it is an operand.
 export const END_OF_OPTIONS = '--'
 // Stands for `$TMPDIR` at the start of a decoded word until the hooks' TMPDIR replaces it; a link under it may lead into a checkout.
@@ -470,10 +493,10 @@ export function literalWord(word: string, quotedTmpDir: boolean): { value: strin
   }
   return { value, unreadable: head > 0 && quotedTmpDir }
 }
-// A word that changes the shell's folder, wherever a command may start: "cd x", "{ cd x", "f(){ cd x", "a && pushd b";
-// not "abcd", "src/cd/x" or "cd.ts". Over-reads "echo cd": the command is then refused, never let through.
-// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%3B%26%7C%28%7B%21%5D%29%28%3F%3Acd%7Cpushd%7Cpopd%29%28%3F%3D%5B%5Cs%3B%26%7C%29%5D%7C%24%29&flags=gm&testString=cd%20x%0A%7B%20cd%20x%0Af%28%29%7B%20cd%20x%0Aa%20%26%26%20pushd%20b%0Aabcd%0Asrc%2Fcd%2Fx%0Acd.ts
-const DIR_CHANGE = /(?:^|[\s;&|({!])(?:cd|pushd|popd)(?=[\s;&|)]|$)/
+// A word that changes the shell's folder, wherever a command may start: "cd x", "{ cd x", "f(){ cd x", "a && pushd b",
+// "chdir /x"; not "abcd", "src/cd/x" or "cd.ts". Over-reads "echo cd": the command is then refused, never let through.
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%3B%26%7C%28%7B%21%5D%29%28%3F%3Acd%7Cchdir%7Cpushd%7Cpopd%29%28%3F%3D%5B%5Cs%3B%26%7C%29%5D%7C%24%29&flags=gm&testString=cd%20x%0A%7B%20cd%20x%0Af%28%29%7B%20cd%20x%0Aa%20%26%26%20pushd%20b%0Achdir%20%2Fx%0Aabcd%0Asrc%2Fcd%2Fx%0Acd.ts
+const DIR_CHANGE = /(?:^|[\s;&|({!])(?:cd|chdir|pushd|popd)(?=[\s;&|)]|$)/
 export const baseName = (word = ''): string => word.replace(LEADING_FOLDERS, '')
 
 /** One fragment of a shell word, unquoted: its text, where the next one starts, and whether it holds an expansion this cannot read. */
@@ -748,7 +771,7 @@ export function literalAssignment(stmt: Statement, mayBeRelative = false): { nam
 const COMPOUND_WORDS: ReadonlySet<string> = new Set(['{', 'repeat', 'foreach', 'coproc', 'case', 'if', 'while', 'until', 'select', 'function'])
 const SUBSHELL = '('
 /** Whether STMT opens a compound command (`(`, `{`, `if`, `for`, a function): what follows it may not run, or not in this shell. */
-const opensCompound = (stmt: Statement): boolean =>
+export const opensCompound = (stmt: Statement): boolean =>
   Boolean(stmt.unread) || unwrap(stmt.text, true).text !== stmt.text.trim() || LOOP_OR_FUNCTION.test(stmt.text) ||
   shellWords(stmt.text).some(word => COMPOUND_WORDS.has(word) || word.startsWith(SUBSHELL))
 

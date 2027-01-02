@@ -876,28 +876,78 @@ export function shellWords(text: string, mark = false): string[] {
   return guardedRead(text, () => wordsOf(text, mark), () => [UNREAD])
 }
 function wordsOf(text: string, mark: boolean): string[] {
+  return typedWords(text, mark).map(({ word, isBare }) => finishedWord(word, isBare))
+}
+/** A word as read, whether its first character was typed bare, and how many of its characters were before its first quote or escape. */
+interface TypedWord {
+  readonly word: string
+  readonly isBare: boolean
+  readonly bare: number
+}
+/** Whether the word that starts at AT starts bare: with no quote, escape or `$'`. */
+const startsBare = (folded: string, at: number): boolean =>
+  !WORD_QUOTES.includes(folded.charAt(at)) && !(folded.charAt(at) === DOLLAR && folded[at + 1] === SINGLE_QUOTE)
+/**
+ * How many characters WORD holds before the quote or escape typed at AT; undefined where none is typed there. The `$`
+ * of `$'…'` is typed before the quote and is no character of the word.
+ */
+function bareBefore(folded: string, at: number, word: string | undefined): number | undefined {
+  const ch = folded.charAt(at)
+  if (!WORD_QUOTES.includes(ch)) return undefined
+  const isAnsiC = ch === SINGLE_QUOTE && opensAnsiC(folded, at, word)
+  return (word ?? '').length - (isAnsiC ? 1 : 0)
+}
+function typedWords(text: string, mark: boolean): TypedWord[] {
   const folded = fold(text)
-  const words: string[] = []
+  const words: TypedWord[] = []
   let word: string | undefined
   let isBare = true
+  let bare: number | undefined
   // An index loop: a step may take many characters (a quote, an expansion), and says where it stopped.
   let at = 0
   while (at < folded.length) {
     const ch = folded.charAt(at)
     let last = at
     if (WORD_BREAK.test(ch)) {
-      if (word !== undefined) words.push(finishedWord(word, isBare))
+      if (word !== undefined) words.push({ word, isBare, bare: bare ?? word.length })
       word = undefined
+      bare = undefined
     } else {
-      if (word === undefined) isBare = !WORD_QUOTES.includes(ch) && !(ch === DOLLAR && folded[at + 1] === SINGLE_QUOTE)
+      if (word === undefined) isBare = startsBare(folded, at)
+      bare ??= bareBefore(folded, at, word)
       const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
       word = read.word
       last = read.last
     }
     at = last + 1
   }
-  if (word !== undefined) words.push(finishedWord(word, isBare))
+  if (word !== undefined) words.push({ word, isBare, bare: bare ?? word.length })
   return words
+}
+
+// The head of an assignment, plain or appending: "x=1" and "args+=(a)"; rejects "=1", "a-b=1" and "x".
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw*%5C%2B%3F%3D&flags=gm&testString=x%3D1%0Aargs%2B%3D(a)%0A%3D1%0Aa-b%3D1%0Ax
+const ASSIGNMENT_HEAD = /^[A-Za-z_]\w*\+?=/
+/**
+ * Whether a word that leads TEXT reads as an assignment once its quotes are off, though it was typed with a quote or an
+ * escape in its name or before its `=`: `"x=$s"`, `x\=1`, `a=1 'x+=1' b`. Bash takes such a word for the command's name
+ * and runs it, and a reader of the unquoted words skips it as an assignment. The words after the command are its
+ * arguments, quoted as they like (`env "X=1" make`). What cannot be read counts as one.
+ */
+export function leadsWithQuotedAssignment(text: string): boolean {
+  return guardedRead(text, () => quotedLead(typedWords(text, false)), () => true)
+}
+function quotedLead(words: readonly TypedWord[]): boolean {
+  // An index loop: a redirection's target may be the word after its operator, which is skipped with it.
+  for (let i = 0; i < words.length; i++) {
+    const { word, isBare, bare } = words[i]!
+    const head = ASSIGNMENT_HEAD.exec(word)?.[0]
+    const operator = head === undefined && isBare ? REDIRECT.exec(word)?.[0] : undefined
+    if (head !== undefined && bare < head.length) return true
+    if (head === undefined && operator === undefined) return false
+    if (operator?.length === word.length) i++
+  }
+  return false
 }
 
 /** Splits a shell command line into individual statements on unquoted `&&`, `||`, `|`, `;`, `&`, and `\n`, skipping heredoc bodies and comments. */
@@ -1544,9 +1594,25 @@ function pythonScript(args: readonly string[], at: number, file: string, input: 
     found.at = at
     return inspects ? 'other' : 'script'
   }
+  const line = `${word}\n${input}`
+  if (TMP_SCRIPT.test(word) && (line.match(TMPDIR_NAME)?.length ?? 0) === (line.match(TMPDIR_READ)?.length ?? 0)) return undefined
   // A script the shell names later (`"$(echo board.py)"`, `"${B}.py"`, a glob) may be it when the line names it.
-  return /[$`*?[]/.test(word) && `${word}\n${input}`.includes(file.replace(/\.py$/, '')) ? 'other' : undefined
+  return /[$`*?[]/.test(word) && line.includes(file.replace(/\.py$/, '')) ? 'other' : undefined
 }
+// A file of a literal name below the session's temporary folder, which is no engine script whatever the folder is:
+// "$TMPDIR/mv.py" and "${TMPDIR}/a/b.py"; rejects "$TMPDIR/$X.py", "$TMPDIR/b*.py", "$TMPDIRX/a.py" and "${TMPDIR:-x}/a.py".
+// Seen 2026-12-30: a verifier's `python3 "$TMPDIR/mv.py"` was refused three times as a hidden board command, its
+// line holding "KeyboardShortcutsView".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%29%28%3F%3A%5C%2F%5B%5Cw.%2B-%5D%2B%29%2B%24&flags=gm&testString=%24TMPDIR%2Fmv.py%0A%24%7BTMPDIR%7D%2Fa%2Fb.py%0A%24TMPDIR%2F%24X.py%0A%24TMPDIR%2Fb%2A.py%0A%24TMPDIRX%2Fa.py%0A%24%7BTMPDIR%3A-x%7D%2Fa.py
+const TMP_SCRIPT = /^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/[\w.+-]+)+$/
+// The name wherever the line holds it, and each place it is only read: where the two counts differ the line may give
+// TMPDIR a value of its own (`TMPDIR=`, `read TMPDIR`, `${TMPDIR:=x}`), and its words are not the folder's. Matches
+// "TMPDIR" in "$TMPDIR/a" and in "read TMPDIR"; rejects "TMP_DIR".
+// https://regex101.com/?flavor=javascript&regex=TMPDIR&flags=g&testString=%24TMPDIR%2Fa%0Aread%20TMPDIR%0ATMP_DIR
+const TMPDIR_NAME = /TMPDIR/g
+// "$TMPDIR" and "${TMPDIR}" whole: matches "$TMPDIR/a" and "${TMPDIR}"; rejects "$TMPDIRX", "${TMPDIR:=x}" and "TMPDIR=".
+// https://regex101.com/?flavor=javascript&regex=%5C%24TMPDIR%28%3F%21%5Cw%29%7C%5C%24%5C%7BTMPDIR%5C%7D&flags=g&testString=%24TMPDIR%2Fa%0A%24%7BTMPDIR%7D%0A%24TMPDIRX%0A%24%7BTMPDIR%3A%3Dx%7D%0ATMPDIR%3D
+const TMPDIR_READ = /\$TMPDIR(?!\w)|\$\{TMPDIR\}/g
 /** How -c or -m, the option at ARGS[i][j], runs `file`; its value is attached (`-Bc…`) or the next word. */
 function programRuns(args: readonly string[], i: number, j: number, file: string): PythonRun {
   const word = args[i]!
