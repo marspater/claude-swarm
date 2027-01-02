@@ -4854,6 +4854,10 @@ def main(argv):
                 sys.exit("wake claim no longer matches")
             seq = int(args[1])
             claim = member.get("wake_claim", {})
+            # A read that landed first took the claim with it: the member has what the wake was for, and nothing is left to
+            # record. Seen 2026-12-30: twelve such `woke`s of the hooks stood in one run's log as refused commands.
+            if not claim and member.get("last_read_seq", 0) >= seq:
+                return
             if claim.get("token") != args[2] or claim.get("seq") != seq:
                 sys.exit("wake claim no longer matches")
             member["last_nudged_seq"] = max(seq, member.get("last_nudged_seq", 0))

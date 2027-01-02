@@ -1469,6 +1469,25 @@ class BoardRegressions(unittest.TestCase):
         run(d, "woke", "w", "1", tok)  # no-op on closed run
         run(d, "rearm", "1000", "id-w")  # no-op on closed run
 
+    def test_a_woke_that_the_members_read_overtook_is_no_refused_command(self):
+        """The hooks claim a wake, send it, then say `woke`; the read of the turn it starts may land before that."""
+        d = self.init_run()
+        run(d, "member", "w", "id=id-w")
+        run(d, "post", "coordinator", "@w go")
+        token = run(d, "claim", "w", "id-w", "1").strip()
+        run(d, "read", "w")
+        assert "wake_claim" not in saved(d)["members"]["w"]
+        run(d, "woke", "w", "1", token)
+        assert "told" not in saved(d)["members"]["w"]
+        refused = [event for event in board_events(d) if event["kind"] == "command-refused"]
+        assert refused == [], refused
+        # A claim that is another's, or of a post the member has not read, is refused as before.
+        run(d, "post", "coordinator", "@w more")
+        run(d, "woke", "w", "2", token, ok=False)
+        again = run(d, "claim", "w", "id-w", "2").strip()
+        run(d, "woke", "w", "2", "0" * 32, ok=False)
+        run(d, "woke", "w", "2", again)
+
     def test_read_brief_two_lines_and_all_headers_conflict(self):
         d = self.init_run()
         enroll(d, "a", "b")
