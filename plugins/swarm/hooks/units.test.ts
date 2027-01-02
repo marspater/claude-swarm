@@ -4626,7 +4626,9 @@ test('bashWriteTargets: a literal cd past the first command is followed while th
     `enable -n c''d; cd /s && echo a > f`, `disable -m 'c*'; cd /s && echo a > f`, `builtin en''able -n "cd"; ls; cd /s && echo a > f`,
     'enable -n cd; cd /s && echo a > f', `eval 'enable -n "cd"'; cd /s && echo a > f`,
     // A trap's script runs between any two commands: one that changes folder leaves no statement's folder known, with no `cd` on the line too.
-    `trap 'cd /x' DEBUG; echo a > f`, `trap 'cd /x' DEBUG; cd /s && echo a > f`, 'cd /s; trap "pushd /x" ERR; false; echo a > f']
+    `trap 'cd /x' DEBUG; echo a > f`, `trap 'cd /x' DEBUG; cd /s && echo a > f`, 'cd /s; trap "pushd /x" ERR; false; echo a > f',
+    // And one whose script hands the change on to a script of its own, as `eval` does.
+    `true; trap 'eval "cd /project"' DEBUG; cd /tmp && printf changed > peer`, `trap 'sh -c "cd /x"; eval cd /x' DEBUG; cd /s && echo a > f`]
   for (const command of lost) {
     const got = bashWriteTargets(command, '/project')
     expect([command, got.unreadable, got.targets]).toEqual([command, true, []])

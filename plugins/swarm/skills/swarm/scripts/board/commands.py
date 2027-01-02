@@ -142,7 +142,7 @@ from .posts import (
     ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
     disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, keeps_pass, last_judged, latest_reports, ledger,
     askers, judged_reports, owed_again, question_flags, readiness, rejected, replies_in, report_askers, report_label, rulings_in, runnable, show, unanswered,
-    unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
+    unmet, coverage_note, kept_from, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CAP_OFF, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, GRANT_FAULTS, HANDED_ON, INIT_ONLY_POLICY,
@@ -834,8 +834,8 @@ def kept_verdict(state: "dict[str, Any]", posts: "list[dict[str, Any]]", table: 
         return None
     import verify  # late: verify.py imports this module
     verdict = next((post for post in posts if post["seq"] == kept.get("post")), None)
-    # A verdict since is the newer word, whatever it says and whichever candidate it names: a NOT VERIFIED of the replaced
-    # one withdraws that pass and leaves this record as it is.
+    # A verdict since is the newer word, whatever it says and whichever candidate it names. One that takes back the pass
+    # this record keeps has dropped it already (`kept_from`); asked again here for a record written before that.
     if not verdict or any(post.get("outcome") for post in posts if post["seq"] > verdict["seq"]):
         return None
     return verdict if verify.is_guarded(verdict, policy) else None
@@ -1044,10 +1044,12 @@ def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]
         first = first.lstrip(":").lstrip()  # `BRIEF: do this`
         return "\n".join(([first] if first else []) + lines[1:])
 
-    # What a last report that left work over does not cover: a brief posted after it, or one OLD never read, which `ready`
-    # only warns of.
+    # What a last report that left work over does not cover: a brief posted after it, or one OLD had not read by then,
+    # which `ready` only warns of. By then is the report's own `read`, not where OLD's reader stands now: a brief it read
+    # after it reported would count as done. A report from before that field has only the reader as it stands.
     left_over = next((p for p in reversed(posts) if p["agent"] == old and p.get("kind") in ("ready", "finding")), {})
-    covered = min(left_over["seq"], members[old]["last_read_seq"]) if left_over.get("uncovered") else None
+    read = left_over["read"] if type(left_over.get("read")) is int else members[old]["last_read_seq"]
+    covered = min(left_over["seq"], read) if left_over.get("uncovered") else None
     still_asked = [] if covered is None else [p["seq"] for p, _ in briefs if p["seq"] > covered]
     history = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == old) or "none"
     # what the old member was sent and never read (or left unanswered) would otherwise be lost with it
@@ -3767,10 +3769,14 @@ def main(argv):
                 verdict["rejects"] = list(given["rejects"])
             elif given and members[sender].get("ceiling"):
                 verdict["reason"] = "ceiling"  # its pass ended at the context stop: `heavy` wakes it no more
-            answer = why = current = None
+            answer = why = current = kept_of = None
             should_void = False
             if word in {NOT_PASSED, "NOT VERIFIED"} and given:
                 answer, held, why, current, sure = answered(d, sender, given["candidate"], members, posts)
+                # One the candidate on the table keeps its pass from holds the same code, documents apart: the verdict is
+                # of that one too, and answers it. Recorded under the older id it would take back a pass this one lands on.
+                if current is not None and answer in kept_from(table_of(d), posts):
+                    kept_of, answer = answer, current
                 if answer:  # the candidate a verdict answers, so `resume` knows whose review is finished
                     verdict["candidate"] = answer
                 if answer and current is None:
@@ -3978,6 +3984,9 @@ def main(argv):
                 if writes(members[name]):
                     print("@%s may edit: %s" % (name, ", ".join(claims(members[name]))) if claims(members[name])
                           else "@%s has no paths=" % name)
+            if kept_of:
+                print("note: this verdict names candidate %s, whose pass candidate %s keeps: only documents changed since. It "
+                      "is recorded as answering %s, and withdraws that pass" % (kept_of, current, current))
             if current is not None and answer != current:
                 print("note: this verdict is recorded as answering candidate %s, %s, so candidate %s, the one being verified "
                       "now, keeps its test and its pass. If it is about %s, post it again with that id in its first line"
@@ -4080,7 +4089,8 @@ def main(argv):
                 if uncovered is None and (owed := owes_uncovered(sender, members)):
                     sys.exit("@%s %s, so its report says what of its own brief it left undone: --uncovered='[\"<what it did not "
                              "reach>\"]', or --uncovered='[]' when it covered everything. Nothing was posted" % (sender, owed))
-                cover = {} if uncovered is None else {"uncovered": uncovered}
+                # With how far its sender had read by then (`read`): a brief it reads afterwards is no part of this report.
+                cover = {} if uncovered is None else {"uncovered": uncovered, "read": member.get("last_read_seq", 0)}
                 if declares:
                     import verify  # late: verify.py imports this module
                     try:

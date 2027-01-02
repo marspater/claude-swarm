@@ -1788,6 +1788,19 @@ class BoardRegressions(unittest.TestCase):
         assert "squashed" not in started.stderr, started.stderr
         run(started.stdout.strip(), "member", "a", "paths=sq.py")
 
+    def test_a_branch_whose_squash_the_start_took_back_is_still_listed(self):
+        # The squash is in the start's history and not in its files: the branch holds work the start does not.
+        t, git, commit = self.beside()
+        commit({"a.py": b"1\n"})
+        git("checkout", "-qb", "draft")
+        commit({"a.py": b"1\n2\n"})
+        commit({"a.py": b"1\n2\n3\n"})  # two commits: one would be the very commit the start makes of it below
+        git("checkout", "-q", "main")
+        commit({"a.py": b"1\n2\n3\n"})  # the branch, squashed
+        commit({"a.py": b"1\n"})  # and taken back
+        found = board.work_apart(t, git("rev-parse", "HEAD"))
+        self.assertEqual([(branch["ref"], branch["files"]) for branch in found], [("draft", ["a.py"])])
+
     def test_a_branch_whose_merge_leaves_the_claimed_file_alone_refuses_no_claim(self):
         t, git, commit = self.beside()
         lines = b"".join(b"%d\n" % n for n in range(1, 10))
@@ -7781,6 +7794,15 @@ class PieceHandover(unittest.TestCase):
         run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
         text = last_post(d, brief="w-2")["text"]
         assert "That report does not cover brief #2: do all it asks too." in text, text
+        # Nor one it read only after it reported: the report is as old as it was, wherever its reader stands at the handover.
+        d = self.crew("auto_handover=off")
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w BRIEF Add Unicode support to the parser")
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+        assert last_post(d, kind="ready")["read"] == 1, last_post(d, kind="ready")
+        run(d, "read", "w")
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        assert "That report does not cover brief #2: do all it asks too." in text, text
         # Each named brief has its number, also where the briefs before it were settled.
         d = self.crew("auto_handover=off")
         run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
@@ -9534,6 +9556,9 @@ class DetachedChecks(unittest.TestCase):
         assert post["carried"] == {"candidate": first, "post": passed, "by": "v", "paths": ["README.md", "docs/guide.md"]}, post
         assert (post["agent"], post["to"], post.get("outcome")) == ("coordinator", ["coordinator"], None), post
         assert (post["unread"], post["unguarded"]) == (["b.py"], []), post  # what that verdict left open holds here too
+        # And whoever accepts this candidate is told so, as of the first: the board's post has no `outcome` to find it by.
+        assert board.coverage_note(board_posts(d), second) == (
+            "note: candidate %s passed with partial coverage: its verifier did not read b.py" % second)
         said = ("@coordinator The checks of candidate %s passed, and it keeps @v's pass of candidate %s (#%d): only documents "
                 "changed since, and nobody reviewed them (README.md, docs/guide.md). Run: " % (second, first, passed))
         assert post["text"].startswith(said), post["text"]
@@ -9578,7 +9603,8 @@ class DetachedChecks(unittest.TestCase):
         # A real accept reads the board and the record as the run does, here in a run that takes only a pass with every
         # new test confirmed: the kept one says so, as the verdict did.
         run(d, "limit", "require_guarded=on")
-        verified(d, project, "accept", third)
+        took = verified(d, project, "accept", third)
+        assert "note: candidate %s passed with partial coverage: its verifier did not read b.py" % third in took, took
         assert table(d)["accepted"] is True, table(d)
         assert ("- Candidate %s kept @v's pass of candidate %s (#%d): only documents changed after it, and nobody reviewed them: "
                 "README.md, docs/guide.md." % (second, first, passed)) in exported(d), exported(d)
@@ -9647,7 +9673,12 @@ class DetachedChecks(unittest.TestCase):
 
         assert kept() == recorded
         assert (recorded["candidate"], recorded["post"], recorded["by"]) == (first, passed, "v"), recorded
+        # Linked dependencies are no path that differs: the same ones keep the pass, and others are in `without`.
+        linked = {"symlinks": ["node_modules"], "symlink_digest": "a" * 64}
+        assert kept(previous={**previous, **linked}, prepared={**prepared, **linked}) == recorded
         without = {
+            "linked dependencies that changed since the pass": {
+                "previous": {**previous, **linked}, "prepared": {**prepared, **linked, "symlink_digest": "b" * 64}},
             "a source file beside the documents": {"changed": ("README.md", "a.py")},
             "no path that differs": {"changed": ()},
             "an accepted candidate, whose pass went into its commit": {"previous": {**previous, "accepted": True}},
@@ -9667,9 +9698,16 @@ class DetachedChecks(unittest.TestCase):
             assert kept() is None, key
             run(d, "limit", key + "=off")
         assert kept() == recorded
-        # And a rejection since withdrew it.
+        # And a rejection since withdrew it: here of a candidate a change of code replaced, so the verdict answers the one
+        # it names. One of a candidate whose pass the next one keeps answers that next one (`kept_from`).
+        d, project, first, passed = self._code_passed()
+        previous = table(d)
+        self._replaced(d, project, {"shared.py": "three\n"})
+        prepared = table(d)
+        assert (kept(previous, prepared) or {}).get("post") == passed
         fail(d, "v", ["w"], "shared.py: wrong", candidate=first)
-        assert kept() is None
+        assert board_posts(d)[-1]["candidate"] == first, board_posts(d)[-1]
+        assert kept(previous, prepared) is None
 
     def test_a_kept_pass_waits_for_the_user_where_the_user_accepts(self):
         d, project, _, _ = self._code_passed("accept=user")
@@ -9712,13 +9750,15 @@ class DetachedChecks(unittest.TestCase):
         code, _, err = engine.verify(d, project, "accept", second)
         assert code, err
         assert "not green" in err, err
-        # A verdict since the kept one is the newer word, also one that names the candidate this one replaced and so
-        # leaves the record as it is: nothing is kept over it, and the verifier is asked.
+        # A verdict since the kept one is the newer word, also one that names the candidate this one replaced: the pass
+        # kept from that one goes with it, and the verifier is asked.
         d, project, first, _ = self._code_passed()
         second = self._replaced(d, project, change)
-        verdict(d, "v", "blocked", candidate=first, note="cannot run it")
-        assert "carried" in table(d), table(d)
-        assert verdict_kept() is None
+        said = verdict(d, "v", "blocked", candidate=first, note="cannot run it")
+        assert "names candidate %s, whose pass candidate %s keeps" % (first, second) in said, said
+        assert "keeps its test and its pass" not in said, said
+        assert "carried" not in table(d), table(d)
+        assert verdict_kept({**table(d), "carried": recorded}) is None  # and a record that still held it kept nothing
         assert self._ends_green(d).get("requests") == second
         # And a rejection after the board recorded the pass withdraws it, as the post says: nothing is accepted then.
         d, project, _, _ = self._code_passed()
@@ -9728,6 +9768,48 @@ class DetachedChecks(unittest.TestCase):
         assert [key for key in ("carried", "verified_by", "verifier_active") if key in table(d)] == [], table(d)
         code, _, err = engine.verify(d, project, "accept", second)
         assert code, err
+        # So does one that takes back the verdict the pass was kept from, by the candidate that verdict named: here a
+        # third candidate keeps the second's pass, which came from the first.
+        for outcome, rejects, fields in (("blocked", [], {"note": "cannot run it"}),
+                                         ("fail", ["w"], {"rejects": ["w"], "findings": [{"evidence": "shared.py: wrong", "cause": "unit"}]})):
+            with self.subTest(outcome=outcome):
+                d, project, first, _ = self._code_passed()
+                second = self._replaced(d, project, change)
+                assert self._ends_green(d)["carried"]["candidate"] == first
+                third = self._replaced(d, project, {"docs/guide.md": "new\n"})
+                assert self._ends_green(d)["carried"]["candidate"] == second
+                assert table(d)["verified_by"] == "v", table(d)
+                said = verdict(d, "v", outcome, ok=True, candidate=first, **fields)
+                assert "It is recorded as answering %s, and withdraws that pass" % third in said, said
+                assert [key for key in ("carried", "verified_by", "verifier_active") if key in table(d)] == [], table(d)
+                code, _, err = engine.verify(d, project, "accept", third)
+                assert code, err
+                # Read from then on as any verdict on the candidate on the table: the post names it, a worker it rejects
+                # has its report withdrawn, and nothing on the board still points at an accept.
+                post = board_posts(d)[-1]
+                assert (post["candidate"], post.get("rejects", []), third in post["text"]) == (third, rejects, True), post
+                report = json.loads(run(d, "attention", "--json"))
+                assert report["next_action"]["kind"] != "accept", report["next_action"]
+                assert report["landing"] is None, report["landing"]  # nothing holds the coordinator in place for it
+                want = "todo" if rejects else "reported"
+                assert [(goal["id"], goal["state"]) for goal in report["goals"]["items"]] == [("code", want)], report["goals"]
+        # Nor does it once a verifier passed the candidate itself: that pass hangs on no older one.
+        d, project, first, _ = self._code_passed()
+        second = self._replaced(d, project, change)
+        assert self._ends_green(d)["carried"]["candidate"] == first
+        verdict(d, "v", "pass", candidate=second)
+        said = verdict(d, "v", "blocked", candidate=first, note="cannot run it")
+        assert "candidate %s, the one being verified now, keeps its test and its pass" % second in said, said
+        assert table(d)["verified_by"] == "v", table(d)
+        # A verdict on a candidate the kept pass never came from takes nothing back: the second one's pass is its own.
+        d, project, first, _ = self._code_passed()
+        second = self._replaced(d, project, {"shared.py": "three\n"})
+        self._ends_green(d)
+        verdict(d, "v", "pass", candidate=second)
+        self._replaced(d, project, change)
+        assert self._ends_green(d)["carried"]["candidate"] == second
+        verdict(d, "v", "blocked", candidate=first, note="cannot run it")
+        assert (table(d)["verified_by"], table(d)["carried"]["candidate"]) == ("v", second), table(d)
 
     def test_a_check_that_ended_without_a_result_is_posted_to_the_coordinator_and_rerun_by_it(self):
         d, project = self._fresh()

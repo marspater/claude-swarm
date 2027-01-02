@@ -8844,7 +8844,16 @@ export const register: Register = on => {
     return answer
   }).catch(async ($, e, next) => {
     // The roster, the limits, the budget and a pause are enforced here: a check that failed or ran out of time starts nobody.
-    if (next.called || (e.subagentType !== COORDINATOR_TYPE && !SWARM_AGENTS.has(e.subagentType))) return next(e)
+    if (next.called || (e.subagentType !== COORDINATOR_TYPE && !SWARM_AGENTS.has(e.subagentType))) {
+      try {
+        return await next(e)
+      } catch (error) {
+        // The resume itself threw, so it started no turn: left set, the marker names the agent's next turn, whatever starts
+        // that. One that settled before a later step threw keeps it: that turn is the command's.
+        if (commandWoken === e.resume?.agentId) commandWoken = undefined
+        throw error
+      }
+    }
     const answer = { deny: 'Swarm could not check this start against the run\'s roster and limits, so the member was not started. Check the board, then start it again.' }
     if (commandWoken === e.resume?.agentId) commandWoken = undefined
     logRefusal($, e.parentAgentId, SPAWN_TOOL, answer)

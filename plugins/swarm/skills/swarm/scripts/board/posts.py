@@ -548,6 +548,23 @@ def keeps_pass(post):
     return isinstance(post.get("carried"), dict)
 
 
+def kept_from(table, posts):
+    """The candidates whose pass candidate TABLE keeps, or would once its checks are green (`carried`): the one it
+    replaced, and each one that candidate's own kept pass came from, by the board's post of it (`keeps_pass`). A verdict
+    that takes one of those passes back takes TABLE's with it. None once a verifier passed TABLE itself: that pass hangs
+    on no older one, and the record still holds `carried`."""
+    table = table or {}
+    if any(post.get("outcome") == "pass" and post.get("candidate") == table.get("candidate") for post in posts):
+        return []
+    by_seq = {post["seq"]: post for post in posts}
+    found, kept = [], table.get("carried")
+    while isinstance(kept, dict) and isinstance(kept.get("candidate"), str) and kept["candidate"] not in found:
+        found.append(kept["candidate"])
+        post = kept.get("post")
+        kept = by_seq[post].get("carried") if type(post) is int and post in by_seq else None
+    return found
+
+
 # A verdict's or a READY's text fields are kept twice, in its text and its fields: bounded, so one record stays a
 # small part of what `tail` returns, and a defect's evidence points to a log rather than holding it.
 EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX, PATH_MAX = 4_000, 12_000, 40, 1_000
@@ -721,8 +738,11 @@ def coverage_given(field, value):
 
 
 def pass_coverage(posts, candidate):
-    """What the newest pass of CANDIDATE lists under each field of COVERAGE: a pass with partial coverage when any does."""
-    last = next((post for post in reversed(posts) if post.get("outcome") == "pass" and post.get("candidate") == candidate), {})
+    """What the newest pass of CANDIDATE lists under each field of COVERAGE: a pass with partial coverage when any does.
+    A verdict's, or the board's post of a pass kept from the candidate this one replaced (`keeps_pass`), which copies the
+    lists and has no `outcome`."""
+    last = next((post for post in reversed(posts)
+                 if (post.get("outcome") == "pass" or keeps_pass(post)) and post.get("candidate") == candidate), {})
     return {field: last.get(field) or [] for field in COVERAGE}
 
 

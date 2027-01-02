@@ -2163,11 +2163,12 @@ function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
 
 /**
  * Whether STMT sets a trap whose script changes folder: it runs between any two commands (`trap 'cd /x' DEBUG`), so no
- * statement's folder is known. Over-reads: any word of a statement that names `trap`.
+ * statement's folder is known. Each script is read with those it hands on (`trap 'eval "cd /x"' DEBUG`), and one that
+ * is not read counts as a change. Over-reads: any word of a statement that names `trap`.
  */
 function trapMoves(stmt: Statement): boolean {
   const words = shellWords(stmt.text)
-  return words.includes(TRAP) && words.some(word => scanShell(word).some(changesDir))
+  return words.includes(TRAP) && words.some(word => scriptsRun(word).some(script => script === UNREAD || scanShell(script).some(changesDir)))
 }
 
 /**

@@ -1778,13 +1778,15 @@ def pass_to_keep(run, previous, candidate, changed):
     """What CANDIDATE records of the pass it keeps from the PREVIOUS one it replaces (`carried`: that candidate, the post
     that files its pass, who gave it and for which verifiers), or None. Kept only over a change of documents alone: CHANGED
     is every path that differs, a removed one too and both names of a moved one. Only between two candidates prepared
-    alike, and only a pass acceptance would have taken: on the board, its checks green, nobody's own still owed. Never
+    alike and linked to the same dependencies (`symlink_digest`: what a linked folder holds is no path that differs, and
+    the verifier reviewed the code against it), and only a pass acceptance would have taken: on the board, its checks
+    green, nobody's own still owed. Never
     from an accepted candidate, whose pass its commit used up, nor from a partial one. The checks of CANDIDATE still run,
     and the board records the pass once they are green (`board.commands.kept_verdict`): so only where they run detached,
     since no verifier runs them here."""
     if (not changed or not all(map(is_document, changed)) or previous.get("accepted") or previous.get("partial")
             or not (candidate.get("detached") and candidate["checks"]) or not same_settings(previous, candidate)
-            or not pass_holds(previous)):
+            or previous.get("symlink_digest") != candidate.get("symlink_digest") or not pass_holds(previous)):
         return None
     check = first_check(previous)
     if isinstance(check, dict) and (check.get("state") != "green" or check.get("digest") != previous.get("digest")):
