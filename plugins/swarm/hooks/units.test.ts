@@ -5382,13 +5382,16 @@ test('bashWriteTargets: an arithmetic command evaluates what its expansions brin
   }
   // A here-document that expands quotes nothing either: the substitution is read, where the subshell `$(( … ))` is taken for hid it.
   expect(bashWriteTargets("cat <<EOF\n$(( 1 + '$(rm ../o)' ))\nEOF", '/project').targets).toEqual(['/project/../o'])
-  // Each level of `$((` reads its span again: eight deep is read, deeper is left unread, and a run of them costs no
-  // more than a few passes (unbounded, 43,000 of them overflowed the stack, and closed they took seven seconds).
+  // Each level of `$((` reads its span again: eight deep is read, and deeper is left unread.
   const nested = (depth: number, innermost: string): string => `cat <<EOF\n${'$(( 1 + '.repeat(depth)}${innermost}${' ))'.repeat(depth)}\nEOF`
   expect(bashWriteTargets(nested(8, '$(rm ../o)'), '/project')).toMatchObject({ targets: ['/project/../o'], unreadable: false })
   expect(bashWriteTargets(nested(9, '1'), '/project').unreadable).toBe(true)
   // A quoted one under a second `$((` is read and refused: the inner expression is scanned as any arithmetic is.
   expect(bashWriteTargets(nested(2, "'$(rm ../o)'"), '/project')).toMatchObject({ targets: ['/project/../o'], unreadable: true })
+})
+
+test('a here-document that is one long run of `$((` is left unread, quickly', { timeoutMs: PACED_MS }, () => {
+  // Read into without a bound, 43,000 of them overflowed the stack, and closed they took seven seconds.
   const run = Math.floor((COMMAND_CAP - 2048) / 5)
   const at = performance.now()
   for (const body of ['$(('.repeat(run), `${'$(('.repeat(run)}1${'))'.repeat(run)}`]) {

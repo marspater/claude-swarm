@@ -340,8 +340,9 @@ const heredocSubstitutions = (body: string, depth = 0): HeredocRan => {
   if (depth > HEREDOC_ARITH_DEPTH) return { found: [], deep: true }
   const found: string[] = []
   let deep = false
-  for (let i = 0; i < body.length; i++) {
-    if (body[i] === '\\') i++
+  let i = 0
+  while (i < body.length) {
+    if (body[i] === '\\') i += 2
     else if (body[i] === '$' && body[i + 1] === '(') {
       // One that never closes is kept to the end: better read too much than lose a command.
       const stop = endOr(body, parenEnd(body, i + 2))
@@ -353,13 +354,13 @@ const heredocSubstitutions = (body: string, depth = 0): HeredocRan => {
         found.push(...nested.found)
         deep ||= nested.deep
       }
-      i = stop
+      i = stop + 1
     } else if (body[i] === '`') {
       // An escaped backtick inside is a nested substitution, not the close.
       const stop = endOr(body, tickEnd(body, i))
       found.push(body.slice(i + 1, stop).replace(/\\([`$\\])/g, '$1'))
-      i = stop
-    }
+      i = stop + 1
+    } else i++
   }
   return { found, deep }
 }
