@@ -7791,7 +7791,9 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const missing = needs.filter(field => !given.includes(field as typeof given[number]))
   const extra = given.filter(field => !needs.includes(field) && !may.includes(field))
   if (missing.length > 0 || extra.length > 0) {
-    return { deny: `${action} takes ${[...needs, ...may.map(field => `${field} (optional)`)].join(', ') || 'no fields'}${missing.length ? `; ${missing.join(', ')} missing` : ''}${extra.length ? `; not ${extra.join(', ')}` : ''}.${action === 'post' && extra.includes('name') ? POST_NAMES_NOBODY : ''}${overLimit(typeof e.text === 'string' ? e.text.trim() : '')}` }
+    const taken = [...needs, ...may.map(field => field + ' (optional)')].join(', ') || 'no fields'
+    const wrong = [...when(missing.length, `; ${missing.join(', ')} missing`), ...when(extra.length, `; not ${extra.join(', ')}`)].join('')
+    return { deny: `${action} takes ${taken}${wrong}.${action === 'post' && extra.includes('name') ? POST_NAMES_NOBODY : ''}${overLimit(typeof e.text === 'string' ? e.text.trim() : '')}` }
   }
   const one = (value: string | undefined) => value?.trim().replace(/^@/, '').toLowerCase() ?? ''
   const name = one(e.name)
