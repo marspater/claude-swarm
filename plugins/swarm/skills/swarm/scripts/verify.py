@@ -6255,9 +6255,12 @@ def default_ref(mode: str, branch: str, merges: "list[str]", upstream: str, remo
     return ""
 
 
+BRANCH_REFS = "refs/heads/"  # what a local branch's full ref starts with
+
+
 def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str]":
     """(the ref of REMOTE that `git push` sends BRANCH to, ""), or ("", why that is no one ref for certain)."""
-    short = branch[len("refs/heads/"):]
+    short = branch[len(BRANCH_REFS):]
     unnamed = "Git names no one branch that a push of %s goes to" % short
     pushes = settings(project, "remote.%s.push" % remote)
     reach = sum(may_push(one, branch) for one in pushes)
@@ -6274,7 +6277,7 @@ def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str]":
     else:
         ref = default_ref((settings(project, "push.default") or ["simple"])[-1], branch, settings(project, "branch.%s.merge" % short),
                           upstream, remote, tracking)
-    return (ref, "") if ref.startswith("refs/heads/") else ("", unnamed)
+    return (ref, "") if ref.startswith(BRANCH_REFS) else ("", unnamed)
 
 
 def find_target(project: Path) -> "dict[str, Any]":
@@ -6290,7 +6293,7 @@ def find_target(project: Path) -> "dict[str, Any]":
         # A remote the branch does not name is where a push by hand goes: `git push origin HEAD:other`, which no setting shows.
         others = os.fsdecode(git(project, "remote", optional=True) or b"").split()
         # Git reads these before any upstream. Their keys alone: a value may be a URL that holds a credential.
-        stale = [key for key in ("branch.%s.pushRemote" % branch[len("refs/heads/"):], "remote.pushDefault")
+        stale = [key for key in ("branch.%s.pushRemote" % branch[len(BRANCH_REFS):], "remote.pushDefault")
                  if not all(push_urls(project, name) for name in settings(project, key)[-1:])]
         return {"branch": branch, "why": "the branch has no remote to push to",
                 **({"beside": others[0]} if others else {}), **({"stale": " and ".join(stale)} if stale else {})}
