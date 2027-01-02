@@ -82,6 +82,15 @@ def put_table(d, value):
     put(d, "verification.json", value)
 
 
+def hold_waiter(case, d):
+    """Hold the checks waiter's lock of run D until CASE ends, as a running waiter does: no board command starts one
+    meanwhile."""
+    lock = open(os.path.join(d, ".checks-waiter"), "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    case.addCleanup(lock.close)
+    return lock
+
+
 def put_plan(d, words):
     """The verification plan the coordinator leaves: the arguments of `prepare`."""
     put(d, "verification-plan.json", words)
@@ -9174,10 +9183,7 @@ class DetachedChecks(unittest.TestCase):
 
     def _hold(self, d):
         """Hold the checks waiter's lock, as a running waiter does: no board command starts one meanwhile."""
-        lock = open(os.path.join(d, ".checks-waiter"), "a")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        self.addCleanup(lock.close)
-        return lock
+        return hold_waiter(self, d)
 
     def _prepare(self, d, project, *args):
         done = subprocess.run([sys.executable, VERIFY, d, project, "prepare", *(args or ("shared", "--check", "true"))],
@@ -16391,6 +16397,10 @@ class FreshVerifier(unittest.TestCase):
         seq = next(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "partial": True,
                       "members": ["w"], "inputs": {"w": [seq, None]}, "detached": False, **record})
+        if record.get("detached"):
+            # Checks that run have a waiter. With nobody on its lock the verdict takes them for lost and starts one, which
+            # ends them as crashed a moment later, under whatever the test writes next (seen in CI, 2027-01-02).
+            hold_waiter(self, d)
         verdict(d, "v", "blocked", candidate="c1", note="the simulator would not boot")
         return d, project
 
