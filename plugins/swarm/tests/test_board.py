@@ -9486,6 +9486,249 @@ class DetachedChecks(unittest.TestCase):
         put_table(d, {**table(d), "compared": {"previous_candidate": "0" * 16, "changed_files": ["a.py"], "changed_file_count": 1}})
         assert "Compared with %s, 1 changed source path: a.py. The checks passed" % ("0" * 16) in told(second), told(second)
 
+    def _code_passed(self, *policy, **said):
+        """(the run, its project, a candidate of @w's code that @v passed, the post of that pass): nothing accepted yet.
+        SAID is what the verdict says beside the pass. With a POLICY the run is started under it, outside Git."""
+        d, project = self._fresh(*policy) if policy else self._git_project()[:2]
+        run(d, "goals", "code=The code works")
+        enroll(d, "w goals=code", "v role=verifier")
+        write(os.path.join(project, "shared.py"), "two\n")
+        run(d, "ready", "w", stdin="done")
+        first = self._prepare(d, project)
+        self._ends_green(d)
+        verdict(d, "v", "pass", candidate=first, **said)
+        return d, project, first, last_post(d, outcome="pass")["seq"]
+
+    def _ends_green(self, d):
+        """The detached checks of the candidate on the table end green, and the waiter says so: the post it wrote."""
+        return self._ends(d, "green", "true", 0)
+
+    def _ends(self, d, state, command, code):
+        """The detached checks of the candidate on the table end in STATE, COMMAND with CODE, and the waiter says so: the
+        last post on the board then."""
+        self._check(d, state, [{"command": command, "class": "unit", "exit": code, "seconds": 0.1, "log": "/tmp/check01.log", "reason": None}])
+        run(d, "checks", "--owed")
+        return board_posts(d)[-1]
+
+    def _replaced(self, d, project, files, *report):
+        """@w writes FILES (None removes one) and reports them, with the REPORT options: the candidate prepared then."""
+        for name, text in files.items():
+            target = os.path.join(project, name)
+            if text is None:
+                os.remove(target)
+            else:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                write(target, text)
+        run(d, "ready", "w", *report, stdin="changed %s" % ", ".join(files))
+        return self._prepare(d, project)
+
+    def test_a_candidate_that_changes_documents_alone_keeps_the_pass_of_the_one_it_replaces(self):
+        # Decided 2027-01-02: a pass on the table is not given up for a change no check runs and no program reads. The
+        # candidate's own checks still run, the board says which documents nobody reviewed, and `accept` takes it.
+        d, project, first, passed = self._code_passed(unread=["b.py"], unguarded=[])
+        second = self._replaced(d, project, {"README.md": "two\n", "docs/guide.md": "new\n"})
+        kept = table(d)["carried"]
+        assert (kept["candidate"], kept["post"], kept["by"]) == (first, passed, "v"), kept
+        assert "verified_by" not in table(d), table(d)  # its own checks come first
+        post = self._ends_green(d)
+        assert post["carried"] == {"candidate": first, "post": passed, "by": "v", "paths": ["README.md", "docs/guide.md"]}, post
+        assert (post["agent"], post["to"], post.get("outcome")) == ("coordinator", ["coordinator"], None), post
+        assert (post["unread"], post["unguarded"]) == (["b.py"], []), post  # what that verdict left open holds here too
+        said = ("@coordinator The checks of candidate %s passed, and it keeps @v's pass of candidate %s (#%d): only documents "
+                "changed since, and nobody reviewed them (README.md, docs/guide.md). Run: " % (second, first, passed))
+        assert post["text"].startswith(said), post["text"]
+        assert "ask a verifier: its NOT PASSED withdraws the pass." in post["text"], post["text"]
+        assert table(d)["verified_by"] == "v", table(d)
+        assert [one["seq"] for one in board_posts(d) if one.get("requests") == second] == []  # no verifier is asked
+        # That post files the pass only as the board's own, for the verifier it names, beside a record of the same verdict.
+        record = table(d)
+        assert verify.files_pass(post, "v", record)
+        forged = {
+            "a member's post": ({**post, "agent": "w"}, "v", record),
+            "another verifier": (post, "other", record),
+            "a record that keeps another verdict": (post, "v", {**record, "carried": {**record["carried"], "post": passed - 1}}),
+            "a record that keeps none": (post, "v", {key: value for key, value in record.items() if key != "carried"}),
+            "another candidate's files": ({**post, "digest": "0" * 64}, "v", record),
+        }
+        for why, given in forged.items():
+            with self.subTest(why=why):
+                assert not verify.files_pass(*given)
+        logged = [event for event in board_events(d) if event.get("what") == "pass-kept"]
+        assert [(one["candidate"], one["previous"], one["verifier"], one["verdict"]) for one in logged] == [(second, first, "v", passed)], logged
+        # And the run goes on as after any pass: the transition a landing under the user's word or beforehand hangs on.
+        ready = [(one["candidate"], one["verifier"]) for one in board_events(d) if one.get("what") == "ready-to-accept"]
+        assert ready == [(first, "v"), (second, "v")], ready
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["next_action"]["kind"] == "accept", report["next_action"]
+        assert [(goal["id"], goal["state"], goal["seq"]) for goal in report["goals"]["items"]] == [("code", "verified", post["seq"])], report["goals"]
+        # The kept pass is the newest word on the work: a pause that ends wakes no verifier to review it, here one that
+        # does not wait for the checks and so is held by nothing else.
+        run(d, "member", "v", "id=agent-v", "after_checks=0")
+        run(d, "read", "v")
+        run(d, "pause", "hold")
+        run(d, "resume")
+        assert not [one["seq"] for one in board_posts(d) if one["seq"] > post["seq"] and "v" in one["to"]], board_posts(d)[-1]
+        # Next a document removed and twenty more written, one more than a post names: kept again, from the board's own
+        # post, and that is the candidate `accept` takes.
+        third = self._replaced(d, project, {"docs/guide.md": None, **{"docs/n%02d.md" % n: "one\n" for n in range(20)}})
+        assert (table(d)["carried"]["post"], table(d)["compared"]["changed_file_count"]) == (post["seq"], 21), table(d)
+        again = self._ends_green(d)
+        assert (again["candidate"], again["carried"]["paths"][0], len(again["carried"]["paths"])) == (third, "docs/guide.md", 20), again
+        assert "docs/n18.md (+1 more)). Run: " in again["text"], again["text"]
+        # A real accept reads the board and the record as the run does, here in a run that takes only a pass with every
+        # new test confirmed: the kept one says so, as the verdict did.
+        run(d, "limit", "require_guarded=on")
+        verified(d, project, "accept", third)
+        assert table(d)["accepted"] is True, table(d)
+        assert ("- Candidate %s kept @v's pass of candidate %s (#%d): only documents changed after it, and nobody reviewed them: "
+                "README.md, docs/guide.md." % (second, first, passed)) in exported(d), exported(d)
+
+    def _kept_before_final(self, *policy):
+        """A run under POLICY, through the plan and the waiter a run has. The pass is given, and a document changes while
+        the final checks still run: the new candidate's first checks end, the board records the pass it keeps, and the
+        same waiter goes on to the final checks, which have ended when this returns: (run, project, that candidate)."""
+        release = os.path.join(engine.folder(self), "release")
+        final, times = self._counted("final")
+        d, project = self._final_run(*policy, final="until test -e %s; do sleep 0.05; done; %s" % (shlex.quote(release), final))
+        self.addCleanup(write, release, "")  # before the run's own cleanup, which waits for the check
+        first = table(d)["candidate"]
+        verdict(d, "v", "pass", candidate=first)
+        write(os.path.join(project, "README.md"), "two\n")
+        run(d, "ready", "w", "--no-ask", stdin="changed README.md")
+        until(lambda: [one for one in board_posts(d) if one.get("carried")])
+        second = table(d)["candidate"]
+        [kept] = [one for one in board_posts(d) if one.get("carried")]
+        assert (kept["candidate"], kept["to"], times(), table(d).get("accepted")) == (second, [], 0, None), kept
+        assert "nobody reviewed them (README.md). Its final checks start now, and it can be accepted once they pass.\n" in kept["text"], kept["text"]
+        assert [one["seq"] for one in board_posts(d) if one.get("requests") == second] == []  # no verifier is asked
+        write(release, "")
+        self._passed_once(d, "final")
+        assert (table(d)["candidate"], times()) == (second, 1), table(d)
+        return d, project, second
+
+    def _final_told(self, d, cand):
+        """What the board said of the end of candidate CAND's final checks, each post's first sentence."""
+        return [(one["to"], one["text"].split(".")[0]) for one in board_posts(d)
+                if (one.get("check") or {}).get("tier") == "final" and one["check"]["candidate"] == cand]
+
+    def test_a_kept_pass_runs_the_final_checks_before_the_engine_lands_it(self):
+        # Where the user approved every landing beforehand, only the end of the final checks lands it, and nobody is woken.
+        d, _, second = self._kept_before_final("accept=preapproved")
+        until(lambda: table(d).get("accepted"))
+        assert self._final_told(d, second) == [([], "The final checks of candidate %s passed, and the pass of @v stands" % second)]
+
+    def test_a_kept_pass_runs_the_final_checks_before_the_coordinator_accepts_it(self):
+        d, project, second = self._kept_before_final()
+        assert self._final_told(d, second) == [
+            (["coordinator"], "@coordinator The final checks of candidate %s passed, and the pass of @v stands" % second)]
+        verified(d, project, "accept", second)
+        assert table(d)["accepted"] is True, table(d)
+
+    def test_a_path_a_program_may_read_is_no_document(self):
+        # A path is a document by its name or its folder, and anything a program may read is none: unsure is no document.
+        documents = ("README.md", "pkg/CHANGELOG.rst", "PRIVACY.md", "docs/audits/2026-12-30-run-decisions.md",
+                     "changelog/pending/1440.md", "Docs/Guide.MD", "a/doc/x.adoc")
+        others = ("a.py", "notes.md", "README", "docs/conf.py", "docs/requirements.txt", "docs/a.mdx", "CLAUDE.md", "AGENTS.md",
+                  "tests/README.md", "docs/specs/a.md", "docs/test_a.md", "agents/README.md", "skills/swarm/docs/guide.md",
+                  "docs/fixtures/a.md", ".github/README.md", ".claude/docs/a.md", "content/posts/a.md", "src/docs.md",
+                  "TESTS/README.md", "docs/SPEC/a.md", "docs/CLAUDE.md", "docs/AGENTS.md", "docs/SKILL.md", "docs/CLAUDE.local.md")
+        assert [path for path in documents if not candidate.is_document(path)] == []
+        assert [path for path in others if candidate.is_document(path)] == []
+
+    def test_a_pass_is_kept_only_while_acceptance_would_have_taken_it(self):
+        d, project, first, passed = self._code_passed()
+        previous = table(d)
+        self._replaced(d, project, {"README.md": "two\n"})
+        recorded = table(d).pop("carried")
+        prepared = {key: value for key, value in table(d).items() if key != "carried"}
+
+        def kept(previous=previous, prepared=prepared, changed=("README.md",)):
+            return verify.pass_to_keep(verify.Path(d), previous, prepared, list(changed))
+
+        assert kept() == recorded
+        assert (recorded["candidate"], recorded["post"], recorded["by"]) == (first, passed, "v"), recorded
+        without = {
+            "a source file beside the documents": {"changed": ("README.md", "a.py")},
+            "no path that differs": {"changed": ()},
+            "an accepted candidate, whose pass went into its commit": {"previous": {**previous, "accepted": True}},
+            "a partial candidate, which is never accepted": {"previous": {**previous, "partial": True}, "prepared": {**prepared, "partial": True}},
+            "a verifier that was not active": {"previous": {key: value for key, value in previous.items() if key != "verifier_active"}},
+            "checks that no longer stand green": {"previous": {**previous, "check": {**previous["check"], "state": "code-failure"}}},
+            "checks of other files": {"previous": {**previous, "check": {**previous["check"], "digest": "0" * 64}}},
+            "a candidate prepared with other checks": {"prepared": {**prepared, "checks": ["true", "echo"]}},
+            "checks no waiter runs": {"prepared": {**prepared, "detached": False}},
+        }
+        for why, given in without.items():
+            with self.subTest(why=why):
+                assert kept(**given) is None
+        # What the run asks of a pass now decides too: each verifier's own, or every new test confirmed.
+        for key in ("each_verifier", "require_guarded"):
+            run(d, "limit", key + "=on")
+            assert kept() is None, key
+            run(d, "limit", key + "=off")
+        assert kept() == recorded
+        # And a rejection since withdrew it.
+        fail(d, "v", ["w"], "shared.py: wrong", candidate=first)
+        assert kept() is None
+
+    def test_a_kept_pass_waits_for_the_user_where_the_user_accepts(self):
+        d, project, _, _ = self._code_passed("accept=user")
+        second = self._replaced(d, project, {"README.md": "two\n"})
+        post = self._ends_green(d)
+        assert post["to"] == ["coordinator"], post
+        assert ("nobody reviewed them (README.md). It waits for the user's /swarm-approve accept. To have them reviewed first, "
+                "ask a verifier: its NOT PASSED withdraws the pass.\n") in post["text"], post["text"]
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == second
+
+    def test_a_kept_pass_is_given_up_when_the_run_no_longer_holds_it(self):
+        change = {"README.md": "two\n"}
+        d, project, _, passed = self._code_passed()
+        second = self._replaced(d, project, change)
+        recorded = table(d)["carried"]
+
+        def verdict_kept(found=None):
+            state, posts = verify.load(verify.Path(d), repair=False)
+            return (commands.kept_verdict(state, posts, table(d) if found is None else found) or {}).get("seq")
+
+        assert verdict_kept() == passed
+        assert verdict_kept({key: value for key, value in table(d).items() if key != "carried"}) is None
+        assert verdict_kept({**table(d), "verified_by": "other"}) is None  # another verifier's own pass is not written over
+        for key in ("each_verifier", "require_guarded"):
+            run(d, "limit", key + "=on")
+            assert verdict_kept() is None, key
+            run(d, "limit", key + "=off")
+        assert verdict_kept() == passed
+        # A rejection before its checks end drops it from the record, and the verifier is asked as for any candidate.
+        fail(d, "v", ["w"], "README.md: wrong")
+        assert "carried" not in table(d), table(d)
+        assert verdict_kept({**table(d), "carried": recorded}) is None  # the finding it opened would hold it back too
+        assert self._ends_green(d).get("requests") == second
+        assert "verified_by" not in table(d), table(d)
+        # Checks that fail on the new candidate: nothing is kept, and nothing can be accepted.
+        d, project, _, _ = self._code_passed()
+        second = self._replaced(d, project, change)
+        assert "carried" not in self._ends(d, "code-failure", "false", 1)
+        assert "verified_by" not in table(d), table(d)
+        code, _, err = engine.verify(d, project, "accept", second)
+        assert code, err
+        assert "not green" in err, err
+        # A verdict since the kept one is the newer word, also one that names the candidate this one replaced and so
+        # leaves the record as it is: nothing is kept over it, and the verifier is asked.
+        d, project, first, _ = self._code_passed()
+        second = self._replaced(d, project, change)
+        verdict(d, "v", "blocked", candidate=first, note="cannot run it")
+        assert "carried" in table(d), table(d)
+        assert verdict_kept() is None
+        assert self._ends_green(d).get("requests") == second
+        # And a rejection after the board recorded the pass withdraws it, as the post says: nothing is accepted then.
+        d, project, _, _ = self._code_passed()
+        second = self._replaced(d, project, change)
+        assert self._ends_green(d)["carried"]["by"] == "v"
+        fail(d, "v", ["w"], "README.md: wrong", candidate=second)
+        assert [key for key in ("carried", "verified_by", "verifier_active") if key in table(d)] == [], table(d)
+        code, _, err = engine.verify(d, project, "accept", second)
+        assert code, err
+
     def test_a_check_that_ended_without_a_result_is_posted_to_the_coordinator_and_rerun_by_it(self):
         d, project = self._fresh()
         enroll(d, "w", "v role=verifier")

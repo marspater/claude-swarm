@@ -15,7 +15,7 @@ from .budget import (
 from .candidate import LIVE_CHECK
 from .journal import COORDINATOR, EVENTS_FILE, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state, stamp_of
 from .lease import led_by_agent
-from .posts import CAUSES, pass_coverage
+from .posts import CAUSES, keeps_pass, pass_coverage
 from .roster import assigned, detached, kind_of, open_leftovers, own_report, policy_of
 
 
@@ -124,6 +124,11 @@ def closeout(state, posts, log, landed):
             lines.append("- Candidate %s passed with partial coverage: @%s did not read %s." % (candidate, by, "; ".join(map(one_line, said["unread"]))))
         if said["unguarded"]:
             lines.append("- Candidate %s passed with fixes @%s did not confirm a test guards: %s." % (candidate, by, "; ".join(map(one_line, said["unguarded"]))))
+    for post in filter(keeps_pass, posts):
+        kept = post["carried"]
+        lines.append("- Candidate %s kept @%s's pass of candidate %s (#%s): only documents changed after it, and nobody reviewed them: %s." % (
+            post.get("candidate"), str(kept.get("by")).lstrip("@"), kept.get("candidate"), kept.get("post"),
+            ", ".join(map(one_line, kept.get("paths") or [])) or "none named"))
     tokens = state.get("usage", {}).get("tokens", {})
     keys = {name: ks for name, ks in keys_by_name(members).items() if name in (COORDINATOR, LEAD) or members[name].get("id")}
     by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()

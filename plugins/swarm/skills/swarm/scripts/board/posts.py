@@ -542,6 +542,12 @@ def verdict_word(post):
     return OUTCOMES.get(post.get("outcome"))
 
 
+def keeps_pass(post):
+    """Whether POST is the board's own word that a candidate keeps the pass of the one it replaced: its `carried`, which
+    the engine alone writes. It is no verdict: it closes no finding, and its author reviewed nothing."""
+    return isinstance(post.get("carried"), dict)
+
+
 # A verdict's or a READY's text fields are kept twice, in its text and its fields: bounded, so one record stays a
 # small part of what `tail` returns, and a defect's evidence points to a log rather than holding it.
 EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX, PATH_MAX = 4_000, 12_000, 40, 1_000

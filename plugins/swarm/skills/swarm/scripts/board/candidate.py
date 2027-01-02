@@ -554,6 +554,37 @@ def changes_by_worker(d, table, posts):
 TEST_FILE = re.compile(r"(?:^|/)(?:[Tt]ests?|__tests__|[Ss]pecs?)/|(?:^|/)test_[^/]*$|[._-](?:tests?|spec)\.[^/.]+$|(?:Tests?|Spec)\.[^/.]+$")
 
 
+# A document, by what it is called or where it lies: a file a repository describes itself in, or prose under a documentation
+# folder. "README.md", "pkg/CHANGELOG.rst", "docs/audits/a.md", "changelog/pending/1.md". Not "docs/conf.py" or
+# "docs/requirements.txt", which are no prose, nor "CLAUDE.md", "docs/AGENTS.md", "agents/worker.md", "skills/x/docs/a.md",
+# ".github/x/README.md" or "tests/docs/a.md": a program reads an instruction file, a member's method, a template and test
+# data, and a change to one changes what it does.
+# shortcut: a folder's name says who reads its prose; upgrade to a policy naming the run's documents if a project keeps
+# prose a program reads under docs/.
+PROSE = frozenset((".md", ".markdown", ".rst", ".adoc"))
+DOCUMENT_FOLDERS = frozenset(("doc", "docs", "documentation", "changelog", "changelogs"))
+DOCUMENT_NAMES = frozenset(("readme", "changelog", "changes", "history", "contributing", "code_of_conduct", "security",
+                            "support", "privacy", "license", "licence", "notice", "authors"))
+PROGRAM_FOLDERS = frozenset(("agents", "skills", "commands", "prompts", "templates", "fixtures", "testdata", "snapshots",
+                             "__snapshots__"))
+# What an agent is told, in any folder, "CLAUDE.local.md" too: the name before its first dot.
+INSTRUCTION_NAMES = frozenset(("claude", "agents", "skill", "gemini", "copilot-instructions"))
+
+
+def is_document(path: str) -> bool:
+    """Whether PATH is a document, which no check runs and no program reads. The test rule (`TEST_FILE`, in any case), a
+    hidden folder, a folder of PROGRAM_FOLDERS and a name of INSTRUCTION_NAMES each win over its folder: unsure is no
+    document."""
+    lowered = path.lower()
+    *folders, name = lowered.split("/")
+    stem, extension = os.path.splitext(name)
+    read_by_a_program = TEST_FILE.search(path) or TEST_FILE.search(lowered) or stem.split(".")[0] in INSTRUCTION_NAMES or any(
+        one.startswith(".") or one in PROGRAM_FOLDERS for one in folders)
+    if extension not in PROSE or read_by_a_program:
+        return False
+    return stem in DOCUMENT_NAMES or not DOCUMENT_FOLDERS.isdisjoint(folders)
+
+
 def changed_tests(d: str, state: dict, table: dict) -> "list[str]":
     """The test files candidate TABLE of run D changes, sorted; none where Git cannot say (no repository)."""
     import verify  # late: verify.py imports this module
@@ -803,7 +834,9 @@ def claimed_pass(d, verifier, candidate):
 
 def stale_pass(d, candidate, closed=False):
     """Why CANDIDATE's pass no longer holds, or None while it does. A pass describes the sources and reports it ran on:
-    a change since then voids it, accepted or not. A closed run keeps the answer `close` recorded."""
+    a change since then voids it, accepted or not. The candidate prepared after a change of documents alone may keep
+    it (`verify.pass_to_keep`): that is then its own pass, of its own sources. A closed run keeps the answer `close`
+    recorded."""
     if closed:
         return candidate.get("stale")
     import verify  # late: verify.py imports this module
@@ -854,7 +887,8 @@ def recent_stale_pass(d, candidate, count):
 
 def void_pass(d, members, rejected_names=()):
     """A verifier's rejection withdraws the pass of the candidate on the table: only a fresh test restores it. A NOT
-    PASSED naming only workers a partial candidate does not hold leaves that candidate's pass alone."""
+    PASSED naming only workers a partial candidate does not hold leaves that candidate's pass alone. A pass the candidate
+    keeps from the one it replaced (`carried`) goes with it, also one not yet recorded: its checks still run."""
     path = os.path.join(d, VERIFICATION_FILE)
     try:
         with open(path, encoding="utf-8") as f:
@@ -865,7 +899,8 @@ def void_pass(d, members, rejected_names=()):
             and not set(rejected_names) & held(candidate, members)):
         return
     if isinstance(candidate, dict) and not candidate.get("accepted") and (
-            "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
+            "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate or "carried" in candidate):
+        candidate.pop("carried", None)
         candidate.pop("verified_by", None)
         candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
         candidate.pop("verifiers", None)

@@ -30,8 +30,9 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, finals_of, first_check, paths_said, running_record, table_of, tier_field, tier_tested
+from board.candidate import FINAL_TIER, check_of, checks_running, final_owed, finals_of, first_check, is_document, paths_said, running_record, table_of, tier_field, tier_tested
 from board.goals import tied
+from board.posts import keeps_pass
 from board.pace import cheap_first, flaky_checks, known_checks, limit_of, notice_after
 from board.handover import landed_ready
 from board.journal import STAMP
@@ -1697,7 +1698,8 @@ def pass_record(state, verifier):
 def pass_holds(candidate):
     """Whether CANDIDATE's recorded pass still stands: `verifier_active`, written with the pass, says the verifier was
     on the roster when it gave the verdict, and a retirement after it voids nothing. The field is a presence flag — both
-    writers check the roster under the lock and then write it, so it is never written False."""
+    writers check the roster under the lock and then write it, so it is never written False. A pass the board keeps over
+    a change of documents (`board.commands.keep_pass`) takes the flag from the candidate that held it."""
     return bool(candidate.get("verified_by") and candidate.get("verifier_active"))
 
 
@@ -1743,15 +1745,59 @@ def pass_filed(run, candidate):
     return any(p["seq"] > cutoff and files_pass(p, by, candidate) for p in posts)
 
 
+# What the board's post of a kept pass and the candidate it is for both name of the verdict kept.
+KEPT_VERDICT = ("candidate", "post", "by")
+
+
 def files_pass(post, verifier, candidate):
     """Whether POST is VERIFIER's verdict filing CANDIDATE's pass, as `accept` reads one: its single matcher, so a pass
     the successor may claim is never one acceptance already has, and the other way round. A verdict action records the
-    candidate and its commit or digest."""
-    if post.get("agent") != verifier or verdict_word(post) != "VERIFIED":
-        return False
+    candidate and its commit or digest. So does the board's own post of a pass kept from the candidate this one replaced
+    (`keeps_pass`): it files VERIFIER's pass where the candidate's record names the same verdict, both of them the
+    engine's alone to write."""
     identifier = candidate.get("candidate")
     digest = candidate.get("commit") or candidate.get("digest")
-    return (post.get("candidate"), post.get("digest")) == (identifier, digest)
+    if (post.get("candidate"), post.get("digest")) != (identifier, digest):
+        return False
+    if keeps_pass(post):
+        kept, recorded = post["carried"], candidate.get("carried")
+        return (post.get("agent") == COORDINATOR and kept.get("by") == verifier and isinstance(recorded, dict)
+                and all(kept.get(key) == recorded.get(key) for key in KEPT_VERDICT))
+    return post.get("agent") == verifier and verdict_word(post) == "VERIFIED"
+
+
+def filed_pass(posts, candidate, policy):
+    """The post acceptance would take as CANDIDATE's pass under POLICY, or None: one that files it past the cutoff, with
+    every new test confirmed where the run asks for that."""
+    by, cutoff = candidate.get("verified_by"), verdict_cutoff(posts, candidate)
+    return next((post for post in posts
+                 if post["seq"] > cutoff and files_pass(post, by, candidate) and is_guarded(post, policy)), None)
+
+
+def pass_to_keep(run, previous, candidate, changed):
+    """What CANDIDATE records of the pass it keeps from the PREVIOUS one it replaces (`carried`: that candidate, the post
+    that files its pass, who gave it and for which verifiers), or None. Kept only over a change of documents alone: CHANGED
+    is every path that differs, a removed one too and both names of a moved one. Only between two candidates prepared
+    alike, and only a pass acceptance would have taken: on the board, its checks green, nobody's own still owed. Never
+    from an accepted candidate, whose pass its commit used up, nor from a partial one. The checks of CANDIDATE still run,
+    and the board records the pass once they are green (`board.commands.kept_verdict`): so only where they run detached,
+    since no verifier runs them here."""
+    if (not changed or not all(map(is_document, changed)) or previous.get("accepted") or previous.get("partial")
+            or not (candidate.get("detached") and candidate["checks"]) or not same_settings(previous, candidate)
+            or not pass_holds(previous)):
+        return None
+    check = first_check(previous)
+    if isinstance(check, dict) and (check.get("state") != "green" or check.get("digest") != previous.get("digest")):
+        return None
+    state, posts = load(run, repair=False)
+    policy = policy_of(state)
+    if policy["each_verifier"] == "on":  # each verifier's pass is its own there: none is kept in another's name
+        return None
+    post = filed_pass(posts, previous, policy)
+    if post is None:
+        return None
+    return {"candidate": previous["candidate"], "post": post["seq"], "by": previous["verified_by"],
+            "verifiers": previous.get("verifiers")}
 
 
 def is_guarded(post, policy):
@@ -2078,22 +2124,28 @@ def same_sources(run, previous, entries):
     return isinstance(old, dict) and bool(entries) and old == entries
 
 
-def stands_again(previous, candidate, recorded, landed=False):
-    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, or LANDED and accepted, with the same
-    settings and reports."""
+def same_settings(previous, candidate, landed=False):
+    """Whether PREVIOUS was prepared as CANDIDATE is: the same mode, project, checks, allowances and links, and, unless
+    LANDED, the same base."""
     same = ("mode", "project", "checks", "no_checks", "baseline", "partial")
     if not landed:
         # A landing moves the base the accepted candidate was prepared onto: its files and reports are what stayed.
         same = same + ("base", "onto")
-    return (isinstance(previous.get("candidate"), str)
-            and bool(previous.get("accepted")) == landed
-            and all(previous.get(key) == candidate[key] for key in same)
+    return (all(previous.get(key) == candidate[key] for key in same)
             and previous.get("classes") == candidate["classes"] and finals_of(previous) == finals_of(candidate)
             and previous.get("allowed", []) == candidate.get("allowed", [])
             and list(previous.get("symlinks") or []) == list(candidate.get("symlinks") or [])
             and probe_command(previous) == probe_command(candidate)
             # A merge that changed no file is a new candidate too, until one that holds it landed.
-            and candidate.get("merged") in (None, previous.get("merged"))
+            and candidate.get("merged") in (None, previous.get("merged")))
+
+
+def stands_again(previous, candidate, recorded, landed=False):
+    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, or LANDED and accepted, with the same
+    settings and reports."""
+    return (isinstance(previous.get("candidate"), str)
+            and bool(previous.get("accepted")) == landed
+            and same_settings(previous, candidate, landed)
             and isinstance(previous.get("members"), list) and previous.get("inputs") == {
                 name: report for name, report in recorded.items() if name in previous["members"]})
 
@@ -2139,6 +2191,9 @@ def supersede(run, project, mode, previous, candidate, entries):
                          if old_entries.get(name) != entries.get(name))
         candidate["compared"] = {"previous_candidate": previous["candidate"], "changed_files": changed[:20],
                                  "changed_file_count": len(changed)}
+        kept = pass_to_keep(run, previous, candidate, changed)  # from every path: the list above is cut at twenty
+        if kept:
+            candidate["carried"] = kept
         return candidate["compared"]
     return {}
 

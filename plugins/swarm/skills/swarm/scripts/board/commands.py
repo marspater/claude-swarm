@@ -140,7 +140,7 @@ from .metrics import (
 from .posts import (
     NOT_PASSED,
     ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
-    disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, last_judged, latest_reports, ledger,
+    disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, keeps_pass, last_judged, latest_reports, ledger,
     askers, judged_reports, owed_again, question_flags, readiness, rejected, replies_in, report_askers, report_label, rulings_in, runnable, show, unanswered,
     unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
@@ -804,7 +804,9 @@ def still_accepted(d: str, state: dict, posts: list, plan: list, table: dict) ->
 def compared_line(compared: "dict[str, Any]", posts: "list[dict[str, Any]]") -> str:
     """What a CANDIDATE post says of the candidate it replaces, from the comparison `prepare` made (COMPARED, {} when it
     made none): the source paths that differ, and, where that candidate holds a pass and every path is named, who gave
-    it and where, so that the review is of those paths. The engine's checks run on every candidate whatever it says."""
+    it and where, so that the review is of those paths. The engine's checks run on every candidate whatever it says.
+    A pass that candidate only kept (`keeps_pass`) is named by no verdict of its own, so nothing narrows the review:
+    nobody read the documents it changed."""
     count = compared.get("changed_file_count")
     if count is None:
         return ""
@@ -818,6 +820,49 @@ def compared_line(compared: "dict[str, Any]", posts: "list[dict[str, Any]]") -> 
         line += ("@%s passed %s in #%d: review these paths and what reads them against that verdict. Every other file "
                  "is as it was then. " % (verdict["agent"], previous, verdict["seq"]))
     return line
+
+
+def kept_verdict(state: "dict[str, Any]", posts: "list[dict[str, Any]]", table: "dict[str, Any]") -> "dict[str, Any] | None":
+    """The post whose pass candidate TABLE keeps now that its own checks are green, or None. `prepare` recorded the pass
+    (`carried`, `verify.pass_to_keep`: a change of documents alone to a passed candidate) and a rejection since dropped
+    it (`void_pass`). Asked again here, as the run stands now: each verifier's own pass is not asked for, no finding is
+    open, no verdict came after the kept one, and that one still confirms every new test where the run asks for that."""
+    kept, policy = table.get("carried"), policy_of(state)
+    # Another verifier's own pass, given between the end of the checks and this post of it, is not written over.
+    if (not isinstance(kept, dict) or table.get("verified_by") not in (None, kept.get("by")) or policy["each_verifier"] == "on"
+            or any(finding["open"] for finding in ledger(state, posts).values())):
+        return None
+    import verify  # late: verify.py imports this module
+    verdict = next((post for post in posts if post["seq"] == kept.get("post")), None)
+    # A verdict since is the newer word, whatever it says and whichever candidate it names: a NOT VERIFIED of the replaced
+    # one withdraws that pass and leaves this record as it is.
+    if not verdict or any(post.get("outcome") for post in posts if post["seq"] > verdict["seq"]):
+        return None
+    return verdict if verify.is_guarded(verdict, policy) else None
+
+
+def kept_pass_fields(table: "dict[str, Any]", verdict: "dict[str, Any]") -> "dict[str, Any]":
+    """The fields of the board's post that candidate TABLE keeps the pass VERDICT files: what `verify.files_pass` matches,
+    the documents that changed, and what that verdict left unread or unguarded, which holds for this candidate too
+    (`is_guarded` reads it here)."""
+    kept = table["carried"]
+    return {"candidate": table["candidate"], "digest": table.get("commit") or table.get("digest"),
+            "carried": {"candidate": kept["candidate"], "post": kept["post"], "by": kept["by"],
+                        "paths": (table.get("compared") or {}).get("changed_files") or []},
+            **{key: verdict[key] for key in ("unread", "unguarded", "reviewed") if key in verdict}}
+
+
+def kept_pass_text(table: "dict[str, Any]", verdict: "dict[str, Any]", step: str, asked: bool) -> str:
+    """What the board says of candidate TABLE keeping the pass VERDICT files, before STEP, what happens next: whose pass,
+    of which candidate, and the documents nobody reviewed. ASKED, the coordinator is told how to have them reviewed."""
+    kept, compared = table["carried"], table.get("compared") or {}
+    files, count = compared.get("changed_files") or [], compared.get("changed_file_count") or 0
+    more = " (+%d more)" % (count - len(files)) if count > len(files) else ""
+    review = " To have them reviewed first, ask a verifier: its NOT PASSED withdraws the pass." if asked else ""
+    return ("%sThe checks of candidate %s passed, and it keeps @%s's pass of candidate %s (#%d): only documents changed "
+            "since, and nobody reviewed them (%s%s).%s%s" % (
+                "@coordinator " if asked else "", table["candidate"], kept["by"].lstrip("@"), kept["candidate"],
+                verdict["seq"], ", ".join(map(shown, files)), more, step, review))
 
 
 def replace_member(d: str, state: "dict[str, Any]", posts: "list[dict[str, Any]]", old: str, new: str, typed: "list[str]",
@@ -1557,7 +1602,7 @@ def main(argv):
             confirmation or an answer, or already owed a wake needs no turn, so it is none of them."""
             ready, reports = readiness(members, posts), latest_reports(posts)
             asking = {asker for _, asker, _ in unanswered(members, posts)}
-            words = ((p, verdict_word(p)) for p in posts)
+            words = ((p, verdict_word(p) or keeps_pass(p)) for p in posts)  # a kept pass is the newest word on the work too
             verified_seq = max((p["seq"] for p, w in words if w and not (w == "VERIFIED" and p.get("partial"))),
                                default=0)  # a partial pass is not the run's
             # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
@@ -2049,6 +2094,8 @@ def main(argv):
                 return final_passed(table, mark)
             if mark["state"] == "green" and mark.get("tier") and blocked_since(mark["candidate"]):
                 post = blocked_post(table, mark, blocked_since(mark["candidate"]))
+            elif mark["state"] == "green" and not mark.get("tier") and (verdict := kept_verdict(state, posts, table)):
+                return keep_pass(table, mark, verdict)
             elif mark["state"] == "green":
                 post = green_post(table, mark)
             elif mark["state"] == "code-failure" and rerun_no_owner(d, table, posts):
@@ -2084,19 +2131,45 @@ def main(argv):
             if eff_accept == "preapproved" and not table.get("partial") and not red_before(table):
                 land(table["candidate"], by="engine")
 
+        def accept_step(cand):
+            """What the post of a passed candidate CAND says comes next, by who accepts it under the run's policy."""
+            run_dir = os.path.abspath(d)
+            return {"coordinator": " Run: verify.py %s %s accept %s" % (run_dir, os.path.dirname(os.path.dirname(run_dir)), cand),
+                    "user": " It waits for the user's /swarm-approve accept."}.get(accept_policy(state), "")
+
+        def keep_pass(table, mark, verdict):
+            """Candidate TABLE keeps the pass VERDICT files for the candidate it replaced (`kept_verdict`): recorded and
+            posted as the verdict action does, then on as after any pass. No verifier is asked, so none is woken."""
+            kept = table["carried"]
+            table.update(verified_by=kept["by"], verifier_active=True)
+            if kept.get("verifiers") is not None:
+                table["verifiers"] = kept["verifiers"]
+            write_table(d, table)  # first: cut short here, the next waiter finds no post of this token and posts it
+            fields = kept_pass_fields(table, verdict)
+            due = final_due(d, posts + [{"seq": posts[-1]["seq"] + 1, "agent": COORDINATOR, **fields}], table, policy_of(state), members)
+            # Woken only where the next step is the coordinator's: final checks post their own end, and preapproved lands it.
+            to = [] if due or accept_policy(state) == "preapproved" else [COORDINATOR]
+            step = " Its final checks start now, and it can be accepted once they pass." if due else accept_step(table["candidate"])
+            lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
+            posts.append(post_message(COORDINATOR, "%s\n%s" % (kept_pass_text(table, verdict, step, bool(to)), lines), to,
+                                      told=False, check=mark, **fields))
+            event(d, "transition", what="pass-kept", candidate=table["candidate"], previous=kept["candidate"],
+                  verifier=kept["by"], verdict=kept["post"])
+            if not final_owed(table):
+                ready_transition(table, kept["by"])
+            elif due:
+                start_final(d, table)
+
         def final_passed(table, mark):
             """The final checks of candidate TABLE passed and its verdict stands: no second one is asked for."""
             if red_before(table):
                 return final_red_before(table, mark, red_before(table))
-            cand, verifier, eff_accept = mark["candidate"], table["verified_by"], accept_policy(state)
+            cand, verifier = mark["candidate"], table["verified_by"]
             lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
             # Under preapproved the landing posts what is left to do: this one is then the record alone.
-            to = [] if eff_accept == "preapproved" else [COORDINATOR]
-            run_dir = os.path.abspath(d)
-            step = {"coordinator": " Run: verify.py %s %s accept %s" % (run_dir, os.path.dirname(os.path.dirname(run_dir)), cand),
-                    "user": " It waits for the user's /swarm-approve accept."}.get(eff_accept, "")
+            to = [] if accept_policy(state) == "preapproved" else [COORDINATOR]
             posts.append(post_message(COORDINATOR, "%sThe final checks of candidate %s passed, and the pass of @%s stands.%s\n%s" % (
-                "@coordinator " if to else "", cand, verifier.lstrip("@"), step, lines), to, told=False, check=mark))
+                "@coordinator " if to else "", cand, verifier.lstrip("@"), accept_step(cand), lines), to, told=False, check=mark))
             ready_transition(table, verifier)
 
         def final_red_before(table, mark, red):
