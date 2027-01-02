@@ -726,7 +726,7 @@ export function runsInlineProgram(command: string): boolean {
   // Every script the line runs, `bash -c 'python3 -c …'` among them: a program typed into an interpreter is found there.
   return scriptsRun(command).some(script => script !== UNREAD && scanShell(script).some((stmt, k, all) => {
     if (stmt.unread) return false
-    const typed = shellWords(unwrap(stmt.text).text)
+    const typed = shellWords(closesAfter(unwrap(stmt).text).text)
     const { words: bare, fed } = withoutRedirects(unseenFiles(typed))
     const rtk = withoutRtk(bare)
     // An rtk form no reader here can place may run an interpreter's inline program among its words: refused as one.
@@ -783,7 +783,8 @@ function readsProgram(option: RegExp, program: string, args: readonly string[], 
 export function runsCommit(command: string): boolean {
   return scriptsRun(command).some(script => script === UNREAD || scanShell(script).some(stmt => {
     if (stmt.unread) return true
-    const rtk = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
+    // The `)` that ends a subshell is no part of its last word: `(git pull)` runs `pull`.
+    const rtk = withoutRtk(withoutRedirects(shellWords(closesAfter(unwrap(stmt).text).text)).words)
     // An rtk form no reader here can place may run a commit among its words: refused as one.
     if (rtk.unknown) return true
     const words = rtk.words
@@ -961,7 +962,7 @@ const BUILT_VARIABLES: readonly BuiltVariable[] = [
  */
 function readsUnseenFile(script: string): boolean {
   return scanShell(script).some(stmt => {
-    const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
+    const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt, true).text).text)).words
     const at = executableIndex(words)
     const name = baseName(words[at] ?? '')
     if (SOURCE_COMMANDS.has(name)) return true
@@ -977,7 +978,7 @@ function readsUnseenFile(script: string): boolean {
 function hidesEnvironment(script: string): boolean {
   if (readsUnseenFile(script)) return true
   return scanShell(script).some(stmt => {
-    const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
+    const words = withoutRedirects(shellWords(unwrap(stmt, true).text)).words
     const at = executableIndex(words)
     return BUILT_VARIABLES.some(form => form(words, at))
   })
@@ -1070,9 +1071,19 @@ function runsGitAlias(words: readonly string[], at: number): boolean {
 function runsUnseenScript(stmt: Statement, words: readonly string[], at: number): boolean {
   const name = baseName(words[at])
   if (!SHELLS.test(name)) return false
-  const typed = unseenFiles(shellWords(closesAfter(unwrap(stmt.text, true).text).text))
+  const typed = unseenFiles(shellWords(closesAfter(unwrap(stmt, true).text).text))
   return shellLaunch(typed.slice(typed.findIndex(word => baseName(word) === name) + 1), name).file === UNREAD
 }
+// The expansions that bring a number and nothing else: "$#", "$?", "$$", "$!", "${#a}" and "${#a[@]}"; rejects "$s" and "${s}".
+// https://regex101.com/?flavor=javascript&regex=%5C%24%28%3F%3A%5B%23%3F%24%21%5D%7C%5C%7B%23%5BA-Za-z_%5D%5Cw%2A%28%3F%3A%5C%5B%5B%40%2A%5D%5C%5D%29%3F%5C%7D%29&flags=gm&testString=%24%23%0A%24%3F%0A%24%24%0A%24%21%0A%24%7B%23a%7D%0A%24%7B%23a%5B%40%5D%7D%0A%24s%0A%24%7Bs%7D
+const NUMERIC_EXPANSION = /\$(?:[#?$!]|\{#[A-Za-z_]\w*(?:\[[@*]\])?\})/g
+const A_NUMBER = '0'
+/**
+ * Whether STMT holds an arithmetic command over a text the line builds as it runs: `(( x+=$s ))` evaluates what `$s`
+ * brings, a `$(…)` in a subscript it holds included. A count or a status (`(( $# > 1 ))`) brings a number alone.
+ */
+const evaluatesExpansion = (stmt: Statement): boolean =>
+  Boolean(stmt.arith) && expandingSigns(stmt.text.replace(NUMERIC_EXPANSION, A_NUMBER), EXPANDING).size > 0
 /**
  * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
  * `defined`, it gives a later command a body (`definesCommand`).
@@ -1084,9 +1095,11 @@ export type UnnamedCommand = 'expanded' | 'defined'
  * Decided before its write targets are read: such a command may be any command, writing anything.
  */
 function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
+  // An arithmetic command's words are an expression, none of them a command: `(( $# > 1 ))` runs nothing.
+  if (stmt.arith) return evaluatesExpansion(stmt)
   const at = executableIndex(words, stmt.text)
   // First: the words have lost their quotes, so every reader below would skip `"x=$s"` as an assignment.
-  return leadsWithQuotedAssignment(unwrap(stmt.text, true).text) ||
+  return leadsWithQuotedAssignment(unwrap(stmt, true).text) ||
     namedWhenRun(words, at) || runsUnseenScript(stmt, words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
     expandsHeredocScript(stmt, words, at, fed)
 }
@@ -1916,7 +1929,7 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
     const isLost = at >= lost
     const to = isLost ? undefined : plainCd(stmt, tmpDir)
     const from = isLost ? NOWHERE : shell.dirs
-    const written = to === undefined ? statementWrites(stmt, from, tmpDir) : cdWrites(stmt, from, tmpDir)
+    const written = to === undefined ? statementWrites(stmt, from, tmpDir) : redirectWrites(stmt, from, tmpDir)
     addPiece(stmt, written)
     if (!isLost && to === undefined && shell.dirs.size > 1) {
       const meant = new Set(statementWrites(stmt, new Set([shell.meant]), tmpDir).targets)
@@ -2012,7 +2025,7 @@ const UNNAMED: Readonly<Record<UnnamedCommand, Written>> = { expanded: { ...NOTH
 
 /** Whether STMT names the command it runs in something only the shell expands (`$T commit`, `bash -c "$X"`). */
 function hidesCommand(stmt: Statement): boolean {
-  const { words, fed } = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
+  const { words, fed } = withoutRedirects(shellWords(closesAfter(unwrap(stmt, true).text).text, true))
   const rtk = withoutRtk(words)
   return rtk.unknown || runsUnnamed(stmt, [...rtk.words], fed)
 }
@@ -2020,19 +2033,20 @@ function hidesCommand(stmt: Statement): boolean {
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   if (stmt.unread) return NOTHING_READ
-  const read = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
+  const read = withoutRedirects(shellWords(closesAfter(unwrap(stmt, true).text).text, true))
   // A write behind rtk's wrapper is that same write; an rtk form no reader here can place may write anything.
   const rtk = withoutRtk(read.words)
   if (rtk.unknown) return NOTHING_READ
   const words = [...rtk.words]
   const { fed } = read
   if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
+  if (stmt.arith) return arithWrites(stmt, dirs, tmpDir)
   if (definesCommand(stmt.text, words)) return UNNAMED.defined
   const at = executableIndex(words)
   if (runsGitAlias(words, at)) return UNNAMED.defined
   // A function's body runs where its call does, which only a later statement of this line can be: read it here.
-  if (definesFunction(words, at, closesAfter(unwrap(stmt.text, true).text).text.trimStart())) return functionBodyWrites(stmt, dirs, tmpDir)
-  const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words, at)
+  if (definesFunction(words, at, closesAfter(unwrap(stmt, true).text).text.trimStart())) return functionBodyWrites(stmt, dirs, tmpDir)
+  const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt, true).text).text)).words, at)
   // A redirect beside the registration (`trap ':' EXIT > log`) truncates its file as the trap is set, before the action runs.
   if (trap !== undefined) return withStatementRedirects(trapWrites(trap, tmpDir), stmt, dirs, tmpDir)
   if (runsMulticall(words, at)) return NOTHING_READ
@@ -2057,9 +2071,14 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
 
 /** What the body of the function STMT defines writes from DIRS; unreadable when its head cannot be told from it. */
 function functionBodyWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
-  const text = closesAfter(unwrap(stmt.text, true).text).text.trimStart()
+  const text = closesAfter(unwrap(stmt, true).text).text.trimStart()
   const head = FUNCTION_DEFINITION.exec(text)
-  return head ? statementWrites({ ...stmt, text: text.slice(head[0].length) }, dirs, tmpDir) : UNNAMED.defined
+  if (!head) return UNNAMED.defined
+  // The body is no arm, whatever its definition stood in: a word and `)` in it is its own last command (`a) f() ($X)`).
+  // It may be an arithmetic command, which only a scan of it tells (`f() (( x+=$s ))`).
+  const { arm: _arm, ...defined } = stmt
+  const body = text.slice(head[0].length)
+  return statementWrites({ ...defined, text: body, ...(scanShell(body)[0]?.arith ? { arith: true as const } : {}) }, dirs, tmpDir)
 }
 
 /**
@@ -2135,12 +2154,15 @@ function stepped(shell: Shell, stmt: Statement, to: string | undefined, isAfterO
 }
 /** Every folder SHELL met, with the unknown one past MAX_FOLDERS. */
 const metFolders = (shell: Shell): Folders => capped(shell.everywhere) === shell.everywhere ? shell.everywhere : new Set([...shell.everywhere, undefined])
-/** What a plain `cd` statement writes itself: the targets of its redirections, from DIRS. */
-function cdWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
+/** What a statement that runs no command of its own (a plain `cd`, an arithmetic command) writes: the targets of its redirections, from DIRS. */
+function redirectWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   const redir = scanRedirectTargets(stmt.text)
   const redirWords = wordsWrite(redir.targets, dirs, tmpDir)
   return redir.unreadable ? { ...redirWords, unreadable: true } : redirWords
 }
+/** What an arithmetic command writes: its `>` and `<` compare, so only what stands outside the expression redirects (`(( i > 5 )) > log` writes `log`). */
+const arithWrites = (stmt: Statement, dirs: Folders, tmpDir: string): Written =>
+  redirectWrites({ ...stmt, text: stmt.plain ?? stmt.text }, dirs, tmpDir)
 
 /**
  * The `cd <literal>` statements that lead TOP, followed, with the `mkdir`s and literal assignments among them: LEAD of
@@ -2155,7 +2177,7 @@ function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
     const stmt = top[lead]!
     const to = plainCd(stmt, tmpDir)
     if (to === undefined && !staysPut(stmt)) break
-    found.push(to === undefined ? statementWrites(stmt, shell.dirs, tmpDir) : cdWrites(stmt, shell.dirs, tmpDir))
+    found.push(to === undefined ? statementWrites(stmt, shell.dirs, tmpDir) : redirectWrites(stmt, shell.dirs, tmpDir))
     shell = stepped(shell, stmt, to, top[lead - 1]?.next === '||')
   }
   return { lead, shell, found }

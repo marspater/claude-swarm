@@ -47,6 +47,16 @@ export type Statement = {
   docs?: string[]
   /** Whether a heredoc body it reads is unquoted and holds a `$` or backquote the shell expands. */
   docExpands?: true
+  /**
+   * It starts where a `case` expects a pattern, so its first word is one (`a)`, `*) rm x`) or `esac`. Only the scan
+   * can say so: `a)` on a line of its own is spelled as a subshell's last command is, `(true; $X)`.
+   */
+  arm?: true
+  /**
+   * Its command is an arithmetic one, `(( … ))`, which the shell evaluates as text once its expansions are in it. It
+   * runs no word of its own. Not the head of a counted loop, `for (( … ))`, whose statement runs none either.
+   */
+  arith?: true
 }
 
 /**
@@ -430,6 +440,24 @@ const fold = (text: string) =>
       m[0] === "'" || m[0] === '$' ? m : m[0] === '"' ? m.replace(/\\[\s\S]/g, e => e === '\\\n' ? '' : e) : m === '\\\n' ? '' : m)
     : text
 
+// The blanks that part two words of one statement.
+const INLINE_BLANKS = ' \t'
+// What opens and ends a `[[ … ]]` test: zsh takes a reserved word right after it (`if [[ -n x ]] then`), bash does not.
+const TEST_OPEN = '[['
+const TEST_END = ']]'
+/** Where the blanks before AT begin, FLOOR at the earliest: a backslash-newline joins two lines, so it is one of them. */
+function blanksStart(command: string, at: number, floor: number): number {
+  let before = at
+  for (;;) {
+    if (before > floor && INLINE_BLANKS.includes(command[before - 1]!)) before--
+    else if (before > floor + 1 && command[before - 1] === '\n' && escaped(command, before - 1, floor)) before -= 2
+    else return before
+  }
+}
+// The reserved words that end a compound, and those a shell takes right after such an end with no separator before them.
+const ENDS: ReadonlySet<string> = new Set(['fi', 'done', 'esac'])
+const CONTINUES: ReadonlySet<string> = new Set(['then', 'do', 'else', 'elif', ...ENDS])
+
 // What a command no reader parses (over the cap, or cut on the way) reads as: one statement that cannot be read.
 const CUT_STATEMENT: Readonly<Statement> = { text: UNREAD, piped: true, next: '', unread: true }
 
@@ -456,9 +484,25 @@ function statementsOf(command: string): Statement[] {
   // statement it started at. What a compound writes goes where its close sends it: `{ a; b; } | head` and
   // `for …; do a; done | head` pipe `a` too. `closes` is the first one this statement closes. A case is read as
   // its patterns and its arms: a pattern's `|` and `)` split and close nothing.
-  type Group = { at: number; kind: '(' | '{' | 'if' | 'loop' | 'case'; state?: 'word' | 'pattern' | 'body' }
+  // `inert`: a `(` or `{` where no command starts (`f()`, `a=(1 2)`, zsh's `rm *(.)`, `echo { a }`): what closes it
+  // ends no compound.
+  type Group = { at: number; kind: '(' | '{' | 'if' | 'loop' | 'case'; state?: 'word' | 'pattern' | 'body'; inert?: true }
   const groups: Group[] = []
   let closes: number | undefined
+  // One past the last token that ends a compound standing where a command starts (`)`, `}`, `fi`, `done`, `esac`,
+  // `))`): only a redirect, a separator or a reserved word may follow it, and such a word starts a statement of its own
+  // (`followsCloser`). After any other `)` or `}` the word is an argument: zsh runs `rm (a) then x` and `rm } } x`.
+  let closedAt = -1
+  // One past the `)` of a `(` that opened no compound (`Group.inert`): a `#` glued to it is a comment after a function's
+  // (`f()#c`, `f() (a)#c`) and part of the word after an array's or a glob's (`a=(1 2)#b`), which this does not tell apart.
+  let inertClosedAt = -1
+  // One past a `for` at a command's place: the `(( … ))` right after it is the head of a counted loop.
+  let forEnd = -1
+  // Whether the statement being read starts where a case expects a pattern, and whether its command is `(( … ))` or
+  // a `[[ … ]]` test.
+  let armed = false
+  let arith = false
+  let tests = false
   let redirectedAfterClose = false
   // Where the command of this statement starts: after a case pattern's `)`.
   let commandStart = 0
@@ -466,10 +510,49 @@ function statementsOf(command: string): Statement[] {
   // the same place too, since each such word follows a boundary that ends the lead: retested per word, the lead was
   // read again from the statement's start, the time growing with the square of its words.
   let leadFailedFrom = -1
-  const close = (kind: Group['kind']) => {
-    if (groups.at(-1)?.kind !== kind) return
-    const open = groups.pop()!.at
-    closes = Math.min(closes ?? open, open)
+  let ledFrom = -1
+  let ledUntil = -1
+  const close = (kind: Group['kind']): Group | undefined => {
+    if (groups.at(-1)?.kind !== kind) return undefined
+    const group = groups.pop()!
+    closes = Math.min(closes ?? group.at, group.at)
+    return group
+  }
+  // The next statement starts at AT: where a case expects a pattern, it opens with one.
+  const begin = (at: number) => {
+    start = at
+    const open = groups.at(-1)
+    armed = open?.kind === 'case' && open.state === 'pattern'
+  }
+  // Whether the text from FROM to TO holds only what may stand before a command: blanks, `(`, `{`, `!` and the
+  // keywords that open one. Matches "then ( ", rejects "echo done | ".
+  // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B%5Cs%28%7B%21%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cif%7Cwhile%7Cuntil%7Ctime%29%5Cb%29%2A%24&flags=gm&testString=then%20%28%20%0Aecho%20done%20%7C%20
+  const leads = (from: number, to: number): boolean =>
+    /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(from, to).replaceAll('\\\n', ''))
+  // Whether the token at AT follows, past blanks alone, one that ends a compound in this statement. Both shells take a
+  // reserved word there with no separator (`if (a; b) then c; fi`, `{ (a) }`), and zsh after `]]` too.
+  const followsCloser = (at: number): boolean => {
+    const before = blanksStart(command, at, start)
+    if (before <= start) return false
+    if (before === closedAt) return true
+    // Only the `]]` of a test the statement runs ends one: `rm ]] then` names two files.
+    const testEnd = before - TEST_END.length
+    return tests && testEnd > start && command.startsWith(TEST_END, testEnd) && INLINE_BLANKS.includes(command[testEnd - 1]!)
+  }
+  // Whether AT, the start of a token, is where this statement's command starts. A lead that failed fails for every
+  // later token from the same place (`leadFailedFrom`), and one that held up to a token holds up to the next when what
+  // stands between does (`ledFrom`, `ledUntil`): read again from the statement's start at every token, a run of
+  // `if if if …` or `( ( ( …` cost the square of its length.
+  const atCommandPlace = (at: number): boolean => {
+    const leadFrom = Math.max(start, commandStart)
+    if (leadFrom === leadFailedFrom) return false
+    if (leads(leadFrom === ledFrom && ledUntil <= at ? ledUntil : leadFrom, at)) {
+      ledFrom = leadFrom
+      ledUntil = at
+      return true
+    }
+    leadFailedFrom = leadFrom
+    return false
   }
   const push = (end: number, piped: boolean, next: Statement['next']) => {
     const stop = textEnd >= 0 ? textEnd : end
@@ -477,6 +560,8 @@ function statementsOf(command: string): Statement[] {
     if (closes !== undefined && (piped || redirectedAfterClose)) for (const s of segments.slice(closes)) s.piped = true
     if (inner.length > 0) statement.inner = inner
     if (unread) statement.unread = true
+    if (armed) statement.arm = true
+    if (arith) statement.arith = true
     if (holes.length > 0) {
       let plain = ''
       let at = start
@@ -495,6 +580,8 @@ function statementsOf(command: string): Statement[] {
     inner = []
     holes = []
     unread = false
+    arith = false
+    tests = false
   }
   // What a substitution or an arithmetic expression spans is kept whole in its statement and never split.
   const skip = (from: number, to: number, body?: string) => {
@@ -597,7 +684,10 @@ function statementsOf(command: string): Statement[] {
       quote = ch
       continue
     }
-    if (ch === '#' && startsWord(command, i)) {
+    if (ch === '#' && i === inertClosedAt) unread = true
+    // A `#` glued to the `)` of a subshell or of an arithmetic command opens a comment as one after a blank does, in bash
+    // and zsh alike: `(rm ../x)#/../y` removes `../x`, and read as one word it named another file.
+    if (ch === '#' && (startsWord(command, i) || (i === closedAt && command[i - 1] === ')'))) {
       textEnd = i
       const nl = command.indexOf('\n', i)
       i = nl === -1 ? command.length : nl - 1
@@ -606,15 +696,18 @@ function statementsOf(command: string): Statement[] {
     const kase = groups.at(-1)?.kind === 'case' ? groups.at(-1) : undefined
     if (/[a-z]/.test(ch) && startsWord(command, i, 0, /[\s;&|()]/)) {
       const word = /^[a-z]+(?=$|[\s;&|()<>])/.exec(command.slice(i, i + 8))?.[0]
-      // A keyword only where a command starts: `echo done | head` closes nothing. The text before the word holds only blanks,
-      // `(`, `{`, `!` and keywords that open a command: matches "then ( ", rejects "echo done | ".
-      // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B%5Cs%28%7B%21%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cif%7Cwhile%7Cuntil%7Ctime%29%5Cb%29%2A%24&flags=gm&testString=then%20%28%20%0Aecho%20done%20%7C%20
-      const leadFrom = Math.max(start, commandStart)
-      const atCommand = word !== undefined && leadFrom !== leadFailedFrom &&
-        /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(leadFrom, i).replaceAll('\\\n', ''))
-      if (word !== undefined && !atCommand) leadFailedFrom = leadFrom
+      // `then`, `fi` and their like right after a compound's end open a statement: `(a; b) then c` runs `b`, then `c`.
+      if (word !== undefined && CONTINUES.has(word) && followsCloser(i)) {
+        push(i, false, ';')
+        begin(i)
+      }
+      // A keyword only where a command starts: `echo done | head` closes nothing.
+      const atCommand = word !== undefined && atCommandPlace(i)
+      if (atCommand && word === 'for') forEnd = i + word.length
+      const closesCase = word === 'esac' && kase !== undefined && (kase.state === 'pattern' || atCommand)
+      if (closesCase || (atCommand && word !== undefined && ENDS.has(word))) closedAt = i + word!.length
       if (word === 'in' && kase?.state === 'word') kase.state = 'pattern'
-      else if (word === 'esac' && kase && (kase.state === 'pattern' || atCommand)) close('case')
+      else if (closesCase) close('case')
       else if (atCommand && word === 'case') groups.push({ at: segments.length, kind: 'case', state: 'word' })
       else if (atCommand && (word === 'if' || word === 'while' || word === 'until' || word === 'for' || word === 'select')) {
         groups.push({ at: segments.length, kind: word === 'if' ? 'if' : 'loop' })
@@ -640,14 +733,19 @@ function statementsOf(command: string): Statement[] {
       if (fold(command.slice(start, textEnd >= 0 ? textEnd : i)).trim() === '' && segments.length > 0) segments.at(-1)!.next = fallsThrough ? ';&' : ';;'
       else push(i, false, fallsThrough ? ';&' : ';;')
       i += command[i + 1] === ';' && command[i + 2] === '&' ? 2 : 1
-      start = i + 1
       kase.state = 'pattern'
+      begin(i + 1)
       continue
     }
+    // `[[` as the statement's command: what its `]]` ends is a compound (`followsCloser`).
+    if (ch === '[' && command.startsWith(TEST_OPEN, i) && startsWord(command, i) && INLINE_BLANKS.includes(command[i + TEST_OPEN.length]!) && atCommandPlace(i)) tests = true
     if (ch === '(' && command[i + 1] === '(') {
       const end = arithEnd(command, i)
       if (end > 0) {
+        const counts = blanksStart(command, i, start) === forEnd
+        if (atCommandPlace(i)) arith = true
         i = arithmetic(i, i + 2, end - 1, end)
+        if (arith || counts) closedAt = i + 1
         continue
       }
     }
@@ -668,11 +766,25 @@ function statementsOf(command: string): Statement[] {
     }
     const isBrace = (ch === '{' || ch === '}') && startsWord(command, i) && /^(?:[\s;&|<>)]|$)/.test(command.slice(i + 1, i + 2))
     if (ch === '(' || (ch === '{' && isBrace)) {
-      groups.push({ at: segments.length, kind: ch === '(' ? '(' : '{' })
+      // A compound only where a command starts, a keyword right before it included: bash takes `if(true; make) then rm a`.
+      groups.push({ at: segments.length, kind: ch, ...(atCommandPlace(i) ? {} : { inert: true as const }) })
       continue
     }
-    if (ch === ')' || (ch === '}' && isBrace)) {
-      close(ch === ')' ? '(' : '{')
+    if (ch === '}' && isBrace) {
+      const open = groups.at(-1)
+      const ends = open?.kind === '{' && !open.inert
+      if (ends && followsCloser(i)) {
+        push(i, false, ';')
+        begin(i)
+      }
+      close('{')
+      if (ends) closedAt = i + 1
+      continue
+    }
+    if (ch === ')') {
+      const group = close('(')
+      if (group?.inert) inertClosedAt = i + 1
+      else if (group) closedAt = i + 1
       continue
     }
     if (ch === '<' && command[i + 1] === '<' && command[i + 2] === '<') {
@@ -693,7 +805,7 @@ function statementsOf(command: string): Statement[] {
       push(i, isPipe, isAnd ? '&&' : isOr ? '||' : isPipe ? '|' : isBackground ? '&' : ';')
       if (ch === '\n') segments.at(-1)!.endsLine = true
       if (isAnd || isOr || (isPipe && command[i + 1] === '&')) i++
-      start = i + 1
+      begin(i + 1)
       if (ch === '\n' && pendingHeredocs.length > 0) {
         const bodies: Parameters<typeof heredocsEnd>[4] = []
         i = heredocsEnd(command, i + 1, pendingHeredocs, false, bodies) - 1
@@ -731,10 +843,30 @@ function statementsOf(command: string): Statement[] {
 const PATTERN_WORD = `(?:"[^"]*"|'[^']*'|\\\\.|[^\\s()|;&"'\\\\\`])+`
 const CASE_ARMS = `\\(?\\s*${PATTERN_WORD}(?:\\s*\\|\\s*${PATTERN_WORD})*\\s*\\)`
 export const CASE_PATTERN = new RegExp(`^${CASE_ARMS}\\s*`)
+// Where a pattern is not followed by a redirect, which is how a subshell's last command is spelled before its own,
+// `(a; b) > out`. After a word and `)` it matches in "a) rm x"; rejects "b) > out" and "c) 2>out".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Cw%2B%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29&flags=gm&testString=a%29%20rm%20x%0Ab%29%20%3E%20out%0Ac%29%202%3Eout
+const NO_REDIRECT = String.raw`(?!\s*\d*[<>])`
+// A pattern where the scan said one opens the statement (`Statement.arm`), read in place from the start. Matches all
+// of "a)", the "*) " of "*) rm x", "a|b) " and "(a) "; rejects "b) > out" and "rm x".
+// https://regex101.com/?flavor=javascript&regex=%5E%5C%28%3F%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%28%3F%3A%5Cs%2A%5C%7C%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%29%2A%5Cs%2A%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29%5Cs%2A&flags=gm&testString=a%29%0A%2A%29%20rm%20x%0Aa%7Cb%29%20rm%20x%0A%28a%29%20rm%20x%0Ab%29%20%3E%20out%0Arm%20x
+const ARM_AT = new RegExp(`${CASE_ARMS}${NO_REDIRECT}\\s*`, 'y')
+// In a text nobody scanned, a word and `)` is a pattern only with its arm's command after it: at the end, or before
+// another `)`, a `}`, a redirect (one to a named descriptor included), a comment or a reserved word that ends or
+// continues a compound, it is a subshell's last command. Matches the "a) " of "a) rm x"; rejects "$X)",
+// "make) > log", "sh) &> log", "b))", "c) }", "d) then rm x", "e) {fd}>log" and "f) # note".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Cw%2B%5C%29%28%3F%21%5Cs%2A%28%3F%3A%5Cd%2A%5B%3C%3E%5D%7C%5C%7B%5Cw%2B%5C%7D%5B%3C%3E%5D%7C%5B%29%7D%26%23%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cfi%7Cdone%7Cesac%29%28%3F%3D%5Cs%7C%24%29%7C%24%29%29&flags=gm&testString=a%29%20rm%20x%0AX%29%0Amake%29%20%3E%20log%0Ash%29%20%26%3E%20log%0Ab%29%29%0Ac%29%20%7D%0Ad%29%20then%20rm%20x%0Ae%29%20%7Bfd%7D%3Elog%0Af%29%20%23%20note
+const BEFORE_COMMAND = String.raw`(?!\s*(?:\d*[<>]|\{\w+\}[<>]|[)}&#]|(?:then|do|else|elif|fi|done|esac)(?=\s|$)|$))`
+// `case WORD in` with the pattern that follows it on the same statement: after `in` a word and `)` is always one.
+// Matches the "case $x in a)" of "case $x in a) rm x" and the "case $x in" of "case $x in a) > out"; rejects "casein a)"
+// and "echo case".
+// https://regex101.com/?flavor=javascript&regex=%5Ecase%5Cs%2B%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5CS%2B%29%5Cs%2Bin%28%3F%3D%5Cs%7C%24%29%28%3F%3A%5Cs%2A%5C%28%3F%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%28%3F%3A%5Cs%2A%5C%7C%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%29%2A%5Cs%2A%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29%29%3F&flags=gm&testString=case%20%24x%20in%20a%29%20rm%20x%0Acase%20%22%24x%22%20in%0Acase%20%24x%20in%20a%29%20%3E%20out%0Acasein%20a%29%0Aecho%20case
+const CASE_HEAD = String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)(?:\s*${CASE_ARMS}${NO_REDIRECT})?`
 
 // What may stand before the command a statement runs: `(`, `{`, `!`, a shell keyword, an env/time-style prefix with
-// its flags, `case WORD in`, or a case pattern such as `*)` or `a|b)`: a clause after `;;` is a statement of its own.
-// A word and `)` before a redirect is a subshell's last command, `(a; b) > out`, not a pattern.
+// its flags, `case WORD in` and its first pattern, or a case pattern with its command after it, such as `*) x` or
+// `a|b) x`: a clause after `;;` is a statement of its own. A word and `)` with nothing to run after it is a subshell's
+// last command, `(a; b)`, unless the statement is an arm (`unwrap`).
 // A prefix's options go with it, and so does the value of one that takes a value (`exec -a NAME`, `env -C DIR`),
 // as guard/shell.ts's PREFIXES lists them: the word after them is the command.
 const SHELL_WORD = `(?:"[^"]*"|'[^']*'|\\\\.|[^\\s"'\\\\])+`
@@ -742,22 +874,40 @@ const prefixOptions = (valued: string, long = '') =>
   `(?:\\s+(?:-[^\\s\\-${valued}]*[${valued}](?=\\s)\\s+${SHELL_WORD}|${long && `--(?:${long})(?=\\s)\\s+${SHELL_WORD}|`}-\\S+))*`
 // zsh's and bash's `coproc CMD` and `coproc NAME { …; }`: the command after it runs beside the shell.
 const COPROC = String.raw`coproc(?=\s|$)(?:\s+[A-Za-z_]\w*(?=\s*[({]))?`
-const WRAPPER = new RegExp(`^(?:[({!]|${COPROC}|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
-  `exec(?=\\s|$)${prefixOptions('a')}|time(?=\\s|$)${prefixOptions('of')}|env(?=\\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|case\\s+(?:"[^"]*"|'[^']*'|\\S+)\\s+in(?=\\s|$)|${CASE_ARMS}(?!\\s*\\d*[<>]))\\s*`)
-const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|${COPROC}|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
-  String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)|${CASE_ARMS}(?!\s*\d*[<>]))\s*`)
+// A keyword a command follows, right before the `(` of a subshell: bash needs no blank there. Matches the "if" of
+// "if(true" and the "then" of "then(rm a)"; rejects "if (true", "iffy(x)" and "echo if(x)".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aif%7Celif%7Cwhile%7Cuntil%7Cthen%7Cdo%7Celse%29%28%3F%3D%5C%28%29&flags=gm&testString=if%28true%0Athen%28rm%20a%29%0Aif%20%28true%0Aiffy%28x%29%0Aecho%20if%28x%29
+const KEYWORD_GLUED = String.raw`(?:if|elif|while|until|then|do|else)(?=\()`
+const WRAPPER = new RegExp(`^(?:[({!]|${COPROC}|${KEYWORD_GLUED}|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
+  `exec(?=\\s|$)${prefixOptions('a')}|time(?=\\s|$)${prefixOptions('of')}|env(?=\\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|${CASE_HEAD}|${CASE_ARMS}${BEFORE_COMMAND})\\s*`)
+const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|${COPROC}|${KEYWORD_GLUED}|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
+  String.raw`${CASE_HEAD}|${CASE_ARMS}${BEFORE_COMMAND})\s*`)
 
 // The two patterns read in place from an index (sticky), without their `^`: taking one wrapper off a copy of the text at
 // a time made a run of wrappers cost the square of its length.
 const WRAPPER_AT = new RegExp(WRAPPER.source.slice(1), 'y')
 const SYNTAX_WRAPPER_AT = new RegExp(SYNTAX_WRAPPER.source.slice(1), 'y')
 
-/** A statement without the wrappers before its command, and whether an odd number of `!` negates it. */
-export function unwrap(statement: string, keepRunners = false): { text: string; negated: boolean } {
-  const text = fold(statement).trim()
+/** What `unwrap` reads of a statement: its text, and whether the scan saw it open with a case pattern. */
+type Wrapped = Pick<Statement, 'text' | 'arm'>
+/** How much of TEXT, an arm's statement, its pattern takes: all of "a)", the "*) " of "*) rm x". */
+function armLength(text: string): number {
+  ARM_AT.lastIndex = 0
+  return ARM_AT.exec(text)?.[0].length ?? 0
+}
+
+/**
+ * A statement without the wrappers before its command, and whether an odd number of `!` negates it. Given the statement
+ * as `scanShell` read it, an arm's pattern comes off whatever follows it, and no other word and `)` does unless a
+ * command follows: `a)` after `;;` is a pattern, the `$X)` of `(true; $X)` the command. A bare text carries no such
+ * answer, and is read as a statement that is no arm.
+ */
+export function unwrap(statement: string | Wrapped, keepRunners = false): { text: string; negated: boolean } {
+  const given: Wrapped = typeof statement === 'string' ? { text: statement } : statement
+  const text = fold(given.text).trim()
   let negated = false
   const pattern = keepRunners ? SYNTAX_WRAPPER_AT : WRAPPER_AT
-  let at = 0
+  let at = given.arm ? armLength(text) : 0
   for (let taken = -1; taken; ) {
     if (text.startsWith('!', at)) negated = !negated
     pattern.lastIndex = at
@@ -995,9 +1145,9 @@ export function namedIn(action: string, args: readonly string[]): string | undef
 /** Parses every board.py invocation in a possibly multi-command shell line. */
 export function boardCalls(command: string): ParsedBoardCall[] {
   const results: ParsedBoardCall[] = []
-  for (const { text, piped } of scanShell(command)) {
+  for (const { text, piped, arm } of scanShell(command)) {
     // `env`, `nohup`, `if` and their like stand before the call without changing what it is, nor does a subshell's `)`.
-    const segment = closesAfter(unwrap(text).text).text.trimEnd()
+    const segment = closesAfter(unwrap({ text, arm }).text).text.trimEnd()
     const match = BOARD_CALL.exec(segment)
     if (!match) continue
     const words = shellWords(segment)
@@ -1411,7 +1561,8 @@ function listScripts(command: string): string[] {
       // Spent: what is left is UNREAD, so no suffix is built only to be dropped.
       if (budget < 0) return
       for (const body of statement.inner ?? []) walk(body, depth + 1)
-      const words = shellWords(unwrap(statement.text).text)
+      // Without the `)` that ends a subshell: `(sh) <<EOF` runs `sh`, and the script of `(bash -c 'rm a')` is `rm a`.
+      const words = shellWords(closesAfter(unwrap(statement).text).text)
       // A printer's own words are text: a `sh` or `eval` among them is printed, not run. Its substitutions were walked above.
       if (printersAreOwn && PRINTERS.includes(words.find(word => !/^[A-Za-z_]\w*=/.test(word)) ?? '')) continue
       words.forEach((word, k) => {
@@ -1796,7 +1947,7 @@ export function heldBoardNames(command: string): string[] {
 
 /** Whether STMT runs one of HELD, the names of the line that hold the board script, with `init` after it. */
 export function runsHeldInitStatement(stmt: Statement, held: readonly string[]): boolean {
-  const words = shellWords(unwrap(stmt.text).text)
+  const words = shellWords(closesAfter(unwrap(stmt).text).text)
   const at = words.findIndex(word => held.some(name => word === `$${name}` || word === `\${${name}}`))
   // The variable is what runs: first, or after a launcher and its options. `echo $S init` runs echo.
   const isRun = at === 0 || (at > 0 && /^(?:\S*\/)?(?:python3?(?:\.\d+)?|uv)$/.test(words[0]!) &&
@@ -1822,7 +1973,7 @@ export function hiddenInit(command: string): boolean {
 
 /** Whether a statement of SCRIPT runs `init` on the board script typed out, behind any wrapper. */
 const runsTypedInit = (script: string): boolean => scanShell(script).some(stmt => {
-  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text).text).text)).words
+  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt).text).text)).words
   const at = scriptIndex(words, 'board.py')
   return at >= 0 && words[at + 2] === 'init'
 })

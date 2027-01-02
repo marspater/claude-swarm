@@ -2996,11 +2996,11 @@ function isSafeMemberBoardBash(command: string, memberName: string | undefined, 
     if (substitutions(command).length > 0) return false
     const segments = scanShell(command)
     if (segments.length === 0) return false
-    for (const { text, unread } of segments) {
+    for (const { text, unread, arm } of segments) {
       if (unread || hasOutputRedirect(text)) return false
       const parsed = boardCalls(text)
       if (parsed.length !== 1 || !SAFE_MEMBER_BOARD_ACTIONS.has(parsed[0]!.action)) return false
-      const script = shellWords(unwrap(text).text).find(word => /(?:^|\/)board\.py$/.test(word))
+      const script = shellWords(unwrap({ text, arm }).text).find(word => /(?:^|\/)board\.py$/.test(word))
       if (!script || normalizePath(script) !== expectedScript) return false
     }
     return actsAsAnother(command, memberName, member, dir, capCwd(member, agentId)) === undefined
@@ -3652,7 +3652,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         return { deny: `@${memberName} ran a Bash command that defines an alias or a command name the guard cannot follow (\`alias r=…\`, \`BASH_ALIASES[…]=\`, \`BASH_FUNC_…=\`, \`enable -f\`, \`git -c alias.x=… x\`): it cannot tell what a later call to it writes. Nothing in it ran. Type the commands themselves, each with its name spelled out, or save them to a script file and run that file.`, rule: 'hidden-command' }
       }
       if (writes.unnamed) {
-        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), or a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`. Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.`, rule: 'unnamed-command' }
+        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`, or an arithmetic command that expands one (\`(( n += $s ))\`: name it bare there, \`(( n += s ))\`). Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.`, rule: 'unnamed-command' }
       }
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {

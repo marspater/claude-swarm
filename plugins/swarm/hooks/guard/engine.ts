@@ -334,7 +334,7 @@ function runsVerifyAction(command: string, actions: VerifyActions): boolean {
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   const held = heldStatements(command)
-  return statements.some(({ text, words: given, script }, index) => {
+  return statements.some(({ text, arm, words: given, script }, index) => {
     // An rtk form no reader here can place may run the verifier among its words: refused as one.
     const rtk = withoutRtk(given)
     if (rtk.unknown) return true
@@ -355,7 +355,7 @@ function runsVerifyAction(command: string, actions: VerifyActions): boolean {
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
     // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word
     // is one argument, so only the action's own is read (a project folder named `gate` is none).
-    const spelled = withoutRtk(withoutRedirects(shellWords(unwrap(held[index]?.text ?? text).text)).words)
+    const spelled = withoutRtk(withoutRedirects(shellWords(unwrap(held[index] ?? { text, arm }).text)).words)
     const folders = spelled.unknown ? [] : spelled.words.slice(scriptAt + 1).filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS - 1)
     const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(folders[i] ?? word) ||
       (i === VERIFY_ACTION_POSITIONALS - 1 && actions.words.includes(word)))
@@ -683,10 +683,10 @@ export function actsAsAnother(
     if (part) return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}${hint}`
     return `${what} targets "${dir ?? '?'}", and ${allowed}`
   }
-  for (const [index, { text, script, unread: isUnread }] of statements.entries()) {
+  for (const [index, { text, arm, script, unread: isUnread }] of statements.entries()) {
     // A substitution that never closes runs what this cannot list.
     if (isUnread && /\b(?:board|verify)\.py\b/.test(script)) return unread(/\bboard\.py\b/.test(script) ? 'board' : 'verify')
-    const words = shellWords(unwrap(text).text)
+    const words = shellWords(unwrap({ text, arm }).text)
     // A word this cannot read for sure may name either script, or a member.
     if (words.some(word => word.includes(UNREAD))) return unread('board')
     const call = boardCalls(text)[0]
@@ -734,7 +734,7 @@ export function actsAsAnother(
     const at = cleanWords.findIndex(word => VERIFY_PY.test(word))
     // Run some other way (python -c, a module, a program from its input), its words are not the ones it gets.
     if (verify === 'other' || at < 0) return unread('verify')
-    const verifyDir = withoutRedirects(shellWords(unwrap(spelled).text)).words[at + 1]
+    const verifyDir = withoutRedirects(shellWords(unwrap({ text: spelled, arm }).text)).words[at + 1]
     // The word is decoded here, where a quoted or escaped `$PWD` reads as an expanding one: refused wherever the
     // statement keeps a `$PWD` literal, which is the only way a quoted one reaches this point.
     const named = verifyDir !== undefined && (verifyDir.includes('$PWD') || verifyDir.includes('${PWD}'))

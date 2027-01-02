@@ -5117,6 +5117,159 @@ test('bashWriteTargets: a word that reads as an assignment only once its quotes 
   }
 })
 
+test('bashWriteTargets: the last command of a subshell is read, a lone word before its `)` included', () => {
+  // Each was read as a case pattern and dropped: the line came back readable, with no target.
+  for (const command of ['($X)', '( $X )', '(true; $X)', '(cd build && $X)', 'f() (cd a; $X)', '(true; $X) | cat', '(true; $X) &', '((true); $X)',
+    '{ (true; $X) }', 'if true; then ($X); fi', 'if (true; $X) then :; fi', 'case $x in a) (true; $X) ;; esac', 'case $x in\n a)\n (true; $X)\n ;;\nesac',
+    '(case $x in a) : ;; esac; $X)', '(true; "$X")', '(true; `echo rm`)', 'a) f() ($X)', 'case $x in\n a) f() ($X) ;;\nesac', 'case $x in\n a)\n f() ($X)\n ;;\nesac']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.unnamed, got.unreadable, got.targets]).toEqual([command, 'expanded', true, []])
+  }
+  // A word that names its command is read as that command, and writes what it writes outside a subshell.
+  for (const [inside, outside] of [['(cd build && make)', '{ cd build && make; }'], ['(echo x | sh)', '{ echo x | sh; }'], ['(make)', 'make']] as const) {
+    expect([inside, bashWriteTargets(inside, '/project')]).toEqual([inside, bashWriteTargets(outside, '/project')])
+  }
+  expect(programsOf('(cd build && make)')).toEqual(['cd', 'make'])
+  expect(programsOf('(echo x | sh)')).toEqual(['echo', 'sh'])
+  // The `)` is no part of the last word for the commit reader either: it took `commit)` and `pull)` for no subcommand.
+  for (const command of ['(git commit)', '(git pull)', '(cd a && git commit)', '((git commit))']) expect([command, runsCommit(command)]).toEqual([command, true])
+  for (const command of ['(git status)', '(echo git commit)']) expect([command, runsCommit(command)]).toEqual([command, false])
+  // Nor for the readers of a script, an inline program and a held init: the shell of `(sh) <<EOF` runs the here-document.
+  for (const command of ["(sh) <<'EOF'\nrm a\nEOF", "(true; sh) <<'EOF'\nrm a\nEOF", '(sh) <<< "rm a"', '(bash -c "rm a")']) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/project/a']])
+  }
+  expect(scriptsRun('(bash -c "rm a")')).toEqual(['(bash -c "rm a")', 'rm a'])
+  expect(runsInlineProgram("(python3) <<'EOF'\nprint(1)\nEOF")).toBe(true)
+  // `source` and `.` as that last word are the file readers they are outside a subshell.
+  for (const command of ['(source)', '(cd a && .)', '(true; source)']) expect([command, bashWriteTargets(command, '/project')]).toEqual([command, bashWriteTargets('source', '/project')])
+  expect(runsHeldInit('B=/p/board.py; ($B /r init)')).toBe(true)
+  for (const keepRunners of [false, true]) {
+    for (const text of ['$X)', 'make)', 'sh))', '$X) > out', 'sh) &> out', 'make) }', 'make) then rm a', 'x=$s)', '$X) # note', '$X)#x', '$X) {fd}>log']) expect([text, unwrap(text, keepRunners).text]).toEqual([text, text])
+  }
+  // What may stand after the `)` runs nothing of its own: a comment, glued to it or not, and a redirect to a named descriptor.
+  for (const command of ['(true; $X) # note', '($X)#x', '($X) {fd}>log', '(true; $X) {fd}>&1', 'f() (cd a; $X) # note']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.unnamed, got.unreadable]).toEqual([command, 'expanded', true])
+  }
+  // A `#` glued to the `)` of a subshell opens a comment, in bash and zsh alike: read as part of the word, it named
+  // another file (`/project/y` here, for the `/x` the shell removes) and hid a commit.
+  expect(bashWriteTargets('(rm ../x)#/../../project/y', '/project')).toEqual(bashWriteTargets('(rm ../x)', '/project'))
+  expect(scanShell('(rm a)#x; rm b').map(s => s.text)).toEqual(['(rm a)'])
+  expect(scanShell('(( i++ ))#c; rm b').map(s => s.text)).toEqual(['(( i++ ))'])
+  expect([runsCommit('(git commit -m x)#y'), runsCommit('(git status)#commit')]).toEqual([true, false])
+  // After the `)` of a substitution it is part of the word, and what follows runs: `echo $(id)#x; rm a`.
+  expect(bashWriteTargets('echo $(echo g)#x; rm a', '/project')).toMatchObject({ targets: ['/project/a'], unreadable: false })
+  // After any other `)` the shells differ by form (an array's, a glob's, a function's): not read.
+  for (const command of ['a=(1 2)#y; rm a', 'f()#c', 'f() (cd a; rm b)#c']) expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+})
+
+test('unwrap: a case pattern is told from a subshell\'s last word by the scan, and a real case reads as it did', () => {
+  const spread = 'case $x in\n  a)\n    rm a ;;\n  $X)\n    ;;\n  *) ;;\nesac'
+  expect(scanShell(spread).map(s => [s.text, s.arm, unwrap(s).text])).toEqual([['case $x in', undefined, ''], ['a)', true, ''], ['rm a', undefined, 'rm a'],
+    ['$X)', true, ''], ['*)', true, ''], ['esac', true, 'esac']])
+  // A pattern on a line of its own runs nothing, whatever it is spelled like: a command's name, an expansion, a glob.
+  const read: readonly (readonly [string, readonly string[]])[] = [[spread, ['/project/a']], ['case $x in\n  rm)\n    ;;\n  "$FOO"|*.txt|-[a-z]*)\n    rm b\n    ;;\nesac', ['/project/b']],
+    ['case $x in a) rm a ;; *) rm b ;; esac', ['/project/a', '/project/b']], ['case $x in (a) rm a ;; (b|c) rm b ;; esac', ['/project/a', '/project/b']],
+    ['case $x in a) ;; *) ;; esac', []], ['(case $x in a) rm a ;; esac)', ['/project/a']], ['case $x in a) rm a ;& b) rm b ;;& c) esac', ['/project/a', '/project/b']]]
+  for (const [command, targets] of read) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable, got.unnamed]).toEqual([command, [...targets], false, undefined])
+  }
+  expect(bashWriteTargets('case $x in\n  a)\n    $X ;;\nesac', '/project').unnamed).toBe('expanded')
+  // A pattern the arm's reader cannot spell stays refused, as it was.
+  expect(bashWriteTargets('case $x in\n  `id`)\n    ;;\nesac', '/project').unnamed).toBe('expanded')
+  for (const keepRunners of [false, true]) {
+    // A text nobody scanned is no arm: a pattern comes off before its command and after `case … in`, never alone.
+    const texts: readonly (readonly [string, string])[] = [['a) rm x', 'rm x'], ['a|b) rm x', 'rm x'], ['case $x in a)', ''], ['case $x in a) rm x', 'rm x'], ['a)', 'a)'], ['*)', '*)']]
+    for (const [text, unwrapped] of texts) expect([text, unwrap(text, keepRunners).text]).toEqual([text, unwrapped])
+    expect(unwrap({ text: 'a)', arm: true }, keepRunners).text).toBe('')
+    expect(unwrap({ text: '*) rm x', arm: true }, keepRunners).text).toBe('rm x')
+    expect(unwrap({ text: '$X)' }, keepRunners).text).toBe('$X)')
+  }
+})
+
+test('scanShell: a reserved word right after the end of a compound starts a statement of its own', () => {
+  // Both shells take it there with no separator before it, so one statement held two commands and the second went unread.
+  expect(scanShell('if (true; make) then rm a; fi').map(s => s.text)).toEqual(['if (true', 'make)', 'then rm a', 'fi'])
+  expect(scanShell('if { true; } then rm a; fi').map(s => s.text)).toEqual(['if { true', '}', 'then rm a', 'fi'])
+  expect(scanShell('{ (true; make) } > log').map(s => s.text)).toEqual(['{ (true', 'make)', '} > log'])
+  for (const command of ['if (true; make) then rm a; fi', 'if (true; make -j) then rm a; fi', 'if { true; } then rm a; fi', 'while { true; } do rm a; done',
+    'if true; then (true; rm a) fi', 'for i in 1; do (true; rm a) done', 'if (false) then :; else rm a; fi', 'if (false) then :; elif (true) then rm a; fi',
+    'if [[ -n x ]] then rm a; fi', 'if (( 1 )) then rm a; fi', 'for ((i=0;i<3;i++)) do rm a; done', 'if if true; then true; fi then rm a; fi',
+    'if case x in x) true;; esac then rm a; fi', '{ (true; rm a) }', 'if (true) \\\nthen rm a; fi',
+    // Bash needs no blank between such a keyword and the `(` of its subshell.
+    'if(true; make) then rm a; fi', 'if(rm a; true) then :; fi', 'while(false) do rm a; done', 'if true; then(rm a) fi', 'if(false) then :; else(rm a) fi']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable]).toEqual([command, ['/project/a'], false])
+  }
+  expect(bashWriteTargets('if (true; $X) then rm a; fi', '/project').unnamed).toBe('expanded')
+  expect(bashWriteTargets('if($X) then rm a; fi', '/project').unnamed).toBe('expanded')
+  // A word of that spelling anywhere else is an argument: after a plain word, or after a `)`, `}`, `))` or `]]` that stands
+  // among a command's arguments and ends no compound (zsh runs `rm (a) then x`, bash `rm } } x`).
+  const operands: readonly (readonly [string, readonly string[]])[] = [['rm a(N) done', ['/project/a(N)', '/project/done']], ['rm x fi', ['/project/x', '/project/fi']],
+    ['rm ]] then', ['/project/]]', '/project/then']], ['rm [[ x ]] then', ['/project/x', '/project/]]', '/project/then']],
+    ['rm } } x', ['/project/}', '/project/x']], ['rm { a } } y', ['/project/a', '/project/}', '/project/y']], ['rm (a) then x', ['/project/(a)', '/project/then', '/project/x']],
+    ['rm ((1)) then x', ['/project/((1))', '/project/then', '/project/x']], ['echo x; rm (a) } y', ['/project/(a)', '/project/}', '/project/y']]]
+  for (const [command, targets] of operands) expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, [...targets]])
+  for (const command of ['a=(1 2) done', 'f() done', 'echo $(true) then', 'cat <(true) fi']) expect(scanShell(command).map(s => s.text)).toEqual([command])
+  expect(scanShell('echo done | head').map(s => s.text)).toEqual(['echo done', 'head'])
+  // What leads up to a token is read on from the token before, not again from the statement's start: `if if if …` and
+  // `( ( ( …` each took the scan seconds, and a guard that runs long is a guard the host lets the call past.
+  const started = performance.now()
+  // Each line stays under the cap, past which nothing is scanned at all.
+  const filled = (unit: string): string => unit.repeat(Math.floor((COMMAND_CAP - 1024) / unit.length))
+  for (const unit of ['if ', '( ', 'if(', 'then ( ', '} ']) expect(scanShell(filled(unit)).length).toBe(1)
+  for (const unit of ['(a) then ', '[[ x ]] then ', 'fi ']) expect(scanShell(filled(unit)).length).toBeGreaterThan(1000)
+  expect(withinLimit(performance.now() - started, 2000)).toBe(true)
+})
+
+test('bashWriteTargets: an arithmetic command evaluates what its expansions bring, and runs no word of its own', () => {
+  // With s='a[$(rm -r src)]' bash and zsh both run the substitution as they evaluate the expression.
+  for (const command of ['(( x+=$s ))', '((x+=$s))', '(( x += ${s} ))', '(( $X ))', '(( x+=`id` ))', 'if (( x+=$s )); then :; fi', 'while (( i < $n )); do :; done',
+    '! (( $s ))', 'f() (( x+=$s ))', '(( i++ )) > "$log"']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.unnamed, got.unreadable]).toEqual([command, 'expanded', true])
+  }
+  // Its text typed out, or with a count or a status alone, is read: its `>` compares, and a redirect after it writes.
+  // The last two rows are no arithmetic command: the head of `for (( … ))` and `$(( … ))` evaluate what `$n` and `$s` bring
+  // all the same. They pin where this reader stops, not that the form is safe (guards.md lists it as not closed).
+  const read: readonly (readonly [string, readonly string[]])[] = [['(( i++ ))', []], ['(( x+=1 ))', []], ['(( i > 5 ))', []], ['(( i > 5 )) > log', ['/project/log']],
+    ['if (( $# > 1 )); then rm a; fi', ['/project/a']], ['(( ${#a[@]} )) && rm a', ['/project/a']], ['(( $? )) || rm a', ['/project/a']], ['f() (( x+=1 )) > log', ['/project/log']], ['f() (( i > 5 ))', []],
+    ['for ((i=0;i<$n;i++)); do rm a; done', ['/project/a']], ['echo $(( x+=$s ))', []]]
+  for (const [command, targets] of read) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable, got.unnamed]).toEqual([command, [...targets], false, undefined])
+  }
+  expect(scanShell('(( i++ )); for ((;;)); do (( x )); done').map(s => [s.text, s.arith])).toEqual([['(( i++ ))', true], ['for ((;;))', undefined], ['do (( x ))', true], ['done', undefined]])
+  // `$(( … ))` in a here-document that expands is read as a substitution holding a subshell, not as arithmetic: one whose
+  // first word expands is refused, glued (`$(($n))`, once dropped as a case pattern) as spaced always was. Named bare it passes.
+  for (const body of ['$(($n))', '$(($i+1))', '$(( $i + 1 ))']) {
+    const got = bashWriteTargets(`cat <<EOF\n${body}\nEOF`, '/project')
+    expect([body, got.unnamed, got.unreadable]).toEqual([body, 'expanded', true])
+  }
+  expect(bashWriteTargets('cat <<EOF > out\n$((n+1))\nEOF', '/project')).toEqual({ targets: ['/project/out'], unreadable: false })
+})
+
+test('bashWriteTargets: a word that reads as an assignment after a wrapper that takes none is the command Bash runs', () => {
+  // `command x=1` looks `x=1` up and runs it: with a folder named `x=`, each reaches a shell that runs the here-document.
+  for (const word of ['command x=$s', 'nohup x=$s', 'exec x=$s', 'builtin x=$s', 'nice x=$s', 'timeout 5 x=$s', 'command "x=$s"', 'command -p x=$s', 'a=1 command x=$s',
+    'env a=1 command x=$s', 'sudo nohup x=$s', 'time command x=$s']) {
+    const command = `s=/../../bin/sh; ${word} <<'E'\nrm a\nE`
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  expect(bashWriteTargets('nohup "x=$s" &', '/project').unnamed).toBe('expanded')
+  // The command is then that word, so what follows it are its arguments: refused, since the word reads as an assignment.
+  expect(bashWriteTargets('command x=1 rm a', '/project').unreadable).toBe(true)
+  // After `env`, `sudo` and the keyword `time` it is an assignment still, quoted or not.
+  const read: readonly (readonly [string, readonly string[]])[] = [['env "x=$s" cmd', []], ['env x=$s rm a', ['/project/a']], ['env -i x=1 rm a', ['/project/a']],
+    ['sudo x=$s rm a', ['/project/a']], ['sudo -u me x=$s rm a', ['/project/a']], ['time x=$s rm a', ['/project/a']], ['a=1 b=$s rm a', ['/project/a']],
+    ['env a=1 sudo b=2 rm a', ['/project/a']], ['nohup rm a', ['/project/a']], ['command -v x=1', []]]
+  for (const [command, targets] of read) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable, got.unnamed]).toEqual([command, [...targets], false, undefined])
+  }
+})
+
 test('bashWriteTargets: a command named only when the line runs is unnamed, whatever it writes', () => {
   // The command word, git's subcommand or a command find runs holds an expansion; a wrapper assigns under a built name;
   // or a script built from an expansion goes to a shell that parses it again (finding 2 of the PR 28 bug hunt).
