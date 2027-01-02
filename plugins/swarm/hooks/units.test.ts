@@ -1221,6 +1221,20 @@ test('the git commands that make a commit, and the options that make them make n
     'rebase --edit-todo', 'revert -n HEAD']) expect(reads(line), line).toBe(false)
   expect(closesAfter('git commit -m "a)" ) > out')).toEqual({ text: 'git commit -m "a)"  > out', closes: 1 })
   expect(closesAfter('a=(1 2) b\\))')).toEqual({ text: 'a=(1 2) b\\)', closes: 1 })
+  // The `)` taken off ended a word, so a redirect glued to it is a word of its own: read as one, `(rm a)>log` removed `a>log`.
+  // Anything else glued there is no shell: it stays as typed.
+  const glued: readonly (readonly [string, string, number])[] = [['rm a)>log', 'rm a >log', 1], ['rm a)>>log', 'rm a >>log', 1], ['rm a)2>log', 'rm a 2>log', 1],
+    ['rm a)&>log', 'rm a &>log', 1], ['rm a)<in', 'rm a <in', 1], ['rm a){fd}>log', 'rm a {fd}>log', 1], ['rm a))>log', 'rm a >log', 2], ['rm a)b', 'rm ab', 1],
+    ['rm a)', 'rm a', 1], ['rm a) > log', 'rm a > log', 1]]
+  for (const [text, kept, closes] of glued) expect([text, closesAfter(text)]).toEqual([text, { text: kept, closes }])
+  for (const [command, targets] of [['(rm src/a.ts)>log', ['/project/log', '/project/src/a.ts']], ['(rm a)>>log', ['/project/log', '/project/a']],
+    ['(rm a)2>log', ['/project/log', '/project/a']], ['(rm a)&>log', ['/project/log', '/project/a']], ['(rm a)<in', ['/project/a']], ['(rm a)>&2', ['/project/a']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable, programsOf(command).includes('rm')]).toEqual([command, [...targets], false, true])
+  }
+  expect(bashWriteTargets('(rm a){fd}>log', '/project')).toMatchObject({ targets: ['/project/log', '/project/a'], unreadable: true })
+  expect(bashWriteTargets('f() (rm a)>log; f', '/project')).toMatchObject({ targets: ['/project/log', '/project/a'], unreadable: false })
+  for (const command of ['(git commit)>log', '(git commit)2>log', '(git commit)&>log', '(true; git commit -m m)>>log']) expect([command, runsCommit(command)]).toEqual([command, true])
 })
 
 test('a post keeps the fields board.py adds only in their own shape, and an except only beside a base with full ids', () => {
@@ -5243,6 +5257,36 @@ test('scanShell: a reserved word right after the end of a compound starts a stat
   for (const unit of ['a=(1 2) ', 'a=( ', 'f() ', 'function f ', 'f() case a in ']) expect(scanShell(filled(unit)).length).toBeGreaterThan(0)
   for (const unit of ['a=(1 2) ', 'a=(1 (2 ', 'x=$(a b) ', '$[a ', '<(a ']) expect(shellWords(filled(unit)).length).toBeGreaterThan(0)
   expect(withinLimit(performance.now() - started, 2000)).toBe(true)
+})
+test('scanShell: a `{` right after the end of a compound starts a statement of its own', () => {
+  // It opens the body of what the compound headed, with a blank before it or none: bash and zsh run the `rm a` of
+  // `for (( … )) { rm a; }`, and zsh the body after `if (true)`, `if [[ … ]]`, `while (( … ))` and `if { true; }` too.
+  expect(scanShell('for ((i=0;i<1;i++)) { rm a; }').map(s => s.text)).toEqual(['for ((i=0;i<1;i++))', '{ rm a', '}'])
+  for (const command of ['for ((i=0;i<1;i++)) { rm a; }', 'for ((;;)) { rm a; }', 'for ((;;))\n{ rm a; }', 'for ((;;)){ rm a; }', 'if (true){ rm a; }', 'if (true) { rm a; }', 'if [[ -n x ]] { rm a; }',
+    'while (( i++ < 1 )) { rm a; }', 'if { true; } { rm a; }', 'if (false) { :; } else { rm a; }']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, got.targets, got.unreadable]).toEqual([command, ['/project/a'], false])
+  }
+  expect(bashWriteTargets('for ((;;)) { $X; }', '/project').unnamed).toBe('expanded')
+  expect(runsCommit('for ((;;)) { git commit -m x; }')).toBe(true)
+  expect(runsCommit('for ((;;)){ git commit -m x; }')).toBe(true)
+  // The body's `}` ends the loop or the `if` as `done` and `fi` do: what follows reads as it does after those.
+  const twins: readonly (readonly [string, string])[] = [['for ((;;)) { :; }', 'for ((;;)) do :; done'], ['while (( 1 )) { :; }', 'while (( 1 )) do :; done'],
+    ['if (true) { :; }', 'if (true) then :; fi'], ['if (false) { :; } else { :; }', 'if (false) then :; else :; fi']]
+  for (const [braced, worded] of twins) {
+    for (const rest of [(loop: string) => `case x in a) ${loop};; b) 2>&1 rm ../o;; esac`, (loop: string) => `${loop}; rm b`, (loop: string) => `${loop}; (true; $X)`,
+      (loop: string) => `if true; then ${loop}; fi; case x in b) rm ../o;; esac`]) {
+      const got = bashWriteTargets(rest(braced), '/project')
+      const twin = bashWriteTargets(rest(worded), '/project')
+      expect([rest(braced), got.targets, got.unreadable, got.unnamed]).toEqual([rest(braced), twin.targets, twin.unreadable, twin.unnamed])
+    }
+  }
+  expect(bashWriteTargets('case x in a) for ((;;)) { :; };; b) 2>&1 rm ../o;; esac', '/project').targets).toEqual(['/project/../o'])
+  // The shell that reads its input under a redirect glued to its subshell's `)` is read as with a blank there.
+  expect(bashWriteTargets('(sh)<<EOF\nrm ../o\nEOF', '/project').targets).toEqual(['/project/../o'])
+  expect(bashWriteTargets("(sh)<<<'rm ../o'", '/project').targets).toEqual(['/project/../o'])
+  // After a `)`, `))` or `]]` that ends no compound, or with no blank after it, a `{` opens no statement.
+  for (const command of ['rm (a) { b }', 'rm ((1)) { b }', 'rm ]] { b }', 'for ((;;)) {a,b}']) expect(scanShell(command).map(s => s.text)).toEqual([command])
 })
 
 test('bashWriteTargets: an array literal or an expansion with a blank in it is one word, and the command after it is read', () => {

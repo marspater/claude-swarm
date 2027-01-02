@@ -560,8 +560,9 @@ function statementsOf(command: string): Statement[] {
   // its patterns and its arms: a pattern's `|` and `)` split and close nothing.
   // `inert`: a `(` or `{` where no command starts (`f()`, `a=(1 2)`, zsh's `rm *(.)`, `echo { a }`): what closes it
   // ends no compound. `array`: the `(` of an array literal, whose words are elements. `heads`: the `()` of a function's
-  // head, after which its body starts as a command does. `body`: the subshell that is such a body.
-  type Group = { at: number; kind: '(' | '{' | 'if' | 'loop' | 'case'; state?: 'word' | 'pattern' | 'body'; inert?: true; array?: true; heads?: true; body?: true }
+  // head, after which its body starts as a command does. `body`: the subshell that is such a body. `bodyOf`: the `{`
+  // that is the whole body of the `if` or the loop open around it, which its `}` ends with no `fi` or `done`.
+  type Group = { at: number; kind: '(' | '{' | 'if' | 'loop' | 'case'; state?: 'word' | 'pattern' | 'body'; inert?: true; array?: true; heads?: true; body?: true; bodyOf?: 'if' | 'loop' }
   const groups: Group[] = []
   let closes: number | undefined
   // One past the last token that ends a compound standing where a command starts (`)`, `}`, `fi`, `done`, `esac`,
@@ -890,11 +891,21 @@ function statementsOf(command: string): Statement[] {
       }
       continue
     }
-    const isBrace = (ch === '{' || ch === '}') && startsWord(command, i) && /^(?:[\s;&|<>)]|$)/.test(command.slice(i + 1, i + 2))
+    // A `{` glued to a compound's end is one too: bash and zsh run the body of `for (( … )){ rm a; }`.
+    const isBrace = (ch === '{' || ch === '}') && (startsWord(command, i) || (ch === '{' && i === closedAt)) && /^(?:[\s;&|<>)]|$)/.test(command.slice(i + 1, i + 2))
+    // A `{` right after a compound's end opens the body of what that compound headed, a statement of its own: bash and
+    // zsh run the `rm a` of `for (( … )) { rm a; }`, and zsh that of `if (true) { rm a }` and `while [[ … ]] { rm a }`.
+    let bodyOf: Group['bodyOf']
+    if (ch === '{' && isBrace && !groups.at(-1)?.array && followsCloser(i)) {
+      push(i, false, ';')
+      begin(i)
+      const head = groups.at(-1)?.kind
+      if (head === 'if' || head === 'loop') bodyOf = head
+    }
     // A `{` among the elements of an array literal is one of them: it opens nothing its `)` would have to close.
     if (ch === '(' || (ch === '{' && isBrace && !groups.at(-1)?.array)) {
       // A compound only where a command starts, a keyword right before it included: bash takes `if(true; make) then rm a`.
-      groups.push({ at: segments.length, kind: ch, ...opened(i, ch) })
+      groups.push({ at: segments.length, kind: ch, ...opened(i, ch), ...(bodyOf ? { bodyOf } : {}) })
       continue
     }
     if (ch === '}' && isBrace) {
@@ -905,6 +916,8 @@ function statementsOf(command: string): Statement[] {
         begin(i)
       }
       close('{')
+      // The body of a loop or an `if` ends it: left open, the `;;` after `for (( … )) { … }` in a case arm ended no arm.
+      if (open?.bodyOf) close(open.bodyOf)
       if (ends) closedAt = i + 1
       continue
     }
@@ -1529,6 +1542,10 @@ export const GIT_BUILTINS = new Set(['add', 'annotate', 'apply', 'archive', 'bis
 export function closesAfter(text: string): { text: string; closes: number } {
   return guardedRead(text, () => closing(text), () => ({ text: UNREAD, closes: 0 }))
 }
+// What may open a redirect glued to a subshell's `)`: `>`, `<`, `&>`, a descriptor's digits, `{fd}>`.
+const REDIRECT_OPENERS = '<>&{0123456789'
+/** Whether NEXT, the character after a `)` taken off, opens a redirect that would join the word before that `)`. */
+const gluesAfter = (next: string | undefined): boolean => next !== undefined && REDIRECT_OPENERS.includes(next)
 function closing(text: string): { text: string; closes: number } {
   let kept = ''
   let depth = 0
@@ -1560,7 +1577,11 @@ function closing(text: string): { text: string; closes: number } {
       if (depth > 0) {
         depth--
         kept += ch
-      } else closes++
+      } else {
+        closes++
+        // The `)` ended a word: a redirect glued to it is a word of its own, `(rm a)>log` removes `a`, not `a>log`.
+        if (gluesAfter(text[i + 1])) kept += ' '
+      }
     } else kept += ch
   }
   return { text: kept, closes }
