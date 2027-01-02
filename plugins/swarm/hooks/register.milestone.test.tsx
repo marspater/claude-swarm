@@ -1325,6 +1325,8 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
   state.policy.milestone_compact = 'on'
   const deniedTool = await toolCall($, { tool: 'mcp__swarm__board', action: 'milestone', name: '--next' })
   expect(deniedTool.deny).toContain('compacting this conversation for milestone b')
+  const deniedBash = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone --next` })
+  expect(deniedBash.deny).toContain('compacting this conversation for milestone b')
 
   // 3. mcp__swarm__board milestone --raise (denied without user figure, allowed after user names 90000) and grant with re are allowed
   const raiseDenied = await toolCall($, { tool: 'mcp__swarm__board', action: 'milestone', name: 'b', options: ['--raise', 'budget=90000'] })

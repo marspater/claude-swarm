@@ -883,6 +883,13 @@ test('F3: a command behind rtk reads as the command it runs, and a word rtk keep
   // a word rtk keeps for a tool of its own hands its line to that tool: in a worktree of its own, the write it may
   // hide is refused for what cannot be named
   expect((await bash('rtk lint --fix src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+  // The refusal names the one form with a variable that is read, which four of a run's twelve refused writes had on an
+  // earlier line (2027-01-02), and that form is read.
+  expect((await bash('rtk lint --fix src', 'cara-1')).deny).toContain('through a lowercase name the same line first set to a literal absolute path (`out=/abs/dir; cmd > "$out/x"`; `OUT`, or a name set on an earlier line, is not followed)')
+  expect((await bash('out=/tmp/T/dir; echo x > "$out/x"', 'cara-1')).deny).toBeUndefined()
+  for (const unread of ['OUT=/tmp/T/dir; echo x > "$OUT/x"', 'out=/tmp/T/dir\necho x > "$out/x"']) {
+    expect([unread, (await bash(unread, 'cara-1')).deny]).toEqual([unread, expect.stringContaining('writes a file the guard cannot name')])
+  }
   // behind a filter word, a proxied command or a word that is none of rtk's, the write is the command's own
   expect((await bash('rtk err rm -rf src', 'cara-1')).deny).toContain('claimed by @')
   expect((await bash('rtk git rm -rf src/bob/b.ts')).deny).toContain('instead')
@@ -4131,6 +4138,12 @@ test('the agent that holds the coordinator\'s role is held to every guard of the
   for (const [input, words] of refused) {
     expect([JSON.stringify(input), (await asked($, { ...input, agentId: 'c1' })).deny ?? 'ran']).toEqual([JSON.stringify(input), expect.stringContaining(words)])
   }
+  // The setting the engine's push-target line leaves to the user (`PUSH_TO_UPSTREAM`, verify.py) is refused to the agent,
+  // to the leader and to a member, as that line says: allowed to one of them, the line is to say so.
+  const PUSH_SETTING = { tool: 'Bash', command: 'git config push.default upstream' }
+  for (const agentId of ['c1', undefined, 'a1']) {
+    expect([agentId, (await asked($, { ...PUSH_SETTING, ...(agentId && { agentId }) })).deny]).toEqual([agentId, expect.any(String)])
+  }
   expect(ran).toEqual([])
   // What the coordinator does, it does as the coordinator, a third lookup in one turn included.
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'post', text: '@parser go', ask: false, agentId: 'c1' })).deny).toBeUndefined()
@@ -4380,6 +4393,15 @@ test('no coordinator is started before the board holds a brief for it, and both 
   expect(seen.commands.filter(command => command.startsWith('event refused')).at(-1)).toContain('"member":"lead"')
   expect(await spawn()).toContain('action "post", brief "coordinator", ask false')
   expect([started, state.members.coordinator!.id]).toEqual([0, undefined])
+  // A text past the limit is told its length with the call's other fault: each refusal costs the whole charter again.
+  const LONG = `@coordinator BRIEF ${'x'.repeat(12_000)}`
+  const charterPost = (name: string, text: string) => asked($, { tool: 'mcp__swarm__board', action: 'post', name, brief: 'coordinator', text, ask: false })
+  const CUT = 'text is 12,019 characters and at most 12,000 are taken: cut 19.'
+  expect((await charterPost('charter', LONG)).deny).toContain(`as in brief "coordinator" with a text that starts "@coordinator BRIEF". ${CUT}`)
+  // The leader's own name says nothing more, as the coordinator's own never did: seen refused in two runs.
+  expect((await charterPost('lead', LONG)).deny).toBe(CUT)
+  expect((await charterPost('lead', '@coordinator BRIEF')).deny).toBeUndefined()
+  expect(seen.commands.filter(command => command.startsWith('post ')).length).toBe(1)
   // Posted, the same call goes through.
   list.push(charter!)
   expect([await spawn(), started, state.members.coordinator!.id]).toEqual([undefined, 1, 'c1'])
@@ -5178,6 +5200,14 @@ test('a milestone boundary is the agent\'s wake: this conversation is not compac
   expect(led.sends.map(send => send.text.includes('Run milestone --next to start M2.'))).toEqual([true])
   expect(led.seen.prompts).toEqual([])
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'milestone', name: '--next', agentId: 'c1' })).deny).toBeUndefined()
+  // Typed as a command it is the agent's to start too: refused as "compacting", the run stayed at its boundary for good.
+  expect((await asked($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone --next`, agentId: 'c1' })).deny).toBeUndefined()
+  // Nothing is said to compact a conversation that never is: the pane, and the step a refused start names.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Milestone M1 landed\. Milestone M2 has not started yet\./ })).toBeDefined()
+  await ui.unmount()
+  const start = await $.agent.spawn({ prompt: `Your board: ${OWNED}. You are @late.`, description: '@late: late', subagentType: 'swarm:worker', parentAgentId: 'c1' } as never)
+  expect(start.deny).toContain("Start milestone M2 with the board's milestone --next.")
 })
 
 /**

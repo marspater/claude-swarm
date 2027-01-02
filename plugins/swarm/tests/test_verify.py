@@ -9245,6 +9245,16 @@ class MovedPushTarget(Folders):
         # Under Git's default a branch named otherwise than its upstream is pushed nowhere: no guess is made of it.
         self.assertIn("Git names no one branch", verify.find_target(self.proj)["why"])
         self.assertNotIn("ref", verify.find_target(self.proj))
+        # Seen 2027-01-02: the one setting that makes that upstream the target is named, with whose it is to run, since
+        # the guard refuses it to the leader that the plan speaks to.
+        self.assertEqual(verify.find_target(self.proj)["renamed"], "release")
+        (self.board / "push-target.json").unlink()
+        said = run(*self.gate, *self.plan)
+        self.assertIn("Its upstream origin/release has another name", said)
+        self.assertIn("To make it the target: `git config push.default upstream`, which is the user's to run while the run is open "
+                      "(the guard refuses it to everyone in the run). The run goes on", said)
+        self.git("config", "push.default", "upstream")
+        self.assertEqual(verify.find_target(self.proj)["ref"], "refs/heads/release")
         self.git("config", "push.default", "current")  # under its own name, whatever its upstream is
         own = dict(branch="refs/heads/topic", remote="origin", ref="refs/heads/topic", head="")
         self.assertEqual(verify.find_target(self.proj), own)
@@ -9377,7 +9387,8 @@ class MovedPushTarget(Folders):
         (self.board / "push-target.json").unlink()
         said = run(*self.gate, *self.plan)
         self.assertIn("PUSH TARGET not checked: the branch has no remote to push to, though the repository has the remote origin.", said)
-        self.assertIn("`git branch --set-upstream-to=<remote>/<branch>`, and `git config push.default upstream`", said)
+        self.assertIn("`git branch --set-upstream-to=<remote>/<branch>`, which is the leader's to run, and where the two names "
+                      "differ `git config push.default upstream`, which is the user's to run while the run is open", said)
         self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))
         run(*self.post, "ready", "w", text="done")  # a comparison writes the record again, and is no reason to say it twice
         self.assertNotIn("PUSH TARGET", run(*self.gate, *self.plan))

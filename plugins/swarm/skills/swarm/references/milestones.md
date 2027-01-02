@@ -4,11 +4,11 @@ A run is one or more milestones, in creation order. Everything you can spend is 
 
 ## Creating and starting
 
-`BOARD milestone <name> scope='<text>' [budget=<tokens>] [accept=user|coordinator|preapproved]` creates one. `scope=` is required on create, `budget=0` or empty clears a budget, and `accept=` only narrows the run's policy. `BOARD milestone --next` starts the next one at a boundary and lifts `milestone-boundary`. Never run `milestone --next` while Swarm is compacting: the hooks refuse it.
+`BOARD milestone <name> scope='<text>' [budget=<tokens>] [accept=user|coordinator|preapproved]` creates one. `scope=` is required on create, `budget=0` or empty clears a budget, and `accept=` only narrows the run's policy. `BOARD milestone --next` starts the next one at a boundary and lifts `milestone-boundary`. Never run `milestone --next` while Swarm is compacting this conversation: the hooks refuse it.
 
 ## At a boundary
 
-Landing an earlier milestone pauses at `milestone-boundary` rather than finishing the run. With `milestone_compact=off`, run `BOARD milestone --next` yourself. With `milestone_compact=on` (off in a new run), end your turn instead: the hooks compact this conversation to the handover record, run `--next` themselves, and wake you with a `milestone` wake, and they refuse a `--next` of yours until then. Run it yourself only after a `milestone` wake says the compaction or the `--next` failed. Then start the members it lists, checking `BOARD plan` or `BOARD status` for their profiles, models and effort.
+Landing an earlier milestone pauses at `milestone-boundary` rather than finishing the run. With `milestone_compact=off`, or as an agent that coordinates (no agent's conversation is compacted), run `BOARD milestone --next` yourself. With `milestone_compact=on` (off in a new run) in the conversation that coordinates, end your turn instead: the hooks compact this conversation to the handover record, run `--next` themselves, and wake you with a `milestone` wake, and they refuse a `--next` of yours until then. Run it yourself only after a `milestone` wake says the compaction or the `--next` failed. Then start the members it lists, checking `BOARD plan` or `BOARD status` for their profiles, models and effort.
 
 A run with no milestone left finishes (`finishing.md`). A run with no milestones at all keeps its team and continues from the board.
 

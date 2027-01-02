@@ -1322,8 +1322,10 @@ async function memberSpawn($: EngineInterface, e: AgentSpawnInput, next: (e: Age
     return { deny: `This run has spent ${compact(total)} of its ${compact(budget)} token budget, so no member is started. Tell the user: they raise it with +500k & resume in the Swarm pane's Attention tab, or name a new total for you to set with the board's limit --raise budget=<tokens>; then resume the run.` }
   }
   if (state.paused) {
-    const pause = pauseOf(pauseCause(state) ?? 'other', state.policy?.milestone_compact, state.milestone_boundary, state.milestones)
-    return { deny: `This run is paused (${state.paused}), so no member is started. ${COORDINATOR_PAUSE_STEPS[pause.key](pause.context)}` }
+    const pause = pauseOf(pauseCause(state) ?? 'other', Boolean(movesOn(state)), state.milestone_boundary, state.milestones)
+    // An agent that coordinates starts the next milestone itself: only this conversation is ever compacted.
+    const step = pause.key === 'boundary-compact' && state.members[COORDINATOR]?.id ? 'boundary' : pause.key
+    return { deny: `This run is paused (${state.paused}), so no member is started. ${COORDINATOR_PAUSE_STEPS[step](pause.context)}` }
   }
   if (e.resume) {
     const address = teammateOf($, e.resume.agentId, running)
@@ -3655,7 +3657,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``
-        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` to no literal folder, one past the first command to no absolute folder, or in a loop, a group or a pipe, \`pushd\`, a nested script), a file the shell reads that the guard cannot see (\`source x\`, \`. x\`, \`BASH_ENV=x\`, \`--rcfile x\`), which may change the folder or what the command does, or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a \`cd <absolute folder> &&\`${askOutside}.`, rule: 'unnamed-file' }
+        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` to no literal folder, one past the first command to no absolute folder, or in a loop, a group or a pipe, \`pushd\`, a nested script), a file the shell reads that the guard cannot see (\`source x\`, \`. x\`, \`BASH_ENV=x\`, \`--rcfile x\`), which may change the folder or what the command does, or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a \`cd <absolute folder> &&\`, or through a lowercase name the same line first set to a literal absolute path (\`out=/abs/dir; cmd > "$out/x"\`; \`OUT\`, or a name set on an earlier line, is not followed)${askOutside}.`, rule: 'unnamed-file' }
       }
       // A Git variable the shell inherits moves what a git command's words name: read only for a git write, so any other
       // command costs nothing.
@@ -4801,7 +4803,7 @@ async function refresh($: EngineInterface): Promise<void> {
     if (owned && !state.closed && state.milestone_boundary) {
       const boundary = state.milestone_boundary
       const recAbs = `${dir}/${boundary.record}`
-      if (holder === undefined && compactsAtBoundary(policy.milestone_compact, boundary)) {
+      if (compactsAtBoundary(policy.milestone_compact, boundary, Boolean(holder))) {
         if (boundaryAsked !== boundary.record && !owedCompaction?.isAsked && !(compactionRetry?.epoch === sessionEpoch && compactionRetry.isCooling)) {
           boundaryAsked = boundary.record
           const recText = await $.fs.read(recAbs).catch(() => undefined)
@@ -5740,9 +5742,10 @@ async function milestoneNextDenial($: EngineInterface, target: string | undefine
   if (!target) return 'Swarm could not read the run folder for milestone --next.'
   const raw = await $.fs.read(`${target}/members.json`).catch(() => undefined)
   if (raw === undefined) return 'Swarm could not read the roster for milestone --next.'
-  let parsed: { milestone_boundary?: MilestoneBoundary; policy?: Partial<Policy> }
+  let parsed: { closed?: boolean; milestone_boundary?: MilestoneBoundary; policy?: Partial<Policy>; members?: Roster }
   try { parsed = JSON.parse(raw) as typeof parsed } catch { return 'Swarm could not read the roster for milestone --next.' }
-  if (parsed.milestone_boundary && compactsAtBoundary(parsed.policy?.milestone_compact, parsed.milestone_boundary)) {
+  const isHeld = Boolean(holderOf({ closed: Boolean(parsed.closed), members: parsed.members ?? {} }))
+  if (parsed.milestone_boundary && compactsAtBoundary(parsed.policy?.milestone_compact, parsed.milestone_boundary, isHeld)) {
     return `Swarm is compacting this conversation for milestone ${parsed.milestone_boundary.next} and starts it itself`
   }
   return undefined
@@ -6066,15 +6069,19 @@ function compactionPending(dir: string): boolean {
 let boundaryAsked = ''
 let boundaryFailed = ''
 let boundaryWoken = ''
-/** Whether Swarm itself compacts this conversation at BOUNDARY and then starts the next milestone: the policy says so and neither failed in this session. */
-const compactsAtBoundary = (compact: string | undefined, boundary: MilestoneBoundary): boolean =>
-  compact === 'on' && compactionStopped?.epoch !== sessionEpoch && boundaryFailed !== boundary.record
+/**
+ * Whether Swarm itself compacts this conversation at BOUNDARY and then starts the next milestone: the policy says so,
+ * neither failed in this session, and no agent coordinates (IS_HELD). An agent's conversation is never compacted, so it
+ * starts the milestone itself: refused that, a run stayed at its boundary for good (seen 2027-01-02).
+ */
+const compactsAtBoundary = (compact: string | undefined, boundary: MilestoneBoundary, isHeld: boolean): boolean =>
+  !isHeld && compact === 'on' && compactionStopped?.epoch !== sessionEpoch && boundaryFailed !== boundary.record
 /** Whether the run goes on from its milestone boundary with nobody asked: a coordinator's agent is woken for it, and this conversation while it can still be compacted. */
 const movesOn = ({ policy, members, milestone_boundary: boundary }: { policy?: Partial<Policy>; members?: Roster; milestone_boundary?: MilestoneBoundary | null }): true | undefined =>
-  boundary && policy?.milestone_compact === 'on' && (members?.coordinator?.id || compactsAtBoundary('on', boundary)) ? true : undefined
-/** A paused run's line key and the names it says, from why it stays paused (`pauseCause`) and the run's milestones. */
-function pauseOf(cause: PauseCause, compact: string | undefined, boundary: MilestoneBoundary | null | undefined, milestones: readonly Milestone[] | undefined): { readonly key: PauseLineKey; readonly context: PauseContext } {
-  const key: PauseLineKey = cause === 'boundary' && boundary && compactsAtBoundary(compact, boundary) ? 'boundary-compact' : cause
+  boundary && policy?.milestone_compact === 'on' && (members?.coordinator?.id || compactsAtBoundary('on', boundary, false)) ? true : undefined
+/** A paused run's line key and the names it says, from why it stays paused (`pauseCause`), whether it leaves its boundary with nobody asked (`movesOn`) and its milestones. */
+function pauseOf(cause: PauseCause, isMovingOn: boolean, boundary: MilestoneBoundary | null | undefined, milestones: readonly Milestone[] | undefined): { readonly key: PauseLineKey; readonly context: PauseContext } {
+  const key: PauseLineKey = cause === 'boundary' && boundary && isMovingOn ? 'boundary-compact' : cause
   return { key, context: { accepted: boundary?.accepted, next: boundary?.next, milestone: milestones?.find(m => m.stage === 'started')?.name } }
 }
 // What the coordinator does about a pause before it starts anyone, by why the run stays paused.
@@ -7408,11 +7415,11 @@ const wordFor = (table: Readonly<Record<string, string>>, key: string | undefine
 /** Why the run at DIR stays paused, in the person's words, when a step other than Resume run moves it on; '' otherwise. */
 async function pausedWhy($: EngineInterface, dir: string): Promise<string> {
   try {
-    const state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as BudgetState & { paused?: string; paused_by?: string; milestones?: Milestone[]; milestone_boundary?: MilestoneBoundary | null; policy?: Partial<Policy> }
+    const state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as BudgetState & { paused?: string; paused_by?: string; milestones?: Milestone[]; milestone_boundary?: MilestoneBoundary | null; policy?: Partial<Policy>; members?: Roster }
     const cause = pauseCause(state)
     if (!cause || cause === 'other') return ''
-    const pause = pauseOf(cause, state.policy?.milestone_compact, state.milestone_boundary, state.milestones)
-    return pauseLine(pause.key, pause.context)
+    const pause = pauseOf(cause, Boolean(movesOn(state)), state.milestone_boundary, state.milestones)
+    return pauseLine(pause.key, pause.context, state.policy?.coordinator === 'agent')
   } catch {
     return ''  // unreadable now: the person is sent to the coordinator instead
   }
@@ -7684,10 +7691,10 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   const text = typeof e.text === 'string' ? e.text.trim() : ''
   const writesPost = action === 'post' || action === 'ready' || action === 'revise'
   if (writesPost && (closed || !text || text.length > TEXT_LIMIT)) {
-    return { deny: 'Use a nonempty report of at most 12,000 characters on an open run.' }
+    return { deny: `Use a nonempty report of at most 12,000 characters on an open run.${overLimit(text)}` }
   }
-  if (action === 'note' && (closed || !text || text.length > TEXT_LIMIT)) return { deny: 'note takes a nonempty text of at most 12,000 characters, on an open run.' }
-  if (action === 'verdict' && (closed || text.length > TEXT_LIMIT)) return { deny: `A verdict's note is at most ${TEXT_LIMIT.toLocaleString('en-US')} characters, on an open run.` }
+  if (action === 'note' && (closed || !text || text.length > TEXT_LIMIT)) return { deny: `note takes a nonempty text of at most 12,000 characters, on an open run.${overLimit(text)}` }
+  if (action === 'verdict' && (closed || text.length > TEXT_LIMIT)) return { deny: `A verdict's note is at most ${TEXT_LIMIT.toLocaleString('en-US')} characters, on an open run.${overLimit(text)}` }
   const args = action === 'show' ? shown : action === 'status' || action === 'who' ? [action] : [action, name, ...asked]
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
   if (action === 'who') {
@@ -7754,6 +7761,14 @@ const READ_VIEWS: readonly string[] = ['--headers', '--all']
 // The views as the board tool's options are written: ["--headers"] and ["--all"].
 const READ_VIEW_OPTIONS = READ_VIEWS.map(view => `["${view}"]`).join(' and ')
 // Seen twice: the leader's charter was refused for its `name`, and the coordinator was started on an empty board.
+/**
+ * What a TEXT past the board's limit is told, and '' for one within it: its own length and what to cut, with every other
+ * fault of the call. Seen 2027-01-02: a charter of 15,666 characters was refused twice, once for a field and once for
+ * "at most 12,000", and written three times.
+ */
+const overLimit = (text: string): string => text.length > TEXT_LIMIT
+  ? ` text is ${text.length.toLocaleString('en-US')} characters and at most ${TEXT_LIMIT.toLocaleString('en-US')} are taken: cut ${(text.length - TEXT_LIMIT).toLocaleString('en-US')}.`
+  : ''
 const POST_NAMES_NOBODY = ' Nothing was posted. Send it again without name: a post reaches the members its text names with @, and one that briefs somebody says whom in brief, as in brief "coordinator" with a text that starts "@coordinator BRIEF".'
 // The coordinator drives the run this conversation owns, or makes one with init.
 async function coordinatorBoard($: EngineInterface, e: BoardInput) {
@@ -7764,16 +7779,19 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const isLeader = isLeading(e)
   if (isLeader && !leaderMay(action, e.name?.trim())) return { deny: LEADER_DENIAL }
   const [needs, may] = takes
-  // The coordinator's own name on an action that takes none says nothing more. Seen live: refused on a read it cost a
-  // whole step at 150k, and refused on `post` nine briefs were written twice (2026-12-07). Another's name is still refused.
+  // The caller's own name on an action that takes none says nothing more. Seen live: refused on a read it cost a
+  // whole step at 150k, refused on `post` nine briefs were written twice (2026-12-07), and the leader's charter was
+  // refused for `name: "lead"` in two runs (2026-12-30, 2027-01-02). Another's name is still refused.
+  // This conversation in a run made for an agent is the leader, before anyone holds the role too: the charter is posted then.
+  const own: readonly string[] = e.agentId === undefined && isAgentLed(ownedRoster) ? [COORDINATOR, LEAD] : [COORDINATOR]
   // A leading @ on a name. "@parser" -> "parser"; "parser" and "a@b" are unchanged.
   // https://regex101.com/?flavor=javascript&regex=%5E%40&flags=gm&testString=%40parser%0Aparser%0Aa%40b
-  if (!needs.includes('name') && !may.includes('name') && typeof e.name === 'string' && e.name.trim().replace(/^@/, '').toLowerCase() === 'coordinator') e = { ...e, name: undefined }
+  if (!needs.includes('name') && !may.includes('name') && typeof e.name === 'string' && own.includes(e.name.trim().replace(/^@/, '').toLowerCase())) e = { ...e, name: undefined }
   const given = BOARD_FIELDS.filter(field => isGiven(e[field]))
   const missing = needs.filter(field => !given.includes(field as typeof given[number]))
   const extra = given.filter(field => !needs.includes(field) && !may.includes(field))
   if (missing.length > 0 || extra.length > 0) {
-    return { deny: `${action} takes ${[...needs, ...may.map(field => `${field} (optional)`)].join(', ') || 'no fields'}${missing.length ? `; ${missing.join(', ')} missing` : ''}${extra.length ? `; not ${extra.join(', ')}` : ''}.${action === 'post' && extra.includes('name') ? POST_NAMES_NOBODY : ''}` }
+    return { deny: `${action} takes ${[...needs, ...may.map(field => `${field} (optional)`)].join(', ') || 'no fields'}${missing.length ? `; ${missing.join(', ')} missing` : ''}${extra.length ? `; not ${extra.join(', ')}` : ''}.${action === 'post' && extra.includes('name') ? POST_NAMES_NOBODY : ''}${overLimit(typeof e.text === 'string' ? e.text.trim() : '')}` }
   }
   const one = (value: string | undefined) => value?.trim().replace(/^@/, '').toLowerCase() ?? ''
   const name = one(e.name)
@@ -7846,7 +7864,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   if ('deny' in asked) return asked
   const text = typeof e.text === 'string' ? e.text.trim() : ''
   const oneLine = [e.title, e.out].find(value => typeof value === 'string' && /\n/.test(value))
-  if (oneLine !== undefined || text.length > TEXT_LIMIT) return { deny: 'title and out are one line each, and text at most 12,000 characters.' }
+  const faults = [...when(oneLine !== undefined, 'title and out are one line each.'), ...when(text.length > TEXT_LIMIT, overLimit(text).trim())]
+  if (faults.length) return { deny: faults.join(' ') }
   const owned = await read($, run)
   // init is how the skill may make a run with this tool; anything else needs the run this conversation drives.
   if (action !== 'init' && !owned) return { deny: NO_RUN_BOARD }
@@ -7855,7 +7874,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     if (raw === undefined) return { deny: 'Swarm could not read the roster for milestone --next.' }
     let parsed: { milestone_boundary?: MilestoneBoundary; policy?: Partial<Policy> }
     try { parsed = JSON.parse(raw) as typeof parsed } catch { return { deny: 'Swarm could not read the roster for milestone --next.' } }
-    if (parsed.milestone_boundary && holderOf(ownedRoster) === undefined && compactsAtBoundary(parsed.policy?.milestone_compact, parsed.milestone_boundary)) {
+    if (parsed.milestone_boundary && compactsAtBoundary(parsed.policy?.milestone_compact, parsed.milestone_boundary, Boolean(holderOf(ownedRoster)))) {
       return { deny: `Swarm is compacting this conversation for milestone ${parsed.milestone_boundary.next} and starts it itself` }
     }
   }
@@ -10033,8 +10052,9 @@ export const register: Register = on => {
     const tokens = shown.tokens
     const total = tokensUsed(tokens)
     // Why a paused run stays paused, in the person's words: the header and the paused attention item say the same.
-    const pause = shown.pauseCause ? pauseOf(shown.pauseCause, shown.policy?.milestone_compact, shown.milestoneBoundary, shown.milestones) : undefined
-    const pauseText = pause && pauseLine(pause.key, pause.context)
+    const pause = shown.pauseCause ? pauseOf(shown.pauseCause, Boolean(shown.isMovingOn), shown.milestoneBoundary, shown.milestones) : undefined
+    // A run made for an agent to coordinate (`lead`) is worded for a person who speaks to the leader.
+    const pauseText = pause && pauseLine(pause.key, pause.context, Boolean(shown.lead))
     const openPost = async (seq: number) => {
       const navigation = ++boardNavigation
       let older: Post | undefined

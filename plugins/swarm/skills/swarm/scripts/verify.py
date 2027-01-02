@@ -6313,26 +6313,30 @@ def default_ref(mode: str, branch: str, merges: "list[str]", upstream: str, remo
 BRANCH_REFS = "refs/heads/"  # what a local branch's full ref starts with
 
 
-def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str]":
-    """(the ref of REMOTE that `git push` sends BRANCH to, ""), or ("", why that is no one ref for certain)."""
+def pushed_ref(project: Path, branch: str, remote: str) -> "tuple[str, str, str]":
+    """(the ref of REMOTE that `git push` sends BRANCH to, "", ""), or ("", why that is no one ref for certain, the one
+    upstream of another name there that `simple` alone keeps a push from)."""
     short = branch[len(BRANCH_REFS):]
     unnamed = "Git names no one branch that a push of %s goes to" % short
     pushes = settings(project, "remote.%s.push" % remote)
     reach = sum(may_push(one, branch) for one in pushes)
     if reach > 1 or len(push_urls(project, remote)) > 1:
-        return "", "a push of %s goes to more than one destination" % short
+        return "", "a push of %s goes to more than one destination" % short, ""
     if settings(project, "remote.%s.mirror" % remote)[-1:] not in ([], ["false"]):
-        return "", unnamed  # it sends every ref there is and takes away the others, whatever `%(push)` says
+        return "", unnamed, ""  # it sends every ref there is and takes away the others, whatever `%(push)` says
     said = os.fsdecode(git(project, "for-each-ref", "--format=%(push)%00%(push:remoteref)%00%(upstream:remotename)", branch, optional=True) or b"")
     tracking, named, upstream = (said.rstrip("\n").split("\0") + ["", "", ""])[:3]
     # `%(push:remoteref)` answers for a remote's push refspecs alone, and `%(push)` names the ref that tracks the
     # destination here, whose name a fetch refspec chose: the destination itself is what push.default makes it.
+    renamed = ""
     if pushes or named:
         ref = named if reach else ""  # else named by a legacy `.git/remotes` file, whose other lines are not read
     else:
-        ref = default_ref((settings(project, "push.default") or ["simple"])[-1], branch, settings(project, "branch.%s.merge" % short),
-                          upstream, remote, tracking)
-    return (ref, "") if ref.startswith(BRANCH_REFS) else ("", unnamed)
+        mode, merges = (settings(project, "push.default") or ["simple"])[-1], settings(project, "branch.%s.merge" % short)
+        ref = default_ref(mode, branch, merges, upstream, remote, tracking)
+        if not ref and mode == "simple" and upstream == remote and len(merges) == 1 and merges[0] != branch and merges[0].startswith(BRANCH_REFS):
+            renamed = merges[0][len(BRANCH_REFS):]
+    return (ref, "", "") if ref.startswith(BRANCH_REFS) else ("", unnamed, renamed)
 
 
 def find_target(project: Path) -> "dict[str, Any]":
@@ -6352,13 +6356,17 @@ def find_target(project: Path) -> "dict[str, Any]":
                  if not all(push_urls(project, name) for name in settings(project, key)[-1:])]
         return {"branch": branch, "why": "the branch has no remote to push to",
                 **({"beside": others[0]} if others else {}), **({"stale": " and ".join(stale)} if stale else {})}
-    ref, why = pushed_ref(project, branch, remote)
+    ref, why, renamed = pushed_ref(project, branch, remote)
     if not ref:
-        return {"branch": branch, "remote": remote, "why": why}
+        return {"branch": branch, "remote": remote, "why": why, **({"renamed": renamed} if renamed else {})}
     read = remote_heads(project, remote, [ref])
     if read is None:
         return {"branch": branch, "remote": remote, "why": "the remote could not be read when the plan was made"}
     return {"branch": branch, "remote": remote, "ref": ref, "head": read[0].get(ref, "")}
+
+
+# The guard refuses everyone in an open run a write to Git's config, this one included: the hooks' write guard.
+PUSH_TO_UPSTREAM = "`git config push.default upstream`, which is the user's to run while the run is open (the guard refuses it to everyone in the run)"
 
 
 def target_record(run: Path) -> "dict[str, Any]":
@@ -6405,7 +6413,11 @@ def record_target(run: Path, project: Path) -> None:
     event(run, "push-target", at="plan", state="recorded" if "ref" in record else "not checked", head=record.get("head"),
           why=record.get("why"))
     if "ref" not in record and "remote" in record:
-        print("PUSH TARGET not checked: %s. The run goes on, and cannot say whether the target moves" % record["why"])
+        # Seen 2027-01-02: the branch had its upstream, of another name, and nothing said that one setting was missing.
+        renamed = record.get("renamed")
+        fix = (" Its upstream %s/%s has another name, which Git's default (push.default=simple) refuses to push to. To make it the "
+               "target: %s." % (record["remote"], renamed, PUSH_TO_UPSTREAM) if isinstance(renamed, str) else "")
+        print("PUSH TARGET not checked: %s.%s The run goes on, and cannot say whether the target moves" % (record["why"], fix))
     # Said once: a later plan that reads the same says nothing, whatever a comparison wrote to the record meanwhile.
     elif isinstance(record.get("beside"), str) and any(record.get(key) != kept.get(key) for key in ("branch", "why", "beside", "stale")):
         # Seen 2026-12-30: a run's work went out by `git push origin HEAD:<branch>`, and seven steps recorded
@@ -6413,9 +6425,9 @@ def record_target(run: Path, project: Path) -> None:
         clear = ("clear or correct %s (no remote here has that name, and it wins over an upstream), then " % record["stale"]
                  if "stale" in record else "")
         print("PUSH TARGET not checked: %s, though the repository has the remote %s. Work pushed there by hand is not watched. "
-              "Where the leader's charter names such a push, the branch needs an upstream first, which is the leader's to set: "
-              "%s`git branch --set-upstream-to=<remote>/<branch>`, and `git config push.default upstream` where the two names "
-              "differ. The run goes on, and cannot say whether the target moves" % (record["why"], record["beside"], clear))
+              "Where the leader's charter names such a push, the branch needs an upstream first: "
+              "%s`git branch --set-upstream-to=<remote>/<branch>`, which is the leader's to run, and where the two names differ "
+              "%s. The run goes on, and cannot say whether the target moves" % (record["why"], record["beside"], clear, PUSH_TO_UPSTREAM))
 
 
 def moved_target(project: Path, record: "dict[str, Any]") -> "tuple[str, str, str]":
