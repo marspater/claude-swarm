@@ -7926,6 +7926,7 @@ class PieceHandover(unittest.TestCase):
         run(d, "post", "coordinator", "--no-ask", "--brief=v-2", "@v-2 Test the candidate")
         reported = next(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         green, holds = {"state": "green"}, {"inputs": {"w": [reported, None]}}
+        hold_waiter(self, d)  # running checks have one: a waiter started for them would end them under a later row's record
         for name, handed, table, expect in (
                 ("handed on, nothing to test", "heavy", None, None),
                 ("handed on, checks running", "heavy", {"candidate": "c", **holds, "check": {"state": "running"}}, None),
