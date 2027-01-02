@@ -2,7 +2,7 @@
 // `cd` leads to and the names the line itself sets. The other two modules import from here, and this one from neither.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, closesAfter, guardedQuoteEnd, QUOTED_CHAR, QUOTED_LITERALS, RTK_FILTERS, RTK_OWN, RUNNERS, scanShell, scriptsRun, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
+import { ansiQuoteEnd, closesAfter, guardedQuoteEnd, looseWords, QUOTED_CHAR, QUOTED_LITERALS, RTK_FILTERS, RTK_OWN, RUNNERS, scanShell, scriptsRun, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from '../command'
 import { pathCovers, type Roster } from '../roster'
 
 export function normalizePath(p: string): string {
@@ -120,7 +120,8 @@ export function possibleCommands(command: string) {
   const isCut = scripts.includes(UNREAD)
   // A cut list is refused whole, so none of it is read.
   const statements = (isCut ? [] : scripts).flatMap(script => scanShell(script).map(statement => ({
-    ...statement, script, words: withoutRedirects(shellWords(unwrap(statement).text)).words,
+    // Loose words: the readers of these ask whether any word names the engine, a substitution's and an array's too.
+    ...statement, script, words: withoutRedirects(looseWords(unwrap(statement).text)).words,
   })))
   // Every value the command gives each variable, wherever it gives it: a later one does not undo an earlier use.
   const variables = new Map<string, string[]>()
@@ -696,7 +697,7 @@ const LET = 'let'
 /** Whether STMT may give the variable NAME another value. Over-reads: the command is then refused, never let through. */
 export function mayRebind(stmt: Statement, name: string): boolean {
   if (stmt.unread || ASSIGNING_EXPANSION.test(stmt.text)) return true
-  const words = shellWords(stmt.text)
+  const words = looseWords(stmt.text)
   // NAME as an assignment or a descriptor's variable. A subscript counts by its opening bracket: it may hold others.
   // For f: matches "f=x", "f+=x", "f[0]=x", "f[g[0]]=x", "{f}>x"; rejects "$f", "--f=x", "gf=x".
   // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24-%5D%29f%28%3F%3A%5C%5B%7C%5C%2B%3F%3D%29%7C%28%3F%3C%21%5C%24%29%5C%7Bf%5C%7D%5B%3C%3E%5D&flags=gm&testString=f%3Dx%0Af%2B%3Dx%0Af%5B0%5D%3Dx%0Af%5Bg%5B0%5D%5D%3Dx%0A%7Bf%7D%3Ex%0A%24f%0A--f%3Dx%0Agf%3Dx
@@ -758,7 +759,7 @@ export function withHeldTmpPaths(top: readonly Statement[], nested: readonly Sta
   const rest = top.slice(lead)
   if (!held.size || isUnread) return top
   const others = [...rest, ...nested]
-  if (isMade && [...top, ...nested].some(stmt => shellWords(stmt.text).join(' ').includes(PARENT))) return top
+  if (isMade && [...top, ...nested].some(stmt => looseWords(stmt.text).join(' ').includes(PARENT))) return top
   for (const name of held.keys()) if (others.some(stmt => mayRebind(stmt, name))) return top
   const last = rest.findIndex(stmt => stmt.endsLine || (isMade && !ONLY_AFTER.has(stmt.next)))
   const isResplit = mayResplit([...top, ...nested])
@@ -778,7 +779,7 @@ const SUBSHELL = '('
 /** Whether STMT opens a compound command (`(`, `{`, `if`, `for`, a function): what follows it may not run, or not in this shell. */
 export const opensCompound = (stmt: Statement): boolean =>
   Boolean(stmt.unread) || unwrap(stmt, true).text !== stmt.text.trim() || LOOP_OR_FUNCTION.test(stmt.text) ||
-  shellWords(stmt.text).some(word => COMPOUND_WORDS.has(word) || word.startsWith(SUBSHELL))
+  looseWords(stmt.text).some(word => COMPOUND_WORDS.has(word) || word.startsWith(SUBSHELL))
 
 /**
  * TOP with each `$O` and `${O}` replaced by the literal absolute path its own line gave it (`O=/tmp/rv; x > $O/a`), so

@@ -118,6 +118,9 @@ function guardedRead<T>(text: string, read: () => T, cut: () => T): T {
 let scanned = { command: '', ends: new Map<string, number>() }
 const remembered = (command: string, key: string, scan: () => number): number => {
   if (scanned.command !== command) scanned = { command, ends: new Map() }
+  // The same text in another string (a statement that is the whole line): kept as this one, so the next lookup compares
+  // a string with itself, not 64 KiB character by character, which a run of unclosed openers did once each.
+  else scanned.command = command
   let end = scanned.ends.get(key)
   if (end === undefined) scanned.ends.set(key, end = scan())
   return end
@@ -458,6 +461,59 @@ function blanksStart(command: string, at: number, floor: number): number {
 const ENDS: ReadonlySet<string> = new Set(['fi', 'done', 'esac'])
 const CONTINUES: ReadonlySet<string> = new Set(['then', 'do', 'else', 'elif', ...ENDS])
 
+// A character of a name: of the variable an array literal is assigned to. Matches "a", "Z", "_" and "7"; rejects "=",
+// "-" and " ".
+// https://regex101.com/?flavor=javascript&regex=%5Cw&flags=g&testString=aZ_7%3D-%20
+const NAME_CHAR = /\w/
+// A digit, which opens no name. Matches "7"; rejects "a" and "_".
+// https://regex101.com/?flavor=javascript&regex=%5Cd&flags=g&testString=7a_
+const DIGIT = /\d/
+/**
+ * Whether the `(` at AT opens an array literal: it is glued to `NAME=` or `NAME+=`, a word of its own up to there
+ * (`a=(1 2)`, `args+=(x)`; not `--flag=(x)`, `=(cmd)` or `a=b=(x)`). Bash takes one only where an assignment may stand
+ * and zsh lexes the parentheses into the word anywhere, so neither runs what follows such a word elsewhere.
+ */
+function assignsArray(command: string, at: number): boolean {
+  if (command[at - 1] !== EQUALS) return false
+  const nameEnd = command[at - 2] === '+' ? at - 2 : at - 1
+  let nameStart = nameEnd
+  while (nameStart > 0 && NAME_CHAR.test(command[nameStart - 1]!)) nameStart--
+  return nameStart < nameEnd && !DIGIT.test(command[nameStart]!) && startsWord(command, nameStart)
+}
+// What both shells read alike right after the `)` of an array literal: a blank, a separator, a redirect or the `)` of
+// a subshell around it. Glued to anything else they part: `a=(1 2)b c` runs `c` in bash and `b c` in zsh.
+const AFTER_ARRAY = ' \t\n;&|)<>'
+
+// A character of a function's name as the scan takes one: nothing it reads for itself. Matches "f", "-", "." and ":";
+// rejects " ", "=", "(", "{", ";", "$", a quote and a backslash.
+// https://regex101.com/?flavor=javascript&regex=%5B%5E%5Cs%3D%28%29%7B%7D%3B%26%7C%3C%3E%27%22%60%24%5C%5C%23%5D&flags=g&testString=f-.%3A%20%3D%28%7B%3B%24%27%5C
+const FUNCTION_NAME_CHAR = /[^\s=(){};&|<>'"`$\\#]/
+/** Where the name that ends at END starts, FLOOR at the earliest: END when no name stands there. */
+function functionNameStart(command: string, end: number, floor: number): number {
+  let start = end
+  while (start > floor && FUNCTION_NAME_CHAR.test(command[start - 1]!)) start--
+  return start
+}
+// The operators of bash's extended globs, each of which a `(` glued to it opens: with `extglob` on, `+()` is a pattern
+// where it heads a function named `+` with it off.
+const EXTGLOB_OPERATORS = '?*+@!'
+// The name after the word `function`, with the blanks before it, read in place. Matches the " f" of "function f {" and
+// the " a.b-c" of "function a.b-c()"; rejects " {" (zsh's nameless function) and "s -T" (the builtin `functions`).
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%20%5Ct%5D%2B%5B%5E%5Cs%3D%28%29%7B%7D%3B%26%7C%3C%3E%27%22%60%24%5C%5C%23%5D%2B&flags=gm&testString=%20f%20%7B%0A%20a.b-c%28%29%0A%20%7B%0As%20-T
+const FUNCTION_NAME_AT = /[ \t]+[^\s=(){};&|<>'"`$\\#]+/y
+const FUNCTION_WORD = 'function'
+/** One past the name that follows the word `function` ending at FROM, or -1 when none does. */
+function functionNameEnd(command: string, from: number): number {
+  FUNCTION_NAME_AT.lastIndex = from
+  return FUNCTION_NAME_AT.test(command) ? FUNCTION_NAME_AT.lastIndex : -1
+}
+/** The index of the first character at or after FROM that is no blank of the line. */
+function pastBlanks(command: string, from: number): number {
+  let at = from
+  while (INLINE_BLANKS.includes(command[at]!)) at++
+  return at
+}
+
 // What a command no reader parses (over the cap, or cut on the way) reads as: one statement that cannot be read.
 const CUT_STATEMENT: Readonly<Statement> = { text: UNREAD, piped: true, next: '', unread: true }
 
@@ -485,8 +541,9 @@ function statementsOf(command: string): Statement[] {
   // `for …; do a; done | head` pipe `a` too. `closes` is the first one this statement closes. A case is read as
   // its patterns and its arms: a pattern's `|` and `)` split and close nothing.
   // `inert`: a `(` or `{` where no command starts (`f()`, `a=(1 2)`, zsh's `rm *(.)`, `echo { a }`): what closes it
-  // ends no compound.
-  type Group = { at: number; kind: '(' | '{' | 'if' | 'loop' | 'case'; state?: 'word' | 'pattern' | 'body'; inert?: true }
+  // ends no compound. `array`: the `(` of an array literal, whose words are elements. `heads`: the `()` of a function's
+  // head, after which its body starts as a command does. `body`: the subshell that is such a body.
+  type Group = { at: number; kind: '(' | '{' | 'if' | 'loop' | 'case'; state?: 'word' | 'pattern' | 'body'; inert?: true; array?: true; heads?: true; body?: true }
   const groups: Group[] = []
   let closes: number | undefined
   // One past the last token that ends a compound standing where a command starts (`)`, `}`, `fi`, `done`, `esac`,
@@ -498,6 +555,9 @@ function statementsOf(command: string): Statement[] {
   let inertClosedAt = -1
   // One past a `for` at a command's place: the `(( … ))` right after it is the head of a counted loop.
   let forEnd = -1
+  // One past the name of `function NAME`, whose `()` may follow, and one past a function's head, where its body starts.
+  let namedEnd = -1
+  let bodyFrom = -1
   // Whether the statement being read starts where a case expects a pattern, and whether its command is `(( … ))` or
   // a `[[ … ]]` test.
   let armed = false
@@ -544,6 +604,8 @@ function statementsOf(command: string): Statement[] {
   // stands between does (`ledFrom`, `ledUntil`): read again from the statement's start at every token, a run of
   // `if if if …` or `( ( ( …` cost the square of its length.
   const atCommandPlace = (at: number): boolean => {
+    // An element of an array literal is a word, whatever it is spelled like: `a=(case in x) rm y` opens no case.
+    if (groups.at(-1)?.array) return false
     const leadFrom = Math.max(start, commandStart)
     if (leadFrom === leadFailedFrom) return false
     if (leads(leadFrom === ledFrom && ledUntil <= at ? ledUntil : leadFrom, at)) {
@@ -553,6 +615,41 @@ function statementsOf(command: string): Statement[] {
     }
     leadFailedFrom = leadFrom
     return false
+  }
+  // Whether the `(` at AT opens the `()` of a function's head: after a name that stands where a command starts (`f()`,
+  // `f ()`), or after `function NAME`. What follows its `)` is the body, a command: without that, a `case` there opened
+  // nothing, and the scan read its patterns as commands and its `esac` as the end of a case around it. Among a command's
+  // words an empty pair heads nothing: bash with `extglob` on runs `ls +() case x in; true | rm y` as two commands, and
+  // a case opened there took `true |` for a pattern and the `rm` with it.
+  const headsFunction = (at: number): boolean => {
+    if (command[pastBlanks(command, at + 1)] !== CLOSE_PAREN) return false
+    const nameEnd = blanksStart(command, at, start)
+    if (nameEnd === namedEnd) return true
+    const nameStart = functionNameStart(command, nameEnd, Math.max(start, commandStart))
+    return nameStart < nameEnd && atCommandPlace(nameStart)
+  }
+  // What the `(` or `{` at AT opens, besides a compound where a command starts.
+  const opened = (at: number, kind: '(' | '{'): Pick<Group, 'inert' | 'array' | 'heads' | 'body'> => {
+    if (kind === OPEN_PAREN && assignsArray(command, at)) return { inert: true, array: true }
+    if (kind === OPEN_PAREN && headsFunction(at)) {
+      // Glued to an operator of an extended glob, the shells differ by form: bash reads a pattern with `extglob` on and
+      // a head with it off (`+() case x in; true | rm y`).
+      if (EXTGLOB_OPERATORS.includes(command[at - 1]!)) unread = true
+      return { inert: true, heads: true }
+    }
+    if (!atCommandPlace(at)) return { inert: true }
+    return kind === OPEN_PAREN && blanksStart(command, at, start) === bodyFrom ? { body: true } : {}
+  }
+  // The `)` at AT ends the array literal GROUP. One opened in an earlier statement (a newline parts its elements, and
+  // in zsh a `;` does) leaves only elements before AT: they end as a statement of their own, as each earlier line of
+  // it did, and the command starts after it, or `1 2) rm x` read `1` as its command. A character glued to the `)`
+  // that the shells read apart leaves the statement unread.
+  const endArray = (at: number, group: Group): void => {
+    if (group.at < segments.length) {
+      push(at, false, ';')
+      begin(at + 1)
+    }
+    if (at + 1 < command.length && !AFTER_ARRAY.includes(command[at + 1]!)) unread = true
   }
   const push = (end: number, piped: boolean, next: Statement['next']) => {
     const stop = textEnd >= 0 ? textEnd : end
@@ -713,6 +810,13 @@ function statementsOf(command: string): Statement[] {
         groups.push({ at: segments.length, kind: word === 'if' ? 'if' : 'loop' })
       } else if (atCommand && word === 'fi') close('if')
       else if (atCommand && word === 'done') close('loop')
+      const named = atCommand && word === FUNCTION_WORD ? functionNameEnd(command, i + word.length) : -1
+      if (named > 0) {
+        // `function NAME`: the body starts after the name, or after the `()` that may follow it.
+        commandStart = namedEnd = bodyFrom = named
+        i = named - 1
+        continue
+      }
       if (word !== undefined) {
         i += word.length - 1
         continue
@@ -765,9 +869,10 @@ function statementsOf(command: string): Statement[] {
       continue
     }
     const isBrace = (ch === '{' || ch === '}') && startsWord(command, i) && /^(?:[\s;&|<>)]|$)/.test(command.slice(i + 1, i + 2))
-    if (ch === '(' || (ch === '{' && isBrace)) {
+    // A `{` among the elements of an array literal is one of them: it opens nothing its `)` would have to close.
+    if (ch === '(' || (ch === '{' && isBrace && !groups.at(-1)?.array)) {
       // A compound only where a command starts, a keyword right before it included: bash takes `if(true; make) then rm a`.
-      groups.push({ at: segments.length, kind: ch, ...(atCommandPlace(i) ? {} : { inert: true as const }) })
+      groups.push({ at: segments.length, kind: ch, ...opened(i, ch) })
       continue
     }
     if (ch === '}' && isBrace) {
@@ -783,8 +888,11 @@ function statementsOf(command: string): Statement[] {
     }
     if (ch === ')') {
       const group = close('(')
-      if (group?.inert) inertClosedAt = i + 1
-      else if (group) closedAt = i + 1
+      if (group?.heads) commandStart = bodyFrom = i + 1
+      if (group?.array) endArray(i, group)
+      // A `#` glued to the `)` of a function's body stays unread, as it was while that `(` opened no compound.
+      if (group?.inert || group?.body) inertClosedAt = i + 1
+      if (group && !group.inert) closedAt = i + 1
       continue
     }
     if (ch === '<' && command[i + 1] === '<' && command[i + 2] === '<') {
@@ -850,7 +958,7 @@ const NO_REDIRECT = String.raw`(?!\s*\d*[<>])`
 // A pattern where the scan said one opens the statement (`Statement.arm`), read in place from the start. Matches all
 // of "a)", the "*) " of "*) rm x", "a|b) " and "(a) "; rejects "b) > out" and "rm x".
 // https://regex101.com/?flavor=javascript&regex=%5E%5C%28%3F%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%28%3F%3A%5Cs%2A%5C%7C%5Cs%2A%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%28%29%7C%3B%26%22%27%5C%5C%60%5D%29%2B%29%2A%5Cs%2A%5C%29%28%3F%21%5Cs%2A%5Cd%2A%5B%3C%3E%5D%29%5Cs%2A&flags=gm&testString=a%29%0A%2A%29%20rm%20x%0Aa%7Cb%29%20rm%20x%0A%28a%29%20rm%20x%0Ab%29%20%3E%20out%0Arm%20x
-const ARM_AT = new RegExp(`${CASE_ARMS}${NO_REDIRECT}\\s*`, 'y')
+const ARM_AT = new RegExp(String.raw`${CASE_ARMS}${NO_REDIRECT}\s*`, 'y')
 // In a text nobody scanned, a word and `)` is a pattern only with its arm's command after it: at the end, or before
 // another `)`, a `}`, a redirect (one to a named descriptor included), a comment or a reserved word that ends or
 // continues a compound, it is a subshell's last command. Matches the "a) " of "a) rm x"; rejects "$X)",
@@ -878,8 +986,8 @@ const COPROC = String.raw`coproc(?=\s|$)(?:\s+[A-Za-z_]\w*(?=\s*[({]))?`
 // "if(true" and the "then" of "then(rm a)"; rejects "if (true", "iffy(x)" and "echo if(x)".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aif%7Celif%7Cwhile%7Cuntil%7Cthen%7Cdo%7Celse%29%28%3F%3D%5C%28%29&flags=gm&testString=if%28true%0Athen%28rm%20a%29%0Aif%20%28true%0Aiffy%28x%29%0Aecho%20if%28x%29
 const KEYWORD_GLUED = String.raw`(?:if|elif|while|until|then|do|else)(?=\()`
-const WRAPPER = new RegExp(`^(?:[({!]|${COPROC}|${KEYWORD_GLUED}|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
-  `exec(?=\\s|$)${prefixOptions('a')}|time(?=\\s|$)${prefixOptions('of')}|env(?=\\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|${CASE_HEAD}|${CASE_ARMS}${BEFORE_COMMAND})\\s*`)
+const WRAPPER = new RegExp(String.raw`^(?:[({!]|${COPROC}|${KEYWORD_GLUED}|(?:if|elif|while|until|then|do|else|command|nohup)(?=\s|$)(?:\s+-\S+)*|` +
+  String.raw`exec(?=\s|$)${prefixOptions('a')}|time(?=\s|$)${prefixOptions('of')}|env(?=\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|${CASE_HEAD}|${CASE_ARMS}${BEFORE_COMMAND})\s*`)
 const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|${COPROC}|${KEYWORD_GLUED}|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
   String.raw`${CASE_HEAD}|${CASE_ARMS}${BEFORE_COMMAND})\s*`)
 
@@ -953,7 +1061,15 @@ const BACKSLASH = '\\'
 const DOUBLE_QUOTE = '"'
 const SINGLE_QUOTE = "'"
 const DOLLAR = '$'
-const OPEN_BRACE = '{'
+const BACKQUOTE = '`'
+const EQUALS = '='
+const OPEN_PAREN = '('
+const CLOSE_PAREN = ')'
+// What opens a parameter expansion, `${ … }`.
+const PARAMETER_OPEN = '${'
+// What opens the old spelling of arithmetic, `$[ … ]`, and what ends it.
+const OLD_ARITHMETIC = '$['
+const OLD_ARITHMETIC_END = ']'
 // Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
 const DOUBLE_QUOTE_ESCAPES = '$`"\\\n'
 // What opens a quoted word: a redirection-like word they open is an argument (`'>out'`), which `withoutRedirects` keeps.
@@ -966,13 +1082,32 @@ const WORD_BREAK = /\s/
 const bareStep: WordStep = (text, at, word, mark) => ({ word: (word ?? '') + marking(text.charAt(at), false, mark), last: at })
 /** A backslash and the character it escapes; at the end of the text, nothing. */
 const escapeStep: WordStep = (text, at, word, mark) => ({ word: (word ?? '') + marking(text.charAt(at + 1), true, mark), last: at + 1 })
-/** `${…}` whole, to the end of the text when unclosed: its words and quotes are the expansion's, never the statement's. */
-const braceStep: WordStep = (text, at, word, mark) => {
-  const end = braceEnd(text, at + 2)
-  const stop = end < 0 ? text.length : end + 1
+/**
+ * One past the expansion typed bare at AT, or undefined when AT opens none that is read whole: `${…}` (to the end of
+ * the text when unclosed), and `$(…)`, `$((…))`, `$[…]`, backquotes, `<(…)` and `>(…)` when they close. One of those
+ * that never closes is read a character at a time, as it always was: the scan leaves its statement unread, and a
+ * reader that finds a script's name among its words still does. `$[ … ]` ends where the scan ends it.
+ */
+function bareExpansionStop(text: string, at: number): number | undefined {
+  if (text.startsWith(OLD_ARITHMETIC, at)) {
+    // Asked before the search: each `$[` of a run that never closes was searched to the end of the text.
+    const end = noCloserAfter(text, at, OLD_ARITHMETIC_END) ? -1 : text.indexOf(OLD_ARITHMETIC_END, at + OLD_ARITHMETIC.length)
+    return end < 0 ? undefined : end + 1
+  }
+  const end = expansionEnd(text, at)
+  if (end === undefined) return undefined
+  if (end >= 0) return end + 1
+  return text.startsWith(PARAMETER_OPEN, at) ? text.length : undefined
+}
+/**
+ * An expansion whole. Its blanks, words and quotes are the expansion's, never the statement's: split at them,
+ * `V=$(date +%s) rm x` read `+%s)` as its command, and the `rm` went unread. Any other `$`, `<` or `>` stands for itself.
+ */
+const expansionStep: WordStep = (text, at, word, mark) => {
+  const stop = bareExpansionStop(text, at)
+  if (stop === undefined) return bareStep(text, at, word, mark)
   return { word: (word ?? '') + marking(text.slice(at, stop), false, mark), last: stop - 1 }
 }
-const dollarStep: WordStep = (text, at, word, mark) => (text[at + 1] === OPEN_BRACE ? braceStep : bareStep)(text, at, word, mark)
 
 /** Whether the single quote at AT opens `$'…'`: the word so far ends in a `$` typed right before it, and not escaped. */
 function opensAnsiC(text: string, at: number, word: string | undefined): boolean {
@@ -1011,10 +1146,47 @@ const quotedStep: WordStep = (text, at, word, mark) => {
 }
 const singleQuoteStep: WordStep = (text, at, word, mark) => (opensAnsiC(text, at, word) ? ansiCStep : quotedStep)(text, at, word, mark)
 
-// The step each character that is no word break starts; any other is bare.
-const WORD_STEPS: ReadonlyMap<string, WordStep> = new Map<string, WordStep>([
-  [BACKSLASH, escapeStep], [DOLLAR, dollarStep], [SINGLE_QUOTE, singleQuoteStep], [DOUBLE_QUOTE, quotedStep],
+/** `${…}` whole and any other `$` for itself: the one expansion `looseWords` keeps in a word. */
+const parameterStep: WordStep = (text, at, word, mark) => (text.startsWith(PARAMETER_OPEN, at) ? expansionStep : bareStep)(text, at, word, mark)
+
+// The step each character that is no word break starts; any other is bare. LOOSE_STEPS are those of `looseWords`.
+const LOOSE_STEPS: ReadonlyMap<string, WordStep> = new Map<string, WordStep>([
+  [BACKSLASH, escapeStep], [DOLLAR, parameterStep], [SINGLE_QUOTE, singleQuoteStep], [DOUBLE_QUOTE, quotedStep],
 ])
+const WORD_STEPS: ReadonlyMap<string, WordStep> = new Map<string, WordStep>([
+  ...LOOSE_STEPS, [DOLLAR, expansionStep], [BACKQUOTE, expansionStep], ['<', expansionStep], ['>', expansionStep],
+])
+
+// A word that is the head of an assignment and nothing more, plain or appending: the `(` glued to it opens an array
+// literal. Matches "a=" and "args+="; rejects "a=1", "=", "1a=" and "a-b=".
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw*%5C%2B%3F%3D%24&flags=gm&testString=a%3D%0Aargs%2B%3D%0Aa%3D1%0A%3D%0A1a%3D%0Aa-b%3D
+const ARRAY_HEAD = /^[A-Za-z_]\w*\+?=$/
+/**
+ * How many parentheses of an array literal are open after the bare CH, DEPTH of them before it: `a=(1 (2) 3)`. One
+ * opens where CH is glued to the head of an assignment, a WORD that is HEAD_LENGTH long and no more (`''(1 2)` is no
+ * head: an empty word has no length a head has); inside it a blank parts two elements, not two words.
+ */
+function arrayDepth(ch: string, depth: number, word: string | undefined, headLength: number): number {
+  const opens = headLength > 0 && word?.length === headLength
+  if (ch === OPEN_PAREN && (depth || opens)) return depth + 1
+  return ch === CLOSE_PAREN && depth ? depth - 1 : depth
+}
+// The head length of a word not asked yet, which is no word's length, and of one that can open no array literal.
+const UNASKED_HEAD = 0
+const NO_ARRAY_HEAD = -1
+/**
+ * How long WORD is at its first `=`, CH, when all before it is a name typed bare (BARE: nothing quoted so far);
+ * NO_ARRAY_HEAD when it is not, UNASKED_HEAD while CH is no `=`.
+ */
+function arrayHead(ch: string, word: string, bare: number | undefined): number {
+  if (ch !== EQUALS) return UNASKED_HEAD
+  return bare === undefined && ARRAY_HEAD.test(word) ? word.length : NO_ARRAY_HEAD
+}
+/** A view of a text's words: the step each character starts, and the head length each word starts with. */
+type WordView = { readonly steps: ReadonlyMap<string, WordStep>; readonly head: number }
+// The words a shell makes, and those of `looseWords`, which opens no array literal: its words start as one that has no head.
+const SHELL_VIEW: WordView = { steps: WORD_STEPS, head: UNASKED_HEAD }
+const LOOSE_VIEW: WordView = { steps: LOOSE_STEPS, head: NO_ARRAY_HEAD }
 
 /** WORD as `shellWords` gives it: a quoted one that reads like a redirection leads with QUOTED_START. */
 function finishedWord(word: string, isBare: boolean): string {
@@ -1023,10 +1195,19 @@ function finishedWord(word: string, isBare: boolean): string {
 
 /** With MARK, a quoted or escaped glob, brace or tilde keeps a QUOTED_CHAR before it; nothing but the write-target reader asks. */
 export function shellWords(text: string, mark = false): string[] {
-  return guardedRead(text, () => wordsOf(text, mark), () => [UNREAD])
+  return guardedRead(text, () => wordsOf(text, mark, SHELL_VIEW), () => [UNREAD])
 }
-function wordsOf(text: string, mark: boolean): string[] {
-  return typedWords(text, mark).map(({ word, isBare }) => finishedWord(word, isBare))
+/**
+ * TEXT's words with every blank outside a quote or a `${…}` parting two, inside a substitution or an array literal
+ * too: for a reader that asks whether any word names the engine or one of its actions, never which word is the
+ * command. Kept whole, `eval $(echo python3 board.py /r approve accept)` and `a=(python3 board.py /r approve accept);
+ * "${a[@]}"` show such a reader one word that names neither, and a shell runs the engine on both.
+ */
+export function looseWords(text: string, mark = false): string[] {
+  return guardedRead(text, () => wordsOf(text, mark, LOOSE_VIEW), () => [UNREAD])
+}
+function wordsOf(text: string, mark: boolean, view: WordView): string[] {
+  return typedWords(text, mark, view).map(({ word, isBare }) => finishedWord(word, isBare))
 }
 /** A word as read, whether its first character was typed bare, and how many of its characters were before its first quote or escape. */
 interface TypedWord {
@@ -1047,27 +1228,35 @@ function bareBefore(folded: string, at: number, word: string | undefined): numbe
   const isAnsiC = ch === SINGLE_QUOTE && opensAnsiC(folded, at, word)
   return (word ?? '').length - (isAnsiC ? 1 : 0)
 }
-function typedWords(text: string, mark: boolean): TypedWord[] {
+function typedWords(text: string, mark: boolean, view = SHELL_VIEW): TypedWord[] {
   const folded = fold(text)
   const words: TypedWord[] = []
   let word: string | undefined
   let isBare = true
   let bare: number | undefined
+  // An array literal, `name=( … )`, is one word, as both shells read it: split at its blanks, `a=(1 2) rm x` read `2)`
+  // as its command. `headLength` is how long the word was at its first `=` when all before it was a name typed bare,
+  // asked once a word so that a run of `=` costs no more; `depth` counts the literal's open parentheses.
+  let headLength = view.head
+  let depth = 0
   // An index loop: a step may take many characters (a quote, an expansion), and says where it stopped.
   let at = 0
   while (at < folded.length) {
     const ch = folded.charAt(at)
     let last = at
-    if (WORD_BREAK.test(ch)) {
+    if (WORD_BREAK.test(ch) && !depth) {
       if (word !== undefined) words.push({ word, isBare, bare: bare ?? word.length })
       word = undefined
       bare = undefined
+      headLength = view.head
     } else {
       if (word === undefined) isBare = startsBare(folded, at)
       bare ??= bareBefore(folded, at, word)
-      const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
+      depth = arrayDepth(ch, depth, word, headLength)
+      const read = (view.steps.get(ch) ?? bareStep)(folded, at, word, mark)
       word = read.word
       last = read.last
+      headLength ||= arrayHead(ch, word, bare)
     }
     at = last + 1
   }
@@ -1150,7 +1339,7 @@ export function boardCalls(command: string): ParsedBoardCall[] {
     const segment = closesAfter(unwrap({ text, arm }).text).text.trimEnd()
     const match = BOARD_CALL.exec(segment)
     if (!match) continue
-    const words = shellWords(segment)
+    const words = looseWords(segment)
     const first = words.findIndex(word => !/^[A-Za-z_]\w*=/.test(word))
     if (first >= 0 && PYTHON.test(words[first]!.replace(/^.*\//, '')) &&
         pythonRuns(words.slice(first + 1), 'board.py', '', true) !== 'script') continue
@@ -1162,7 +1351,7 @@ export function boardCalls(command: string): ParsedBoardCall[] {
     const action = (match[4] ?? match[5] ?? match[6])!
     // From the action's name on, without a quote that closed it.
     const rest = action + segment.slice(match[0].length)
-    const subarg = namedIn(action, withoutRedirects(shellWords(rest)).words.slice(1))
+    const subarg = namedIn(action, withoutRedirects(looseWords(rest)).words.slice(1))
     results.push({ dir, typedDir, action, subarg, rest, piped })
   }
   return results
@@ -1194,7 +1383,7 @@ export function ranStatements(command: string): string[] {
 
 /** The action of a statement that runs verify.py: the first word after the run and project folders that is no option. */
 function verifyAction(text: string): string[] {
-  const words = shellWords(unwrap(text).text)
+  const words = looseWords(unwrap(text).text)
   // The word python or the shell runs, never an assignment before it that names the script too.
   const at = scriptIndex(words, 'verify.py', text)
   const action = at < 0 ? undefined : withoutRedirects(words).words.slice(at + VERIFY_LEAD).find(word => !word.startsWith('-'))
@@ -1947,7 +2136,7 @@ export function heldBoardNames(command: string): string[] {
 
 /** Whether STMT runs one of HELD, the names of the line that hold the board script, with `init` after it. */
 export function runsHeldInitStatement(stmt: Statement, held: readonly string[]): boolean {
-  const words = shellWords(closesAfter(unwrap(stmt).text).text)
+  const words = looseWords(closesAfter(unwrap(stmt).text).text)
   const at = words.findIndex(word => held.some(name => word === `$${name}` || word === `\${${name}}`))
   // The variable is what runs: first, or after a launcher and its options. `echo $S init` runs echo.
   const isRun = at === 0 || (at > 0 && /^(?:\S*\/)?(?:python3?(?:\.\d+)?|uv)$/.test(words[0]!) &&
@@ -1973,7 +2162,7 @@ export function hiddenInit(command: string): boolean {
 
 /** Whether a statement of SCRIPT runs `init` on the board script typed out, behind any wrapper. */
 const runsTypedInit = (script: string): boolean => scanShell(script).some(stmt => {
-  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt).text).text)).words
+  const words = withoutRedirects(looseWords(closesAfter(unwrap(stmt).text).text)).words
   const at = scriptIndex(words, 'board.py')
   return at >= 0 && words[at + 2] === 'init'
 })

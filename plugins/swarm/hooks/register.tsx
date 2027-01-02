@@ -3,7 +3,7 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Register, SessionMessage, Timer, ToolCallResult, TurnStepResult } from 'claude-code'
 
 import type { AttentionItem, Decision, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
+import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, namedIn, type ParsedBoardCall, runsNamed, scanShell, looseWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, VERIFY_CHECKS_DENIAL, verifyChecksDenial, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, killsByName, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, usesTmpDir, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, plainVerifyMerge, runsVerifyChecks, runsVerifyMerge, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, handlers, ownClaim, parsePaths, pathsOverlap, programsOf, fallbackBashDenial, type FallbackDenial } from './guard'
 import { ADVISOR_SENT, ADVISOR_SPARED, advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, keepSpared, keptAdvisor, memberRules, pinnedRequest, releasesPin, requestAdvisor, samePin, type AdvisorDrop, type AdvisorKept } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -3000,7 +3000,7 @@ function isSafeMemberBoardBash(command: string, memberName: string | undefined, 
       if (unread || hasOutputRedirect(text)) return false
       const parsed = boardCalls(text)
       if (parsed.length !== 1 || !SAFE_MEMBER_BOARD_ACTIONS.has(parsed[0]!.action)) return false
-      const script = shellWords(unwrap({ text, arm }).text).find(word => /(?:^|\/)board\.py$/.test(word))
+      const script = looseWords(unwrap({ text, arm }).text).find(word => /(?:^|\/)board\.py$/.test(word))
       if (!script || normalizePath(script) !== expectedScript) return false
     }
     return actsAsAnother(command, memberName, member, dir, capCwd(member, agentId)) === undefined
@@ -5710,7 +5710,7 @@ const INIT_ENVELOPE = /budget_envelope=(\S*)/g
 const breaksInitEnvelope = (title: string): boolean =>
   Array.from(title.matchAll(INIT_ENVELOPE), found => envelopeFigure(found[1] ?? '')).some(figure => !mayEnvelope(figure, 0))
 const INIT_NEEDS_PLAIN_ARGS = 'Nothing ran: start the run with the board tool\'s init, or a direct board command whose title and options are literal, so the token envelope it names can be read.'
-const limitOptions = (call: ParsedBoardCall) => withoutRedirects(shellWords(call.rest)).words.slice(1)
+const limitOptions = (call: ParsedBoardCall) => withoutRedirects(looseWords(call.rest)).words.slice(1)
 
 const MILESTONE_NEXT_NEEDS_ABSOLUTE = 'Nothing ran: milestone --next names the run by the absolute path init printed.'
 /** Why a board `milestone` call may not run as written; undefined when it may. */
@@ -5720,7 +5720,7 @@ async function milestoneCallDenial($: EngineInterface, call: ParsedBoardCall): P
   if (SHELL_LIMIT_EXPANSION.test(call.dir) || /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(call.dir)) {
     return BUDGET_NEEDS_PLAIN_ARGS
   }
-  const words = shellWords(call.rest).slice(1)
+  const words = looseWords(call.rest).slice(1)
   if (words.some(word => SHELL_LIMIT_EXPANSION.test(word))) return BUDGET_NEEDS_PLAIN_ARGS
   const target = await milestoneTarget($, call.dir)
   if (words.includes('--next')) {

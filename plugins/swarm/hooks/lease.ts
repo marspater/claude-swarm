@@ -1,6 +1,6 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
-import { QUOTED_CHAR, shellQuote, shellWords, UNREAD, withoutRedirects, type ParsedBoardCall } from './command'
+import { looseWords, QUOTED_CHAR, shellQuote, UNREAD, withoutRedirects, type ParsedBoardCall } from './command'
 import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
@@ -82,7 +82,7 @@ const EXPANDS = `$\`*?[{(~${UNREAD}`
 const mayExpand = (word: string): boolean => [...word].some((ch, at, all) => EXPANDS.includes(ch) && all[at - 1] !== QUOTED_CHAR)
 /** Whom a `pause` or `resume` typed in Bash names in a run of MEMBERS, '' for the run itself. A word nobody can read before the shell has run it counts as a name. */
 function stoppedName(call: ParsedBoardCall, members: Roster): string {
-  const words = withoutRedirects(shellWords(call.rest, true)).words.slice(1)
+  const words = withoutRedirects(looseWords(call.rest, true)).words.slice(1)
   if (call.action === 'resume') return words.length === 1 && words[0] === '--budget' ? '' : words[0] ?? ''
   const first = words.findIndex(word => !isDecision(word))
   return (first < 0 ? words : words.slice(0, first + 1)).find(mayExpand) ?? heldName(words, members)
